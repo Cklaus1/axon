@@ -989,7 +989,7 @@ def _call_local_fusen_reviewer(
             pass
 
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
-    def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False) -> tuple[str, str, str]:
+    def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False, req_timeout: float | None = None) -> tuple[str, str, str]:
         user_content = (
             f"{REVIEW_RUBRIC}\n\n"
             f"static pre-check findings: {static_note}\n"
@@ -1040,7 +1040,7 @@ def _call_local_fusen_reviewer(
             method="POST",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=(req_timeout if req_timeout is not None else timeout_s)) as resp:
             doc = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = ((doc.get("choices") or [{}])[0].get("message") or {})
         raw_content = str(msg.get("content") or "").strip()
@@ -1057,21 +1057,26 @@ def _call_local_fusen_reviewer(
         # local model can actually reason about logic before committing to a verdict.
         use_thinking = len(diff_text) >= 4000
         max_tok = 2048 if use_thinking else 768
-        text, verdict, used_model = _invoke(
-            clipped_diff,
-            (
-                "You are an adversarial bug hunter reviewing this diff. VERIFY_OK=TRUE does NOT guarantee "
-                "untested paths are bug-free. Before outputting VERDICT: APPROVE, actively check for: "
-                "logic/off-by-one bugs, parser-boundary bugs, dropped code or state, register/liveness bugs, "
-                "missing edge-case tests, and unrelated file scope creep. Only output VERDICT: CHANGES_REQUESTED "
-                "if you cite a concrete blocking correctness, security, data-loss, or safety-invariant bug "
-                "(or VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff "
-                "truncation; if no concrete blocking bug is found, state 'No blocking issues.' and end with "
-                "VERDICT: APPROVE."
-            ),
-            max_tok,
-            enable_thinking=use_thinking,
-        )
+        try:
+            text, verdict, used_model = _invoke(
+                clipped_diff,
+                (
+                    "You are an adversarial bug hunter reviewing this diff. VERIFY_OK=TRUE does NOT guarantee "
+                    "untested paths are bug-free. Before outputting VERDICT: APPROVE, actively check for: "
+                    "logic/off-by-one bugs, parser-boundary bugs, dropped code or state, register/liveness bugs, "
+                    "missing edge-case tests, and unrelated file scope creep. Only output VERDICT: CHANGES_REQUESTED "
+                    "if you cite a concrete blocking correctness, security, data-loss, or safety-invariant bug "
+                    "(or VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff "
+                    "truncation; if no concrete blocking bug is found, state 'No blocking issues.' and end with "
+                    "VERDICT: APPROVE."
+                ),
+                max_tok,
+                enable_thinking=use_thinking,
+                req_timeout=min(timeout_s, 35.0) if use_thinking else None,
+            )
+        except Exception:
+            # Thinking timeout on a busy host must fall through to the fast /no_think retry, not abort.
+            text, verdict, used_model = "", ndv.VERDICT_WARN, model
         if not text or verdict == ndv.VERDICT_WARN:
             # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT
             retry_text, retry_verdict, retry_model = _invoke(
@@ -1080,7 +1085,9 @@ def _call_local_fusen_reviewer(
                     "Do not think step by step. Output 1-2 concise lines citing a concrete blocking bug (or 'No blocking "
                     "issues.' if none) then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
                 ),
-                1024,
+                768,
+                enable_thinking=False,
+                req_timeout=min(timeout_s, 30.0),
             )
             if retry_text and (retry_verdict != ndv.VERDICT_WARN or not text):
                 text, verdict, used_model = retry_text, retry_verdict, retry_model
@@ -2513,6 +2520,51 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(r["local_raw_verdict"], "APPROVE")  # raw untouched
             self.assertEqual(r["final_verdict"], "CHANGES_REQUESTED")  # Neon is NOT downgraded
             self.assertFalse(r["false_approve"])  # abstention prevented false approval
+
+    def test_local_thinking_timeout_falls_back_to_fast_no_think(self) -> None:
+        """Hermetic: if Attempt 1 (thinking) times out on a >=4KB diff, fast /no_think retry rescues it."""
+        import unittest.mock as _mock
+
+        calls: list[dict[str, Any]] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+            def read(self) -> bytes:
+                return self._body
+            def __enter__(self) -> "_FakeResp":
+                return self
+            def __exit__(self, *a: Any) -> bool:
+                return False
+
+        def _fake_urlopen(req: Any, timeout: float = 60.0) -> _FakeResp:
+            payload = json.loads(req.data.decode("utf-8"))
+            calls.append({"timeout": timeout, "thinking": payload.get("chat_template_kwargs", {}).get("enable_thinking")})
+            if len(calls) == 1:
+                raise TimeoutError("simulated thinking timeout")
+            body = json.dumps({
+                "model": "fusen-local",
+                "choices": [{"message": {"content": "No blocking issues.\nVERDICT: APPROVE"}}],
+            }).encode("utf-8")
+            return _FakeResp(body)
+
+        big_diff = "+++ b/sample.py\n@@ -1 +1 @@\n" + ("+x = 1\n" * 700)
+        with _mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            res = _call_local_fusen_reviewer(
+                big_diff,
+                "verify_ok=true",
+                {"findings": []},
+                endpoint="http://127.0.0.1:18496/v1/chat/completions",
+                lora_endpoint="",
+                timeout_s=60.0,
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verdict"], ndv.VERDICT_APPROVE)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["thinking"])
+        self.assertLessEqual(calls[0]["timeout"], 35.0)
+        self.assertFalse(calls[1]["thinking"])
+        self.assertLessEqual(calls[1]["timeout"], 30.0)
 
 
 def main(argv: list[str] | None = None) -> int:

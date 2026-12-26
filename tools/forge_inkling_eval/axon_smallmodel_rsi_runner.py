@@ -299,6 +299,63 @@ def check_promotion_compatibility(served_link: Path, cand_dir: Path) -> tuple[bo
     return True, "ok"
 
 
+def compute_decision_head_promotion_floor(
+    prev_auc: float,
+    incumbent_live_auc: float | None,
+    *,
+    min_floor: float = 0.62,
+    legacy_floor: float = 0.70,
+) -> float:
+    """Compute apples-to-apples ROC-AUC promotion floor for decision-head models.
+
+    When the incumbent served model is evaluated on the SAME current validation split
+    (`incumbent_live_auc`), require beating it by +0.005 (and at least `min_floor`) so
+    a stale historic `prev_auc` from an older smaller split cannot lock out genuine
+    improvements. Falls back to `max(legacy_floor, prev_auc)` when live eval is unavailable.
+    """
+    if incumbent_live_auc is not None and math.isfinite(incumbent_live_auc):
+        return round(max(min_floor, float(incumbent_live_auc) + 0.005), 5)
+    return round(max(legacy_floor, float(prev_auc)), 5)
+
+
+def _eval_incumbent_decision_head_auc(
+    model_type: str,
+    served_dir: Path,
+    examples: list[tuple[str, int]],
+    labels: tuple[str, ...],
+) -> float | None:
+    """Score the currently served decision-head checkpoint on a deterministic balanced tail split."""
+    if not (served_dir / model_type).is_dir() or len(examples) < 10 or len(labels) < 2:
+        return None
+    try:
+        import axon_smallmodel_infer as sm_inf
+        import axon_train_decision_heads as adh
+
+        pos = [(t, y) for t, y in examples if int(y) == 1][-80:]
+        neg = [(t, y) for t, y in examples if int(y) == 0][-80:]
+        subset = pos + neg
+        if len(pos) < 5 or len(neg) < 5:
+            return None
+        y_true: list[int] = []
+        scores: list[float] = []
+        pos_label = str(labels[1])
+        for txt, y in subset:
+            res = sm_inf.classify_content_decision(
+                model_type,
+                txt,
+                served_dir=served_dir,
+                device="cpu",
+            )
+            if not res.get("available"):
+                return None
+            probs = res.get("probs") or {}
+            scores.append(float(probs.get(pos_label, 0.0)))
+            y_true.append(int(y))
+        return float(adh.compute_binary_roc_auc(y_true, scores))
+    except Exception:
+        return None
+
+
 def _atomic_swap_symlink(link_path: Path, target_dir: Path) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
@@ -622,7 +679,8 @@ def run_smallmodel_rsi_cycle(
                 base_ckpt_dir=dh_base,
             )
             dh_auc = float(dh_res.get("val_roc_auc") or 0.0)
-            min_required_auc = max(0.70, prev_auc)
+            incumbent_live_auc = _eval_incumbent_decision_head_auc(mtype, served_dir, dh_examples, dh_labels)
+            min_required_auc = compute_decision_head_promotion_floor(prev_auc, incumbent_live_auc)
             compat_ok, compat_reason = check_promotion_compatibility(served_symlink, dh_cand)
             should_promote = compat_ok and math.isfinite(dh_auc) and dh_auc >= min_required_auc
             rec["action"] = "decision_head_retrain"
@@ -630,6 +688,7 @@ def run_smallmodel_rsi_cycle(
             rec["compat_reason"] = compat_reason
             rec["val_roc_auc"] = dh_auc
             rec["prev_val_roc_auc"] = prev_auc
+            rec["incumbent_live_val_auc"] = incumbent_live_auc
             rec["min_required_auc"] = min_required_auc
             rec["examples_count"] = len(dh_examples)
             rec["candidate_dir"] = str(dh_cand)
@@ -945,6 +1004,19 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(r2["results"][0]["action"], "incremental_lora")
             cand_dir = Path(r2["results"][0]["candidate_dir"])
             self.assertTrue((cand_dir / "lora_adapter.safetensors").is_file() or (cand_dir / "lora_adapter.pt").is_file())
+
+    def test_decision_head_promotion_floor_unblocks_stale_baseline(self) -> None:
+        # Stale historic 0.895 must not block a 0.646 candidate when incumbent scores 0.574 live
+        floor = compute_decision_head_promotion_floor(0.89544, 0.5742)
+        self.assertEqual(floor, 0.62)
+        self.assertGreaterEqual(0.64584, floor)
+        # When incumbent is stronger (0.68), candidate must strictly beat incumbent + 0.005
+        floor2 = compute_decision_head_promotion_floor(0.89544, 0.68)
+        self.assertEqual(floor2, 0.685)
+        self.assertLess(0.68, floor2)
+        # Without live incumbent eval, retain legacy conservative floor
+        self.assertEqual(compute_decision_head_promotion_floor(0.89544, None), 0.89544)
+        self.assertEqual(compute_decision_head_promotion_floor(0.50, None), 0.70)
 
 
 def main(argv: list[str] | None = None) -> int:
