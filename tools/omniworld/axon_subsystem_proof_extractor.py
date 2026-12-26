@@ -39,6 +39,7 @@ from axon_math_neural_proposer import _guard_not_frozen  # noqa: E402
 ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.math.subsystem_proof_audit/2"
 REPO_ROOT = Path("/home/cklaus/projects/axon")
+AI_CERE_ROOT = Path("/home/cklaus/projects/aicoding/cere/ai-cere")
 AXON_PROOF_BIN = Path("/usr/local/bin/axon-proof")
 DEFAULT_AUDIT_OUT = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json")
 
@@ -99,7 +100,7 @@ def _infer_subsystem(rel_path: str) -> str:
         return "archevolve"
     if "cereworld" in p or "cere_sim_core" in p:
         return "cereworld"
-    if "cere" in p or "qwen4" in p:
+    if "ai-cere" in p or "cere-" in p or "cere" in p or "qwen4" in p:
         return "cere"
     return "axon_os"
 
@@ -199,6 +200,32 @@ def _ast_call_name(call: ast.Call) -> str:
     return ""
 
 
+def _ast_has_nonzero_guard(node: ast.AST, vname: str, ln: int, lines: list[str]) -> bool:
+    """True iff Python denominator expression or nearby lines guard against zero/NaN."""
+    if _ast_has_positive_eps_add(node):
+        return True
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            cn = _ast_call_name(sub).lower()
+            if cn in ("max", "maximum", "clamp", "clip", "where"):
+                return True
+        if isinstance(sub, ast.IfExp):
+            return True
+    window = "\n".join(lines[max(0, ln - 10) : min(len(lines), ln + 1)])
+    esc = re.escape(vname)
+    return bool(
+        re.search(
+            rf"\bif\b[^\n]*\b{esc}\b[^\n]*(?:==\s*0|!=\s*0|>\s*0|<=\s*0|<\s*1e-|<=?\s*1e-)"
+            rf"|\b{esc}\b\s*=\s*[^\n]*(?:(?:np\.|torch\.)?max(?:imum)?\s*\(|(?:np\.|torch\.)?clamp\s*\(|(?:np\.|torch\.)?clip\s*\(|\+\s*(?:[a-zA-Z_.]*eps|1e-)|or\s+1(?:\.0)?)"
+            rf"|\b(?:eps|1e-[3-9]|1e-1[0-5])\b[^\n]*\b{esc}\b|\b{esc}\b[^\n]*\b(?:eps|1e-[3-9]|1e-1[0-5])\b"
+            rf"|\b{esc}\b\s+if\s+[^\n]*else\b"
+            rf"|\benumerate\s*\([^\n]*start\s*=\s*[1-9]"
+            rf"|\b(?:(?:np\.|torch\.)?max(?:imum)?|clamp|clip)\s*\([^\n]*\b{esc}\b",
+            window,
+        )
+    )
+
+
 def _extract_python_ast(
     path: Path,
     rel: str,
@@ -210,12 +237,14 @@ def _extract_python_ast(
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
     dict[str, dict[str, Any]],
 ]:
     bv_obs: list[dict[str, Any]] = []
     fp_obs: list[dict[str, Any]] = []
     ts_obs: list[dict[str, Any]] = []
     accum_obs: list[dict[str, Any]] = []
+    tv_obs: list[dict[str, Any]] = []
     meta: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
 
@@ -232,48 +261,21 @@ def _extract_python_ast(
     try:
         tree = ast.parse(text, filename=str(path))
     except SyntaxError:
-        return bv_obs, fp_obs, ts_obs, accum_obs, meta
+        return bv_obs, fp_obs, ts_obs, accum_obs, tv_obs, meta
+
+    rsqrt_sites: list[tuple[bool, int]] = []
+    div_sites: list[tuple[bool, int, str]] = []
+    denom_names = {"norm", "denom", "scale", "std", "rms", "inv_std", "sum_exp", "l2_norm"}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             cname = _ast_call_name(node).lower()
             ln = getattr(node, "lineno", 1)
 
-            # 1. Exact Python AST RMSNorm `rsqrt(...)` check (handles arbitrarily nested calls!)
-            if cname == "rsqrt" and node.args and "py_rsqrt" not in seen:
-                seen.add("py_rsqrt")
+            # 1. Exact Python AST RMSNorm `rsqrt(...)` check (multi-site, unguarded prioritized!)
+            if cname == "rsqrt" and node.args:
                 has_eps = _ast_has_positive_eps_add(node.args[0])
-                name = f"{sub}.ast.{path.stem}.rmsnorm_rsqrt_L{ln}"
-                fp_obs.append(
-                    {
-                        "name": name,
-                        "subsystem": sub,
-                        "source_file": rel,
-                        "source_line": ln,
-                        "vars": [{"name": "x", "lo": "-16", "hi": "16"}],
-                        "goal": {
-                            "kind": "range_bound",
-                            "expr": {
-                                "op": "round",
-                                "fmt": "bf16",
-                                "inner": {
-                                    "op": "rsqrt_eps",
-                                    "arg": {"op": "sq", "a": {"op": "var", "name": "x"}},
-                                    "eps": "1/1000000" if has_eps else "0",
-                                },
-                            },
-                            "lo": "0",
-                            "hi": "1024",
-                        },
-                        "max_boxes": 32,
-                    }
-                )
-                _reg(
-                    name,
-                    "py_ast_rsqrt",
-                    ln,
-                    f"Python AST BF16 RMSNorm rsqrt(x^2 + eps) finite/no-NaN ({'eps-guarded' if has_eps else 'UNGUARDED eps=0'})",
-                )
+                rsqrt_sites.append((has_eps, ln))
 
             # 2. Shifted Softmax / LogSoftmax stability
             if cname in ("softmax", "log_softmax") and "py_softmax" not in seen:
@@ -376,7 +378,86 @@ def _extract_python_ast(
                     )
                     _reg(name, "py_ast_mask", ln, f"Python AST power-of-2 mask `(i & {mv}) < {cap}`")
 
-    return bv_obs, fp_obs, ts_obs, accum_obs, meta
+        # 6. Python AST float division-by-zero hunter on runtime numeric denominators (skipping config constants)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            ln = getattr(node, "lineno", 1)
+            denom_name: str | None = None
+            if isinstance(node.right, ast.Name):
+                denom_name = node.right.id
+            elif isinstance(node.right, ast.Attribute):
+                denom_name = node.right.attr
+            if denom_name and not denom_name.isupper() and denom_name.lower() in denom_names:
+                guarded = _ast_has_nonzero_guard(node.right, denom_name, ln, lines)
+                div_sites.append((guarded, ln, denom_name))
+
+    # Emit multi-site Python rsqrt checks (unguarded first, up to 4 per file)
+    seen_rsqrt_lines: set[int] = set()
+    for has_eps, ln in sorted(rsqrt_sites, key=lambda t: (t[0], t[1])):
+        if ln in seen_rsqrt_lines or len(seen_rsqrt_lines) >= 4:
+            continue
+        seen_rsqrt_lines.add(ln)
+        name = f"{sub}.ast.{path.stem}.rmsnorm_rsqrt_L{ln}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "vars": [{"name": "x", "lo": "-16", "hi": "16"}],
+                "goal": {
+                    "kind": "range_bound",
+                    "expr": {
+                        "op": "round",
+                        "fmt": "bf16",
+                        "inner": {
+                            "op": "rsqrt_eps",
+                            "arg": {"op": "sq", "a": {"op": "var", "name": "x"}},
+                            "eps": "1/1000000" if has_eps else "0",
+                        },
+                    },
+                    "lo": "0",
+                    "hi": "1024",
+                },
+                "max_boxes": 32,
+            }
+        )
+        _reg(
+            name,
+            "py_ast_rsqrt",
+            ln,
+            f"Python AST BF16 RMSNorm rsqrt(x^2 + eps) finite/no-NaN ({'eps-guarded' if has_eps else 'UNGUARDED eps=0'})",
+        )
+
+    # Emit multi-site Python float div-by-zero checks (unguarded first, up to 4 per file)
+    seen_div_lines: set[int] = set()
+    for guarded, ln, vname in sorted(div_sites, key=lambda t: (t[0], t[1])):
+        if ln in seen_div_lines or len(seen_div_lines) >= 4:
+            continue
+        seen_div_lines.add(ln)
+        name = f"{sub}.ast.{path.stem}.fp32_div_zero_L{ln}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "vars": [{"name": vname, "lo": "1/1000000", "hi": "1"}] if guarded else [{"name": vname, "lo": "-1", "hi": "1"}],
+                "goal": {
+                    "kind": "finite_no_nan",
+                    "fmt": "fp32",
+                    "expr": {"op": "div", "a": {"op": "const", "value": "1"}, "b": {"op": "var", "name": vname}},
+                },
+                "max_boxes": 16,
+            }
+        )
+        _reg(
+            name,
+            "py_ast_div_zero",
+            ln,
+            f"Python AST O5b 1.0/{vname} division-by-zero check ({'guarded' if guarded else 'UNGUARDED'})",
+        )
+
+    return bv_obs, fp_obs, ts_obs, accum_obs, tv_obs, meta
 
 
 def _o3b_checked_or_saturating(code: str, kind: str, seen: set[str]) -> tuple[bool, int]:
@@ -413,6 +494,30 @@ def _o5b_fp_safe_arith(code: str, seen: set[str]) -> tuple[str | None, int]:
     return None, 0
 
 
+def _is_rust_denom_guarded(raw_ident: str, vname: str, ln: int, lines: list[str], code: str) -> bool:
+    """True iff Rust denominator `raw_ident` is guarded against zero/NaN near line `ln`."""
+    window = "\n".join(lines[max(0, ln - 10) : min(len(lines), ln + 1)])
+    cur_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+    base_ident = raw_ident.split(".")[0]
+    ev = re.escape(vname)
+    eb = re.escape(base_ident)
+    return bool(
+        re.search(
+            rf"if\s+[^\n]*\b(?:{ev}|{eb})\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-|[A-Z][A-Z0-9_]*EPS\b)|>=\s*(?:1e-|[A-Z][A-Z0-9_]*EPS\b)|<=\s*(?:0\.0|1e-|[A-Z][A-Z0-9_]*EPS\b)|<\s*(?:1e-|[A-Z][A-Z0-9_]*EPS\b)|==\s*0\.0)"
+            rf"|if\s+[^\n]*==\s*0\.0\s*\{{\s*1\.0"
+            rf"|\b(?:{ev}|{eb})\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\(|\+\s*(?:[a-zA-Z_.]*eps|1e-))"
+            rf"|\bis_exact_f64_pow2\s*\(\s*(?:{ev}|{eb})\s*\)"
+            rf"|<= 0\.0\s*&&\s*[^\n]*>= 0\.0"
+            rf"|\.is_finite\s*\("
+            rf"|\.is_empty\s*\(",
+            window,
+        )
+        or (raw_ident.startswith("self.") and re.search(rf"\b{ev}\.clamp\s*\(\s*1e-", code))
+        or ".is_finite()" in cur_line
+        or bool(re.search(r"\.max\s*\(\s*1e-|\.clamp\s*\(\s*1e-|\.abs\s*\(\s*1e-|\+\s*(?:self\.)?eps\b|\+\s*1e-", cur_line))
+    )
+
+
 def _extract_rust_structured(
     path: Path,
     rel: str,
@@ -424,6 +529,7 @@ def _extract_rust_structured(
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
     dict[str, dict[str, Any]],
 ]:
     code = _strip_rust_comments_and_strings(text)
@@ -431,6 +537,7 @@ def _extract_rust_structured(
     fp_obs: list[dict[str, Any]] = []
     ts_obs: list[dict[str, Any]] = []
     accum_obs: list[dict[str, Any]] = []
+    tv_obs: list[dict[str, Any]] = []
     meta: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
 
@@ -481,21 +588,30 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_align_checked", ln, "Guarded checked_next_multiple_of alignment is overflow-free & aligned")
 
-    # 1B. Raw `(x + M) & !M` wraparound bug hunter (M in 7,15,31,63,127,255,4095)
-    m_raw_align = None; _mask = None
+    # 1B. Multi-site raw `(x + M) & !M` / `x.wrapping_add(M) & !M` wraparound bug hunter (unguarded prioritized!)
+    raw_align_sites: list[tuple[bool, int, str, int]] = []
     for _m in (7, 15, 31, 63, 127, 255, 4095):
-        _mm = re.search(rf"\(\s*([a-zA-Z_]\w*)\s*\+\s*{_m}\s*\)\s*&\s*!\s*{_m}\b", code)
-        if _mm: m_raw_align, _mask = _mm, _m; break
-    if m_raw_align and "align_raw" not in seen:
-        seen.add("align_raw")
-        ln = code[: m_raw_align.start()].count("\n") + 1
-        vname = m_raw_align.group(1)
-        _align = _mask + 1; _log2 = _align.bit_length() - 1; _width = 8 if _mask <= 15 else 16
-        _max_bound = (_align - 1) * 0 + (2 ** _width - 1 - _mask)  # e.g. 248 for M=7,w=8
-        window = "\n".join(lines[max(0, ln - 6) : ln])
-        has_guard = bool(
-            re.search(rf"checked_|saturating_|<=\s*(?:{_max_bound}|u\d+::MAX\s*-\s*{_mask})|overflow", window)
-        )
+        pat_align = rf"(?:\(\s*([a-zA-Z_]\w*)\s*\+\s*{_m}\s*\)|([a-zA-Z_]\w*)\.wrapping_add\s*\(\s*{_m}\s*\))\s*&\s*!\s*{_m}\b"
+        for _mm in re.finditer(pat_align, code):
+            ln = code[: _mm.start()].count("\n") + 1
+            vname = _mm.group(1) or _mm.group(2)
+            _width = 8 if _m <= 15 else 16
+            _max_bound = (2 ** _width - 1) - _m
+            window = "\n".join(lines[max(0, ln - 6) : ln])
+            has_guard = bool(
+                re.search(rf"checked_|saturating_|<=\s*(?:{_max_bound}|u\d+::MAX\s*-\s*{_m})|overflow", window)
+            )
+            raw_align_sites.append((has_guard, ln, vname, _m))
+    m_raw_align = bool(raw_align_sites)
+    seen_align_lines: set[int] = set()
+    for has_guard, ln, vname, _mask in sorted(raw_align_sites, key=lambda t: (t[0], t[1])):
+        if ln in seen_align_lines or len(seen_align_lines) >= 4:
+            continue
+        seen_align_lines.add(ln)
+        _align = _mask + 1
+        _log2 = _align.bit_length() - 1
+        _width = 8 if _mask <= 15 else 16
+        _max_bound = (2 ** _width - 1) - _mask
         name = f"{sub}.rs.{path.stem}.raw_align{_align}_L{ln}"
         x = {"op": "var", "name": vname}
         bv_obs.append(
@@ -625,46 +741,51 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_hmac_pad", ln, "HMAC ipad (0x36) vs opad (0x5c) XOR domain separation holds for all bytes")
 
-    # 5. Paren-balanced Rust `rsqrt(...)` check (zero nested-paren false positives!)
-    m_rsqrt = re.search(r"\brsqrt\s*\(", code)
-    if m_rsqrt and "rs_rsqrt" not in seen:
+    # 5. Multi-site paren-balanced Rust `rsqrt(...)` check (unguarded prioritized!)
+    rs_rsqrt_sites: list[tuple[bool, int]] = []
+    for m_rsqrt in re.finditer(r"\brsqrt\s*\(", code):
         open_idx = code.find("(", m_rsqrt.start())
         inner = _extract_balanced_parens(code, open_idx)
         if inner is not None:
-            seen.add("rs_rsqrt")
             ln = code[: m_rsqrt.start()].count("\n") + 1
             has_eps = bool(re.search(r"\+\s*(?:self\.eps|eps|1e-\d+|0\.0*1)", inner))
-            name = f"{sub}.rs.{path.stem}.rmsnorm_rsqrt_L{ln}"
-            fp_obs.append(
-                {
-                    "name": name,
-                    "subsystem": sub,
-                    "source_file": rel,
-                    "source_line": ln,
-                    "vars": [{"name": "x", "lo": "-16", "hi": "16"}],
-                    "goal": {
-                        "kind": "range_bound",
-                        "expr": {
-                            "op": "round",
-                            "fmt": "bf16",
-                            "inner": {
-                                "op": "rsqrt_eps",
-                                "arg": {"op": "sq", "a": {"op": "var", "name": "x"}},
-                                "eps": "1/1000000" if has_eps else "0",
-                            },
+            rs_rsqrt_sites.append((has_eps, ln))
+    seen_rs_rsqrt_lines: set[int] = set()
+    for has_eps, ln in sorted(rs_rsqrt_sites, key=lambda t: (t[0], t[1])):
+        if ln in seen_rs_rsqrt_lines or len(seen_rs_rsqrt_lines) >= 4:
+            continue
+        seen_rs_rsqrt_lines.add(ln)
+        name = f"{sub}.rs.{path.stem}.rmsnorm_rsqrt_L{ln}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "vars": [{"name": "x", "lo": "-16", "hi": "16"}],
+                "goal": {
+                    "kind": "range_bound",
+                    "expr": {
+                        "op": "round",
+                        "fmt": "bf16",
+                        "inner": {
+                            "op": "rsqrt_eps",
+                            "arg": {"op": "sq", "a": {"op": "var", "name": "x"}},
+                            "eps": "1/1000000" if has_eps else "0",
                         },
-                        "lo": "0",
-                        "hi": "1024",
                     },
-                    "max_boxes": 32,
-                }
-            )
-            _reg(
-                name,
-                "rs_rsqrt",
-                ln,
-                f"Rust BF16 RMSNorm rsqrt(x^2 + eps) finite/no-NaN ({'eps-guarded' if has_eps else 'UNGUARDED eps=0'})",
-            )
+                    "lo": "0",
+                    "hi": "1024",
+                },
+                "max_boxes": 32,
+            }
+        )
+        _reg(
+            name,
+            "rs_rsqrt",
+            ln,
+            f"Rust BF16 RMSNorm rsqrt(x^2 + eps) finite/no-NaN ({'eps-guarded' if has_eps else 'UNGUARDED eps=0'})",
+        )
 
     # 6. Clamped probability `clamp(1e-6, 1.0 - 1e-6)`
     m_pclamp = re.search(r"\.clamp\s*\(\s*1e-6\s*,\s*1\.0\s*-\s*1e-6\s*\)", code)
@@ -851,30 +972,31 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_o5b_unit_clamp", ln_fp, "O5b FP32 clamped graphics/physics scalar finite & bounded")
 
-    # 13. O5b: Rust `1.0 / <expr>` division-by-zero (guarded -> [1e-6,1], unguarded -> [-1,1])
-    m_div = re.search(r"1\.0\s*/\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?)\b", code)
-    if m_div and "rs_o5b_div_zero" not in seen:
-        seen.add("rs_o5b_div_zero")
+    # 13. O5b: Multi-site Rust `1.0 / <ident>` & `<ident>.recip()` division-by-zero (unguarded prioritized!)
+    div_sites: list[tuple[bool, int, str, str, str]] = []
+    for m_div in re.finditer(r"1\.0\s*/\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?)\b", code):
         ln = code[: m_div.start()].count("\n") + 1
         raw_ident = m_div.group(1)
         vname = raw_ident.split(".")[-1]
-        window = "\n".join(lines[max(0, ln - 8) : ln + 1])
-        cur_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
-        base_ident = raw_ident.split(".")[0]
-        guarded = bool(
-            re.search(
-                rf"if\s+[^\n]*\b(?:{re.escape(vname)}|{re.escape(base_ident)})\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-)|>=\s*1e-)"
-                rf"|if\s+[^\n]*==\s*0\.0\s*\{{\s*1\.0"
-                rf"|\b(?:{re.escape(vname)}|{re.escape(base_ident)})\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\()"
-                rf"|<= 0\.0\s*&&\s*[^\n]*>= 0\.0"
-                rf"|\.is_finite\s*\(",
-                window,
-            )
-            or (raw_ident.startswith("self.") and re.search(rf"\b{re.escape(vname)}\.clamp\s*\(\s*1e-", code))
-            or ".is_finite()" in cur_line
-            or bool(re.search(r"\.max\s*\(\s*1e-|\.clamp\s*\(\s*1e-|\.abs\s*\(\s*1e-", cur_line))
-        )
-        name = f"{sub}.rs.{path.stem}.fp32_div_zero_L{ln}"
+        if vname in ("f32", "f64", "std", "core"):
+            continue
+        guarded = _is_rust_denom_guarded(raw_ident, vname, ln, lines, code)
+        div_sites.append((guarded, ln, raw_ident, vname, "div"))
+    for m_rec in re.finditer(r"\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?)\.recip\s*\(\s*\)", code):
+        ln = code[: m_rec.start()].count("\n") + 1
+        raw_ident = m_rec.group(1)
+        vname = raw_ident.split(".")[-1]
+        if vname in ("f32", "f64") or re.match(r"^\d", vname):
+            continue
+        guarded = _is_rust_denom_guarded(raw_ident, vname, ln, lines, code)
+        div_sites.append((guarded, ln, raw_ident, vname, "recip"))
+
+    seen_div_lines: set[int] = set()
+    for guarded, ln, raw_ident, vname, kind_tag in sorted(div_sites, key=lambda t: (t[0], t[1])):
+        if ln in seen_div_lines or len(seen_div_lines) >= 4:
+            continue
+        seen_div_lines.add(ln)
+        name = f"{sub}.rs.{path.stem}.fp32_{kind_tag}_zero_L{ln}"
         fp_obs.append(
             {
                 "name": name,
@@ -892,9 +1014,98 @@ def _extract_rust_structured(
         )
         _reg(
             name,
-            "rs_o5b_div_zero",
+            f"rs_o5b_{kind_tag}_zero",
             ln,
-            f"O5b 1.0/{raw_ident} division-by-zero check ({'guarded' if guarded else 'UNGUARDED'})",
+            f"O5b {'1.0/' + raw_ident if kind_tag == 'div' else raw_ident + '.recip()'} division-by-zero check ({'guarded' if guarded else 'UNGUARDED'})",
+        )
+
+    # 14. O3d Alive2 Bitvector Translation Validation (IR strength-reduction & shift-mask rewrites)
+    # 14A. Explicit Alive2 shift-for-mul rewrite audit: `mul_const_as_shl(x, C, k)` or `x * C => x << k`
+    for m_rw in re.finditer(
+        r"\b([a-zA-Z_]\w*)\s*\*\s*(\d+)\s*(?:=>|->)\s*\1\s*<<\s*([1-7])\b",
+        text,
+    ):
+        ln = text[: m_rw.start()].count("\n") + 1
+        vname, factor, shift_k = m_rw.group(1), int(m_rw.group(2)), int(m_rw.group(3))
+        if factor <= 255:
+            name = f"{sub}.rs.{path.stem}.alive2_mul{factor}_shl{shift_k}_L{ln}"
+            xv = {"op": "var", "name": vname}
+            tv_obs.append(
+                {
+                    "name": name,
+                    "subsystem": sub,
+                    "source_file": rel,
+                    "source_line": ln,
+                    "width": 8,
+                    "vars": [vname],
+                    "preconditions": [],
+                    "src_ir": {"op": "mul", "a": xv, "b": {"op": "const", "value": factor}},
+                    "tgt_ir": {"op": "shl", "a": xv, "shift": shift_k},
+                }
+            )
+            _reg(
+                name,
+                "rs_o3d_alive2_mul_shl",
+                ln,
+                f"O3d Alive2 IR equivalence: `{vname} * {factor}` == `{vname} << {shift_k}` (8-bit LRAT)",
+            )
+
+    # 14B. Production shift-strength reduction (`x << k` for k in 1..=3) in compiler/superopt/metal/vm/cere
+    m_shl = re.search(r"\b([a-zA-Z_]\w*)\s*<<\s*([123])(?:u8|u16|u32|u64|usize)?\b", code)
+    if m_shl and "rs_o3d_shl" not in seen and sub in ("axon_lang", "meta_exec", "cere", "axon_os"):
+        seen.add("rs_o3d_shl")
+        ln = code[: m_shl.start()].count("\n") + 1
+        vname, shift_k = m_shl.group(1), int(m_shl.group(2))
+        factor = 1 << shift_k
+        name = f"{sub}.rs.{path.stem}.alive2_shl{shift_k}_eq_mul{factor}_L{ln}"
+        xv = {"op": "var", "name": vname}
+        tv_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "width": 8,
+                "vars": [vname],
+                "preconditions": [],
+                "src_ir": {"op": "mul", "a": xv, "b": {"op": "const", "value": factor}},
+                "tgt_ir": {"op": "shl", "a": xv, "shift": shift_k},
+            }
+        )
+        _reg(
+            name,
+            "rs_o3d_alive2_shl",
+            ln,
+            f"O3d Alive2 strength-reduction equivalence: `{vname} * {factor}` == `{vname} << {shift_k}`",
+        )
+
+    # 14C. Alignment roundtrip `(x >> k) << k` == `x & !((1<<k)-1)`
+    m_rnd = re.search(r"\(\s*([a-zA-Z_]\w*)\s*>>\s*([1234])\s*\)\s*<<\s*\2\b", code)
+    if m_rnd and "rs_o3d_roundtrip" not in seen:
+        seen.add("rs_o3d_roundtrip")
+        ln = code[: m_rnd.start()].count("\n") + 1
+        vname, shift_k = m_rnd.group(1), int(m_rnd.group(2))
+        mask_lo = (1 << shift_k) - 1
+        name = f"{sub}.rs.{path.stem}.alive2_shr_shl{shift_k}_mask_L{ln}"
+        xv = {"op": "var", "name": vname}
+        tv_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "width": 8,
+                "vars": [vname],
+                "preconditions": [],
+                "src_ir": {"op": "shl", "a": {"op": "lshr", "a": xv, "shift": shift_k}, "shift": shift_k},
+                "tgt_ir": {"op": "and", "a": xv, "b": {"op": "not", "a": {"op": "const", "value": mask_lo}}},
+            }
+        )
+        _reg(
+            name,
+            "rs_o3d_alive2_roundtrip",
+            ln,
+            f"O3d Alive2 shift-roundtrip equivalence: `({vname} >> {shift_k}) << {shift_k}` == `{vname} & !{mask_lo}`",
         )
 
     # 10. O5c Higham N-step FP32 Dot-Product Accumulation in Metal/GFX kernels
@@ -919,7 +1130,7 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_fp_accum", ln, "O5c Higham Theorem 3.1 1024-step FP32 dot accumulation drift <= 0.5 & finite")
 
-    return bv_obs, fp_obs, ts_obs, accum_obs, meta
+    return bv_obs, fp_obs, ts_obs, accum_obs, tv_obs, meta
 
 
 def extract_obligations_from_file(
@@ -932,10 +1143,11 @@ def extract_obligations_from_file(
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[dict[str, Any]],
+    list[dict[str, Any]],
     dict[str, dict[str, Any]],
 ]:
     if not path.is_file():
-        return [], [], [], [], {}
+        return [], [], [], [], [], {}
     try:
         rel = str(path.resolve().relative_to(repo_root.resolve()))
     except ValueError:
@@ -948,9 +1160,21 @@ def extract_obligations_from_file(
     return _extract_rust_structured(path, rel, sub, text, lines)
 
 
-def discover_all_crate_targets(repo_root: Path = REPO_ROOT) -> list[tuple[str | None, Path]]:
-    """Collect production Rust files across all `crates/axon-*/src/` and key `tools/omniworld/*.py`."""
+def discover_all_crate_targets(
+    repo_root: Path = REPO_ROOT,
+    *,
+    ai_cere_root: Path = AI_CERE_ROOT,
+) -> list[tuple[str | None, Path]]:
+    """Collect production Rust files across Axon + ai-cere crates and production `tools/omniworld/*.py`."""
     out: list[tuple[str | None, Path]] = []
+    seen_paths: set[Path] = set()
+
+    def _add(sub_hint: str | None, fp: Path) -> None:
+        rfp = fp.resolve()
+        if rfp not in seen_paths and rfp.is_file():
+            seen_paths.add(rfp)
+            out.append((sub_hint, fp))
+
     crates_dir = repo_root / "crates"
     if crates_dir.is_dir():
         for crate in sorted(crates_dir.glob("axon-*")):
@@ -960,14 +1184,36 @@ def discover_all_crate_targets(repo_root: Path = REPO_ROOT) -> list[tuple[str | 
             for rs in sorted(src.rglob("*.rs")):
                 if "test" in rs.name.lower():
                     continue
-                out.append((None, rs))
+                _add(None, rs)
+
+    cere_crates = ai_cere_root / "crates"
+    if cere_crates.is_dir():
+        for crate in sorted(cere_crates.iterdir()):
+            src = crate / "src"
+            if not src.is_dir() or "mock" in crate.name.lower():
+                continue
+            for rs in sorted(src.rglob("*.rs")):
+                if "test" in rs.name.lower():
+                    continue
+                _add("cere", rs)
+
     omni = repo_root / "tools/omniworld"
     if omni.is_dir():
-        for pat in ("cere_*.py", "archevolve_*.py", "cereworld_*.py", "axon_math_*.py", "qwen4_*.py"):
+        for pat in (
+            "cere_*.py",
+            "cerebuild_*.py",
+            "cereworld_*.py",
+            "archevolve_*.py",
+            "axon_math_*.py",
+            "axon_metal_*.py",
+            "axon_os_*.py",
+            "loopgate_*.py",
+            "qwen4_*.py",
+        ):
             for py in sorted(omni.glob(pat)):
-                if "test_" in py.name:
+                if "test_" in py.name or py.name.endswith("_test.py") or py.name == "axon_subsystem_proof_extractor.py":
                     continue
-                out.append((None, py))
+                _add(None, py)
     return out
 
 
@@ -1037,11 +1283,12 @@ def run_subsystem_audit(
     all_fp: list[dict[str, Any]] = []
     all_ts: list[dict[str, Any]] = []
     all_acc: list[dict[str, Any]] = []
+    all_tv: list[dict[str, Any]] = []
     all_meta: dict[str, dict[str, Any]] = {}
     scanned_files: list[str] = []
 
     for sub, fp in targets:
-        bv_obs, fp_obs, ts_obs, acc_obs, meta = extract_obligations_from_file(
+        bv_obs, fp_obs, ts_obs, acc_obs, tv_obs, meta = extract_obligations_from_file(
             fp, subsystem=sub, repo_root=repo_root
         )
         scanned_files.append(str(fp))
@@ -1049,6 +1296,7 @@ def run_subsystem_audit(
         all_fp.extend(fp_obs)
         all_ts.extend(ts_obs)
         all_acc.extend(acc_obs)
+        all_tv.extend(tv_obs)
         all_meta.update(meta)
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
@@ -1058,6 +1306,7 @@ def run_subsystem_audit(
                 "fp": all_fp,
                 "tensor_strides": all_ts,
                 "fp_accum": all_acc,
+                "translation_val": all_tv,
             },
             tf,
             indent=2,
@@ -1085,6 +1334,7 @@ def run_subsystem_audit(
         ("fp_bigrat_interval", "fp_results"),
         ("tensor_stride_o5c", "tensor_stride_results"),
         ("fp_accum_higham_o5c", "fp_accum_results"),
+        ("alive2_o3d_lrat", "translation_val_results"),
     )
     for oracle_kind, key in oracle_tables:
         for res in raw.get(key, []):
@@ -1184,6 +1434,46 @@ def self_test() -> int:
         assert rep15["falsified"] >= 1, rep15
         _f15 = next(f for f in rep15["findings"] if "align16" in f["name"])
         assert _f15["eval_verified"] is True, _f15
+
+        # 4. Multi-site shadowing fix + .recip() + Python AST unguarded div + O3d Alive2 IR check
+        multi_rs = root / "multi_site_kernel.rs"
+        multi_rs.write_text(
+            "pub fn safe_div(a: f32) -> f32 { let d = a.max(1e-6); 1.0 / d }\n"
+            "pub fn bad_div(b: f32) -> f32 { 1.0 / b }\n"
+            "pub fn safe_recip(c: f32) -> f32 { let g = c.clamp(1e-6, 1.0); g.recip() }\n"
+            "pub fn bad_recip(u: f32) -> f32 { u.recip() }\n",
+            encoding="utf-8",
+        )
+        rep_multi = run_subsystem_audit([multi_rs], repo_root=root, out_path=root / "multi_audit.json")
+        assert rep_multi["wrong_acc"] == 0, rep_multi
+        assert rep_multi["falsified"] == 2 and rep_multi["proved"] >= 2, rep_multi
+
+        alive_rs = root / "alive2_pass.rs"
+        alive_rs.write_text(
+            "// Rewrite: x * 4 => x << 2\n"
+            "// Miscompile: y * 3 => y << 1\n"
+            "pub fn align_down(z: u8) -> u8 { (z >> 2) << 2 }\n",
+            encoding="utf-8",
+        )
+        rep_alive = run_subsystem_audit([alive_rs], repo_root=root, out_path=root / "alive_audit.json")
+        assert rep_alive["wrong_acc"] == 0, rep_alive
+        tv_findings = [f for f in rep_alive["findings"] if f["oracle"] == "alive2_o3d_lrat"]
+        tv_proved = [f for f in tv_findings if f["status"] == "PROVED"]
+        tv_falsified = [f for f in tv_findings if f["status"] == "FALSIFIED"]
+        assert len(tv_proved) >= 2 and len(tv_falsified) == 1, tv_findings
+        assert tv_falsified[0]["eval_verified"] is True and tv_falsified[0]["src_val"] != tv_falsified[0]["tgt_val"], tv_falsified
+
+        py_div = root / "py_div_check.py"
+        py_div.write_text(
+            "def safe_norm(x, norm):\n"
+            "    return x / (norm + 1e-6)\n"
+            "def bad_scale(x, scale):\n"
+            "    return x / scale\n",
+            encoding="utf-8",
+        )
+        rep_pydiv = run_subsystem_audit([py_div], repo_root=root, out_path=root / "pydiv_audit.json")
+        assert rep_pydiv["wrong_acc"] == 0 and rep_pydiv["falsified"] == 1, rep_pydiv
+
         print(
             json.dumps(
                 {
@@ -1191,6 +1481,10 @@ def self_test() -> int:
                     "safe_rs_proved": rep_safe["proved"],
                     "safe_py_ast_proved": rep_py["proved"],
                     "buggy_falsified": rep_bug["falsified"],
+                    "multi_site_falsified": rep_multi["falsified"],
+                    "alive2_proved": len(tv_proved),
+                    "alive2_falsified": len(tv_falsified),
+                    "py_div_falsified": rep_pydiv["falsified"],
                     "bv_cex": bv_bug["counterexample"],
                 },
                 indent=2,
