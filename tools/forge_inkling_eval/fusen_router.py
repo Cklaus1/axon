@@ -11586,6 +11586,60 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, _ctype, _blob)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cerebuild/asset: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mobile2d" or self.path.startswith("/v1/cereworld/mobile2d?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _template = _qs.get("template", ["board_tycoon"])[0]
+                    _theme = _qs.get("theme", ["royal_tycoon"])[0]
+                    _player_id = _qs.get("player_id", ["player_1"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_mobile_2d_engine import render_mobile_2d_html  # type: ignore[import-not-found]
+                    _html = render_mobile_2d_html(_template, _theme, _player_id)
+                    self._send(200, "text/html; charset=utf-8", _html.encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mobile2d: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mobile2d/state" or self.path.startswith("/v1/cereworld/mobile2d/state?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _player_id = _qs.get("player_id", ["player_1"])[0]
+                    _template = _qs.get("template", ["board_tycoon"])[0]
+                    _theme = _qs.get("theme", ["royal_tycoon"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_mobile_2d_engine import handle_mobile2d_state  # type: ignore[import-not-found]
+                    _code, _pay = handle_mobile2d_state(_player_id, _template, _theme)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mobile2d/state: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mobile2d/liveops" or self.path.startswith("/v1/cereworld/mobile2d/liveops?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", ["royal_tycoon"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_mobile_2d_engine import handle_mobile2d_liveops  # type: ignore[import-not-found]
+                    _code, _pay = handle_mobile2d_liveops(_world_id)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mobile2d/liveops: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mobile2d/asset" or self.path.startswith("/v1/cereworld/mobile2d/asset?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _name = _qs.get("name", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_mobile_2d_engine import handle_mobile2d_asset  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_mobile2d_asset(_name)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mobile2d/asset: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mobile2d/bench" or self.path.startswith("/v1/cereworld/mobile2d/bench?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _theme = _qs.get("theme", ["royal_tycoon"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_mobile_bench import run_mobile_bench  # type: ignore[import-not-found]
+                    _pay = run_mobile_bench(theme=_theme, log_lesson=False)
+                    self._send(200, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mobile2d/bench: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/cerebuild/inspector" or self.path.startswith("/v1/cereworld/cerebuild/inspector?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -15191,6 +15245,7 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/multiplayer/sync",
                 "/v1/cereworld/gameplay/loop_tick",
                 "/v1/cereworld/studio/run_4lens_critic",
+                "/v1/cereworld/mobile2d/action",
             ):
                 _route = urllib.parse.urlsplit(self.path).path
                 _max_len = 6_291_456 if _route == "/v1/cereworld/avatar/from_photo" else (1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144)
@@ -15293,6 +15348,9 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_gameplay_loop_tick(data)
                     elif _route == "/v1/cereworld/studio/run_4lens_critic":
                         _code, _pay = handle_studio_run_4lens_critic(data)
+                    elif _route == "/v1/cereworld/mobile2d/action":
+                        from cereworld_mobile_2d_engine import handle_mobile2d_action  # type: ignore[import-not-found]
+                        _code, _pay = handle_mobile2d_action(data)
                     elif _route == "/v1/cereworld/core/scars":
                         _code, _pay = handle_core_scars("POST", {}, data)
                     elif _route == "/v1/cereworld/audio/metasounds":
