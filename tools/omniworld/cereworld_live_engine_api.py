@@ -1690,7 +1690,31 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "bestiary_glbs": [f"/v1/cereworld/cerebuild/asset?kind=bestiary&name={f}" for f in bestiary],
         "arkit52_npcs": [f"/v1/cereworld/cerebuild/asset?kind=arkit52&name={f}" for f in arkit52],
     }
+    nt_dir = MEDIA_DIR / "cerebuild_neural_trim_sheets" / wid
+    neural_sheets: dict[str, Any] | None = None
+    if nt_dir.is_dir():
+        tsm = _read_json_safe(nt_dir / "trim_sheet_manifest.json")
+        if isinstance(tsm, dict):
+            def _nt_urls(ext: str) -> dict[str, str]:
+                out: dict[str, str] = {}
+                for kk in ("albedo", "normal", "roughness", "metallic", "emissive"):
+                    if (nt_dir / f"{kk}.{ext}").is_file():
+                        out[kk] = f"/v1/cereworld/cerebuild/asset?kind=neural_trim&name={wid}__{kk}.{ext}"
+                return out
+            maps_png = _nt_urls("png")
+            maps_ktx2 = _nt_urls("ktx2")
+            neural_sheets = {
+                "ready": bool(maps_png or maps_ktx2),
+                "world_id": wid,
+                "arch_style": tsm.get("arch_style"),
+                "neural_baked": bool(tsm.get("neural_baked", False)),
+                "sobel_edge_corr": tsm.get("sobel_edge_corr"),
+                "maps_png": maps_png,
+                "maps_ktx2": maps_ktx2,
+            }
     recipe_bench = _read_json_safe(TELEM_DIR / "cereworld_recipe_bench_latest.json") or {}
+    if neural_sheets is not None:
+        world_assets["neural_trim_sheets"] = neural_sheets
     recipe_score = next((w.get("score") for w in recipe_bench.get("worlds", []) if w.get("world_id") == wid), None)
     art_dir_vaults: dict[str, int] = {}
     for _vd in (
@@ -1730,6 +1754,7 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "wildlife_vat_url": f"/v1/cereworld/cerebuild/asset?kind=wildlife&name={wild_vat}" if (MEDIA_DIR / "wildlife" / wild_vat).is_file() else None,
         "world_map_2d_url": f"/v1/cereworld/cerebuild/asset?kind=map2d&name={map2d_fn}" if (MEDIA_DIR / "world_maps_2d" / map2d_fn).is_file() else None,
         "npc_portraits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=portrait&name={f}"} for f in portrait_files],
+        "neural_trim_sheets": neural_sheets,
         "world_assets": world_assets,
         "art_director_recipe_score": recipe_score,
         "art_director_vaults": art_dir_vaults,
@@ -1742,6 +1767,29 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
     """Safely serve verified KTX2 textures, HDRIs, wildlife VATs, VFX, 2D maps, portraits, BVH, or GLBs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
+    if k == "neural_trim":
+        if "__" not in fn:
+            return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
+        wid_part, file_part = fn.split("__", 1)
+        if (
+            not wid_part
+            or not _SAFE_CLIP_RE.match(wid_part)
+            or ".." in wid_part or ".." in file_part
+            or "/" in wid_part or "/" in file_part
+            or "\\" in wid_part or "\\" in file_part
+            or not re.fullmatch(r"[a-z0-9_]{1,64}\.(png|ktx2|json)", file_part.lower())
+        ):
+            return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
+        base_nt = (MEDIA_DIR / "cerebuild_neural_trim_sheets").resolve()
+        target = (base_nt / wid_part / file_part).resolve()
+        try:
+            target.relative_to(base_nt)
+        except ValueError:
+            return 400, "application/json", b'{"ok":false,"error":"unsafe_asset_path"}'
+        if not target.is_file():
+            return 404, "application/json", b'{"ok":false,"error":"not_found"}'
+        ct = "image/png" if file_part.lower().endswith(".png") else ("application/json" if file_part.lower().endswith(".json") else "image/ktx2")
+        return 200, ct, target.read_bytes()
     if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline", "hdri", "wildlife", "vfx", "map2d", "portrait", "interior", "bestiary", "arkit52") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
     if k == "ktx2":

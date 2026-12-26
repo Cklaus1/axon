@@ -10867,6 +10867,83 @@ window.__cereCreatorStudio = (() => {
   const toggle = () => (isOpen ? close() : open());
   return { scaffoldWorld, setLookDev, applyGodModePatch, run4LensCritic, open, close, toggle, getState: () => ({ open: isOpen, lastScaffold, lastCritic, lastPatch }) };
 })();
+window.__cereNeuralTrimSheets = (() => {
+  let ready = false, worldId = '', neuralBaked = false, archStyle = '', sobelCorr = null;
+  let mapsLoaded = 0, ktx2 = 0, png = 0, applied = 0;
+  let mobileKtx2Urls = {};
+  const texCache = {};
+  const loadTex = (key, url, isColor, rep) => {
+    try {
+      const t = new THREE.TextureLoader().load(url);
+      if (isColor) t.colorSpace = THREE.SRGBColorSpace;
+      if (rep) { t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.RepeatWrapping; t.repeat.set(rep[0], rep[1]); }
+      texCache[key] = t;
+    } catch (_) {}
+  };
+  const applyToScene = () => {
+    try {
+      if (typeof scene === 'undefined' || !scene || !texCache['albedo']) return applied;
+      scene.traverse((o) => {
+        if (!o.isMesh || !o.material || !o.material.isMeshStandardMaterial) return;
+        if (o.material.map || (o.material.userData && o.material.userData.neuralTrim)) return;
+        o.material.map = texCache['albedo'];
+        if (texCache['normal']) o.material.normalMap = texCache['normal'];
+        if (texCache['roughness']) o.material.roughnessMap = texCache['roughness'];
+        o.material.needsUpdate = true;
+        o.material.userData = o.material.userData || {};
+        o.material.userData.neuralTrim = true;
+        applied++;
+      });
+    } catch (_) {}
+    return applied;
+  };
+  const init = async (wid) => {
+    try {
+      const q = new URLSearchParams({ world_id: String(wid || _initWorldId || 'aethergate_frontier') });
+      const r = await fetch('/v1/cereworld/cerebuild/manifest?' + q.toString());
+      if (!r.ok) return { ok: false };
+      const m = await r.json();
+      const ns = m && m.neural_trim_sheets;
+      if (!ns || !ns.ready) return { ok: false };
+      ready = true;
+      worldId = ns.world_id || '';
+      neuralBaked = !!ns.neural_baked;
+      archStyle = ns.arch_style || '';
+      sobelCorr = ns.sobel_edge_corr;
+      const mp = ns.maps_png || {};
+      const mk = ns.maps_ktx2 || {};
+      mobileKtx2Urls = mk;
+      png = Object.keys(mp).length;
+      ktx2 = Object.keys(mk).length;
+      if (mp.albedo) loadTex('albedo', mp.albedo, true, [3, 3]);
+      if (mp.normal) loadTex('normal', mp.normal, false, [3, 3]);
+      if (mp.roughness) loadTex('roughness', mp.roughness, false, [3, 3]);
+      if (mp.emissive) loadTex('emissive', mp.emissive, true, [3, 3]);
+      mapsLoaded = Object.keys(texCache).length;
+      applyToScene();
+      return { ok: true, mapsLoaded, applied, ktx2Count: ktx2, pngCount: png };
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  };
+  return {
+    init,
+    applyToScene,
+    getState: () => ({
+      ready,
+      worldId,
+      neuralBaked,
+      archStyle,
+      sobelEdgeCorr: sobelCorr,
+      mapsLoaded,
+      ktx2Count: ktx2,
+      pngCount: png,
+      appliedMeshes: applied,
+      mobileKtx2Urls,
+    }),
+  };
+})();
+if (typeof window !== 'undefined' && typeof scene !== 'undefined' && scene) { try { window.__cereNeuralTrimSheets.init(_initWorldId).then(() => { try { window.__cereNeuralTrimSheets.applyToScene(); } catch (_) {} }); } catch (_) {} }
 
 // [Live #5] Real-Time Motion Matching (Pose Search over 320+ BVHs) + Analytical 2-Bone Foot-IK
 window.__cereMotionMatching = (() => {
