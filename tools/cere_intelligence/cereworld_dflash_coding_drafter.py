@@ -18,9 +18,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import sys
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+_metal_ops = None
+_metal_rsi_accel = None
+try:
+    _mg_dir = _THIS_DIR.parent / "metalgym"
+    if _mg_dir.is_dir() and str(_mg_dir) not in sys.path:
+        sys.path.insert(0, str(_mg_dir))
+    import torch_metal_ops as _metal_ops  # noqa: PLC0415
+except Exception:
+    _metal_ops = None
+try:
+    import metal_rsi_accel as _metal_rsi_accel  # noqa: PLC0415
+except Exception:
+    _metal_rsi_accel = None
 
 SCHEMA = "axon.cereworld_dflash_coding_drafter/1"
 DEFAULT_SFT = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl")
@@ -69,9 +89,11 @@ class DFLYDrafterLogitCorrectionHead(nn.Module):
         vocab_size: int,
         horizon: int = 4,
         rank: int = 128,
+        swiglu_limit: float | None = None,
     ) -> None:
         super().__init__()
         self.horizon = horizon
+        self.swiglu_limit = swiglu_limit
         self.embed_norm = nn.LayerNorm(d_model)
         self.hidden_norm = nn.LayerNorm(d_model)
         self.gate_proj = nn.Linear(2 * d_model, rank)
@@ -96,7 +118,25 @@ class DFLYDrafterLogitCorrectionHead(nn.Module):
             dim=-1,
         )
         gl = self.gate_proj(z)
-        delta = self.out_proj(self.down_proj(F.silu(gl) * self.up_proj(z)))
+        up = self.up_proj(z)
+        if self.swiglu_limit is not None:
+            lim = float(self.swiglu_limit)
+            gl = gl.clamp(-lim, lim)
+            up = up.clamp(-lim, lim)
+        if (
+            _metal_ops is not None
+            and gl.is_cuda
+            and gl.device.index == 0
+            and gl.numel() > 0
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                act = _metal_ops.metal_swiglu(gl, up)
+            except Exception:
+                act = F.silu(gl) * up
+        else:
+            act = F.silu(gl) * up
+        delta = self.out_proj(self.down_proj(act))
         scale = self.slot_scale[self.slot_idx[slot_idx]]
         return scale * delta
 
@@ -114,6 +154,37 @@ class DFLYConfidenceHead(nn.Module):
         return torch.sigmoid(self.conf_proj(hidden))
 
 
+def speculative_draft_accept_mask(
+    conf_probs: torch.Tensor,
+    threshold: float = 0.5,
+) -> torch.Tensor:
+    """Contiguous prefix acceptance mask `[..., horizon]` bool (slot k accepted iff all j <= k meet threshold).
+
+    For 1D single-step `[horizon]` CPU tensors, delegates scalar threshold checks through
+    `libaxon_metal.so` (`axon_metal_spec_decode_accept_ct`) when available for constant-time parity.
+    """
+    thr = float(threshold)
+    if conf_probs.ndim == 1 and conf_probs.device.type == "cpu" and _metal_rsi_accel is not None:
+        try:
+            accel = _metal_rsi_accel.get_metal_rsi_accel()
+            if accel.available:
+                scale = 1_000_000
+                thr_i = int(round(thr * scale))
+                accepted: list[bool] = []
+                prefix_ok = True
+                for val in conf_probs.detach().tolist():
+                    p_i = int(round(float(val) * scale))
+                    # accept iff thr_i * 1 <= p_i  (u_scaled=thr_i, q_scaled=1, p_scaled=p_i)
+                    ok = bool(accel.spec_decode_accept_ct(thr_i, 1, p_i) == 1)
+                    prefix_ok = prefix_ok and ok
+                    accepted.append(prefix_ok)
+                return torch.tensor(accepted, dtype=torch.bool, device=conf_probs.device)
+        except Exception:
+            pass
+    ge = (conf_probs >= thr).to(torch.int64)
+    return torch.cumprod(ge, dim=-1).to(torch.bool)
+
+
 class DFlashHiddenConditionedDrafter(nn.Module):
     """4-tap target-hidden-state-conditioned DFlash/MTP-4 parallel block drafter with Householder wrap."""
 
@@ -127,6 +198,9 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         enable_logit_correction: bool = False,
         logit_correction_rank: int = 128,
         enable_confidence_head: bool = False,
+        swiglu_limit: float | None = None,
+        enable_sandwich_norms: bool = False,
+        enable_engram_sidecar: bool = False,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -134,6 +208,9 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         self.d_tap = d_tap
         self.n_taps = n_taps
         self.horizon = horizon
+        self.swiglu_limit = swiglu_limit
+        self.enable_sandwich_norms = bool(enable_sandwich_norms)
+        self.enable_engram_sidecar = bool(enable_engram_sidecar)
 
         self.embed = nn.Embedding(vocab_size, d_model)
         # Inkling-compatible 4-tap mix_rmsnorm + FiLM conditioning
@@ -151,6 +228,27 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         self.gate2 = nn.Linear(d_model, d_model)
         self.proj2 = nn.Linear(d_model, d_model)
 
+        if self.enable_sandwich_norms:
+            from compressed_gated_sparse_indexer import WeightedRMSNorm  # noqa: PLC0415
+
+            self.post_proj_norm1 = WeightedRMSNorm(d_model)
+            self.post_proj_norm2 = WeightedRMSNorm(d_model)
+        else:
+            self.post_proj_norm1 = None
+            self.post_proj_norm2 = None
+
+        if self.enable_engram_sidecar:
+            from engram_ihc_cpu_sidecar import EngramIHCCPUSidecar  # noqa: PLC0415
+
+            n_heads = min(8, max(1, d_model // 4))
+            while n_heads > 1 and d_model % n_heads != 0:
+                n_heads -= 1
+            self.engram_sidecar = EngramIHCCPUSidecar(
+                vocab_size=vocab_size, d_model=d_model, n_heads=n_heads, hc_mult=4
+            ).to(device="cpu", dtype=torch.float32)
+        else:
+            self.engram_sidecar = None
+
         # ArchEvolve #1 universal motif: zero-init Householder reflection wrap
         self.householder_v = nn.Parameter(torch.randn(d_model) * (d_model ** -0.5))
         self.householder_alpha = nn.Parameter(torch.zeros(1))
@@ -158,11 +256,17 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         self.enable_logit_correction = enable_logit_correction
         if enable_logit_correction:
             self.logit_correction = DFLYDrafterLogitCorrectionHead(
-                d_model, vocab_size, horizon, rank=logit_correction_rank,
+                d_model, vocab_size, horizon, rank=logit_correction_rank, swiglu_limit=swiglu_limit,
             )
         self.enable_confidence_head = enable_confidence_head
         if enable_confidence_head:
             self.confidence_head = DFLYConfidenceHead(d_model, horizon)
+
+    def to(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+        res = super().to(*args, **kwargs)
+        if getattr(res, "engram_sidecar", None) is not None:
+            res.engram_sidecar.to("cpu")
+        return res
 
     def _mix_taps(self, target_taps: torch.Tensor) -> torch.Tensor:
         # target_taps: [B, T, n_taps, d_tap]
@@ -185,15 +289,27 @@ class DFlashHiddenConditionedDrafter(nn.Module):
 
         h1 = self.norm1(x)
         c1 = self.conv1(F.pad(h1.transpose(1, 2), (3, 0))).transpose(1, 2)
-        x = x + 0.5 * torch.sigmoid(self.gate1(h1)) * self.proj1(F.silu(c1))
+        d1 = 0.5 * torch.sigmoid(self.gate1(h1)) * self.proj1(F.silu(c1))
+        if self.post_proj_norm1 is not None:
+            d1 = self.post_proj_norm1(d1)
+        x = x + d1
 
         h2 = self.norm2(x)
         c2 = self.conv2(F.pad(h2.transpose(1, 2), (6, 0))).transpose(1, 2)
-        x = x + 0.5 * torch.sigmoid(self.gate2(h2)) * self.proj2(F.silu(c2))
+        d2 = 0.5 * torch.sigmoid(self.gate2(h2)) * self.proj2(F.silu(c2))
+        if self.post_proj_norm2 is not None:
+            d2 = self.post_proj_norm2(d2)
+        x = x + d2
 
         u = F.normalize(self.householder_v, dim=0, eps=1e-6)
         reflected = x - 2.0 * (x * u).sum(dim=-1, keepdim=True) * u
         x = x + self.householder_alpha * (reflected - x)
+
+        if self.engram_sidecar is not None:
+            ids_cpu = ids.detach().to(torch.long).cpu()
+            x_cpu = x.to(device="cpu", dtype=torch.float32)
+            es_out = self.engram_sidecar(x_cpu, ids_cpu)
+            x = x + (es_out - x_cpu).to(device=x.device, dtype=x.dtype)
         return x, anchor_embed
 
     def _compute_slot_logits(
@@ -403,6 +519,12 @@ def train_hidden_conditioned_drafter(
     d_model: int = 128,
     seed: int = 42,
     device: str = "auto",
+    enable_logit_correction: bool = False,
+    logit_correction_rank: int = 128,
+    enable_confidence_head: bool = False,
+    enable_engram_sidecar: bool = False,
+    enable_sandwich_norms: bool = False,
+    swiglu_limit: float | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     raw = load_coding_byte_stream(corpus_paths)
@@ -448,7 +570,19 @@ def train_hidden_conditioned_drafter(
     # 2. Train unconditioned vs 4-tap hidden-conditioned DFlash drafters on identical batches
     def _train_variant(use_taps: bool) -> tuple[DFlashHiddenConditionedDrafter, float, float, list[float]]:
         torch.manual_seed(seed + (101 if use_taps else 7))
-        m = DFlashHiddenConditionedDrafter(vocab_size=256, d_model=d_model, d_tap=d_model, n_taps=4, horizon=horizon).to(dev)
+        m = DFlashHiddenConditionedDrafter(
+            vocab_size=256,
+            d_model=d_model,
+            d_tap=d_model,
+            n_taps=4,
+            horizon=horizon,
+            enable_logit_correction=enable_logit_correction,
+            logit_correction_rank=logit_correction_rank,
+            enable_confidence_head=enable_confidence_head,
+            swiglu_limit=swiglu_limit,
+            enable_sandwich_norms=enable_sandwich_norms,
+            enable_engram_sidecar=enable_engram_sidecar,
+        ).to(dev)
         if use_taps:
             with torch.no_grad():
                 m.alpha_tap.fill_(0.25)
@@ -462,8 +596,18 @@ def train_hidden_conditioned_drafter(
             with torch.no_grad():
                 taps = backbone(x)[1] if use_taps else None
             opt.zero_grad()
-            lgs = m(x, taps)
-            loss = sum(F.cross_entropy(lg.reshape(-1, 256), y.reshape(-1)) for lg, y in zip(lgs, ys)) / horizon
+            if enable_confidence_head:
+                lgs, conf_probs = m.forward_with_confidence(x, taps)
+                ce = sum(F.cross_entropy(lg.reshape(-1, 256), y.reshape(-1)) for lg, y in zip(lgs, ys)) / horizon
+                assert conf_probs is not None
+                bce = sum(
+                    F.binary_cross_entropy(conf_probs[..., s], (lg.argmax(dim=-1) == y).float())
+                    for s, (lg, y) in enumerate(zip(lgs, ys))
+                ) / horizon
+                loss = ce + 0.1 * bce
+            else:
+                lgs = m(x, taps)
+                loss = sum(F.cross_entropy(lg.reshape(-1, 256), y.reshape(-1)) for lg, y in zip(lgs, ys)) / horizon
             loss.backward()
             torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
             opt.step()
@@ -496,6 +640,12 @@ def train_hidden_conditioned_drafter(
             "d_tap": d_model,
             "n_taps": 4,
             "horizon": horizon,
+            "enable_logit_correction": bool(enable_logit_correction),
+            "logit_correction_rank": int(logit_correction_rank),
+            "enable_confidence_head": bool(enable_confidence_head),
+            "enable_engram_sidecar": bool(enable_engram_sidecar),
+            "enable_sandwich_norms": bool(enable_sandwich_norms),
+            "swiglu_limit": swiglu_limit,
             "state_dict": {k: v.detach().cpu() for k, v in cond_model.state_dict().items()},
             "horizon_acc": cond_accs,
             "expected_tokens_per_step": round(cond_exp, 3),
@@ -512,7 +662,20 @@ def train_hidden_conditioned_drafter(
         st_tensors = {k: v.detach().cpu().to(torch.bfloat16).contiguous() for k, v in cond_model.state_dict().items()}
         out_safetensors.parent.mkdir(parents=True, exist_ok=True)
         tmp_st = out_safetensors.with_suffix(".safetensors.tmp")
-        save_file(st_tensors, str(tmp_st), metadata={"schema": f"{SCHEMA}.hidden", "n_taps": "4", "horizon": str(horizon)})
+        save_file(
+            st_tensors,
+            str(tmp_st),
+            metadata={
+                "schema": f"{SCHEMA}.hidden",
+                "n_taps": "4",
+                "horizon": str(horizon),
+                "enable_logit_correction": str(bool(enable_logit_correction)),
+                "enable_confidence_head": str(bool(enable_confidence_head)),
+                "enable_engram_sidecar": str(bool(enable_engram_sidecar)),
+                "enable_sandwich_norms": str(bool(enable_sandwich_norms)),
+                "swiglu_limit": "" if swiglu_limit is None else str(swiglu_limit),
+            },
+        )
         os.replace(tmp_st, out_safetensors)
         safetensors_exported = True
     except ImportError:
@@ -629,6 +792,29 @@ def run_self_test() -> dict[str, Any]:
     assert probs is not None and float(probs.min().item()) > 0.0 and float(probs.max().item()) < 1.0
     assert probs.shape == (ids_lc.shape[0], ids_lc.shape[1], m_lc.horizon)
 
+    # 1c. Wired frontier drafter: logit_correction + confidence_head + sandwich_norms + swiglu_limit + engram_sidecar
+    m_full_base = DFlashHiddenConditionedDrafter(
+        vocab_size=256, d_model=64, d_tap=64, n_taps=4, horizon=4,
+        enable_logit_correction=True, enable_confidence_head=True,
+        swiglu_limit=10.0, enable_sandwich_norms=True, enable_engram_sidecar=False,
+    ).eval()
+    m_full_eng = DFlashHiddenConditionedDrafter(
+        vocab_size=256, d_model=64, d_tap=64, n_taps=4, horizon=4,
+        enable_logit_correction=True, enable_confidence_head=True,
+        swiglu_limit=10.0, enable_sandwich_norms=True, enable_engram_sidecar=True,
+    ).eval()
+    m_full_eng.load_state_dict(m_full_base.state_dict(), strict=False)
+    with torch.no_grad():
+        lgs_fb, conf_fb = m_full_base.forward_with_confidence(x_lc)
+        lgs_fe, conf_fe = m_full_eng.forward_with_confidence(x_lc)
+        eng_diff = max(float((a - b).abs().max().item()) for a, b in zip(lgs_fb, lgs_fe))
+    assert eng_diff == 0.0, f"engram sidecar step-0 identity broken: {eng_diff}"
+    # Monotonic contiguous prefix acceptance mask (1D scalar metal parity + batched tensor)
+    mask_1d = speculative_draft_accept_mask(torch.tensor([0.9, 0.7, 0.3, 0.95]), threshold=0.5)
+    assert mask_1d.tolist() == [True, True, False, False], mask_1d.tolist()
+    mask_bt = speculative_draft_accept_mask(torch.tensor([[[0.8, 0.6, 0.4, 0.9]]]), threshold=0.5)
+    assert mask_bt[0, 0].tolist() == [True, True, False, False], mask_bt.tolist()
+
     # 2. Synthetic coding pattern convergence check (both standalone & hidden-conditioned)
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
@@ -650,6 +836,11 @@ def run_self_test() -> dict[str, Any]:
             seq_len=32,
             d_model=64,
             device="cpu",
+            enable_logit_correction=True,
+            enable_confidence_head=True,
+            enable_sandwich_norms=True,
+            enable_engram_sidecar=True,
+            swiglu_limit=10.0,
         )
         assert hrep["ok"] and hrep["cond_expected_tokens_per_step"] > 2.0 and hrep["wrong_acc"] == 0, hrep
     return {
@@ -658,6 +849,7 @@ def run_self_test() -> dict[str, Any]:
         "causal_leak": max(leak, tap_leak, hidden_leak),
         "expected_tokens_per_step": rep["expected_tokens_per_step"],
         "cond_expected_tokens_per_step": hrep["cond_expected_tokens_per_step"],
+        "engram_step0_identity_diff": eng_diff,
         "wrong_acc": 0,
     }
 
@@ -668,6 +860,12 @@ def main() -> int:
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--train-hidden", action="store_true")
     ap.add_argument("--steps", type=int, default=160)
+    ap.add_argument("--enable-logit-correction", action="store_true")
+    ap.add_argument("--logit-correction-rank", type=int, default=128)
+    ap.add_argument("--enable-confidence-head", action="store_true")
+    ap.add_argument("--enable-engram-sidecar", action="store_true")
+    ap.add_argument("--enable-sandwich-norms", action="store_true")
+    ap.add_argument("--swiglu-limit", type=float, default=None)
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
@@ -678,7 +876,16 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.train_hidden:
-        res = train_hidden_conditioned_drafter([DEFAULT_SFT, DEFAULT_MUSE_DPO], drafter_steps=args.steps)
+        res = train_hidden_conditioned_drafter(
+            [DEFAULT_SFT, DEFAULT_MUSE_DPO],
+            drafter_steps=args.steps,
+            enable_logit_correction=args.enable_logit_correction,
+            logit_correction_rank=args.logit_correction_rank,
+            enable_confidence_head=args.enable_confidence_head,
+            enable_engram_sidecar=args.enable_engram_sidecar,
+            enable_sandwich_norms=args.enable_sandwich_norms,
+            swiglu_limit=args.swiglu_limit,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     print(json.dumps({"usage": "--self-test | --train | --train-hidden"}, indent=2))
