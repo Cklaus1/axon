@@ -79,6 +79,34 @@ GITHUB_FORMAL_REPOS = (
     "trishullab/PutnamBench",
 )
 
+DEFAULT_MATHLIB4_ROOT = Path("/mnt/nas/Models/hf-datasets/formal-math-libraries/mathlib4/Mathlib")
+ENGINEERING_MATHLIB4_SUBTREES = (
+    ("Analysis/Convex/SpecificFunctions", "ai_arch"),
+    ("Analysis/SpecialFunctions/Log", "ai_arch"),
+    ("Analysis/SpecialFunctions/Exp.lean", "ai_arch"),
+    ("Analysis/SpecialFunctions/ExpDeriv.lean", "ai_arch"),
+    ("Analysis/MeanInequalities.lean", "axon_metal"),
+    ("Analysis/MeanInequalitiesPow.lean", "axon_metal"),
+    ("Algebra/Order/Ring", "axon_lang"),
+    ("Algebra/Order/Field", "axon_lang"),
+    ("Data/Real/Basic.lean", "axon_metal"),
+    ("Data/Real/Sign.lean", "axon_metal"),
+    ("Data/BitVec.lean", "axon_os"),
+    ("LinearAlgebra/Matrix", "axon_metal"),
+)
+FORBIDDEN_PURE_MATH_PREFIXES = (
+    "NumberTheory",
+    "FieldTheory",
+    "Topology",
+    "AlgebraicGeometry",
+    "CategoryTheory",
+    "SetTheory",
+    "ModelTheory",
+    "FormalConjectures",
+    "Putnam",
+    "IMO",
+)
+
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -153,13 +181,43 @@ def _fetch_arxiv_query(query: str, max_results: int = 8, timeout_s: float = 12.0
         return []
 
 
+def _normalize_lean_math_expr(text: str) -> str:
+    """Normalize common mathlib4 Real/abs notation into Axon AST form before `_normalize_pred`."""
+    s = re.sub(r"\|\s*([A-Za-z0-9_]+)\s*\|", r"abs(\1)", text)
+    s = re.sub(r"\bReal\.(exp|log|sqrt|sin|cos|tan)\b", r"\1", s)
+    return s
+
+
 def extract_lean_theorems_from_source(
     lean_src: str,
     repo: str,
     file_path: str,
     max_items: int = 8,
+    domain: str = "frontier_math",
+    lab_tags: list[str] | None = None,
+    seen_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Deterministically extract Lean 4 `theorem`/`lemma` declarations directly into Axon AST items (zero LLM error)."""
+    """Deterministically extract Lean 4 `theorem`/`lemma` declarations directly into Axon AST items (zero LLM error).
+
+    When ``domain`` is not ``frontier_math``, file-level `variable (...)`/`variable {...}` binders are
+    inherited by theorems that reference them. ``Real.exp``/``Real.log``/``Real.sqrt``/``|x|`` are
+    normalized before ``_normalize_pred``.
+    """
+    file_vars: list[tuple[str, str]] = []
+    var_re = re.compile(r"\bvariable\s*[\(\{]([^(){}:]+)\s*:\s*([^\s(){}]+)[^})]*[\)\}]")
+    for vm in var_re.finditer(lean_src):
+        rhs = vm.group(2) or ""
+        vtype = None
+        if rhs in ("ℝ", "Real", "ℚ", "Rat", "NNReal", "ℝ≥0"):
+            vtype = "nonneg_real" if rhs in ("NNReal", "ℝ≥0") else "real"
+        elif rhs in ("ℤ", "Int"):
+            vtype = "int"
+        elif rhs in ("ℕ", "Nat"):
+            vtype = "nat"
+        if vtype:
+            for v in vm.group(1).split():
+                if v.isidentifier():
+                    file_vars.append((v, vtype))
     header_re = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)\b")
     binder_re = re.compile(r"[\(\{]([^(){}:]+):\s*([^(){}]+)[\)\}]")
     items: list[dict[str, Any]] = []
@@ -167,6 +225,9 @@ def extract_lean_theorems_from_source(
         if len(items) >= max_items:
             break
         tname = m.group(1).strip()
+        paper_id = f"mathlib4:{file_path}::{tname}" if repo == "mathlib4" else f"github:{repo}:{file_path}"
+        if seen_ids is not None and repo == "mathlib4" and paper_id in seen_ids:
+            continue
         # Scan from end of theorem name to find the top-level `:` (depth 0) and matching `:=`!
         pos = m.end()
         n = len(lean_src)
@@ -190,7 +251,7 @@ def extract_lean_theorems_from_source(
             continue
         binders_raw = lean_src[m.end() : colon_pos].strip()
         goal_raw = re.sub(r"\s+", " ", lean_src[colon_pos + 1 : assign_pos]).strip()
-        goal_norm = _normalize_pred(goal_raw)
+        goal_norm = _normalize_pred(_normalize_lean_math_expr(goal_raw))
         if not goal_norm:
             continue
         vars_out: list[list[str]] = []
@@ -215,7 +276,7 @@ def extract_lean_theorems_from_source(
                     if v.isidentifier():
                         vars_out.append([v, "nonneg_real"])
             elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡")):
-                for sub_h in _split_top_and(rhs):
+                for sub_h in _split_top_and(_normalize_lean_math_expr(rhs)):
                     nh = _normalize_pred(sub_h)
                     if nh:
                         hyps_out.append(nh)
@@ -224,22 +285,73 @@ def extract_lean_theorems_from_source(
                 break
         if bad_binder:
             continue
+        # Inherit file-level `variable` binders referenced in the goal or hypotheses
+        if domain != "frontier_math":
+            local_names = {v for v, _ in vars_out}
+            hyp_text = " ".join(hyps_out)
+            for v, vtype in file_vars:
+                if v in local_names:
+                    continue
+                if re.search(rf"\b{re.escape(v)}\b", goal_norm) or re.search(rf"\b{re.escape(v)}\b", hyp_text):
+                    vars_out.append([v, vtype])
+                    local_names.add(v)
         safe_repo = re.sub(r"[^A-Za-z0-9_]+", "_", repo)[:24]
         safe_thm = re.sub(r"[^A-Za-z0-9_]+", "_", tname)[:36]
         cand = {
             "name": f"lean_pull.{safe_repo}.{safe_thm}",
-            "domain": "frontier_math",
+            "domain": domain,
             "vars": vars_out,
             "hypotheses": hyps_out,
             "goal": goal_norm,
-            "paper_id": f"github:{repo}:{file_path}",
+            "paper_id": paper_id,
             "paper_title": f"{repo}/{file_path}::{tname}",
-            "lab_tags": ["deepmind" if "deepmind" in repo.lower() else "putnam", "lean"],
-            "_paper": {"paper_id": f"github:{repo}:{file_path}", "title": f"{repo}/{file_path}"},
+            "lab_tags": lab_tags or (["deepmind", "lean"] if "deepmind" in repo.lower() else ["putnam", "lean"]),
+            "_paper": {"paper_id": paper_id, "title": f"{repo}/{file_path}"},
         }
         if is_axon_ast_compatible_item(cand):
             items.append(cand)
+            if seen_ids is not None and repo == "mathlib4":
+                seen_ids.add(paper_id)
     return items
+
+
+def extract_engineering_mathlib4_theorems(
+    mathlib4_root: Path = DEFAULT_MATHLIB4_ROOT,
+    max_theorems: int = 80,
+    seen_ids: set[str] | None = None,
+    max_per_file: int = 8,
+) -> tuple[list[dict[str, Any]], int]:
+    """Wave 38B: Scan engineering-only mathlib4 subtrees, skipping pure-math prefixes."""
+    items: list[dict[str, Any]] = []
+    files_scanned = 0
+    if not mathlib4_root.exists():
+        return items, 0
+    for sub, domain in ENGINEERING_MATHLIB4_SUBTREES:
+        base = mathlib4_root / sub
+        files = [base] if base.is_file() else sorted(base.rglob("*.lean")) if base.is_dir() else []
+        for fp in files:
+            if len(items) >= max_theorems:
+                return items[:max_theorems], files_scanned
+            rel = str(fp.relative_to(mathlib4_root))
+            if rel.startswith(FORBIDDEN_PURE_MATH_PREFIXES):
+                continue
+            try:
+                src = fp.read_text(encoding="utf-8", errors="ignore")[:98_304]
+            except OSError:
+                continue
+            files_scanned += 1
+            remaining = max_theorems - len(items)
+            extracted = extract_lean_theorems_from_source(
+                src,
+                "mathlib4",
+                rel,
+                max_items=min(max_per_file, remaining),
+                domain=domain,
+                lab_tags=["mathlib4", "engineering_slice", domain],
+                seen_ids=seen_ids,
+            )
+            items.extend(extracted)
+    return items[:max_theorems], files_scanned
 
 
 def fetch_github_lean_conjectures(
@@ -453,6 +565,9 @@ def run_math_intake_sync(
     skip_network: bool = False,
     arxiv_fetch_fn: Any = None,
     autoformalize_fn: Any = None,
+    mathlib4_root: Path = DEFAULT_MATHLIB4_ROOT,
+    max_mathlib4: int = 80,
+    mathlib4_only: bool = False,
 ) -> dict[str, Any]:
     """Execute full 3-stage automated upstream math discovery sync -> autoformalize -> Layer-0 check."""
     t0 = time.monotonic()
@@ -473,18 +588,25 @@ def run_math_intake_sync(
     ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
     ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Stage 1: Sync upstream math sources (arXiv API + NAS daily papers + GitHub formal repo heads)
+    # Stage 1: Sync upstream math sources (arXiv API + NAS daily papers + GitHub formal repo heads + engineering mathlib4)
     seen_pids = _load_seen_paper_ids([nas_manifest_path, local_manifest_path])
     fetched_papers: list[dict[str, Any]] = []
-    if arxiv_fetch_fn is not None:
-        fetched_papers.extend(arxiv_fetch_fn())
-    elif not skip_network:
-        for q in ARXIV_QUERIES:
-            fetched_papers.extend(_fetch_arxiv_query(q, max_results=6))
-            time.sleep(0.5)
-    fetched_papers.extend(_scan_nas_daily_papers(daily_papers_dir, max_items=6))
+    mathlib4_items: list[dict[str, Any]] = []
+    mathlib4_files_scanned = 0
+    if mathlib4_only or (arxiv_fetch_fn is None and max_mathlib4 > 0):
+        mathlib4_items, mathlib4_files_scanned = extract_engineering_mathlib4_theorems(
+            mathlib4_root, max_theorems=max(1, max_mathlib4), seen_ids=seen_pids
+        )
+    if not mathlib4_only:
+        if arxiv_fetch_fn is not None:
+            fetched_papers.extend(arxiv_fetch_fn())
+        elif not skip_network:
+            for q in ARXIV_QUERIES:
+                fetched_papers.extend(_fetch_arxiv_query(q, max_results=6))
+                time.sleep(0.5)
+        fetched_papers.extend(_scan_nas_daily_papers(daily_papers_dir, max_items=6))
 
-    github_heads = [] if (skip_network or arxiv_fetch_fn is not None) else _fetch_github_repo_heads()
+    github_heads = [] if (skip_network or arxiv_fetch_fn is not None or mathlib4_only) else _fetch_github_repo_heads()
 
     new_papers: list[dict[str, Any]] = []
     for p in fetched_papers:
@@ -514,6 +636,53 @@ def run_math_intake_sync(
     syntax_rejected = 0
     lean_files_pulled = 0
     lean_theorems_extracted = 0
+
+    mathlib4_added = 0
+    if mathlib4_items:
+        seen_stmts = set()
+        if queue_out_path.exists():
+            try:
+                for line in queue_out_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    try:
+                        rec = json.loads(line)
+                        for k in ("statement_sha256", "id", "paper_id"):
+                            val = rec.get(k)
+                            if isinstance(val, str) and val:
+                                seen_stmts.add(val)
+                    except json.JSONDecodeError:
+                        continue
+            except OSError:
+                pass
+        ml_manifest_records: list[dict[str, Any]] = []
+        for cand in mathlib4_items:
+            ssha = _sha256(cand["goal"])
+            if ssha in seen_stmts or cand["name"] in seen_stmts or cand["paper_id"] in seen_stmts:
+                continue
+            seen_stmts.add(ssha)
+            seen_stmts.add(cand["name"])
+            seen_stmts.add(cand["paper_id"])
+            candidates.append(cand)
+            mathlib4_added += 1
+            ml_manifest_records.append(
+                {
+                    "paper_id": cand["paper_id"],
+                    "title": cand["paper_title"],
+                    "domain": cand["domain"],
+                    "source": "nas_mathlib4_engineering",
+                    "ingested_ts_et": ts_et,
+                    "ingested_ts_utc": ts_utc,
+                }
+            )
+        if ml_manifest_records:
+            for mpath in (local_manifest_path, nas_manifest_path):
+                try:
+                    mpath.parent.mkdir(parents=True, exist_ok=True)
+                    with mpath.open("a", encoding="utf-8") as fh:
+                        for mr in ml_manifest_records:
+                            fh.write(json.dumps(mr, sort_keys=True) + "\n")
+                except OSError:
+                    continue
+        lean_theorems_extracted += mathlib4_added
 
     new_commit_records: list[dict[str, Any]] = []
     for gh in github_heads:
@@ -553,6 +722,8 @@ def run_math_intake_sync(
                 continue
 
     for idx, paper in enumerate(new_papers):
+        if mathlib4_only:
+            continue
         if autoformalize_fn is not None:
             raw_list, bk = autoformalize_fn(paper)
         else:
@@ -734,6 +905,8 @@ def run_math_intake_sync(
         "github_formal_heads": github_heads,
         "github_lean_files_pulled": lean_files_pulled,
         "github_lean_theorems_extracted": lean_theorems_extracted,
+        "mathlib4_files_scanned": mathlib4_files_scanned,
+        "mathlib4_theorems_extracted": mathlib4_added,
         "candidates_autoformalized": len(candidates),
         "syntax_rejected": syntax_rejected,
         "layer0_proved": proved_cnt,
@@ -797,6 +970,59 @@ def self_test() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
+        # Hermetic engineering mathlib4 extractor test: engineering file wins, pure-math decoy is skipped.
+        mm_root = root / "mathlib4"
+        (mm_root / "Algebra" / "Order" / "Ring").mkdir(parents=True, exist_ok=True)
+        (mm_root / "NumberTheory").mkdir(parents=True, exist_ok=True)
+        (mm_root / "Algebra" / "Order" / "Ring" / "Basic.lean").write_text(
+            "variable {x y : ℝ}\ntheorem eng_ineq : x^2 + y^2 >= 2 * x * y := by exact le_of_lt (by sorry)\n",
+            encoding="utf-8",
+        )
+        (mm_root / "NumberTheory" / "Fermat.lean").write_text(
+            "theorem fermat_decoy (n : ℕ) : n = n := by rfl\n", encoding="utf-8",
+        )
+        mitems, mfiles = extract_engineering_mathlib4_theorems(mm_root)
+        assert len(mitems) == 1 and mitems[0]["domain"] == "axon_lang"
+        assert ["x", "real"] in mitems[0]["vars"] and ["y", "real"] in mitems[0]["vars"], mitems
+        assert mitems[0]["paper_id"].startswith("mathlib4:Algebra/Order/Ring/Basic.lean::"), mitems
+        assert mfiles == 1, mfiles  # pure-math NumberTheory decoy fully skipped
+        # End-to-end mathlib4-only Layer-0 verification on mock engineering tree (WrongAcc == 0)
+        rep_ml_ok = run_math_intake_sync(
+            amdb_path=root / "t_ml.amdb",
+            nas_manifest_path=root / "m_ml.jsonl",
+            local_manifest_path=root / "m_ml.jsonl",
+            daily_papers_dir=root / "missing_daily",
+            queue_out_path=root / "q_ml.jsonl",
+            receipt_path=root / "r_ml.json",
+            discoveries_path=root / "d_ml.jsonl",
+            sft_out_path=root / "s_ml.jsonl",
+            neg_rlvr_out_path=root / "n_ml.jsonl",
+            cliff_prm_out_path=root / "c_ml.jsonl",
+            cross_domain_sft_out_path=root / "x_ml.jsonl",
+            tkg_path=root / "missing.sqlite",
+            mathlib4_root=mm_root,
+            mathlib4_only=True,
+        )
+        assert rep_ml_ok["wrong_acc"] == 0 and rep_ml_ok["mathlib4_files_scanned"] == 1, rep_ml_ok
+        assert rep_ml_ok["mathlib4_theorems_extracted"] == 1 and rep_ml_ok["layer0_proved"] == 1, rep_ml_ok
+        # mathlib4-only mode on a missing root extracts nothing and keeps WrongAcc == 0
+        rep_ml = run_math_intake_sync(
+            amdb_path=root / "t2.amdb",
+            nas_manifest_path=root / "m2.jsonl",
+            local_manifest_path=root / "m2.jsonl",
+            daily_papers_dir=root / "missing_daily",
+            queue_out_path=root / "q2.jsonl",
+            receipt_path=root / "r2.json",
+            discoveries_path=root / "d2.jsonl",
+            sft_out_path=root / "s2.jsonl",
+            neg_rlvr_out_path=root / "n2.jsonl",
+            cliff_prm_out_path=root / "c2.jsonl",
+            cross_domain_sft_out_path=root / "x2.jsonl",
+            tkg_path=root / "missing.sqlite",
+            mathlib4_root=root / "missing_mathlib4",
+            mathlib4_only=True,
+        )
+        assert rep_ml["wrong_acc"] == 0 and rep_ml["mathlib4_files_scanned"] == 0
         rep = run_math_intake_sync(
             amdb_path=root / "t.amdb",
             nas_manifest_path=root / "nas_manifest.jsonl",
@@ -829,10 +1055,17 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--max-papers", type=int, default=6)
     ap.add_argument("--skip-network", action="store_true")
+    ap.add_argument("--mathlib4-only", action="store_true", help="Run only the engineering mathlib4 extractor (no network)")
+    ap.add_argument("--max-mathlib4", type=int, default=80)
     args = ap.parse_args()
     if args.self_test:
         return self_test()
-    rep = run_math_intake_sync(max_papers=args.max_papers, skip_network=args.skip_network)
+    rep = run_math_intake_sync(
+        max_papers=args.max_papers,
+        skip_network=args.skip_network or args.mathlib4_only,
+        mathlib4_only=args.mathlib4_only,
+        max_mathlib4=args.max_mathlib4,
+    )
     print(json.dumps(rep, indent=2))
     return 0
 
