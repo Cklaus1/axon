@@ -36,18 +36,24 @@ impl SplitMix64 {
     }
 }
 
-/// Synthesize `count` diverse frontier conjectures for `cycle_seed` at `difficulty_level` (`1..=10`).
+/// Synthesize `count` diverse frontier conjectures for `cycle_seed` at `difficulty_level` (`1..=20`).
 pub fn synthesize_frontier_conjectures(
     cycle_seed: u64,
     difficulty_level: u8,
     count: usize,
 ) -> Vec<Conjecture> {
     let mut rng = SplitMix64(cycle_seed ^ 0x5A17_F00D_D15C_07E5);
-    let diff = difficulty_level.clamp(1, 10);
+    let diff = difficulty_level.clamp(1, 20);
     let mut out = Vec::with_capacity(count);
 
     for idx in 0..count {
-        let template = if diff >= 6 { idx % 9 } else { idx % 6 };
+        let template = if diff >= 11 {
+            idx % 12
+        } else if diff >= 6 {
+            idx % 9
+        } else {
+            idx % 6
+        };
         let a = rng.range(1, (diff as i64) * 3 + 2);
         let b = rng.range(1, (diff as i64) * 3 + 2);
         let c = rng.range(1, (diff as i64) * 2 + 2);
@@ -182,7 +188,7 @@ pub fn synthesize_frontier_conjectures(
                 }
             }
             // 8. Level 8+: Symmetric ideal substitution & ArchEvolve/LoopGate exact identity
-            _ => {
+            8 => {
                 let s_val = a + b;
                 let p_val = a * b;
                 let sq_sum = a * a + b * b;
@@ -198,22 +204,79 @@ pub fn synthesize_frontier_conjectures(
                     description: format!("U2 Level-8+ algebraic subst identity (sum={s_val}, prod={p_val})"),
                 }
             }
+            // 9. Level 11+: Degree-6 cyclic SOS / +1 over-tightened sharpness probe (high-degree frontier)
+            9 => {
+                let k = (a % 5) + 1;
+                let rhs_coeff = if idx % 2 == 1 { k + 1 } else { k };
+                Conjecture {
+                    name: format!("synth.u2.sextic_cyclic_s{cycle_seed}_i{idx}_k{k}_r{rhs_coeff}"),
+                    domain: "gen_models".into(),
+                    vars: vec![
+                        ("x".into(), VarDomain::Real),
+                        ("y".into(), VarDomain::Real),
+                        ("z".into(), VarDomain::Real),
+                    ],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!(
+                        "{k} * (x^6 + y^6 + z^6) >= {rhs_coeff} * (x^3 * y^3 + y^3 * z^3 + z^3 * x^3)"
+                    ))
+                    .unwrap(),
+                    description: format!("U2 Level-11+ degree-6 cyclic SOS/sharpness probe (k={k}, rhs={rhs_coeff})"),
+                }
+            }
+            // 10. Level 11+: Coupled 2-variable O5 transcendental convexity bound
+            10 => {
+                let hi = (a % 3) + 1;
+                Conjecture {
+                    name: format!("synth.u2.coupled_exp_s{cycle_seed}_i{idx}_h{hi}"),
+                    domain: "ai_arch".into(),
+                    vars: vec![
+                        ("x".into(), VarDomain::NonNegReal),
+                        ("y".into(), VarDomain::NonNegReal),
+                    ],
+                    hypotheses: vec![
+                        parse_pred(&format!("x <= {hi}")).unwrap(),
+                        parse_pred(&format!("y <= {hi}")).unwrap(),
+                    ],
+                    goal: parse_pred("exp(x) + exp(y) >= 2 + x + y").unwrap(),
+                    description: format!("U2 Level-11+ coupled O5 transcendental bound exp(x)+exp(y)>=2+x+y on [0,{hi}]^2"),
+                }
+            }
+            // 11. Level 11+: Subsystem PQC/Metal signed overflow range invariant
+            _ => {
+                let b1 = 1000 * ((a % 12) + 1);
+                let b2 = 1000 * ((b % 12) + 1);
+                let lim = b1 + b2;
+                Conjecture {
+                    name: format!("synth.u2.metal_signed_range_s{cycle_seed}_i{idx}_b{b1}_{b2}"),
+                    domain: "axon_metal".into(),
+                    vars: vec![("x".into(), VarDomain::Int), ("y".into(), VarDomain::Int)],
+                    hypotheses: vec![
+                        parse_pred(&format!("x >= -{b1}")).unwrap(),
+                        parse_pred(&format!("x <= {b1}")).unwrap(),
+                        parse_pred(&format!("y >= -{b2}")).unwrap(),
+                        parse_pred(&format!("y <= {b2}")).unwrap(),
+                    ],
+                    goal: parse_pred(&format!("x + y <= {lim}")).unwrap(),
+                    description: format!("U2 Level-11+ signed overflow range bound (|x|<={b1}, |y|<={b2} -> x+y<={lim})"),
+                }
+            }
         };
         out.push(conj);
     }
     out
 }
 
-/// Adjust difficulty level based on Absolute-Zero / SwS learnability sweet spot (`[0.25, 0.75]`),
-/// now spanning `1..=10` (algebraic -> Diophantine -> real analysis -> multi-round crypto)!
+/// Adjust difficulty level based on Absolute-Zero / SwS learnability sweet spot (`[0.30, 0.65]`),
+/// spanning `1..=20` (algebraic -> Diophantine -> real analysis -> degree-6 / coupled / subsystem bounds)!
 pub fn calibrate_next_difficulty(cur_level: u8, proved: usize, total: usize) -> (f64, u8) {
     if total == 0 {
         return (0.0, cur_level);
     }
     let rate = (proved as f64) / (total as f64);
-    let next = if rate > 0.75 {
-        (cur_level + 1).min(10)
-    } else if rate < 0.25 {
+    let next = if rate > 0.65 {
+        (cur_level + 1).min(20)
+    } else if rate < 0.30 {
         cur_level.saturating_sub(1).max(1)
     } else {
         cur_level

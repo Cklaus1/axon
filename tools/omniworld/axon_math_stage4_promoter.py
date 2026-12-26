@@ -78,6 +78,61 @@ def classify_artifact_type(rec: dict) -> str:
     return "PR_GATE_INVARIANT"
 
 
+_DIR_ANCHOR_FILES: dict[str, str] = {
+    "os/shield/ebpf": "os/shield/ebpf/axon_shield_lsm.bpf.c",
+}
+
+_CANONICAL_ID_PREFIX_ANCHORS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        (
+            "pqc.",
+            "crypto.audit.",
+            "crypto.hole_probe.",
+            "crypto.lattice.",
+            "crypto.zk.",
+            "crypto.trail.speck32_",
+        ),
+        "crates/axon-proof-engine/src/crypto_verifier.rs",
+    ),
+    (
+        (
+            "crypto.trail.ascon_",
+            "crypto.trail.mds_",
+            "archevolve.extremal.",
+            "cere.extremal.",
+            "gen_models.extremal.",
+        ),
+        "crates/axon-proof-engine/src/frontier_hunter.rs",
+    ),
+    (
+        ("compression.extremal.",),
+        "tools/omniworld/axon_kv_codec_extremal.py",
+    ),
+)
+
+
+def _resolve_canonical_anchor(rec: dict, repo_root: Path) -> tuple[str, Path] | None:
+    """Resolve a theorem's explicit artifact or verified canonical source file anchor (must be an existing file)."""
+    art = str(rec.get("downstream_artifact") or "").strip()
+    if art:
+        resolved = _resolve_artifact_path(art, repo_root)
+        if resolved is not None:
+            return art, resolved
+        dir_rel = _DIR_ANCHOR_FILES.get(art.rstrip("/"))
+        if dir_rel:
+            resolved_dir_file = _resolve_artifact_path(dir_rel, repo_root)
+            if resolved_dir_file is not None:
+                return dir_rel, resolved_dir_file
+        return None
+    tid = str(rec.get("id") or rec.get("theorem_id") or "").strip()
+    for prefixes, rel in _CANONICAL_ID_PREFIX_ANCHORS:
+        if any(tid.startswith(p) for p in prefixes):
+            resolved = _resolve_artifact_path(rel, repo_root)
+            if resolved is not None:
+                return rel, resolved
+    return None
+
+
 def _resolve_artifact_path(rel_or_abs: str, repo_root: Path) -> Path | None:
     if not rel_or_abs:
         return None
@@ -156,11 +211,11 @@ def promote_high_impact_theorems(
                 "promoted_utc": now,
             }
             continue
-        art = str(rec.get("downstream_artifact") or "")
-        resolved = _resolve_artifact_path(art, repo_root)
-        if resolved is None:
+        anchor = _resolve_canonical_anchor(rec, repo_root)
+        if anchor is None:
             skipped_unresolvable += 1
             continue
+        art, resolved = anchor
         try:
             sha = _sha256_file(resolved)
         except OSError:
@@ -242,8 +297,8 @@ def run_stage4_audit(
             else:
                 states["STAGED_PROMOTED"].append({"id": tid, "state": "STAGED_PROMOTED"})
             continue
-        resolved = _resolve_artifact_path(art, repo_root) if art else None
-        if resolved is not None:
+        anchor = _resolve_canonical_anchor(rec, repo_root)
+        if anchor is not None:
             states["STAGED_PROMOTED"].append({"id": tid, "state": "STAGED_PROMOTED"})
         else:
             states["UNWIRED_BACKLOG"].append({"id": tid, "state": "UNWIRED_BACKLOG"})

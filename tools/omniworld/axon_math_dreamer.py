@@ -275,6 +275,78 @@ def sample_cross_domain_seeds(
     return bridges
 
 
+def _ac_canonical_expr(expr: str) -> str:
+    """Canonicalize simple 1-step associative/commutative/identity expressions for triviality rejection."""
+    s = re.sub(r"\s+", "", expr.strip())
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    wraps = False
+                    break
+        if wraps and depth == 0:
+            s = s[1:-1]
+        else:
+            break
+    # Top-level split by `+` or `*` (outside parens) -> strip `+0` / `*1` and sort commutative operands
+    for op, ident in (("+", "0"), ("*", "1")):
+        parts: list[str] = []
+        depth = 0
+        start = 0
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == op and depth == 0:
+                parts.append(s[start:i])
+                start = i + 1
+        if parts:
+            parts.append(s[start:])
+            norm = [_ac_canonical_expr(p) for p in parts if p != ident]
+            if not norm:
+                return ident
+            if len(norm) == 1:
+                return norm[0]
+            norm.sort()
+            return op.join(norm)
+    return s
+
+
+def _is_one_step_ac_trivial(goal: str, hyps: list[str]) -> bool:
+    """Reject 1-step commutativity, associativity, additive/multiplicative identity, or alias-only equalities
+    (e.g., `x * y == y * x`, `a + 0 == a`, `a - a == 0`, or `d == e` given `d = x * y`, `e = y * x`)."""
+    g = goal.strip()
+    m_eq = re.match(r"^([^<>!=]+?)\s*(?:==|=)\s*([^<>!=]+)$", g)
+    if not m_eq:
+        return False
+    lhs_raw, rhs_raw = m_eq.group(1).strip(), m_eq.group(2).strip()
+    # Direct AC / identity equality: `x * y == y * x`, `(a + b) + c == a + (b + c)`, `a + 0 == a`, `a * 1 == a`
+    if _ac_canonical_expr(lhs_raw) == _ac_canonical_expr(rhs_raw):
+        return True
+    # Direct self-cancellation: `x - x == 0`
+    if re.sub(r"\s+", "", rhs_raw) == "0":
+        m_sub = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*-\s*([A-Za-z_][A-Za-z0-9_]*)$", lhs_raw)
+        if m_sub and m_sub.group(1) == m_sub.group(2):
+            return True
+    # Pure alias equality: `d == e` with hypotheses `d == expr1`, `e == expr2` that AC-normalize identically
+    if _SAFE_VAR_RE.match(lhs_raw) and _SAFE_VAR_RE.match(rhs_raw):
+        aliases: dict[str, str] = {}
+        for h in hyps:
+            mh = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|==|=)\s*(.+)$", h.strip())
+            if mh:
+                aliases[mh.group(1)] = mh.group(2).strip()
+        if lhs_raw in aliases and rhs_raw in aliases:
+            if _ac_canonical_expr(aliases[lhs_raw]) == _ac_canonical_expr(aliases[rhs_raw]):
+                return True
+    return False
+
+
 def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: int) -> tuple[dict[str, Any] | None, str]:
     """Validate and normalize a dreamed conjecture candidate into an `axon-proof prove-batch` item."""
     if not isinstance(raw, dict):
@@ -326,8 +398,9 @@ def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: i
             return None, "hyp_missing_op"
         clean_hyps.append(hs)
 
-    # Reject reflexive tautologies (e.g. `x == x`, `a <= a`) or goal directly copied in hypotheses
-    if _is_trivial_or_duplicate_cut(goal, "", clean_hyps):
+    # Reject reflexive tautologies (e.g. `x == x`, `a <= a`), goal directly copied in hypotheses,
+    # or 1-step AC/commutativity/identity/alias equalities (e.g. `d = e` from `d = x*y, e = y*x`).
+    if _is_trivial_or_duplicate_cut(goal, "", clean_hyps) or _is_one_step_ac_trivial(goal, clean_hyps):
         return None, "trivial_tautology"
 
     raw_name = str(raw.get("name", f"dream_{idx}")).strip()
@@ -410,15 +483,18 @@ def dream_conjectures_for_bridge(
     """Phase 2: Ask GPU1/GPU0 LLM to dream 2 novel non-trivial cross-domain conjectures."""
     sys_msg = (
         "You are Axon Math Dreamer (REM_INQUIRY). Given two verified theorems from different "
-        "domains, dream up 2 NOVEL, NON-TRIVIAL polynomial/algebraic/analytic mathematical "
-        "conjectures that bridge or generalize them (e.g. sharper weighted inequalities, "
-        "multi-variable convexity/contraction bounds, exact algebraic identities, or tighter "
-        "constants). Output ONLY a JSON array of 2 objects with keys: "
+        "Axon subsystems/domains, dream up 2 NOVEL, NON-TRIVIAL, I3+-grade actionable mathematical "
+        "invariants that bridge or generalize them — prioritize concrete kernel/protocol/system bounds "
+        "(e.g. signed/unsigned overflow or range bounds, Lyapunov/contraction stability bounds, "
+        "weighted Cauchy-Schwarz/Young/energy conservation inequalities, sharp extremal constants, "
+        "or nonlinear SOS bounds). Output ONLY a JSON array of 2 objects with keys: "
         '"name" (short snake_case), "vars" (array of [var, domain] with domain in '
         '["real","nonneg_real","pos_real","unit_interval","int","nat"]), '
         '"hypotheses" (array of ASCII math strings), "goal" (single ASCII math predicate using '
         "+, -, *, /, ^, ==, <=, >=, <, >), and \"bridge_rationale\". "
-        "Never output trivial tautologies like x == x. No prose, no markdown fences, ONLY JSON."
+        "STRICTLY FORBIDDEN: trivial tautologies (x == x), 1-step commutativity/associativity/identity "
+        "rewrites (x * y == y * x, a + 0 == a), or alias-only equalities (d == e from d = x*y, e = y*x). "
+        "No prose, no markdown fences, ONLY JSON."
     )
     payload = {
         "domain_a": bridge["domain_a"],

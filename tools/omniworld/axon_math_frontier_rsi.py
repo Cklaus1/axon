@@ -1070,7 +1070,7 @@ def generate_trend_report(
             f"{s.get('last_scheduler_mode', 'N/A')} | {s.get('amdb_decls_latest', 0)} | "
             f"{s.get('max_total_unique_discoveries', 0)} | +{s.get('discoveries_added_today', 0)} | "
             f"+{s.get('cliff_prm_added_today', 0)} | {s.get('minif2f_total_proved', 0)} ({float(s.get('minif2f_pass_pct', 0.0)):.1f}%) | "
-            f"{s.get('max_synth_difficulty', 0)}/10 | {float(s.get('avg_checks_per_sec', 0.0)):,.1f} | "
+            f"{s.get('max_synth_difficulty', 0)}/20 | {float(s.get('avg_checks_per_sec', 0.0)):,.1f} | "
             f"{o1_str} | {s.get('total_wrong_acc', 0)} |"
         )
     md_lines.extend(
@@ -1131,7 +1131,7 @@ def generate_trend_report(
     <div class="kpi"><div class="lbl">High-Impact (I3+)</div><div class="val">{latest.get('high_impact_total', 0)}</div></div>
     <div class="kpi"><div class="lbl">Held-Out MiniF2F</div><div class="val">{latest.get('minif2f_total_proved', 0)} ({float(latest.get('minif2f_pass_pct', 0.0)):.1f}%)</div></div>
     <div class="kpi"><div class="lbl">Avg Checks / sec</div><div class="val">{float(latest.get('avg_checks_per_sec', 0.0)):,.0f}</div></div>
-    <div class="kpi"><div class="lbl">Max U2 Difficulty</div><div class="val">{latest.get('max_synth_difficulty', 0)} / 10</div></div>
+    <div class="kpi"><div class="lbl">Max U2 Difficulty</div><div class="val">{latest.get('max_synth_difficulty', 0)} / 20</div></div>
     <div class="kpi"><div class="lbl">Policy Router</div><div class="val">v{latest.get('policy_version', 0)}</div></div>
     <div class="kpi"><div class="lbl">Total WrongAcc</div><div class="val">{sum(int(s.get('total_wrong_acc', 0)) for s in snaps)}</div></div>
   </div>
@@ -1215,12 +1215,18 @@ def run_adaptive_daemon(
         _save_json_atomic(sched_state_path, sched)
         remaining_s = round(float(sched["cooldown_until_epoch"]) - now_epoch, 1)
         skip_rec = {
-            "schema": SCHEMA,
+            "schema": "axon.math.frontier_history/1",
             "ts_et": ts_et,
             "date_et": datetime.now(ET_TZ).strftime("%Y-%m-%d"),
+            "epoch": round(now_epoch, 3),
             "scheduler_mode": "COOLDOWN_SKIP",
             "cooldown_remaining_s": remaining_s,
             "consecutive_zero_yield": sched["consecutive_zero_yield"],
+            "synth_difficulty": int(sched.get("synth_difficulty", 2)),
+            "theorems_proved": sched.get("last_theorems_proved", 0),
+            "total_unique_discoveries": sched.get("last_total_unique_discoveries"),
+            "minif2f_total_proved": sched.get("last_minif2f_total_proved"),
+            "minif2f_pass_pct": sched.get("last_minif2f_pass_pct"),
             "wrong_acc": 0,
             "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -1795,6 +1801,15 @@ def run_adaptive_daemon(
 
     _save_json_atomic(receipt_path, summary)
     _save_json_atomic(local_receipt_path, summary)
+
+    # Persist latest verified metrics into scheduler state so COOLDOWN_SKIP history rows
+    # maintain uniform schema keys (`theorems_proved`, `minif2f_pass_pct`, `total_unique_discoveries`).
+    sched["last_theorems_proved"] = int(last_cycle.get("theorems_proved") or 0)
+    sched["last_total_unique_discoveries"] = len(seen)
+    if held_out_report and held_out_report.get("minif2f_total_proved") is not None:
+        sched["last_minif2f_total_proved"] = int(held_out_report["minif2f_total_proved"])
+        sched["last_minif2f_pass_pct"] = float(held_out_report.get("minif2f_pass_pct", 0.0))
+    _save_json_atomic(sched_state_path, sched)
 
     # Append compact flat telemetry record to history ledgers
     synth_m = last_cycle.get("synth_metrics") or {}
