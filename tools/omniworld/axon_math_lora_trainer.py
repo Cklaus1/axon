@@ -786,7 +786,8 @@ def run_math_lora_pipeline(
             status = "COOLDOWN_RECENTLY_TRAINED"
             reason = f"Already trained at {prev_last_trained_utc} (< {min_interval_hours}h cooldown, corpus_delta={corpus_delta}); dataset refreshed only."
             # Wave 36 (RSI Gap B / Gap 1): Auto-rehydrate promoted Math LoRA on GPU 0 `:18309` if `cered` restarted!
-            if vram_probe_fn is None and (cere_mirror_dir / "adapter_model.safetensors").is_file():
+            if vram_probe_fn is None and ((cere_mirror_dir / "adapter_model.safetensors").is_file() or (adapter_dir / "adapter_model.safetensors").is_file()):
+                rehyd_dir = cere_mirror_dir if (cere_mirror_dir / "adapter_model.safetensors").is_file() else adapter_dir
                 try:
                     from axon_math_neural_proposer import is_math_lora_served
 
@@ -794,7 +795,7 @@ def run_math_lora_pipeline(
                         rehyd = hotload_math_lora_on_gpu0(
                             port=GPU0_CERED_PORT,
                             lora_name=MATH_LORA_NAME,
-                            lora_path=cere_mirror_dir,
+                            lora_path=rehyd_dir,
                         )
                         train_metrics["gpu0_hotload_rehydrate"] = rehyd
                 except Exception:

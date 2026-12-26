@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -1175,6 +1176,7 @@ def self_test() -> int:
     assert is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "m / a = 3 / 4"})
     assert _is_trivial_or_duplicate_cut("x == x", "x == 1", [])
     assert _is_trivial_or_duplicate_cut("x == 1", "x == 1", [])
+    assert isinstance(is_math_lora_served(timeout_s=0.2), bool)
     # Verify fallback extractor recovers bulleted/quoted cut lemmas when LLM skips strict JSON brackets
     fb_lemmas = _extract_cut_lemmas_from_text("Here are two steps:\n1. a + b == 27\n- a^2 + b^2 >= 2 * a * b\n")
     assert fb_lemmas == ["a + b == 27", "a^2 + b^2 >= 2 * a * b"], fb_lemmas
