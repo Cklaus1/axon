@@ -3202,6 +3202,42 @@ def _snapshot_file_hashes(repo: Path, rel_paths: set[str]) -> dict[str, str]:
     return out
 
 
+def _check_prompt_contract_gate(
+    prompt: str, verify_cmd: str, verify_out: str, touched_files: list[str] | None, repo: Path
+) -> tuple[bool, list[str]]:
+    """Fail-closed content QA: catch silent green-exit-0 CLI/self-test stubs."""
+    defects: list[str] = []
+    # Check A: silent --self-test stub (empty stdout)
+    if "--self-test" in verify_cmd and not (verify_out or "").strip():
+        defects.append("silent_selftest_empty_stdout")
+    # Check B: prompt-mentioned required CLI flags absent from touched non-test .py files
+    flags = (
+        "--dry-run", "--self-test", "--json", "--run-fixes",
+        "--run-layer-a", "--run-layer-ab", "--run-remediate", "--download",
+    )
+    mentioned = [f for f in flags if f in prompt]
+    non_test_py = [
+        f for f in (touched_files or [])
+        if f.endswith(".py") and not f.startswith("tests/") and not Path(f).name.startswith("test_")
+    ]
+    if mentioned and non_test_py:
+        combined = ""
+        any_on_disk = False
+        for f in non_test_py:
+            fp = repo / f
+            if fp.exists():
+                any_on_disk = True
+                try:
+                    combined += fp.read_text(errors="replace") + "\n"
+                except OSError:
+                    pass
+        if any_on_disk:
+            for flag in mentioned:
+                if flag not in combined:
+                    defects.append(f"missing_cli_flag:{flag}")
+    return (len(defects) == 0, defects)
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -3784,6 +3820,24 @@ def run_micode_first(
                 last_error = "verify passed but diff was empty"
                 _record_attempt_error()
                 continue
+
+            if invoke_fn is None:
+                c_ok, c_defects = _check_prompt_contract_gate(prompt, verify_cmd, verify_out, target_files, repo)
+                if not c_ok:
+                    verify_ok = False
+                    last_error = f"contract_gate_failed: {'; '.join(c_defects)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
+                    fix_hint = []
+                    for d in c_defects:
+                        if d.startswith("missing_cli_flag:"):
+                            fix_hint.append(f"implement the CLI flag `{d.split(':', 1)[1]}` in the touched source files")
+                        elif d == "silent_selftest_empty_stdout":
+                            fix_hint.append("the --self-test path must print non-empty stdout when it passes")
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} was rejected by the content QA gate "
+                        f"({'; '.join(c_defects)}): {', '.join(fix_hint) if fix_hint else 'do not exit silently without producing the required output'}."
+                    )
+                    continue
 
             # Airtight OmniWorld / CereWorld Content QA Gate (file completeness + JS syntax + live Chrome PBR/Squint/Head-Fidelity/LoRA-v4)
             qa_checker = omniworld_qa_fn or (
@@ -4462,6 +4516,29 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_contract_gate_catches_silent_selftest_and_missing_flag(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            f = repo / "tools/cli.py"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("def main():\n    pass\n")
+            rel = str(f.relative_to(repo))
+            # Check A: silent --self-test empty stdout
+            ok, defects = _check_prompt_contract_gate("fix cli", "python -m tools.cli --self-test", "", [rel], repo)
+            self.assertFalse(ok)
+            self.assertIn("silent_selftest_empty_stdout", defects)
+            # Check B: prompt mentions --dry-run but not in file
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag to cli", "python -m tools.cli --self-test", "ok", [rel], repo)
+            self.assertFalse(ok)
+            self.assertTrue(any(d.startswith("missing_cli_flag:") for d in defects))
+            # Both satisfied
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag", "python -m tools.cli --self-test", "PASS", [rel], repo)
+            f.write_text("def main():\n    if '--dry-run':\n        print('ok')\n    print('PASS')\n")
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag", "python -m tools.cli --self-test", "PASS", [rel], repo)
+            self.assertTrue(ok)
+            self.assertEqual(defects, [])
+
     def test_resolve_edit_plan_preflight_model_graduated_returns_cereworld_35b(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             override = Path(td) / "override.json"
