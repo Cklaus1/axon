@@ -1727,8 +1727,17 @@ def train_axon_smallmodel(
         model = raw_model
 
     # Split 2D non-embedding matrices (Muon) vs embeddings/scalars (AdamW)
-    mat_params = [p for p in unique_params if p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size]
-    other_params = [p for p in unique_params if not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size)]
+    # Under use_engram_cpu_sidecar the engram stays pinned on CPU while the model
+    # runs on `dev`; keep each optimizer device-local so cross-device params never mix.
+    mat_params = [
+        p for p in unique_params
+        if p.device == dev and p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size
+    ]
+    other_params = [
+        p for p in unique_params
+        if p.device == dev and not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size)
+    ]
+    cpu_other_params = [p for p in unique_params if p.device != dev]
     shape_groups: dict[tuple[int, int], list[torch.nn.Parameter]] = {}
     for p in mat_params:
         shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
@@ -1740,6 +1749,11 @@ def train_axon_smallmodel(
     eff_muon_lr = muon_lr if muon_lr is not None else (0.025 if use_gated_deltanet else 0.045)
     opt_other = torch.optim.AdamW(
         other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0, fused=(dev.type == "cuda")
+    )
+    # Non-fused CPU AdamW for CPU-pinned params (engram cpu sidecar); None when all on dev.
+    opt_cpu = (
+        torch.optim.AdamW(cpu_other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0)
+        if cpu_other_params else None
     )
     mom_groups = {
         sh: torch.zeros((len(ps), sh[0], sh[1]), device=dev, dtype=ps[0].dtype)
@@ -1810,6 +1824,9 @@ def train_axon_smallmodel(
         lr_m = eff_muon_lr * scale
         for g_opt in opt_other.param_groups:
             g_opt["lr"] = base_other_lr * scale
+        if opt_cpu is not None:
+            for g_opt in opt_cpu.param_groups:
+                g_opt["lr"] = base_other_lr * scale
 
         with tracker.phase("optimizer"):
             with torch.no_grad():
@@ -1852,6 +1869,9 @@ def train_axon_smallmodel(
                             p.grad = None
             opt_other.step()
             opt_other.zero_grad(set_to_none=True)
+            if opt_cpu is not None:
+                opt_cpu.step()
+                opt_cpu.zero_grad(set_to_none=True)
 
         step_num = s + 1
         tracker.end_step(
