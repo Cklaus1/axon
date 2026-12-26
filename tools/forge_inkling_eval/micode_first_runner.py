@@ -1232,7 +1232,65 @@ def _resolve_edit_plan_preflight_model(muse_graduated: bool) -> str:
     override = os.environ.get("AXON_EDIT_PLAN_MODEL", "").strip()
     if override:
         return override
-    return "cereworld" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+    return "cereworld-35b" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+
+
+_SAFE_OUTPUT_EXT: tuple[str, ...] = (
+    ".py", ".rs", ".ts", ".tsx", ".js", ".toml", ".json", ".md", ".sh", ".cu", ".h", ".cpp",
+)
+_SAFE_FILE_TOKEN_RX = re.compile(
+    r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|rs|tsx?|jsx?|toml|json|md|sh|cu|h|cpp)\b"
+)
+
+
+def _extract_required_output_files(prompt: str, verify_cmd: str, repo: Path) -> list[tuple[str, bool]]:
+    """Extract safe relative code/test file paths from verify_cmd (priority) then prompt."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _SAFE_FILE_TOKEN_RX.finditer((verify_cmd or "") + "\n" + (prompt or "")):
+        cand = m.group(0).strip().strip("'\"")
+        if not cand or ".." in cand or cand.startswith("/"):
+            continue
+        if not any(cand.lower().endswith(ext) for ext in _SAFE_OUTPUT_EXT):
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+        if len(out) >= 8:
+            break
+    return [(p, (repo / p).exists()) for p in out]
+
+
+def _build_required_files_contract(prompt: str, verify_cmd: str, repo: Path) -> str:
+    files = _extract_required_output_files(prompt, verify_cmd, repo)
+    if not files:
+        return ""
+    lines = [f"  - [{'EDIT EXISTING FILE' if exists else 'CREATE NEW FILE'}] {path}" for path, exists in files]
+    body = "[REQUIRED OUTPUT FILES — MUST EXIST BEFORE VERIFYING]\n" + "\n".join(lines) + (
+        "\nStart editing/creating the first listed file within 30s; avoid broad repo exploration."
+    )
+    return body[:1200]
+
+
+def _build_stall_cut_recovery_prompt(
+    prompt: str,
+    attempt: int,
+    rc: int,
+    last_error: str,
+    required_contract: str = "",
+    edit_blueprint: str = "",
+) -> str:
+    directive = (
+        f"[STALL-CUT RECOVERY] Attempt {attempt} stalled with 0 file edits (rc={rc}). "
+        "Skip broad exploration immediately and apply your first edit to the target file(s) now."
+    )
+    parts = [directive]
+    if required_contract and required_contract.strip():
+        parts.append(required_contract.strip()[:900])
+    if edit_blueprint and edit_blueprint.strip():
+        parts.append(edit_blueprint.strip()[:900])
+    parts.append((prompt or "").strip()[:2000])
+    return "\n\n".join(p for p in parts if p)
 
 
 def _edit_plan_preflight(
@@ -3372,12 +3430,14 @@ def run_micode_first(
     process_prm_stall_cut = False
     edit_plan_preflight_used = False
     edit_plan_preflight_ms = 0.0
+    saved_edit_blueprint = ""
     edit_plan_preflight_model = _resolve_edit_plan_preflight_model(muse_graduated)
     if invoke_fn is None and (muse_graduated or muse_ready) and len(prompt) >= 120:
         _plan, edit_plan_preflight_ms = _edit_plan_preflight(
             prompt, domain, repo, context_files, model=edit_plan_preflight_model
         )
         if _plan:
+            saved_edit_blueprint = _plan[:900]
             attempt_prompt = (
                 f"[EDIT BLUEPRINT ({edit_plan_preflight_model}) — execute immediately, do not over-think]:\n"
                 + _plan[:900]
@@ -3385,6 +3445,9 @@ def run_micode_first(
                 + attempt_prompt
             )
             edit_plan_preflight_used = True
+    required_files_contract = _build_required_files_contract(prompt, verify_cmd, repo)
+    if required_files_contract:
+        attempt_prompt = required_files_contract + "\n\n" + attempt_prompt
 
     _b1_pre = _consult_bucket1_live_oracles(prompt if invoke_fn is None else "")
     bucket1_oracles_active = bool(_b1_pre["active"])
@@ -3661,9 +3724,10 @@ def run_micode_first(
                 # Failfast: greenfield_large timeout with empty diff -> break immediately
                 if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
                     break
-                attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
-                    f"Error:\n{last_error}\nFix cleanly and verify."
+                attempt_prompt = _build_stall_cut_recovery_prompt(
+                    prompt, attempt, rc, last_error,
+                    required_contract=required_files_contract,
+                    edit_blueprint=saved_edit_blueprint,
                 )
                 continue
 
@@ -3705,6 +3769,14 @@ def run_micode_first(
                     _record_attempt_error()
 
                 attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
+                if ("file or directory not found" in verify_out.lower()
+                        or "no such file or directory" in verify_out.lower()):
+                    missing = [p for p, exists in _extract_required_output_files(prompt, verify_cmd, repo) if not exists]
+                    if missing:
+                        attempt_prompt = (
+                            "[MISSING REQUIRED FILE(S) — CREATE THESE FIRST]: " + ", ".join(missing[:8])
+                            + "\n" + attempt_prompt
+                        )
                 continue
 
             if not last_diff.strip():
@@ -4390,6 +4462,60 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_resolve_edit_plan_preflight_model_graduated_returns_cereworld_35b(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            override = Path(td) / "override.json"
+            old_env = dict(os.environ)
+            try:
+                os.environ.pop("AXON_EDIT_PLAN_MODEL", None)
+                self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld-35b")
+                self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
+                os.environ["AXON_EDIT_PLAN_MODEL"] = "custom-model"
+                self.assertEqual(_resolve_edit_plan_preflight_model(True), "custom-model")
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_extract_required_output_files_verify_priority_dedup_and_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "a.py").write_text("", encoding="utf-8")
+            files = _extract_required_output_files(
+                "Edit b.rs and a.py in tools/x/.", "pytest tests/test_a.py -q", repo
+            )
+            rels = [p for p, _ in files]
+            self.assertEqual(rels[0], "tests/test_a.py")  # verify_cmd first
+            self.assertIn("a.py", rels)
+            self.assertEqual(len(rels), len(set(rels)))  # dedup
+            self.assertLessEqual(len(rels), 8)
+            self.assertTrue(dict(files)["a.py"])  # a.py exists
+            self.assertFalse(dict(files)["tests/test_a.py"])
+            # unsafe paths excluded
+            bad = _extract_required_output_files("/etc/passwd.py", "../sneak.py /abs/x.py", repo)
+            self.assertTrue(all(not p.startswith("/") and ".." not in p for p, _ in bad))
+
+    def test_build_required_files_contract_empty_and_tags(self) -> None:
+        self.assertEqual(_build_required_files_contract("no files", "", Path("/nonexistent_x")), "")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "exists.py").write_text("x", encoding="utf-8")
+            block = _build_required_files_contract("edit exists.py", "pytest exists.py", repo)
+            self.assertIn("[REQUIRED OUTPUT FILES", block)
+            self.assertIn("[EDIT EXISTING FILE] exists.py", block)
+            self.assertIn("[CREATE NEW FILE] tools/new.rs", _build_required_files_contract("tools/new.rs", "", repo))
+
+    def test_build_stall_cut_recovery_prompt_preserves_contract_and_directive(self) -> None:
+        p = _build_stall_cut_recovery_prompt(
+            "fix the bug", 2, 125, "rc=125", required_contract="[C]", edit_blueprint="[B]"
+        )
+        self.assertIn("Attempt 2 stalled with 0 file edits (rc=125)", p)
+        self.assertIn("[C]", p)
+        self.assertIn("[B]", p)
+        self.assertLessEqual(len(p), 1000 + 2000)
+        # no contract/blueprint -> still valid, <= 900 + prompt
+        p2 = _build_stall_cut_recovery_prompt("task", 1, 0, "")
+        self.assertIn("Attempt 1 stalled", p2)
+
     def test_ignored_diff_paths_excluded_from_diff_and_review(self) -> None:
         """Pre-existing dirty Cargo.lock / .micode artifacts never leak into diff or review."""
         self.assertTrue(_is_ignored_diff_path("Cargo.lock"))
@@ -6502,7 +6628,7 @@ class TestMiCodeFirstRunner(unittest.TestCase):
 
     def test_edit_plan_preflight_failsoft_and_graduation_routing(self) -> None:
         self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
-        self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld")
+        self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld-35b")
         plan, ms = _edit_plan_preflight(
             "Fix bug X in module Y", "python_rsi", "/tmp/repo", ["a.py"],
             url="http://127.0.0.1:1/unreachable", timeout_s=0.3,
