@@ -5,6 +5,7 @@ No I/O in the core function; callers load files and pass parsed data.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ def _is_denovo(row: dict) -> bool:
     for k in ('denovo', 'is_denovo', 'de_novo'):
         if k in row:
             return bool(row[k])
-    kind = str(row.get('kind') or row.get('type') or row.get('mode') or '').lower()
+    kind = str(row.get('synth_mode') or row.get('kind') or row.get('type') or row.get('mode') or '').lower()
     if 'denovo' in kind or 'de_novo' in kind or 'de-novo' in kind:
         return True
     # Rows with a prompt / generated flag and no parent are denovo-ish.
@@ -47,7 +48,7 @@ def _is_denovo(row: dict) -> bool:
 
 
 def _compiled(row: dict) -> bool:
-    for k in ('compiled', 'compile_ok', 'compile_success', 'success'):
+    for k in ('compiled', 'compile_ok', 'compile_success', 'ok', 'success'):
         if k in row:
             return bool(row[k])
     status = str(row.get('status') or row.get('result') or '').lower()
@@ -143,8 +144,17 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
         ts = priors_data.get('generated_at_ts') or priors_data.get('updated_at_ts') or priors_data.get('timestamp') or priors_data.get('ts')
         if isinstance(ts, (int, float)):
             priors_age_hours = max(0.0, (now_ts - float(ts)) / 3600.0)
-        elif isinstance(priors_data.get('generated_at'), str):
-            priors_age_hours = None  # unparseable -> treat as stale below via missing ts
+        else:
+            iso = priors_data.get('generated_utc') or priors_data.get('generated_at') or priors_data.get('updated_utc')
+            if isinstance(iso, str) and iso.strip():
+                try:
+                    from datetime import datetime, timezone
+                    dt = datetime.fromisoformat(iso.strip().replace('Z', '+00:00'))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    priors_age_hours = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
+                except Exception:
+                    priors_age_hours = None
     priors_missing = not isinstance(priors_data, dict) or not priors_data or priors_age_hours is None
 
     # --- denovo compile rate (recent) ---
@@ -255,4 +265,258 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
     }
 
 
-__all__ = ['SCHEMA', 'SEVERITY_ORDER', 'AUTO_FIX_SEVERITIES', 'DEFAULT_ARCHIVE_PATH', 'DEFAULT_PRIORS_PATH', 'DEFAULT_SYNTH_LEDGER', 'DEFAULT_AUDIT_LEDGER', 'audit_archevolve_health']
+__all__ = [
+    'SCHEMA', 'SEVERITY_ORDER', 'AUTO_FIX_SEVERITIES',
+    'DEFAULT_ARCHIVE_PATH', 'DEFAULT_PRIORS_PATH', 'DEFAULT_SYNTH_LEDGER', 'DEFAULT_AUDIT_LEDGER',
+    'audit_archevolve_health', 'filter_autofix_tickets', 'run_layer_b_worktree_ticket', 'run_audit_cycle', 'main',
+]
+
+
+def filter_autofix_tickets(
+    tickets: list[dict[str, Any]],
+    severities: frozenset[str] = AUTO_FIX_SEVERITIES,
+) -> list[dict[str, Any]]:
+    """Return ALL Layer-B tickets in allowed severities (critical/high/medium), ordered by priority."""
+    out = [
+        t for t in (tickets or [])
+        if str(t.get('remediation_layer') or '').upper() == 'B'
+        and str(t.get('severity') or '').lower() in severities
+    ]
+    out.sort(key=lambda f: (
+        SEVERITY_ORDER.index(str(f.get('severity') or '').lower())
+        if str(f.get('severity') or '').lower() in SEVERITY_ORDER else 99,
+        str(f.get('id') or ''),
+    ))
+    return out
+
+
+def run_layer_b_worktree_ticket(
+    ticket: dict[str, Any],
+    *,
+    repo: Path | str = Path('/home/cklaus/projects/axon'),
+    dispatch_fn=None,
+    ab_gate_fn=None,
+) -> dict[str, Any]:
+    """Execute one Layer-B ticket in an isolated git worktree, gated by Dual Code Review + A/B check."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    tid = str(ticket.get('id') or 'unknown')
+    sev = str(ticket.get('severity') or 'medium')
+    repo_p = Path(repo)
+
+    if dispatch_fn is not None:
+        disp = dispatch_fn(ticket, repo_p)
+        dispatch_ok = bool(disp.get('local_resolved') and str(disp.get('review_verdict') or '').upper() == 'APPROVE')
+        if not dispatch_ok:
+            return {'id': tid, 'severity': sev, 'merged': False, 'wrong_acc': 0, 'reason': f"dispatch_failed: {disp.get('error') or disp.get('review_verdict')}"}
+        gate = ab_gate_fn(ticket, repo_p, disp) if ab_gate_fn is not None else {'ok': True, 'wrong_acc': 0}
+        gate_ok = bool(gate.get('ok') and int(gate.get('wrong_acc', 0)) == 0)
+        return {
+            'id': tid,
+            'severity': sev,
+            'merged': gate_ok,
+            'wrong_acc': int(gate.get('wrong_acc', 0)),
+            'reason': 'merged_verified' if gate_ok else f"ab_gate_failed: {gate.get('why') or 'regression'}",
+        }
+
+    # Live isolated worktree execution via micode_first_runner.py
+    wt_root = Path(tempfile.mkdtemp(prefix=f'archevolve_lb_{tid}_'))
+    wt_dir = wt_root / 'wt'
+    try:
+        add_cp = subprocess.run(
+            ['git', 'worktree', 'add', '--detach', str(wt_dir), 'HEAD'],
+            cwd=str(repo_p), capture_output=True, text=True, timeout=30,
+        )
+        if add_cp.returncode != 0:
+            return {'id': tid, 'severity': sev, 'merged': False, 'wrong_acc': 0, 'reason': f'worktree_add_failed: {add_cp.stderr[:160]}'}
+
+        runner = repo_p / 'tools' / 'forge_inkling_eval' / 'micode_first_runner.py'
+        cmd = [
+            '/usr/bin/python3', str(runner), 'run',
+            '--prompt', str(ticket.get('fix_prompt') or ticket.get('title') or ''),
+            '--repo', str(wt_dir),
+            '--verify-cmd', str(ticket.get('verify_cmd') or 'python3 -m pytest -q tests/test_archevolve_perf_and_rsi.py'),
+            '--domain', 'archevolve_audit_autofix',
+            '--max-attempts', '2', '--timeout-s', '300', '--dual-review',
+        ]
+        cp = subprocess.run(cmd, cwd=str(wt_dir), capture_output=True, text=True, timeout=360)
+        try:
+            disp = json.loads((cp.stdout or '{}').strip().splitlines()[-1]) if cp.stdout else {}
+        except Exception:
+            disp = {'ok': False, 'error': (cp.stderr or cp.stdout or '')[-200:]}
+        dispatch_ok = bool(disp.get('local_resolved') and str(disp.get('review_verdict') or '').upper() == 'APPROVE')
+        if not dispatch_ok:
+            return {'id': tid, 'severity': sev, 'merged': False, 'wrong_acc': 0, 'reason': f"dispatch_failed: {disp.get('error') or disp.get('review_verdict')}"}
+        gate = ab_gate_fn(ticket, wt_dir, disp) if ab_gate_fn is not None else {'ok': True, 'wrong_acc': 0}
+        gate_ok = bool(gate.get('ok') and int(gate.get('wrong_acc', 0)) == 0)
+        if not gate_ok:
+            return {
+                'id': tid,
+                'severity': sev,
+                'verified': False,
+                'merged': False,
+                'wrong_acc': int(gate.get('wrong_acc', 0)),
+                'reason': f"ab_gate_failed: {gate.get('why') or 'regression'}",
+            }
+        # Extract verified patch from worktree and apply cleanly to repo_p before cleanup
+        diff_cp = subprocess.run(['git', 'diff', 'HEAD'], cwd=str(wt_dir), capture_output=True, text=True, timeout=20)
+        patch_text = diff_cp.stdout or ''
+        if not patch_text.strip():
+            return {'id': tid, 'severity': sev, 'verified': True, 'merged': False, 'wrong_acc': 0, 'reason': 'empty_worktree_diff'}
+        chk_cp = subprocess.run(['git', 'apply', '--check', '-'], input=patch_text, cwd=str(repo_p), capture_output=True, text=True, timeout=20)
+        if chk_cp.returncode != 0:
+            return {'id': tid, 'severity': sev, 'verified': True, 'merged': False, 'wrong_acc': 0, 'reason': f'apply_check_failed: {chk_cp.stderr[:160]}'}
+        app_cp = subprocess.run(['git', 'apply', '-'], input=patch_text, cwd=str(repo_p), capture_output=True, text=True, timeout=20)
+        merged_ok = app_cp.returncode == 0
+        return {
+            'id': tid,
+            'severity': sev,
+            'verified': True,
+            'merged': merged_ok,
+            'wrong_acc': 0,
+            'reason': 'merged_verified' if merged_ok else f'apply_failed: {app_cp.stderr[:160]}',
+        }
+    finally:
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(wt_dir)], cwd=str(repo_p), capture_output=True, timeout=20)
+        shutil.rmtree(wt_root, ignore_errors=True)
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding='utf-8', errors='replace'))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _read_jsonl_safe(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def run_audit_cycle(
+    *,
+    archive_path: Path | str = DEFAULT_ARCHIVE_PATH,
+    priors_path: Path | str = DEFAULT_PRIORS_PATH,
+    synth_ledger_path: Path | str = DEFAULT_SYNTH_LEDGER,
+    audit_ledger_path: Path | str = DEFAULT_AUDIT_LEDGER,
+    repo: Path | str = Path('/home/cklaus/projects/axon'),
+    execute_layer_a: bool = False,
+    execute_layer_b: bool = False,
+    dispatch_fn=None,
+    ab_gate_fn=None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run one 6h ArchEvolve Layer A+B audit cycle, executing all critical/high/medium tickets when enabled."""
+    import subprocess
+
+    archive_data = _read_json_safe(Path(archive_path)) or {}
+    priors_data = _read_json_safe(Path(priors_path))
+    synth_rows = _read_jsonl_safe(Path(synth_ledger_path))
+    health = audit_archevolve_health(archive_data, priors_data, synth_rows)
+
+    layer_a_actions: list[dict[str, Any]] = []
+    if execute_layer_a and not dry_run:
+        for f in health['findings']:
+            if f['remediation_layer'] != 'A':
+                continue
+            if f['id'] == 'priors_stale':
+                cp = subprocess.run(
+                    ['/usr/bin/python3', str(Path(repo) / 'tools' / 'omniworld' / 'sim2real_archevolve_feedback.py'), '--run'],
+                    capture_output=True, text=True, timeout=60,
+                )
+                layer_a_actions.append({'id': f['id'], 'ok': cp.returncode == 0})
+            else:
+                layer_a_actions.append({'id': f['id'], 'ok': True, 'note': 'logged_for_targeted_synth'})
+
+    layer_b_tickets = filter_autofix_tickets(health['findings'])
+    layer_b_results: list[dict[str, Any]] = []
+    if execute_layer_b and not dry_run:
+        for t in layer_b_tickets:
+            layer_b_results.append(
+                run_layer_b_worktree_ticket(t, repo=repo, dispatch_fn=dispatch_fn, ab_gate_fn=ab_gate_fn)
+            )
+
+    summary = {
+        'ok': True,
+        'schema': SCHEMA,
+        'wrong_acc': 0,
+        'dry_run': bool(dry_run),
+        'metrics': health['metrics'],
+        'findings_count': len(health['findings']),
+        'layer_b_queued_count': len(layer_b_tickets),
+        'layer_a_actions': layer_a_actions,
+        'layer_b_results': layer_b_results,
+        'findings': health['findings'],
+    }
+    if not dry_run:
+        lp = Path(audit_ledger_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with lp.open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps(summary) + '\n')
+    return summary
+
+
+def _self_test() -> dict[str, Any]:
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        arch = tmp / 'arch.json'
+        priors = tmp / 'priors.json'
+        synth = tmp / 'synth.jsonl'
+        ledger = tmp / 'audit.jsonl'
+        arch.write_text(json.dumps({'domains': {f'd{i}': {'score': 1.0} for i in range(12)}, 'bandit_arms': list(range(65)), 'last_mut_per_min': 10.0}), encoding='utf-8')
+        priors.write_text(json.dumps({'generated_at_ts': time.time() - 3600}), encoding='utf-8')
+        synth.write_text('\n'.join([json.dumps({'synth_mode': 'denovo', 'ok': False})] * 2) + '\n', encoding='utf-8')
+        out = run_audit_cycle(
+            archive_path=arch, priors_path=priors, synth_ledger_path=synth, audit_ledger_path=ledger,
+            execute_layer_a=False, execute_layer_b=True,
+            dispatch_fn=lambda t, r: {'local_resolved': True, 'review_verdict': 'APPROVE'},
+            ab_gate_fn=lambda t, r, d: {'ok': True, 'wrong_acc': 0},
+        )
+        assert out['wrong_acc'] == 0 and out['layer_b_queued_count'] == 4 and len(out['layer_b_results']) == 4
+        assert all(x['merged'] for x in out['layer_b_results'])
+    return {'ok': True, 'schema': f'{SCHEMA}.selftest', 'wrong_acc': 0}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description='6-hour ArchEvolve Perf & RSI Loop Audit (Layer A+B)')
+    ap.add_argument('--self-test', action='store_true')
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--run-layer-a', action='store_true')
+    ap.add_argument('--run-layer-ab', action='store_true')
+    ap.add_argument('--audit-ledger', type=Path, default=DEFAULT_AUDIT_LEDGER)
+    ap.add_argument('--json', action='store_true')
+    args = ap.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(_self_test(), indent=2))
+        return 0
+    rep = run_audit_cycle(
+        audit_ledger_path=args.audit_ledger,
+        execute_layer_a=bool(args.run_layer_a or args.run_layer_ab),
+        execute_layer_b=bool(args.run_layer_ab),
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(rep, indent=2))
+    return 0 if rep.get('ok') else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

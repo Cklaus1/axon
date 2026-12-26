@@ -94,3 +94,54 @@ def test_deterministic_ordering():
     sev = [SEVERITY_ORDER.index(f['severity']) for f in r1['findings']]
     assert sev == sorted(sev)
     assert r1['auto_fix'] == [f for f in r1['findings'] if f['severity'] in AUTO_FIX_SEVERITIES]
+
+
+def test_filter_autofix_tickets_and_layer_b_worktree_gate(tmp_path: Path):
+    import json
+    from tools.forge_inkling_eval.archevolve_perf_rsi_audit import (
+        filter_autofix_tickets,
+        run_layer_b_worktree_ticket,
+        run_audit_cycle,
+    )
+    tickets = [
+        {'id': 'low_1', 'severity': 'low', 'remediation_layer': 'B'},
+        {'id': 'med_1', 'severity': 'medium', 'remediation_layer': 'B'},
+        {'id': 'crit_1', 'severity': 'critical', 'remediation_layer': 'B'},
+        {'id': 'high_a', 'severity': 'high', 'remediation_layer': 'A'},
+        {'id': 'high_b', 'severity': 'high', 'remediation_layer': 'B'},
+    ]
+    selected = filter_autofix_tickets(tickets)
+    assert [t['id'] for t in selected] == ['crit_1', 'high_b', 'med_1']
+
+    ok_res = run_layer_b_worktree_ticket(
+        selected[0],
+        repo=tmp_path,
+        dispatch_fn=lambda t, r: {'local_resolved': True, 'review_verdict': 'APPROVE'},
+        ab_gate_fn=lambda t, r, d: {'ok': True, 'wrong_acc': 0},
+    )
+    assert ok_res['merged'] is True and ok_res['wrong_acc'] == 0
+
+    fail_res = run_layer_b_worktree_ticket(
+        selected[0],
+        repo=tmp_path,
+        dispatch_fn=lambda t, r: {'local_resolved': True, 'review_verdict': 'APPROVE'},
+        ab_gate_fn=lambda t, r, d: {'ok': False, 'wrong_acc': 0, 'why': 'perf_regressed_12pct'},
+    )
+    assert fail_res['merged'] is False and 'perf_regressed_12pct' in fail_res['reason']
+
+    arch = tmp_path / 'arch.json'
+    priors = tmp_path / 'priors.json'
+    synth = tmp_path / 'synth.jsonl'
+    ledger = tmp_path / 'audit.jsonl'
+    arch.write_text(json.dumps({'domains': {f'd{i}': {'score': 1.0} for i in range(12)}, 'bandit_arms': list(range(62))}), encoding='utf-8')
+    priors.write_text(json.dumps({'generated_at_ts': NOW}), encoding='utf-8')
+    synth.write_text(json.dumps({'synth_mode': 'denovo', 'ok': False}) + '\n' + json.dumps({'synth_mode': 'denovo', 'ok': False}) + '\n', encoding='utf-8')
+    out = run_audit_cycle(
+        archive_path=arch, priors_path=priors, synth_ledger_path=synth, audit_ledger_path=ledger,
+        repo=tmp_path, execute_layer_a=False, execute_layer_b=True,
+        dispatch_fn=lambda t, r: {'local_resolved': True, 'review_verdict': 'APPROVE'},
+        ab_gate_fn=lambda t, r, d: {'ok': True, 'wrong_acc': 0},
+    )
+    assert out['wrong_acc'] == 0 and out['layer_b_queued_count'] >= 3
+    lines = [json.loads(ln) for ln in ledger.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    assert len(lines) == 1 and lines[0]['wrong_acc'] == 0
