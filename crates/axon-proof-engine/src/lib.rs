@@ -1684,7 +1684,7 @@ mod tests {
             rep.total_checks,
             rep.by_subsystem
         );
-        assert_eq!(rep.total_checks, 35);
+        assert_eq!(rep.total_checks, 38);
         assert_eq!(rep.subsystems_covered, 10);
         let expected_subsystems = [
             "loopgate",
@@ -2657,5 +2657,64 @@ mod tests {
         };
         let rep_bad = prove_conjecture_mcts(&mut sess, &mcts_bad, &MctsConfig::default());
         assert!(!rep_bad.proved && rep_bad.disproved && rep_bad.wrong_acc == 0);
+    }
+
+    #[test]
+    fn wave37a_linalg_ecosystem_and_mcts_or_factor() {
+        // 1. Wave G: Ecosystem cert suite includes all 3 Theory 4 exact BigRat matrix proofs (>= 38 certified, WrongAcc == 0)
+        let db = build_core_mathdb();
+        let eco = run_ecosystem_cert_suite(&db);
+        assert!(eco.all_certified && eco.wrong_acc == 0 && eco.total_certified >= 38, "eco={eco:?}");
+        assert!(eco.items.iter().any(|it| it.id == "axon_metal.hadamard4.scaled_orthogonal_exact"));
+        assert!(eco.items.iter().any(|it| it.id == "cere.householder.reflection_involution_exact"));
+        assert!(eco.items.iter().any(|it| it.id == "archevolve.metric.psd_gershgorin_spectrum_exact"));
+
+        // 2. MCTS SplitOr: proves disjunction where right branch is true, rejects when both branches are false!
+        let mut sess = ProofSession::new_stateless();
+        let or_ok = Conjecture {
+            name: "wave37a_mcts_or_ok".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("(x^2 + 1 <= 0) || (exp(x) - x >= 1)").unwrap(),
+            description: "MCTS SplitOr right branch convex close".into(),
+        };
+        let r_or_ok = prove_conjecture_mcts(&mut sess, &or_ok, &MctsConfig::default());
+        assert!(r_or_ok.proved && !r_or_ok.disproved && r_or_ok.wrong_acc == 0, "r_or_ok={r_or_ok:?}");
+
+        let or_bad = Conjecture {
+            name: "wave37a_mcts_or_bad".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("(x^2 + 1 <= 0) || (x^2 + 2 <= 0)").unwrap(),
+            description: "Adversarial false disjunction".into(),
+        };
+        let r_or_bad = prove_conjecture_mcts(&mut sess, &or_bad, &MctsConfig::default());
+        assert!(!r_or_bad.proved && r_or_bad.wrong_acc == 0);
+
+        // 3. MCTS PolyRootHypSplit: `(x^2 - 5*x + 6 == 0) |- (x >= 2) && (x <= 3)` proves via roots {2, 3},
+        //    while adversarial `(x^2 - 5*x + 6 == 0) |- (x == 2)` MUST NOT prove!
+        let poly_ok = Conjecture {
+            name: "wave37a_mcts_poly_root_split_ok".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x^2 - 5 * x + 6 == 0").unwrap()],
+            goal: parse_pred("(x >= 2) && (x <= 3)").unwrap(),
+            description: "MCTS PolyRootHypSplit complete factorization".into(),
+        };
+        let r_p_ok = prove_conjecture_mcts(&mut sess, &poly_ok, &MctsConfig::default());
+        assert!(r_p_ok.proved && !r_p_ok.disproved && r_p_ok.wrong_acc == 0, "r_p_ok={r_p_ok:?}");
+
+        let poly_bad = Conjecture {
+            name: "wave37a_mcts_poly_root_split_bad".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x^2 - 5 * x + 6 == 0").unwrap()],
+            goal: parse_pred("x == 2").unwrap(),
+            description: "Adversarial single-root claim false at x=3".into(),
+        };
+        let r_p_bad = prove_conjecture_mcts(&mut sess, &poly_bad, &MctsConfig::default());
+        assert!(!r_p_bad.proved && r_p_bad.wrong_acc == 0);
     }
 }

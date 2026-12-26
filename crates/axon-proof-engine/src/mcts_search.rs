@@ -333,6 +333,77 @@ pub fn prove_conjecture_mcts(
 
             push_child(vec![pos_c, neg_c], format!("SplitAbs({})", u.format_lean()));
         }
+
+        // Tactic 7: Sound OR-disjunction branching `A || B` -> enqueue independent OR-alternatives!
+        if let MathPred::Or(a, b) = &head.goal {
+            let mut left_c = head.clone();
+            left_c.goal = (**a).clone();
+            push_child(vec![left_c], "SplitOrLeft".into());
+
+            let mut right_c = head.clone();
+            right_c.goal = (**b).clone();
+            push_child(vec![right_c], "SplitOrRight".into());
+        }
+
+        // Tactic 8: Exact Polynomial Hypothesis Root Split (`P(v) == 0` factoring completely into rational roots -> AND cases!)
+        for (h_idx, h) in head.hypotheses.iter().enumerate() {
+            let MathPred::Eq(lhs, rhs) = h else {
+                continue;
+            };
+            let diff = MathExpr::sub(lhs.clone(), rhs.clone());
+            let Some(vn) = single_var_of_expr(&diff) else {
+                continue;
+            };
+            let Some(poly) = UniPoly::from_math_expr(&diff, &vn) else {
+                continue;
+            };
+            if !(2..=4).contains(&poly.degree()) {
+                continue;
+            }
+            let roots = poly.rational_roots();
+            if roots.is_empty() {
+                continue;
+            }
+            // Verify COMPLETE linear factorization over `ℚ`: `poly == c * ∏ (x - r_i)^{m_i}` (zero unfactored quadratic/cubic remainder!)
+            let mut rem = poly.clone();
+            for r in &roots {
+                let lin = UniPoly::from_coeffs(vec![-r.clone(), BigRat::one()]);
+                while rem.degree() > 0 && rem.eval(r).is_zero() {
+                    let Some((q, r_rem)) = rem.div_rem(&lin) else {
+                        break;
+                    };
+                    if !r_rem.is_zero() {
+                        break;
+                    }
+                    rem = q;
+                }
+            }
+            if rem.degree() != 0 || rem.is_zero() {
+                continue;
+            }
+            let mut root_cases = Vec::with_capacity(roots.len());
+            let mut all_valid_rat = true;
+            for r in &roots {
+                let (Some(rn), Some(rd_u64)) = (r.num().to_i64(), r.den().to_u64()) else {
+                    all_valid_rat = false;
+                    break;
+                };
+                let Ok(rd) = i64::try_from(rd_u64) else {
+                    all_valid_rat = false;
+                    break;
+                };
+                let r_expr = if rd == 1 { MathExpr::IntLit(rn) } else { MathExpr::RatLit(rn, rd) };
+                let mut branch = head.clone();
+                branch.hypotheses.remove(h_idx);
+                branch.hypotheses.push(MathPred::Eq(MathExpr::var(vn.clone()), r_expr.clone()));
+                branch.goal = branch.goal.substitute(&vn, &r_expr);
+                root_cases.push(branch);
+            }
+            if all_valid_rat && !root_cases.is_empty() {
+                push_child(root_cases, format!("PolyRootHypSplit({vn}, roots={})", roots.len()));
+                break;
+            }
+        }
     }
 
     MctsProofReport {

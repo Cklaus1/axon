@@ -1461,6 +1461,112 @@ pub fn run_ecosystem_cert_suite(db: &MathDb) -> EcosystemCertReceipt {
         }
     }
 
+    // =========================================================================
+    // WAVE G: Native Theory 4 (`theory_linalg.rs`) Exact Matrix Kernel Proofs
+    // =========================================================================
+
+    // G1. Axon Metal 4x4 Hadamard Scaled Orthogonality (`H_4^T * H_4 == 4 * I_4 && det(H_4) == 16`)
+    total_checks += 1;
+    {
+        use crate::theory_linalg::RatMatrix;
+        use axon_proof_kernel::BigRat;
+        if let Some(h4) = RatMatrix::from_i64_rows(&[
+            &[1, 1, 1, 1],
+            &[1, -1, 1, -1],
+            &[1, 1, -1, -1],
+            &[1, -1, -1, 1],
+        ]) {
+            if h4.verify_scaled_orthogonal(&BigRat::from_i64(4))
+                && h4.det() == Some(BigRat::from_i64(16))
+            {
+                total_certified += 1;
+                push_cert_record(
+                    &mut items,
+                    &mut discoveries,
+                    &mut by_subsystem,
+                    &mut by_wave,
+                    "axon_metal.hadamard4.scaled_orthogonal_exact",
+                    "wave_g",
+                    "axon_lang",
+                    "crates/axon-metal/src/lower.rs",
+                    "Axon Metal 4x4 Hadamard transform exact scaled orthogonality: H4^T * H4 == 4 * I4 && det(H4) == 16 [Theory4 BigRat]".into(),
+                    "Theory4:RatMatrix_ExactBigRat(H^T*H==4I, det==16)",
+                    statement_sha256("axon_metal.hadamard4.scaled_orthogonal_exact"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+        }
+    }
+
+    // G2. Cere Exact Rational Householder Reflection (`H = I - 2/(v^T v) v v^T`: `H^T == H && H^2 == I && det == -1`)
+    total_checks += 1;
+    {
+        use crate::theory_linalg::build_and_verify_householder;
+        use axon_proof_kernel::BigRat;
+        if let Some(hh) = build_and_verify_householder(&[
+            BigRat::from_i64(1),
+            BigRat::from_i64(2),
+            BigRat::from_i64(-2),
+        ]) {
+            if hh.det() == Some(BigRat::from_i64(-1)) {
+                total_certified += 1;
+                push_cert_record(
+                    &mut items,
+                    &mut discoveries,
+                    &mut by_subsystem,
+                    &mut by_wave,
+                    "cere.householder.reflection_involution_exact",
+                    "wave_g",
+                    "cere",
+                    "crates/axon-metal/src/lower.rs",
+                    "Cere DeltaNet Householder reflection exact involution: H^T == H && H^2 == I && det(H) == -1 [Theory4 BigRat]".into(),
+                    "Theory4:Householder_ExactBigRat(sym+orth+det==-1)",
+                    statement_sha256("cere.householder.reflection_involution_exact"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+        }
+    }
+
+    // G3. ArchEvolve Metric Tensor Exact LDL^T PSD & Gershgorin Spectrum Enclosure
+    total_checks += 1;
+    {
+        use crate::theory_linalg::RatMatrix;
+        use axon_proof_kernel::BigRat;
+        if let Some(m) = RatMatrix::from_i64_rows(&[&[4, 2], &[2, 3]]) {
+            if m.is_psd() {
+                if let (Some((lo, hi)), Some(rq)) = (
+                    m.gershgorin_bounds(),
+                    m.rayleigh_quotient(&[BigRat::one(), BigRat::one()]),
+                ) {
+                    if lo >= BigRat::one() && rq >= lo && rq <= hi {
+                        total_certified += 1;
+                        push_cert_record(
+                            &mut items,
+                            &mut discoveries,
+                            &mut by_subsystem,
+                            &mut by_wave,
+                            "archevolve.metric.psd_gershgorin_spectrum_exact",
+                            "wave_g",
+                            "archevolve",
+                            "tools/forge_inkling_eval/archevolve_formal_prover.py",
+                            "ArchEvolve symmetric metric [[4,2],[2,3]]: exact LDL^T PSD && Gershgorin spectrum [1,6] encloses Rayleigh quotient 11/2 [Theory4 BigRat]".into(),
+                            "Theory4:RatMatrix_ExactLDLT_Gershgorin(lo=1, hi=6)",
+                            statement_sha256("archevolve.metric.psd_gershgorin_spectrum_exact"),
+                            None,
+                            None,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     EcosystemCertReceipt {
         schema: "axon.math.ecosystem_cert_suite/1".into(),
         total_checks,
