@@ -527,7 +527,7 @@ impl MathExpr {
                 acc
             }
             MathExpr::FilterSum { var, lo, hi, pred, body } => {
-                if *hi < *lo || (hi - lo) > 2048 {
+                if *hi < *lo || (hi - lo) > 8192 {
                     return None;
                 }
                 let mut sub = env.clone();
@@ -824,7 +824,7 @@ impl MathExpr {
                 Some(acc)
             }
             MathExpr::FilterSum { var, lo, hi, pred, body } => {
-                if *hi < *lo || (hi - lo) > 2048 {
+                if *hi < *lo || (hi - lo) > 8192 {
                     return None;
                 }
                 let mut sub = env.clone();
@@ -1000,7 +1000,7 @@ impl MathExpr {
                 acc
             }
             MathExpr::FilterSum { var, lo, hi, pred, body } => {
-                if *hi < *lo || (hi - lo) > 2048 {
+                if *hi < *lo || (hi - lo) > 8192 {
                     return None;
                 }
                 let mut sub = env.clone();

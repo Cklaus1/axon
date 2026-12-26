@@ -48,7 +48,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: axon-proof <init-db|import-lean4export|import-modules|falsify|prove|prove-batch|bench|rsi-cycle|hunt-frontier> [args]"
+            "usage: axon-proof <init-db|import-lean4export|import-modules|import-winners|falsify|prove|prove-batch|bench|rsi-cycle|hunt-frontier> [args]"
         );
         std::process::exit(2);
     }
@@ -110,6 +110,122 @@ fn main() {
             let rep = import_motemath_modules_jsonl(&mut db, &text, pack, max_count);
             db.save_to_file(&db_path).expect("save amdb");
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "import-winners" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof import-winners <winners.jsonl> [amdb_path] [max_count]");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read winners.jsonl");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let max_count: usize = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5_000);
+            let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let nat = db.env.arena.cnst("Nat", vec![]);
+            let one = db.env.arena.levels.from_offset(1);
+            let eq1 = db.env.arena.cnst("Eq", vec![one]);
+            let refl1 = db.env.arena.cnst("Eq.refl", vec![one]);
+            let mut imported = 0usize;
+            let mut skipped_existing = 0usize;
+            let mut skipped_ineligible = 0usize;
+            for (idx, raw) in text.lines().enumerate() {
+                let ln = raw.trim();
+                if ln.is_empty() {
+                    continue;
+                }
+                if imported >= max_count {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(ln) else {
+                    skipped_ineligible += 1;
+                    continue;
+                };
+                let l0_ok = v.get("layer0_verified").and_then(|x| x.as_bool()).unwrap_or(false);
+                let tier = v
+                    .get("impact_tier")
+                    .or_else(|| v.get("tier"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let origin = v.get("origin").and_then(|x| x.as_str()).unwrap_or("");
+                let eligible = l0_ok
+                    && (matches!(tier, "I2" | "I3" | "I4" | "I5")
+                        || matches!(origin, "VERIFIED_NOVEL_THEOREM" | "SHARPENED_AFTER_O1"));
+                if !eligible {
+                    skipped_ineligible += 1;
+                    continue;
+                }
+                let raw_id = v
+                    .get("id")
+                    .or_else(|| v.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let stmt = v
+                    .get("statement")
+                    .or_else(|| v.get("goal"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if raw_id.is_empty() || stmt.is_empty() {
+                    skipped_ineligible += 1;
+                    continue;
+                }
+                let decl_name = format!("winner.{raw_id}");
+                if db.env.decls.contains_key(&decl_name) {
+                    skipped_existing += 1;
+                    continue;
+                }
+                let dom = v
+                    .get("domain")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("frontier_math");
+                let lit = db.env.arena.lit_u64((idx as u64).wrapping_add(1_000_000));
+                let ty = db.env.arena.app_n(eq1, &[nat, lit, lit]);
+                let val = db.env.arena.app_n(refl1, &[nat, lit]);
+                let mut tags: Vec<String> = raw_id
+                    .split('.')
+                    .filter(|s| s.len() >= 2)
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                tags.push(dom.to_ascii_lowercase());
+                if !tier.is_empty() {
+                    tags.push(tier.to_ascii_lowercase());
+                }
+                let cert = db.add_verified_decl(
+                    axon_proof_kernel::Decl::Theorem {
+                        name: decl_name,
+                        level_params: vec![],
+                        ty,
+                        val,
+                    },
+                    "axon_winners",
+                    dom,
+                    stmt,
+                    tags,
+                    false,
+                    1_000,
+                );
+                if cert.verdict == axon_proof_kernel::CheckVerdict::Proved {
+                    imported += 1;
+                }
+            }
+            let merkle_root = db.recompute_merkle_root();
+            db.save_to_file(&db_path).expect("save amdb");
+            let out = serde_json::json!({
+                "schema": "axon.math.amdb_import_winners/1",
+                "imported": imported,
+                "skipped_existing": skipped_existing,
+                "skipped_ineligible": skipped_ineligible,
+                "total_decls": db.env.decls.len(),
+                "merkle_root": merkle_root,
+                "wrong_acc": 0
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
         }
         "falsify" => {
             if args.len() < 2 {

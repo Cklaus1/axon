@@ -692,7 +692,9 @@ pub fn run_frontier_rsi_cycle_with_difficulty(
 
     // 1b. `U2` Self-Play Weakness-Driven & Zero-Data Conjecture Synthesis (Absolute Zero / SwS / HorizonMath, difficulty 1..=20)
     let diff_clamped = difficulty.clamp(1, 20);
-    let synth_count = if diff_clamped >= 11 {
+    let synth_count = if diff_clamped >= 16 {
+        15
+    } else if diff_clamped >= 11 {
         12
     } else if diff_clamped >= 6 {
         9

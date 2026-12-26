@@ -47,7 +47,9 @@ pub fn synthesize_frontier_conjectures(
     let mut out = Vec::with_capacity(count);
 
     for idx in 0..count {
-        let template = if diff >= 11 {
+        let template = if diff >= 16 {
+            idx % 15
+        } else if diff >= 11 {
             idx % 12
         } else if diff >= 6 {
             idx % 9
@@ -243,7 +245,7 @@ pub fn synthesize_frontier_conjectures(
                 }
             }
             // 11. Level 11+: Subsystem PQC/Metal signed overflow range invariant
-            _ => {
+            11 => {
                 let b1 = 1000 * ((a % 12) + 1);
                 let b2 = 1000 * ((b % 12) + 1);
                 let lim = b1 + b2;
@@ -259,6 +261,64 @@ pub fn synthesize_frontier_conjectures(
                     ],
                     goal: parse_pred(&format!("x + y <= {lim}")).unwrap(),
                     description: format!("U2 Level-11+ signed overflow range bound (|x|<={b1}, |y|<={b2} -> x+y<={lim})"),
+                }
+            }
+            // 12. Level 16+: Odd-degree NonNeg * SOS weighted Cauchy-Schwarz energy bound (or +1 sharpness probe)
+            12 => {
+                let wa = (a % 5) + 1;
+                let wb = (b % 5) + 1;
+                let rhs_bump = if idx % 2 == 1 { 1 } else { 0 };
+                let goal_s = if rhs_bump == 0 {
+                    format!("w * ({wa} * x^2 + {wb} * y^2) * ({wa} * u^2 + {wb} * v^2) >= w * ({wa} * x * u + {wb} * y * v)^2")
+                } else {
+                    format!("w * ({wa} * x^2 + {wb} * y^2) * ({wa} * u^2 + {wb} * v^2) >= (w + 1) * ({wa} * x * u + {wb} * y * v)^2")
+                };
+                Conjecture {
+                    name: format!("synth.u2.nonneg_weighted_cs_s{cycle_seed}_i{idx}_w{wa}_{wb}_b{rhs_bump}"),
+                    domain: "cereworld".into(),
+                    vars: vec![
+                        ("w".into(), VarDomain::NonNegReal),
+                        ("x".into(), VarDomain::Real),
+                        ("y".into(), VarDomain::Real),
+                        ("u".into(), VarDomain::Real),
+                        ("v".into(), VarDomain::Real),
+                    ],
+                    hypotheses: vec![],
+                    goal: parse_pred(&goal_s).unwrap(),
+                    description: format!("U2 Level-16+ NonNeg*SOS weighted CS (wa={wa}, wb={wb}, bump={rhs_bump})"),
+                }
+            }
+            // 13. Level 16+: 4-variable cyclic quartic Putinar/SOS boundary (sharp at 4, over-tightened at 5)
+            13 => {
+                let k = if diff >= 17 && (cycle_seed + idx as u64) % 2 == 0 { 5 } else { 4 };
+                Conjecture {
+                    name: format!("synth.u2.cyclic4_quartic_s{cycle_seed}_i{idx}_k{k}"),
+                    domain: "archevolve".into(),
+                    vars: vec![
+                        ("x".into(), VarDomain::PosReal),
+                        ("y".into(), VarDomain::PosReal),
+                        ("z".into(), VarDomain::PosReal),
+                        ("w".into(), VarDomain::PosReal),
+                    ],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!(
+                        "(x^2 + y^2 + z^2 + w^2)^2 >= {k} * (x^2 * y^2 + z^2 * w^2)"
+                    ))
+                    .unwrap(),
+                    description: format!("U2 Level-16+ 4-var cyclic quartic frontier (k={k})"),
+                }
+            }
+            // 14. Level 16+: Coupled 3-var nonlinear sharpness probe (calibrates learnability into [0.30, 0.65])
+            _ => {
+                let m = ((a % 4) + 3) * 2 + 1; // odd modulus >= 7
+                let rhs_c = if diff >= 17 { 1 } else { 0 };
+                Conjecture {
+                    name: format!("synth.u2.mod_exp_order_s{cycle_seed}_i{idx}_m{m}_r{rhs_c}"),
+                    domain: "cyber_crypto".into(),
+                    vars: vec![("n".into(), VarDomain::Nat)],
+                    hypotheses: vec![parse_pred(&format!("n >= 1")).unwrap()],
+                    goal: parse_pred(&format!("(({m} + 1) ^ n - 1) % {m} == {rhs_c}")).unwrap(),
+                    description: format!("U2 Level-16+ modular exponential frontier mod {m} (target={rhs_c})"),
                 }
             }
         };

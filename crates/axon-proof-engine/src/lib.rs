@@ -2307,4 +2307,49 @@ mod tests {
         };
         assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
     }
+
+    #[test]
+    fn wave32a_nonneg_factor_sos_and_level16_synth() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Exact neural cut-lemma from live trace: `w >= 0 |- w * (dx * fz - dz * fx)^2 >= 0`
+        let c_ok = Conjecture {
+            name: "wave32a_nonneg_weighted_sq".into(),
+            domain: "cereworld".into(),
+            vars: vec![
+                ("w".into(), VarDomain::NonNegReal),
+                ("dx".into(), VarDomain::Real),
+                ("fz".into(), VarDomain::Real),
+                ("dz".into(), VarDomain::Real),
+                ("fx".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("w * (dx * fz - dz * fx) ^ 2 >= 0").unwrap(),
+            description: "Wave 32A NonNeg*SOS factor extraction".into(),
+        };
+        let rep_ok = sess.prove_conjecture(&c_ok, &fb);
+        assert_eq!(rep_ok.verdict, SearchVerdict::Proved, "expected Proved, got {rep_ok:?}");
+
+        // 2. Adversarial check: WITHOUT `w >= 0` (`VarDomain::Real`), `w * (dx*fz - dz*fx)^2 >= 0` is FALSE!
+        let c_bad = Conjecture {
+            name: "wave32a_signed_w_false".into(),
+            domain: "cereworld".into(),
+            vars: vec![
+                ("w".into(), VarDomain::Real),
+                ("dx".into(), VarDomain::Real),
+                ("fz".into(), VarDomain::Real),
+                ("dz".into(), VarDomain::Real),
+                ("fx".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("w * (dx * fz - dz * fx) ^ 2 >= 0").unwrap(),
+            description: "adversarial signed w must NOT prove".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Level 16..=20 synthesizer generates 15 diverse conjectures cleanly
+        let conjs = synthesize_frontier_conjectures(42, 18, 15);
+        assert_eq!(conjs.len(), 15);
+    }
 }

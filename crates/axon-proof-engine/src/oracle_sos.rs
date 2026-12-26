@@ -11,7 +11,7 @@ use axon_proof_kernel::{
     check_sos_farkas, BigRat, CertCheckReceipt, Monomial, Poly, SosFarkasCert,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SosProofResult {
@@ -297,6 +297,116 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 receipt: Some(rec),
                 method: "O2:exact_rational_ldlt_sos".into(),
             };
+        }
+    }
+
+    // 2b. NonNeg * SOS Putinar factor extraction:
+    // If `target = m_nonneg * q_poly` where `m_nonneg` is a product of provably non-negative
+    // variable hypotheses (`c * v >= 0` with `c > 0` in `hyps`) and/or even powers `v^(2k)`,
+    // and `q_poly = sum w_j * s_j^2` via LDLT SOS, then `target = sum w_j * (m_nonneg * s_j^2)`
+    // is Layer-0 verified directly by `check_sos_farkas` (`C2`, `WrongAcc == 0`)!
+    if !target.terms.is_empty() {
+        let mut nonneg_vars: BTreeSet<u16> = BTreeSet::new();
+        for h in hyps {
+            if h.terms.len() == 1 {
+                if let Some((mon, coeff)) = h.terms.iter().next() {
+                    if coeff.is_pos() && mon.0.len() == 1 && mon.0[0].1 == 1 {
+                        nonneg_vars.insert(mon.0[0].0);
+                    }
+                }
+            }
+        }
+        let mut gcd_map: BTreeMap<u16, u16> = BTreeMap::new();
+        let mut first = true;
+        for mon in target.terms.keys() {
+            if first {
+                for &(v, e) in &mon.0 {
+                    gcd_map.insert(v, e);
+                }
+                first = false;
+            } else {
+                let mut cur: BTreeMap<u16, u16> = BTreeMap::new();
+                for &(v, e) in &mon.0 {
+                    cur.insert(v, e);
+                }
+                gcd_map.retain(|v, ge| {
+                    if let Some(&ce) = cur.get(v) {
+                        *ge = (*ge).min(ce);
+                        *ge > 0
+                    } else {
+                        false
+                    }
+                });
+            }
+            if gcd_map.is_empty() {
+                break;
+            }
+        }
+        let mut factor_pairs: Vec<(u16, u16)> = Vec::new();
+        for (v, e) in gcd_map {
+            let take = if nonneg_vars.contains(&v) {
+                e
+            } else {
+                e - (e % 2)
+            };
+            if take > 0 {
+                factor_pairs.push((v, take));
+            }
+        }
+        if !factor_pairs.is_empty() {
+            let m_nonneg = Monomial::canonical(factor_pairs.clone());
+            let mut m_poly = Poly::zero();
+            m_poly.add_term(m_nonneg.clone(), BigRat::one());
+            let mut q_poly = Poly::zero();
+            let mut div_ok = true;
+            for (mon, coeff) in &target.terms {
+                let mut exp_map: BTreeMap<u16, u16> = mon.0.iter().copied().collect();
+                for &(fv, fe) in &factor_pairs {
+                    match exp_map.get_mut(&fv) {
+                        Some(cur_e) if *cur_e >= fe => {
+                            *cur_e -= fe;
+                            if *cur_e == 0 {
+                                exp_map.remove(&fv);
+                            }
+                        }
+                        _ => {
+                            div_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !div_ok {
+                    break;
+                }
+                let q_mon = Monomial::canonical(exp_map.into_iter().collect());
+                q_poly.add_term(q_mon, coeff.clone());
+            }
+            if div_ok && !q_poly.is_zero() {
+                if let Some(sos_terms) = try_pure_sos(&q_poly) {
+                    let mut factor_hyps: Vec<Poly> = Vec::with_capacity(sos_terms.len());
+                    let mut factor_weights: Vec<BigRat> = Vec::with_capacity(sos_terms.len());
+                    for (w, s) in sos_terms {
+                        factor_hyps.push(m_poly.mul(&s.mul(&s)));
+                        factor_weights.push(w);
+                    }
+                    let cert = SosFarkasCert {
+                        target: target.clone(),
+                        hypotheses: factor_hyps,
+                        hyp_weights: factor_weights,
+                        sos_terms: vec![],
+                        const_nonneg: BigRat::zero(),
+                    };
+                    let rec = check_sos_farkas(&cert);
+                    if rec.valid {
+                        return SosProofResult {
+                            proved: true,
+                            cert: Some(cert),
+                            receipt: Some(rec),
+                            method: "O2:nonneg_factor_ldlt_sos".into(),
+                        };
+                    }
+                }
+            }
         }
     }
 
