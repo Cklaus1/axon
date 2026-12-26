@@ -36,9 +36,9 @@ fn parse_var_domain(s: &str) -> VarDomain {
     match s.to_ascii_lowercase().as_str() {
         "nat" | "ℕ" => VarDomain::Nat,
         "int" | "ℤ" => VarDomain::Int,
-        "nonneg" | "nonnegreal" | "nnreal" => VarDomain::NonNegReal,
-        "pos" | "posreal" => VarDomain::PosReal,
-        "unit" | "unitinterval" => VarDomain::UnitInterval,
+        "nonneg" | "nonnegreal" | "nonneg_real" | "nnreal" => VarDomain::NonNegReal,
+        "pos" | "posreal" | "pos_real" => VarDomain::PosReal,
+        "unit" | "unitinterval" | "unit_interval" => VarDomain::UnitInterval,
         "bv64" | "u64" | "bitvec64" => VarDomain::BitVec64,
         "complex" | "ℂ" => VarDomain::Complex,
         _ => VarDomain::Real,

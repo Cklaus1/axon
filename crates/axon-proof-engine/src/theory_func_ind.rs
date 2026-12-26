@@ -251,9 +251,14 @@ fn expr_guaranteed_sign(
         MathExpr::Mul(a, b) => {
             expr_guaranteed_sign(a, vars, hyps, strict_pos) && expr_guaranteed_sign(b, vars, hyps, strict_pos)
         }
-        MathExpr::Pow(a, e) if *e % 2 == 0 && !strict_pos => {
-            let _ = a;
-            true
+        MathExpr::Pow(a, e) => {
+            if *e == 0 {
+                true
+            } else if strict_pos {
+                expr_guaranteed_sign(a, vars, hyps, true)
+            } else {
+                (*e % 2 == 0) || expr_guaranteed_sign(a, vars, hyps, false)
+            }
         }
         _ => false,
     }

@@ -60,6 +60,7 @@ DEFAULT_SCHED_STATE = Path("/var/lib/axon-math/receipts/adaptive_scheduler_state
 DEFAULT_DREAMER_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_DREAMER_RECEIPT.json")
 DEFAULT_STAGE4_AUDIT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_STAGE4_AUDIT.json")
 DEFAULT_LORA_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_LORA_TRAINER_RECEIPT.json")
+DEFAULT_EXTENDED_EVALS = Path("/var/lib/axon-forge/telemetry/AXON_MATH_EXTENDED_EVALS.json")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_HIGH_IMPACT = Path("/var/lib/axon-math/discoveries/HIGH_IMPACT_LEDGER.jsonl")
 DEFAULT_DREAMED = Path("/var/lib/axon-math/discoveries/dreamed_theorems.jsonl")
@@ -82,6 +83,7 @@ CORE_MATH_TIMERS = (
     "axon-math-lora-trainer.timer",
     "axon-math-stage4-audit.timer",
     "axon-math-intake-sync.timer",
+    "axon-math-extended-evals.timer",
 )
 
 NATIVE_THEORY_MODULES = (
@@ -366,6 +368,7 @@ def collect_axon_math_audit(
     dreamer_receipt_path: Path = DEFAULT_DREAMER_RECEIPT,
     stage4_audit_path: Path = DEFAULT_STAGE4_AUDIT,
     lora_receipt_path: Path = DEFAULT_LORA_RECEIPT,
+    extended_evals_path: Path = DEFAULT_EXTENDED_EVALS,
     neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
     high_impact_path: Path = DEFAULT_HIGH_IMPACT,
     dreamed_path: Path = DEFAULT_DREAMED,
@@ -408,6 +411,7 @@ def collect_axon_math_audit(
     dreamer = _load_json_safe(dreamer_receipt_path) or {}
     stage4 = _load_json_safe(stage4_audit_path) or {}
     lora_rec = _load_json_safe(lora_receipt_path) or {}
+    ext_evals = _load_json_safe(extended_evals_path) or {}
     history = _load_jsonl_tail(rsi_history_path, limit=40)
 
     # 1. CRITICAL: WrongAcc soundness invariant across all receipts
@@ -417,6 +421,7 @@ def collect_axon_math_audit(
         "dreamer": int(dreamer.get("wrong_acc", 0) or 0),
         "stage4": int(stage4.get("wrong_acc", 0) or 0),
         "lora_trainer": int(lora_rec.get("wrong_acc", 0) or 0),
+        "extended_evals": int(ext_evals.get("wrong_acc", 0) or 0),
     }
     if any(v != 0 for v in wrong_accs.values()):
         add_finding(
@@ -666,6 +671,46 @@ def collect_axon_math_audit(
             f"Native Mathlib modules not yet wired into tactics/MCTS: {', '.join(wireup['unwired'])}",
             wireup,
         )
+
+    # 11. Extended 6-Benchmark RSI Evaluations (Red-Team Soundness, Native Theories/MCTS, BV/Alive2, Subsystem, Clean LoRA A/B)
+    if ext_evals:
+        rt = ext_evals.get("adversarial_redteam") or {}
+        if int(rt.get("false_proved", 0) or 0) > 0:
+            add_finding(
+                "extended_redteam_soundness_breach",
+                "CRITICAL",
+                "soundness",
+                f"Adversarial red-team proved {rt.get('false_proved')} false traps: {rt.get('false_proved_ids')}",
+                rt,
+            )
+        bv = ext_evals.get("bv_fp_alive2") or {}
+        if bv and not bv.get("ok"):
+            add_finding(
+                "extended_bv_alive2_regression",
+                "CRITICAL",
+                "soundness",
+                "Compiler/SIMD BV-SAT + Alive2 translation-validation regression detected",
+                bv,
+            )
+        nt = ext_evals.get("native_theories_mcts") or {}
+        if nt and int(nt.get("proved", 0)) < int(nt.get("total", 0)):
+            add_finding(
+                "extended_native_theories_regression",
+                "HIGH",
+                "frontier_math_gap",
+                f"Native Theories 1-5 + MCTS suite dropped to {nt.get('proved')}/{nt.get('total')}",
+                nt,
+            )
+        ab_cl = (ext_evals.get("math_lora_ab_clean") or {}).get("neural_proposer") or {}
+        rl = ab_cl.get("real_math_lora") or {}
+        if int(rl.get("total", 0)) >= 20 and ab_cl.get("clean_lift_delta") is not None and float(ab_cl["clean_lift_delta"]) < -0.02:
+            add_finding(
+                "extended_math_lora_negative_clean_lift",
+                "HIGH",
+                "rsi_loop_gap",
+                f"Clean Math LoRA A/B lift is negative ({ab_cl['clean_lift_delta']}) over {rl.get('total')} real LoRA queries",
+                ab_cl,
+            )
 
     findings.sort(key=lambda f: (SEVERITY_RANK.get(f["severity"], 9), f["id"]))
     counts = dict(collections.Counter(f["severity"] for f in findings))
