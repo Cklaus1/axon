@@ -908,6 +908,7 @@ def _get_axon_model_class():
                 nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
 
             # CPU-only Engram IHC sidecar (zero GPU VRAM); exact step-0 identity
+            self._engram_cpu_sidecar_enabled: bool = True
             self.engram_cpu_sidecar = None
             if bool(getattr(cfg, "use_engram_cpu_sidecar", False)):
                 _es = self._load_engram_sidecar()
@@ -1019,7 +1020,7 @@ def _get_axon_model_class():
             if T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _norm(self.wte(ids), self.cfg.use_layernorm)
-            if getattr(self, "engram_cpu_sidecar", None) is not None:
+            if getattr(self, "engram_cpu_sidecar", None) is not None and getattr(self, '_engram_cpu_sidecar_enabled', True):
                 _ids_cpu = ids.detach().to(torch.long).cpu()
                 _x_cpu = x.to(device="cpu", dtype=torch.float32)
                 _es_out = self.engram_cpu_sidecar(_x_cpu, _ids_cpu)
@@ -1522,6 +1523,7 @@ def train_axon_smallmodel(
     sparse_block_size: int = 4,
     sparse_top_k_blocks: int = 8,
     use_engram_cpu_sidecar: bool = False,
+    engram_cpu_attach_frac: float = 0.0,
     coconut_latent_steps: int = 0,
     use_falcon_coconut_v6: bool = False,
     use_cere_v8_adaptive_concept: bool = False,
@@ -1802,12 +1804,17 @@ def train_axon_smallmodel(
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(dev)
 
+    attach_step = int(steps_i * max(0.0, min(0.95, float(engram_cpu_attach_frac)))) if use_engram_cpu_sidecar and float(engram_cpu_attach_frac) > 0.0 else 0
+    if attach_step > 0 and getattr(raw_model, 'engram_cpu_sidecar', None) is not None:
+        raw_model._engram_cpu_sidecar_enabled = False
     t0 = time.perf_counter()
     tokens_seen = 0
     eval_interval = max(1, steps_i // 4)
     val_curve: list[dict[str, Any]] = [{"step": 0, "wall_s": 0.0, "val_loss": init_val}]
 
     for s in range(steps_i):
+        if s == attach_step and attach_step > 0:
+            raw_model._engram_cpu_sidecar_enabled = True
         tracker.begin_step()
         with tracker.phase("data"):
             x, y = _batch(train_t, g_tr)
@@ -1869,7 +1876,7 @@ def train_axon_smallmodel(
                             p.grad = None
             opt_other.step()
             opt_other.zero_grad(set_to_none=True)
-            if opt_cpu is not None:
+            if opt_cpu is not None and getattr(raw_model, '_engram_cpu_sidecar_enabled', True):
                 opt_cpu.step()
                 opt_cpu.zero_grad(set_to_none=True)
 
@@ -1938,6 +1945,8 @@ def train_axon_smallmodel(
         "trace_path": str(trace_path),
         "val_curve": val_curve,
     }
+    if use_engram_cpu_sidecar:
+        result["engram_cpu_attach_step"] = attach_step
     if save_dir is not None:
         result["checkpoint"] = save_smallmodel_checkpoint(raw_model, cfg, result, save_dir)
     return result
@@ -2995,6 +3004,10 @@ class _SelfTest(unittest.TestCase):
         for pname, p in model.named_parameters():
             if pname.startswith("engram_cpu_sidecar."):
                 self.assertEqual(p.device.type, "cpu", f"sidecar param {pname} on {p.device}")
+        # (e) two-stage CPU Engram attachment: frac=0.5 of 6 steps -> attach at step 3, finite loss
+        _r = train_axon_smallmodel(preset='smoke', device='cpu', steps=6, use_compile=False, use_swiglu=True, swiglu_limit=10.0, use_engram_cpu_sidecar=True, engram_cpu_attach_frac=0.5)
+        self.assertTrue(math.isfinite(float(_r['final_val_loss'])))
+        self.assertEqual(_r.get('engram_cpu_attach_step'), 3)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3035,6 +3048,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sparse-block-size", type=int, default=4)
     ap.add_argument("--sparse-top-k-blocks", type=int, default=8)
     ap.add_argument("--engram-cpu-sidecar", action="store_true", help="Zero-VRAM CPU Engram IHC sidecar in forward_hidden")
+    ap.add_argument("--engram-cpu-attach-frac", type=float, default=0.0, help="Attach CPU Engram sidecar at this fraction of steps (0.0 = enabled throughout)")
     ap.add_argument("--coconut-latent-steps", type=int, default=0, help="ConceptPred: continuous latent refinement steps before lm_head (0 = off, bit-identical default)")
     ap.add_argument("--falcon-coconut-v6", action="store_true", help="Enable Real-248K-BPE scale-300m champion: Falcon-Coconut-v6 parallel GDN+attn with zero-init surprise gate")
     ap.add_argument("--cere-v8-adaptive-concept", action="store_true", default=False, help="Enable Cere v8 adaptive-depth DynamicCoconut (0-3 steps) + TTTMuon fast-weight blocks")
@@ -3084,6 +3098,7 @@ def main(argv: list[str] | None = None) -> int:
         sparse_block_size=args.sparse_block_size,
         sparse_top_k_blocks=args.sparse_top_k_blocks,
         use_engram_cpu_sidecar=args.engram_cpu_sidecar,
+        engram_cpu_attach_frac=args.engram_cpu_attach_frac,
         coconut_latent_steps=args.coconut_latent_steps,
         use_falcon_coconut_v6=args.falcon_coconut_v6,
         use_cere_v8_adaptive_concept=args.cere_v8_adaptive_concept,
