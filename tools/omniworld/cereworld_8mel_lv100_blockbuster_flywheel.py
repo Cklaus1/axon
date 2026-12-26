@@ -400,7 +400,7 @@ def build_lv100_pacing_schedule(
     for lv in range(1, max_lv + 1):
         scale = compute_adaptive_time_scale(lv, k_sol, gamma=gamma)
         g_min = dt_game_min[lv - 1]
-        w_min = g_min / scale
+        w_min = g_min / max(scale, 1e-6)
         cum_game_min += g_min
         cum_wall_min += w_min
         diff_tier = 1 if lv <= 10 else (2 if lv <= 25 else (3 if lv <= 50 else (4 if lv <= 75 else 5)))

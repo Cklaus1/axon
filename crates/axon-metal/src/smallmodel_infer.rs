@@ -795,7 +795,7 @@ pub fn softmax_inplace(logits: &mut [f32], n: usize) {
         }
         return;
     }
-    let inv = 1.0 / sum;
+    let inv = 1.0 / sum.max(1e-12);
     for i in 0..n {
         logits[i] *= inv;
     }
@@ -1260,7 +1260,7 @@ fn forward_probs_with_scratch(
     ensure_len(&mut sc.pooled, c);
     let pooled = &mut sc.pooled[..c];
     pooled.fill(0.0);
-    let inv_t = 1.0 / t_len as f32;
+    let inv_t = 1.0 / t_len.max(1) as f32;
     for tt in 0..t_len {
         for i in 0..c {
             pooled[i] += x[tt * c + i] * inv_t;
@@ -1420,7 +1420,7 @@ fn sdpa_causal_single_head_f32(
             scores[st] = e;
             sum += e;
         }
-        let inv = 1.0 / sum;
+        let inv = 1.0 / sum.max(1e-12);
         let dst = &mut y_head[tt * hd..(tt + 1) * hd];
         dst.fill(0.0);
         for st in 0..=tt {
@@ -1560,7 +1560,7 @@ unsafe fn sdpa_causal_single_head_avx512(
                 sum += e;
                 st += 1;
             }
-            let vinv = _mm512_set1_ps(1.0 / sum);
+            let vinv = _mm512_set1_ps(1.0 / sum.max(1e-12));
             let mut acc0a = _mm512_setzero_ps();
             let mut acc1a = _mm512_setzero_ps();
             let mut acc0b = _mm512_setzero_ps();
@@ -1606,7 +1606,7 @@ unsafe fn sdpa_causal_single_head_avx512(
                 *scores.get_unchecked_mut(st) = e;
                 sum += e;
             }
-            let inv = 1.0 / sum;
+            let inv = 1.0 / sum.max(1e-12);
             let dst = yp.add(tt * hd);
             std::ptr::write_bytes(dst, 0, hd);
             for st in 0..=tt {
@@ -1663,7 +1663,7 @@ unsafe fn sdpa_causal_single_head_avx2(
             *scores.get_unchecked_mut(st) = e;
             sum += e;
         }
-        let inv = 1.0 / sum;
+        let inv = 1.0 / sum.max(1e-12);
         let dst = yp.add(tt * hd);
         std::ptr::write_bytes(dst, 0, hd);
         for st in 0..=tt {
@@ -3489,7 +3489,7 @@ mod tests {
                     scores[st] = e;
                     sum += e;
                 }
-                let inv = 1.0 / sum;
+                let inv = 1.0 / sum.max(1e-12);
                 for i in 0..hd {
                     let mut acc = 0.0f32;
                     for st in 0..=tt {

@@ -496,13 +496,24 @@ def _o5b_fp_safe_arith(code: str, seen: set[str]) -> tuple[str | None, int]:
 
 def _is_rust_denom_guarded(raw_ident: str, vname: str, ln: int, lines: list[str], code: str) -> bool:
     """True iff Rust denominator `raw_ident` is guarded against zero/NaN near line `ln`."""
-    window = "\n".join(lines[max(0, ln - 10) : min(len(lines), ln + 1)])
+    window = "\n".join(lines[max(0, ln - 14) : min(len(lines), ln + 1)])
     cur_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
     base_ident = raw_ident.split(".")[0]
     ev = re.escape(vname)
     eb = re.escape(base_ident)
+    guarded_sqrt = False
+    if vname.startswith("sqrt_") and len(vname) > 5:
+        es = re.escape(vname[5:])
+        guarded_sqrt = bool(
+            re.search(
+                rf"if\s+[^\n]*\b{es}\b[^\n]*(?:<=\s*(?:0\.0|1e-|[A-Z][A-Z0-9_]*EPS\b)|>\s*(?:0|1e-|[A-Z][A-Z0-9_]*EPS\b))",
+                window,
+            )
+            and re.search(rf"\b{es}\.sqrt\s*\(\s*\)", window)
+        )
     return bool(
-        re.search(
+        guarded_sqrt
+        or re.search(
             rf"if\s+[^\n]*\b(?:{ev}|{eb})\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-|[A-Z][A-Z0-9_]*EPS\b)|>=\s*(?:1e-|[A-Z][A-Z0-9_]*EPS\b)|<=\s*(?:0\.0|1e-|[A-Z][A-Z0-9_]*EPS\b)|<\s*(?:1e-|[A-Z][A-Z0-9_]*EPS\b)|==\s*0\.0)"
             rf"|if\s+[^\n]*==\s*0\.0\s*\{{\s*1\.0"
             rf"|\b(?:{ev}|{eb})\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\(|\+\s*(?:[a-zA-Z_.]*eps|1e-))"
