@@ -495,6 +495,144 @@ def verify_cut_lemma_pair(
     }
 
 
+def verify_cut_lemmas_batch(
+    item: dict[str, Any],
+    cuts: list[str],
+    bin_path: Path,
+    amdb_path: Path,
+) -> dict[str, dict[str, Any]]:
+    """Wave 36 Perf: verify ALL candidate cuts in a round with 1 single `axon-proof prove-batch` call (`WrongAcc == 0`)."""
+    if not cuts:
+        return {}
+    lines: list[str] = []
+    id_pairs: list[tuple[str, str, str]] = []
+    for c_idx, cut_lemma in enumerate(cuts):
+        n1 = f"{item['name']}__cut{c_idx}_step1"
+        n2 = f"{item['name']}__cut{c_idx}_step2"
+        id_pairs.append((cut_lemma, n1, n2))
+        lines.append(
+            json.dumps(
+                {
+                    "name": n1,
+                    "domain": item.get("domain", "frontier_math"),
+                    "vars": item.get("vars", []),
+                    "hypotheses": list(item.get("hypotheses", [])),
+                    "goal": cut_lemma,
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "name": n2,
+                    "domain": item.get("domain", "frontier_math"),
+                    "vars": item.get("vars", []),
+                    "hypotheses": list(item.get("hypotheses", [])) + [cut_lemma],
+                    "goal": item["goal"],
+                }
+            )
+        )
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        tf.write("\n".join(lines) + "\n")
+        tf_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [str(bin_path), "prove-batch", str(tf_path), str(amdb_path)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        if res.returncode != 0:
+            return {c: {"proved": False, "wrong_acc": 0, "error": res.stderr[:200]} for c in cuts}
+        out = json.loads(res.stdout)
+    finally:
+        try:
+            tf_path.unlink()
+        except OSError:
+            pass
+
+    if int(out.get("wrong_acc", 1)) != 0:
+        raise RuntimeError("SOUNDNESS FAILURE in verify_cut_lemmas_batch: wrong_acc != 0")
+
+    by_id = {r["id"]: r for r in out.get("results", [])}
+    prms_by_name: dict[str, list[dict[str, Any]]] = {}
+    for prm in out.get("cliff_prms", []):
+        cn = str(prm.get("conjecture_name", ""))
+        prms_by_name.setdefault(cn, []).append(prm)
+
+    verdicts: dict[str, dict[str, Any]] = {}
+    for cut_lemma, n1, n2 in id_pairs:
+        r1 = by_id.get(n1)
+        r2 = by_id.get(n2)
+        step1_proved = bool(r1 and r1.get("kind") == "THEOREM_PROVED" and r1.get("layer0_verified"))
+        step2_proved = bool(r2 and r2.get("kind") == "THEOREM_PROVED" and r2.get("layer0_verified"))
+        step1_disproved = bool(r1 and r1.get("kind") == "CONJECTURE_DISPROVED")
+        step1_digest = (r1 or {}).get("cert_digest", "") if step1_proved else ""
+        step2_digest = (r2 or {}).get("cert_digest", "") if step2_proved else ""
+        verdicts[cut_lemma] = {
+            "proved": step1_proved and step2_proved,
+            "step1_proved": step1_proved,
+            "step2_proved": step2_proved,
+            "step1_disproved": step1_disproved,
+            "step1_witness": r1.get("witness") if r1 else None,
+            "step1_cert_digest": step1_digest,
+            "step2_cert_digest": step2_digest,
+            "cert_digest": hashlib.sha256(f"{step1_digest}::{step2_digest}".encode()).hexdigest()
+            if (step1_proved and step2_proved)
+            else "",
+            "cliff_prms": prms_by_name.get(n1, []) + prms_by_name.get(n2, []),
+            "wrong_acc": 0,
+        }
+    return verdicts
+
+
+def try_prove_item_mcts(
+    item: dict[str, Any],
+    bin_path: Path,
+    max_nodes: int = 96,
+) -> dict[str, Any] | None:
+    """Wave 36 (Gap 3): Try native Rust interactive MCTS proof-state search BEFORE burning LLM tokens (`WrongAcc == 0`)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        tf.write(
+            json.dumps(
+                {
+                    "name": item.get("name", "mcts_item"),
+                    "domain": item.get("domain", "frontier_math"),
+                    "vars": item.get("vars", []),
+                    "hypotheses": list(item.get("hypotheses", [])),
+                    "goal": item.get("goal", ""),
+                }
+            )
+            + "\n"
+        )
+        tf_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [str(bin_path), "prove-mcts", str(tf_path), str(max_nodes)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        out = json.loads(res.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    finally:
+        try:
+            tf_path.unlink()
+        except OSError:
+            pass
+    if int(out.get("wrong_acc", 1)) != 0:
+        raise RuntimeError("SOUNDNESS FAILURE in try_prove_item_mcts: wrong_acc != 0")
+    rows = out.get("results") or []
+    if rows and rows[0].get("proved") is True and rows[0].get("disproved") is False:
+        return rows[0]
+    return None
+
+
 def _score_beam_state(accumulated_cuts: list[str], o1_failures: int, unsolved_cuts: int) -> float:
     """Cliff-PRM-aligned best-first score: reward Layer-0 proved cuts, penalize O1/unsolved dead ends."""
     return round(1.0 * len(accumulated_cuts) - 0.35 * o1_failures - 0.10 * unsolved_cuts, 4)
@@ -527,6 +665,60 @@ def _solve_one_neural_item(
         query_key=f"{item.get('name', '')}::{item.get('goal', '')}",
     )
     effective_arm = adapter_arm
+
+    # Wave 36 (Gap 3): Try fast native Rust multi-step MCTS BEFORE burning LLM round-trips!
+    if proposer_fn is None:
+        mcts_hit = try_prove_item_mcts(item, bin_path)
+        if mcts_hit is not None:
+            plan = mcts_hit.get("tactic_plan") or []
+            mcts_digest = hashlib.sha256(
+                f"mcts::{item.get('name')}::{json.dumps(plan)}".encode()
+            ).hexdigest()
+            return {
+                "backend": "native_mcts",
+                "adapter_arm": "native_mcts",
+                "adapter_sha256": None,
+                "beam_states_explored": int(mcts_hit.get("nodes_explored", 1)),
+                "proved_record": {
+                    "id": f"native_mcts.{item['name']}",
+                    "domain": item.get("domain", "frontier_math"),
+                    "kind": "THEOREM_PROVED",
+                    "statement": item["goal"],
+                    "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
+                    "interestingness_score": 0.94,
+                    "method": str(mcts_hit.get("method", "Gap3:MCTS_Layer0_Proved")),
+                    "layer0_verified": True,
+                    "non_trivial": True,
+                    "cert_digest": mcts_digest,
+                    "witness": f"mcts_plan={json.dumps(plan)}",
+                    "cut_chain": [],
+                    "item_name": item["name"],
+                    "vars": item.get("vars", []),
+                    "hypotheses": list(item.get("hypotheses", [])),
+                    "adapter_arm": "native_mcts",
+                    "adapter_sha256": None,
+                    "ts_et": ts_et,
+                },
+                "falsified_lemmas": [],
+                "cliff_prms": [],
+                "trace_rows": [
+                    {
+                        "ts_et": ts_et,
+                        "name": item.get("name"),
+                        "domain": item.get("domain"),
+                        "goal": item.get("goal"),
+                        "backend": "native_mcts",
+                        "adapter_arm": "native_mcts",
+                        "adapter_sha256": None,
+                        "round": 0,
+                        "beam_slot": 0,
+                        "beam_width": beam_width,
+                        "beam_states_explored": int(mcts_hit.get("nodes_explored", 1)),
+                        "proposed_lemmas": [],
+                        "outcome": "proved",
+                    }
+                ],
+            }
 
     beam: list[dict[str, Any]] = [
         {
@@ -610,6 +802,23 @@ def _solve_one_neural_item(
             round_gained_cut = False
             branch_states_from_here: list[dict[str, Any]] = []
 
+            # Wave 36 Perf: pre-verify ALL non-trivial cuts in this round via 1 single `prove-batch` call!
+            eligible_cuts: list[str] = []
+            for c_cand in lemmas:
+                if (
+                    not _is_trivial_or_duplicate_cut(c_cand, item.get("goal", ""), active_hyps)
+                    and c_cand not in active_hyps_set
+                    and c_cand not in eligible_cuts
+                ):
+                    eligible_cuts.append(c_cand)
+            batch_verdicts = (
+                verify_cut_lemmas_batch(
+                    {**item, "hypotheses": list(active_hyps)}, eligible_cuts, bin_path, amdb_path
+                )
+                if eligible_cuts
+                else {}
+            )
+
             for cut in lemmas:
                 if _is_trivial_or_duplicate_cut(cut, item.get("goal", ""), active_hyps):
                     round_outcomes.append({"cut": cut, "status": "trivial_or_duplicate_skipped"})
@@ -617,8 +826,12 @@ def _solve_one_neural_item(
                 if cut in active_hyps_set:
                     round_outcomes.append({"cut": cut, "status": "already_known_skipped"})
                     continue
-                cur_item = {**item, "hypotheses": list(active_hyps)}
-                ver = verify_cut_lemma_pair(cur_item, cut, bin_path, amdb_path)
+                # Reuse batched verdict if active_hyps hasn't grown yet; re-verify only after a cut accumulated!
+                if not round_gained_cut and cut in batch_verdicts:
+                    ver = batch_verdicts[cut]
+                else:
+                    cur_item = {**item, "hypotheses": list(active_hyps)}
+                    ver = verify_cut_lemma_pair(cur_item, cut, bin_path, amdb_path)
                 if ver.get("proved"):
                     winning_chain = accumulated_cuts + [cut]
                     full_digest = hashlib.sha256(
@@ -906,7 +1119,7 @@ def run_neural_symbolic_pass(
     adapter_arm_counts: dict[str, int] = {}
     backend_used = "none"
 
-    workers = 1 if proposer_fn is not None else min(2, max(1, len(batch)))
+    workers = 1 if proposer_fn is not None else min(4, max(1, len(batch)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [
             ex.submit(_solve_one_neural_item, i, it, policy, bin_path, amdb_path, ts_et, proposer_fn)

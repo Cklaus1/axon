@@ -521,7 +521,11 @@ def summarize_ab_lift(
     rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
 ) -> dict[str, Any]:
     """Aggregate LoRA (`math_lora`) vs `base` solve/proof rates across neural proposer and dreamer logs."""
-    neural_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    neural_arms: dict[str, dict[str, int]] = {
+        "base": {"total": 0, "proved": 0},
+        "math_lora": {"total": 0, "proved": 0},
+        "base_fallback": {"total": 0, "proved": 0},
+    }
     for rec in _iter_jsonl(trace_path):
         arm = str(rec.get("adapter_arm") or "base")
         if arm not in neural_arms:
@@ -530,7 +534,11 @@ def summarize_ab_lift(
         if rec.get("outcome") == "proved":
             neural_arms[arm]["proved"] += 1
 
-    dreamer_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    dreamer_arms: dict[str, dict[str, int]] = {
+        "base": {"total": 0, "proved": 0},
+        "math_lora": {"total": 0, "proved": 0},
+        "base_fallback": {"total": 0, "proved": 0},
+    }
     for rec in _iter_jsonl(rollout_path):
         arm = str(rec.get("adapter_arm") or "base")
         if arm not in dreamer_arms:
@@ -544,17 +552,21 @@ def summarize_ab_lift(
 
     n_base_r = _rate(neural_arms["base"])
     n_lora_r = _rate(neural_arms["math_lora"])
+    n_fb_r = _rate(neural_arms["base_fallback"])
     d_base_r = _rate(dreamer_arms["base"])
     d_lora_r = _rate(dreamer_arms["math_lora"])
+    d_fb_r = _rate(dreamer_arms["base_fallback"])
     return {
         "neural_proposer": {
             "base": {**neural_arms["base"], "rate": n_base_r},
             "math_lora": {**neural_arms["math_lora"], "rate": n_lora_r},
+            "base_fallback": {**neural_arms["base_fallback"], "rate": n_fb_r},
             "lift_delta": round(n_lora_r - n_base_r, 4) if (n_base_r is not None and n_lora_r is not None) else None,
         },
         "math_dreamer": {
             "base": {**dreamer_arms["base"], "rate": d_base_r},
             "math_lora": {**dreamer_arms["math_lora"], "rate": d_lora_r},
+            "base_fallback": {**dreamer_arms["base_fallback"], "rate": d_fb_r},
             "lift_delta": round(d_lora_r - d_base_r, 4) if (d_base_r is not None and d_lora_r is not None) else None,
         },
     }
@@ -718,25 +730,21 @@ def run_math_lora_pipeline(
     _guard_not_frozen(receipt_path)
     effective_min_vram_gb = min(min_free_vram_gb, 18.0) if low_vram else min_free_vram_gb
 
-    # Preserve previous `last_trained_utc` so opportunistic 2h polling sleeps for `min_interval_hours` once trained!
+    # Preserve previous `last_trained_utc` & corpus size so opportunistic polling sleeps during cooldown
+    # UNLESS corpus grew by >=500 new verified pairs (after >=4h)!
     prev_last_trained_utc: str | None = None
+    prev_corpus_total: int = 0
     if receipt_path.exists():
         try:
             prev_rec = json.loads(receipt_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(prev_rec, dict) and isinstance(prev_rec.get("last_trained_utc"), str):
-                prev_last_trained_utc = prev_rec["last_trained_utc"]
+            if isinstance(prev_rec, dict):
+                if isinstance(prev_rec.get("last_trained_utc"), str):
+                    prev_last_trained_utc = prev_rec["last_trained_utc"]
+                prev_ds = prev_rec.get("dataset")
+                if isinstance(prev_ds, dict):
+                    prev_corpus_total = int(prev_ds.get("sft_count", 0)) + int(prev_ds.get("dpo_count", 0))
         except Exception:
             prev_last_trained_utc = None
-
-    recently_trained = False
-    if train and prev_last_trained_utc and min_interval_hours > 0:
-        try:
-            prev_dt = datetime.strptime(prev_last_trained_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            elapsed_h = (datetime.now(timezone.utc) - prev_dt).total_seconds() / 3600.0
-            if 0.0 <= elapsed_h < min_interval_hours:
-                recently_trained = True
-        except ValueError:
-            pass
 
     ds_stats = build_math_lora_datasets(
         sft_src=sft_src,
@@ -749,6 +757,19 @@ def run_math_lora_pipeline(
         sft_out=sft_out,
         dpo_out=dpo_out,
     )
+
+    recently_trained = False
+    corpus_delta = (int(ds_stats["sft_count"]) + int(ds_stats["dpo_count"])) - prev_corpus_total
+    if train and prev_last_trained_utc and min_interval_hours > 0:
+        try:
+            prev_dt = datetime.strptime(prev_last_trained_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            elapsed_h = (datetime.now(timezone.utc) - prev_dt).total_seconds() / 3600.0
+            if 0.0 <= elapsed_h < min_interval_hours:
+                # Corpus-delta bypass: retrain early if >=500 new verified pairs accumulated after >=4h!
+                if not (corpus_delta >= 500 and elapsed_h >= 4.0):
+                    recently_trained = True
+        except ValueError:
+            pass
 
     free_mib = vram_probe_fn() if vram_probe_fn is not None else query_gpu0_free_mib()
     free_gb = round(free_mib / 1024.0, 2) if free_mib is not None else 0.0
@@ -763,7 +784,21 @@ def run_math_lora_pipeline(
     if train:
         if recently_trained:
             status = "COOLDOWN_RECENTLY_TRAINED"
-            reason = f"Already trained at {prev_last_trained_utc} (< {min_interval_hours}h cooldown); dataset refreshed only."
+            reason = f"Already trained at {prev_last_trained_utc} (< {min_interval_hours}h cooldown, corpus_delta={corpus_delta}); dataset refreshed only."
+            # Wave 36 (RSI Gap B / Gap 1): Auto-rehydrate promoted Math LoRA on GPU 0 `:18309` if `cered` restarted!
+            if vram_probe_fn is None and (cere_mirror_dir / "adapter_model.safetensors").is_file():
+                try:
+                    from axon_math_neural_proposer import is_math_lora_served
+
+                    if not is_math_lora_served(force_refresh=True):
+                        rehyd = hotload_math_lora_on_gpu0(
+                            port=GPU0_CERED_PORT,
+                            lora_name=MATH_LORA_NAME,
+                            lora_path=cere_mirror_dir,
+                        )
+                        train_metrics["gpu0_hotload_rehydrate"] = rehyd
+                except Exception:
+                    pass
         elif in_blackout and not allow_blackout:
             status = "DEFERRED_EVO_BLACKOUT"
             reason = "Deferred during 07:00Z-10:00Z evo blackout window."
@@ -804,8 +839,12 @@ def run_math_lora_pipeline(
                 train_sft = sft_rows[len(val_sft) : len(val_sft) + 512] or sft_rows[:512]
 
                 tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json")
-                lora_rank = 4 if low_vram else 8
-                lora_alpha = 8.0 if low_vram else 16.0
+                if not low_vram and free_gb >= 24.0:
+                    lora_rank, lora_alpha = 16, 32.0
+                elif free_gb >= 24.0:
+                    lora_rank, lora_alpha = 8, 16.0
+                else:
+                    lora_rank, lora_alpha = 4, 8.0
                 geom = Qwen4Geom(lora_rank=lora_rank, lora_alpha=lora_alpha)
                 model = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=device)
 

@@ -1734,6 +1734,30 @@ def run_adaptive_daemon(
             except Exception:
                 pass
 
+    # Wave 36 (RSI Gap A): Reconcile scheduler yield AFTER frontier_hunter / ecosystem / MiniF2F / neural / AMDB sync
+    # so real discoveries from later stages reset `consecutive_zero_yield` and never trap the loop in COOLDOWN!
+    prev_minif2f_proved = int(sched.get("last_minif2f_total_proved") or 0)
+    cur_minif2f_proved = int((held_out_report or {}).get("minif2f_total_proved") or 0)
+    minif2f_gain = max(0, cur_minif2f_proved - prev_minif2f_proved) if held_out_report is not None else 0
+    neural_proved_now = int((neural_report or {}).get("proved_count", 0))
+    final_real_yield = (
+        total_new_real_disc
+        + total_new_real_neg
+        + neural_proved_now
+        + minif2f_gain
+        + total_new_high_impact
+        + winners_imported_total
+    )
+    if final_real_yield > 0:
+        sched["last_yield"] = final_real_yield
+        sched["consecutive_zero_yield"] = 0
+        sched["mode"] = "BOOST"
+        sched["cooldown_until_epoch"] = 0.0
+    if held_out_report is not None:
+        sched["last_minif2f_total_proved"] = cur_minif2f_proved
+        sched["last_minif2f_pass_pct"] = held_out_report.get("minif2f_pass_pct")
+    _save_json_atomic(sched_state_path, sched)
+
     summary = {
         "schema": SCHEMA,
         "ts_et": ts_et,

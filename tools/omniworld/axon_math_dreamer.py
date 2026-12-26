@@ -528,9 +528,11 @@ def sharpen_falsified_dream(
     """Phase 4: Propose 2-3 distinct repairs for an O1-falsified dream using its exact rational counterexample."""
     sys_msg = (
         "You are Axon Math Dreamer Reflexion Sharpener. A dreamed conjecture was disproved by "
-        "exact counterexample O1. Output ONLY a JSON array of 2 to 3 DISTINCT candidate repairs "
-        "(e.g., (1) tighten the constant so it holds at the counterexample, (2) add the minimal natural "
-        "domain hypothesis like x >= 0 or t <= 1, (3) add a sharp SOS slack term). Each object MUST have keys: "
+        "exact rational counterexample O1. Inspect the exact counterexample values and output ONLY a JSON array "
+        "of 2 to 3 DISTINCT, NON-TRIVIAL, I3+-grade repairs that remain true at the counterexample AND globally: "
+        "(1) tighten the numeric bound/constant using the counterexample residual, "
+        "(2) add the minimal natural domain/ordering hypothesis (e.g. x >= 0, a >= b, t <= 1), "
+        "(3) add an explicit SOS/Cauchy slack term. Each object MUST have keys: "
         '"name", "vars", "hypotheses", "goal", "bridge_rationale". '
         "Use ASCII math only, never a tautology like x == x. No prose, ONLY the JSON array."
     )
@@ -612,7 +614,7 @@ def run_math_dream_cycle(
     neg_rlvr_out_path: Path = DEFAULT_NEG_RLVR_OUT,
     cliff_prm_out_path: Path = DEFAULT_CLIFF_PRM_OUT,
     cross_domain_sft_out_path: Path = DEFAULT_CROSS_DOMAIN_SFT_OUT,
-    n_bridges: int = 4,
+    n_bridges: int = 8,
     seed: int | None = None,
     dreamer_fn: Any = None,
     sharpener_fn: Any = None,
@@ -658,7 +660,7 @@ def run_math_dream_cycle(
             ds, bk = dream_conjectures_for_bridge(br, endpoint_offset=idx, adapter_arm=arm)
         return br, ds, bk, arm, sha
 
-    workers = 1 if dreamer_fn is not None else min(2, max(1, len(bridges)))
+    workers = 1 if dreamer_fn is not None else min(4, max(1, len(bridges)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for br, ds, bk, arm, sha in ex.map(_run_bridge, list(enumerate(bridges))):
             if bk and bk != "none_available":
