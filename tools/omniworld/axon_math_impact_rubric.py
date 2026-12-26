@@ -164,7 +164,9 @@ def intake_candidate_priority_key(cand: dict[str, Any]) -> tuple[int, int, str]:
     name = str(cand.get("name") or "")
     paper_id = str(cand.get("paper_id") or "")
     tags = {str(t).lower() for t in (cand.get("lab_tags") or [])}
-    if name.startswith("lean_pull.") or paper_id.startswith("github:"):
+    if name.startswith("lean_pull.mathlib4.") or paper_id.startswith("mathlib4:"):
+        bucket = 1  # mathlib4 library lemmas: capped at I2, below I4 open conjectures/Putnam
+    elif name.startswith("lean_pull.") or paper_id.startswith("github:"):
         bucket = 0  # I4-eligible formal-conjectures / PutnamBench direct Lean theorems
     elif paper_id.startswith("arxiv:") and (tags & {"deepmind", "anthropic", "openai", "lean", "putnam"}):
         bucket = 1  # Frontier lab / Lean-tagged arXiv conjectures
@@ -317,7 +319,11 @@ def grade_discovery_impact(rec: dict[str, Any]) -> dict[str, Any]:
         reasons.extend(["layer0_verified", "real_bug_fixed", f"downstream_artifact:{downstream_artifact}"])
         return _pack("I4", 0.92)
 
-    is_external_formal_repo = rec_id.startswith("lean_pull.") or paper_id.startswith("github:")
+    is_mathlib4_lemma = rec_id.startswith("lean_pull.mathlib4.") or paper_id.startswith("mathlib4:")
+    if is_mathlib4_lemma and kind == "THEOREM_PROVED" and nontrivial_m:
+        reasons.extend(["layer0_verified", "mathlib4_engineering_library_lemma"])
+        return _pack("I2", 0.62)
+    is_external_formal_repo = (rec_id.startswith("lean_pull.") or paper_id.startswith("github:")) and not is_mathlib4_lemma
     if is_external_formal_repo and kind == "THEOREM_PROVED" and nontrivial_m:
         reasons.extend(["layer0_verified", "external_formal_conjectures_or_putnam", "nontrivial_proof"])
         return _pack("I4", 0.88)
@@ -785,6 +791,36 @@ def self_test() -> int:
         }
     )
     assert g_i4["impact_tier"] == "I4" and g_i4["high_impact"], g_i4
+
+    # 6b. mathlib4 library lemmas cap at I2 (not I4); open formal-conjectures stay I4
+    g_m4 = grade_discovery_impact(
+        {
+            "id": "lean_pull.mathlib4.add_sq_le",
+            "paper_id": "mathlib4:Algebra/Order/..." ,
+            "domain": "frontier_math",
+            "kind": "THEOREM_PROVED",
+            "statement": "a^2 + b^2 <= 2 * (a^2 + b^2)",
+            "method": "O2:exact_rational_ldlt_sos",
+            "layer0_verified": True,
+            "non_trivial": True,
+        }
+    )
+    assert g_m4["impact_tier"] == "I2" and not g_m4["high_impact"], g_m4
+    g_fc = grade_discovery_impact(
+        {
+            "id": "lean_pull.google_deepmind_formal_conjectures.erdos_sample",
+            "paper_id": "github:google-deepmind/formal-conjectures:Erdos/Sample.lean",
+            "domain": "frontier_math",
+            "kind": "THEOREM_PROVED",
+            "statement": "forall n, P n",
+            "method": "O2:exact_rational_ldlt_sos",
+            "layer0_verified": True,
+            "non_trivial": True,
+        }
+    )
+    assert g_fc["impact_tier"] == "I4", g_fc
+    assert intake_candidate_priority_key({"name": "lean_pull.mathlib4.add_sq_le", "paper_id": "mathlib4:X"})[0] == 1
+    assert intake_candidate_priority_key({"name": "lean_pull.google_deepmind_formal_conjectures.erdos_sample", "paper_id": "github:x"})[0] == 0
 
     # 7. I5: Frontier breakthrough requires BOTH lean_kernel_verified AND open_conjecture_ref
     g_i5 = grade_discovery_impact(

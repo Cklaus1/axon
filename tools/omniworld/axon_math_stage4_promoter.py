@@ -108,6 +108,14 @@ _CANONICAL_ID_PREFIX_ANCHORS: tuple[tuple[tuple[str, ...], str], ...] = (
         ("compression.extremal.",),
         "tools/omniworld/axon_kv_codec_extremal.py",
     ),
+    (
+        ("archevolve.metric.", "cere.metric.", "axon_os.metric.", "axon_lang.metric."),
+        "crates/axon-proof-engine/src/ecosystem_verifier.rs",
+    ),
+    (
+        ("lean_pull.mathlib4.",),
+        "tools/omniworld/axon_math_intake_sync.py",
+    ),
 )
 
 
@@ -420,6 +428,14 @@ def lookup_promoted_invariants_for_paths(
 
 
 def self_test() -> int:
+    # Canonical anchors for metric / mathlib4 must resolve to existing files in the real repo.
+    real_root = Path(__file__).resolve().parents[2]
+    for _rid, _rel in (
+        ("archevolve.metric.psd_gershgorin_spectrum_exact", "crates/axon-proof-engine/src/ecosystem_verifier.rs"),
+        ("lean_pull.mathlib4.add_sq_le", "tools/omniworld/axon_math_intake_sync.py"),
+    ):
+        _anchor = _resolve_canonical_anchor({"id": _rid}, real_root)
+        assert _anchor is not None and _anchor[0] == _rel and _anchor[1].is_file(), (_rid, _anchor)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         src = root / "src" / "a.rs"
