@@ -1476,6 +1476,28 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
 ]
 
 
+_HGT_BANDIT_FAMILIES: Tuple[str, ...] = (
+    "hgt_dsv41_kv_compress",
+    "hgt_dsv41_sqrtsoftplus",
+    "hgt_dsv41_olora",
+    "hgt_householder",
+    "hgt_resid_damp",
+    "hgt_skip_gate",
+    "hgt_mish",
+)
+
+
+def canonicalize_bandit_op(op_name: str) -> str:
+    """Collapse sparse per-domain HGT tags & constant-jitter names to family-level bandit arms."""
+    op = str(op_name or "").split("__", 1)[0].strip()
+    if op.startswith("const_"):
+        return "const_jitter"
+    for fam in _HGT_BANDIT_FAMILIES:
+        if op == fam or op.startswith(fam + "_"):
+            return fam
+    return op
+
+
 class MutationOperatorBandit:
     """UCB1 bandit for selecting mutation operators during evolution."""
 
@@ -1485,7 +1507,7 @@ class MutationOperatorBandit:
         self.exploration_c = exploration_c
 
     def select(self, candidates: List[str], rng: random.Random) -> str:
-        untried = [op for op in candidates if op not in self.trials]
+        untried = [op for op in candidates if canonicalize_bandit_op(op) not in self.trials]
         if untried:
             return rng.choice(untried)
 
@@ -1493,28 +1515,31 @@ class MutationOperatorBandit:
         # Dead-arm pruning: ops with trials >= 15 and wins <= 0.0 are retired
         # whenever at least one live arm remains in candidates.
         live = [op for op in candidates
-                if self.trials.get(op, 0) < 15 or self.wins.get(op, 0.0) > 0.0]
+                if self.trials.get(canonicalize_bandit_op(op), 0) < 15
+                or self.wins.get(canonicalize_bandit_op(op), 0.0) > 0.0]
         has_live = bool(live)
         best_score = -1e9
         best_op = candidates[0]
         for op in candidates:
-            trials = self.trials.get(op, 0)
+            ck = canonicalize_bandit_op(op)
+            trials = self.trials.get(ck, 0)
             if trials <= 0:
                 continue
             explore = self.exploration_c * math.sqrt(math.log(total + 1) / trials)
             jitter = 1e-4 * rng.random()
-            if has_live and trials >= 15 and self.wins.get(op, 0.0) <= 0.0:
+            if has_live and trials >= 15 and self.wins.get(ck, 0.0) <= 0.0:
                 score = -0.5 + explore * 0.05 + jitter
             else:
-                score = self.wins.get(op, 0.0) / trials + explore + jitter
+                score = self.wins.get(ck, 0.0) / trials + explore + jitter
             if score > best_score:
                 best_score = score
                 best_op = op
         return best_op
 
     def record(self, op_name: str, won: bool) -> None:
-        self.trials[op_name] = self.trials.get(op_name, 0) + 1
-        self.wins[op_name] = self.wins.get(op_name, 0.0) + (1.0 if won else 0.0)
+        key = canonicalize_bandit_op(op_name)
+        self.trials[key] = self.trials.get(key, 0) + 1
+        self.wins[key] = self.wins.get(key, 0.0) + (1.0 if won else 0.0)
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -1526,8 +1551,12 @@ class MutationOperatorBandit:
     @classmethod
     def from_json(cls, doc: Dict[str, Any]) -> "MutationOperatorBandit":
         bandit = cls(exploration_c=float(doc.get("exploration_c", 1.2)))
-        bandit.trials = {str(k): int(v) for k, v in doc.get("trials", {}).items()}
-        bandit.wins = {str(k): float(v) for k, v in doc.get("wins", {}).items()}
+        for k, v in doc.get("trials", {}).items():
+            ck = canonicalize_bandit_op(str(k))
+            bandit.trials[ck] = bandit.trials.get(ck, 0) + int(v)
+        for k, v in doc.get("wins", {}).items():
+            ck = canonicalize_bandit_op(str(k))
+            bandit.wins[ck] = bandit.wins.get(ck, 0.0) + float(v)
         return bandit
 
 
@@ -2627,8 +2656,9 @@ def run_evolution(
     for e in prior_archive.grid.values():
         archive.try_insert(e)
     seen_shas: set[str] = {e.sha256 for e in prior_archive.grid.values()}
-    # Persistent rejection set: previously rejected SHAs are skipped in O(1) on resume.
+    # Persistent rejection & evaluated sets: previously evaluated or rejected SHAs are skipped in O(1) on resume.
     rejected_shas: set[str] = set()
+    evaluated_shas: set[str] = set(seen_shas)
     quarantined_count = 0
     # Map ext_<stem> -> source Path for external candidates (for auto-quarantine).
     external_file_paths: Dict[str, Path] = {}
@@ -2655,6 +2685,10 @@ def run_evolution(
             if isinstance(_rej, list):
                 rejected_shas.update(str(s) for s in _rej)
                 seen_shas |= rejected_shas
+            _ev_shas = prior_report.get("evaluated_shas", [])
+            if isinstance(_ev_shas, list):
+                evaluated_shas.update(str(s) for s in _ev_shas)
+                seen_shas |= evaluated_shas
         except Exception:
             pass
 
@@ -2801,6 +2835,7 @@ def run_evolution(
             seed=seed_val,
             sigreg_fn=compute_sigreg_loss,
             prh_fn=eval_prh_alignment,
+            use_bf16=bf16_autocast,
         )
 
     def _prepare_batch_jobs(
@@ -2878,6 +2913,7 @@ def run_evolution(
             return None
         if entry is None:
             return None
+        evaluated_shas.add(entry.sha256)
         inserted = archive.try_insert(entry)
         if not inserted:
             prev = archive.grid.get(entry.niche_key)
@@ -2918,6 +2954,8 @@ def run_evolution(
                 if mut_src2 != mut_src:
                     mut_src = mut_src2
                     mut_tag = f"{mut_tag}__{mut_tag2}"
+            if mut_tag == "noop" or mut_src == parent.source:
+                continue
             cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done + len(gen_raw)}"
             gen_raw.append((cand_name, mut_src, parent.name, mut_tag))
 
@@ -3015,65 +3053,116 @@ def run_evolution(
                 break
 
     stage2_pool += unique_challengers
-
+    lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
+    stage2_skipped_cached = 0
+    stage2_to_run: List[EliteEntry] = []
     for elite in stage2_pool:
+        if (
+            elite.stage_reached >= 2
+            and isinstance(elite.metrics.get("stage2_optbench"), dict)
+            and int(elite.metrics.get("stage2_steps", steps_s2)) >= steps_s2
+        ):
+            stage2_skipped_cached += 1
+            continue
+        stage2_to_run.append(elite)
+
+    def _eval_s2_core(elite_domain: str, cls: Any, lr: float) -> Dict[str, float]:
+        if elite_domain == "llm":
+            return eval_operator_llm(
+                cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr,
+                seq_len=48, seed=effective_seed, use_bf16=bf16_autocast,
+            )
+        if elite_domain == "world":
+            return eval_operator_world(
+                cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr,
+                seq_len=24, seed=effective_seed, use_bf16=bf16_autocast,
+            )
+        return eval_operator_rsi_domain(
+            elite_domain,
+            cls,
+            device=device,
+            d_model=128,
+            n_layers=3,
+            steps=steps_s2,
+            lr=lr,
+            seed=effective_seed,
+            sigreg_fn=compute_sigreg_loss,
+            prh_fn=eval_prh_alignment,
+            use_bf16=bf16_autocast,
+        )
+
+    def _eval_s2_one(elite_domain: str, cls: Any, lr: float) -> Dict[str, float]:
+        if device.type == "cuda" and eff_workers > 1:
+            with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                return _eval_s2_core(elite_domain, cls, lr)
+        return _eval_s2_core(elite_domain, cls, lr)
+
+    compiled_s2: List[Tuple[EliteEntry, Any]] = []
+    for elite in stage2_to_run:
         try:
             cls, _ = compile_candidate_source(elite.source)
-            lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
-            best_s2: Optional[Dict[str, float]] = None
-            best_lr = lr_grid[0]
-            for lr in lr_grid:
-                if elite.domain == "llm":
-                    r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed, use_bf16=bf16_autocast)
-                elif elite.domain == "world":
-                    r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed, use_bf16=bf16_autocast)
-                else:
-                    r = eval_operator_rsi_domain(
-                        elite.domain,
-                        cls,
-                        device=device,
-                        d_model=128,
-                        n_layers=3,
-                        steps=steps_s2,
-                        lr=lr,
-                        seed=seed,
-                        sigreg_fn=compute_sigreg_loss,
-                        prh_fn=eval_prh_alignment,
-                    )
-                if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
-                    best_s2 = r
-                    best_lr = lr
+            compiled_s2.append((elite, cls))
+        except Exception as exc:
+            elite.metrics["stage2_error"] = f"{type(exc).__name__}:{exc}"
+
+    s2_flat_jobs: List[Tuple[int, EliteEntry, Any, float]] = [
+        (idx, elite, cls, lr)
+        for idx, (elite, cls) in enumerate(compiled_s2)
+        for lr in lr_grid
+    ]
+    s2_by_idx: Dict[int, List[Tuple[float, Optional[Dict[str, float]], Optional[str]]]] = {
+        idx: [] for idx in range(len(compiled_s2))
+    }
+
+    def _run_s2_job(job: Tuple[int, EliteEntry, Any, float]) -> Tuple[int, float, Optional[Dict[str, float]], Optional[str]]:
+        idx, el, cls, lr = job
+        try:
+            return idx, lr, _eval_s2_one(el.domain, cls, lr), None
         except Exception as exc:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            elite.metrics["stage2_error"] = f"{type(exc).__name__}:{exc}"
+            return idx, lr, None, f"{type(exc).__name__}:{exc}"
+
+    if eff_workers > 1 and len(s2_flat_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(s2_flat_jobs))) as ex:
+            for idx, lr, res_r, err in ex.map(_run_s2_job, s2_flat_jobs):
+                s2_by_idx[idx].append((lr, res_r, err))
+    else:
+        for job in s2_flat_jobs:
+            idx, lr, res_r, err = _run_s2_job(job)
+            s2_by_idx[idx].append((lr, res_r, err))
+
+    for idx, (elite, cls) in enumerate(compiled_s2):
+        best_s2: Optional[Dict[str, float]] = None
+        best_lr = lr_grid[0]
+        last_err = None
+        for lr, r, err in s2_by_idx[idx]:
+            if err is not None:
+                last_err = err
+                continue
+            if r is not None and (best_s2 is None or r["iso_score"] > best_s2["iso_score"]):
+                best_s2 = r
+                best_lr = lr
+        if best_s2 is None and last_err is not None:
+            elite.metrics["stage2_error"] = last_err
             continue
         if best_s2 is not None:
             elite.metrics["stage2_optbench"] = {"best_lr": best_lr, **best_s2}
+            elite.metrics["stage2_steps"] = int(steps_s2)
             elite.stage_reached = 2
             elite.iso_score = best_s2["iso_score"]
             elite.metrics["prh_align"] = best_s2.get("prh_align", 0.0)
             elite.metrics["sigreg_iso"] = best_s2.get("sigreg_iso", 0.0)
             archive.try_insert(elite)
 
-            # Stage 2.5: CereStep incrementalization gate for causal elites
-            if getattr(cls, 'is_causal', True):
+            # Stage 2.5: CereStep incrementalization gate for causal elites (skip if cached)
+            if getattr(cls, 'is_causal', True) and 'stage2_5_cerestep' not in elite.metrics:
                 try:
                     from cerestep_compiler import compile_cerestep, verify_cerestep_equivalence, benchmark_cerestep_decode
-                    
-                    # Instantiate module on CPU for verification
                     cs_mod = cls(d_model=64, n_heads=4).to(torch.device('cpu')).eval()
-                    
-                    # Compile to CereStep form (returns runtime and spec)
                     rt, spec = compile_cerestep(cs_mod, d_model=64, seq_len=16, dtype=torch.float16)
-                    
-                    # Verify equivalence
                     eq = verify_cerestep_equivalence(cs_mod, rt, d_model=64, batch_size=1, seq_len=12, tol=1e-4)
-                    
-                    # Benchmark decode speedup
                     bench = benchmark_cerestep_decode(cs_mod, rt, d_model=64, batch_size=1, seq_len=32, decode_steps=16)
-                    
-                    # Record metrics
                     elite.metrics['stage2_5_cerestep'] = {
                         'verified': bool(eq['passed']),
                         'max_abs_err': eq['max_abs_err'],
@@ -3083,41 +3172,65 @@ def run_evolution(
                         'inc_decode_tok_s': bench['inc_decode_tok_s'],
                     }
                 except Exception:
-                    # Fail-open: if CereStep compilation/verification fails, continue without metrics
                     pass
 
-    # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
+    # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K + round-robin uncovered domains
+    stage3_skipped_cached = 0
     if include_stage3:
-        # (B) Global scale bias: ensure core RSI domains are never starved by high-scale domains.
-        # Build s3_pool by taking up to 1 top compilable elite from each priority domain,
-        # PLUS filling remaining unique elites from archive.top_elites(stage3_top_k).
+        def _has_stage3(el: EliteEntry) -> bool:
+            return el.stage_reached >= 3 and any(
+                k.startswith("stage3_") and k != "stage3_error" for k in el.metrics
+            )
+
         _priority_domains = ("llm", "world", "verifier", "router", "surrogate")
+        _all_elites = [e for e in archive.top_elites(len(archive.grid)) if e.source]
+        _dom_best: Dict[str, EliteEntry] = {}
+        for _e in _all_elites:
+            if _e.domain in active_domains and _e.domain not in _dom_best:
+                _dom_best[_e.domain] = _e
+
         _s3_seen_shas: set = set()
         _s3_pool: List[EliteEntry] = []
-        # First pass: 1 elite per priority domain
-        for _dom in _priority_domains:
-            if _dom not in active_domains:
-                continue
-            _dom_elites = [e for e in archive.top_elites(len(archive.grid)) if e.source and e.domain == _dom]
-            if _dom_elites:
-                _top = _dom_elites[0]
-                if _top.sha256 not in _s3_seen_shas:
+        _s3_cap = max(int(stage3_top_k) + len(_priority_domains), 8)
+
+        # First pass: round-robin active domains whose top champion does NOT yet have Stage-3 metrics
+        _sorted_doms = sorted(_dom_best.keys())
+        if _sorted_doms:
+            _rot = prior_cycle_count % len(_sorted_doms)
+            _ordered_doms = _sorted_doms[_rot:] + _sorted_doms[:_rot]
+            for _dom in _ordered_doms:
+                _top = _dom_best[_dom]
+                if not _has_stage3(_top) and _top.sha256 not in _s3_seen_shas:
                     _s3_seen_shas.add(_top.sha256)
                     _s3_pool.append(_top)
-        # Second pass: fill remaining slots from overall top elites
+                    if len(_s3_pool) >= _s3_cap:
+                        break
+
+        # Second pass: priority domains & overall top elites if capacity remains
+        for _dom in _priority_domains:
+            if len(_s3_pool) >= _s3_cap:
+                break
+            _top = _dom_best.get(_dom)
+            if _top is not None and _top.sha256 not in _s3_seen_shas:
+                _s3_seen_shas.add(_top.sha256)
+                _s3_pool.append(_top)
         for e in archive.top_elites(stage3_top_k):
+            if len(_s3_pool) >= _s3_cap:
+                break
             if e.source and e.sha256 not in _s3_seen_shas:
                 _s3_seen_shas.add(e.sha256)
                 _s3_pool.append(e)
-        s3_pool = _s3_pool
 
-        for elite in s3_pool:
+        for elite in _s3_pool:
+            if _has_stage3(elite):
+                stage3_skipped_cached += 1
+                continue
             try:
                 cls, _ = compile_candidate_source(elite.source)
                 lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
                 if elite.domain == "llm":
-                    r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-                    r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=seed)
+                    r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=effective_seed, use_bf16=bf16_autocast)
+                    r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=effective_seed, use_bf16=bf16_autocast)
                     p1, p2 = max(1, r_small["params"]), max(2, r_big["params"])
                     l1, l2 = max(1e-4, r_small["val_bpb"]), max(1e-4, r_big["val_bpb"])
                     alpha = -(math.log(l2) - math.log(l1)) / max(1e-6, math.log(p2) - math.log(p1))
@@ -3129,7 +3242,7 @@ def run_evolution(
                         "alpha": round(alpha, 5),
                     }
                 elif elite.domain == "world":
-                    r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
+                    r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=effective_seed, use_bf16=bf16_autocast)
                     elite.metrics["stage3_world_scale"] = r_big
                 else:
                     r_big = eval_operator_rsi_domain(
@@ -3140,9 +3253,10 @@ def run_evolution(
                         n_layers=4,
                         steps=steps_s2,
                         lr=lr,
-                        seed=seed,
+                        seed=effective_seed,
                         sigreg_fn=compute_sigreg_loss,
                         prh_fn=eval_prh_alignment,
+                        use_bf16=bf16_autocast,
                     )
                     elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
                 elite.stage_reached = 3
@@ -3183,6 +3297,9 @@ def run_evolution(
         "wrong_acc": 0,
         "mutants_evaluated": mut_evals_done,
         "rejected_shas": sorted(rejected_shas)[-5000:],
+        "evaluated_shas": sorted(evaluated_shas)[-20000:],
+        "stage2_skipped_cached": stage2_skipped_cached,
+        "stage3_skipped_cached": stage3_skipped_cached,
         "quarantined_files": quarantined_count,
         "parallel_workers": eff_workers,
         "bf16_autocast": bool(bf16_autocast),

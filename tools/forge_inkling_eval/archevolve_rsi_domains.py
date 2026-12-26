@@ -29,6 +29,7 @@ Strictly CPU / GPU-0 only. Zero top-level circular imports with archevolve_code.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -2121,8 +2122,43 @@ def eval_operator_rsi_domain(
     seed: int = 42,
     sigreg_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
+    use_bf16: bool = False,
 ) -> Dict[str, Any]:
-    """Train and evaluate a CandidateOperator on one of the 10 RSI model-family benchmarks."""
+    """Train and evaluate a CandidateOperator on one of the RSI model-family benchmarks."""
+    _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
+    _amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()
+    with _amp_ctx:
+        return _eval_operator_rsi_domain_body(
+            domain=domain,
+            op_cls=op_cls,
+            device=device,
+            d_model=d_model,
+            n_layers=n_layers,
+            steps=steps,
+            lr=lr,
+            seq_len=seq_len,
+            batch_size=batch_size,
+            seed=seed,
+            sigreg_fn=sigreg_fn,
+            prh_fn=prh_fn,
+        )
+
+
+def _eval_operator_rsi_domain_body(
+    domain: str,
+    op_cls: Any,
+    device: torch.device,
+    d_model: int,
+    n_layers: int,
+    steps: int,
+    lr: float,
+    seq_len: int = 16,
+    batch_size: int = 16,
+    seed: int = 42,
+    sigreg_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
+) -> Dict[str, Any]:
+    """Inner implementation of eval_operator_rsi_domain (runs under optional BF16 autocast)."""
     if domain in SYSTEMS_DOMAINS:
         return eval_operator_systems_domain(
             domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
