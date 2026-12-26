@@ -453,6 +453,8 @@ WORLD_TO_ARCH_STYLE: dict[str, str] = {
     "sunset_speedway": "coastal_glass",
     "taste_arena": "mediterranean_arena",
     "sunken_catacombs": "medieval_timber",
+    "founders_campus": "modern_glass_campus",
+    "chat_sandbox": "sakura_courtyard",
 }
 
 _ARCH_STYLE_TINTS: dict[str, tuple[int, int, int]] = {
@@ -461,6 +463,8 @@ _ARCH_STYLE_TINTS: dict[str, tuple[int, int, int]] = {
     "kyoto_pagoda": (196, 152, 128),
     "coastal_glass": (150, 196, 220),
     "mediterranean_arena": (216, 188, 152),
+    "modern_glass_campus": (172, 200, 216),
+    "sakura_courtyard": (216, 172, 188),
 }
 
 
@@ -657,25 +661,42 @@ class RawPassthroughLens:
 
 class StreamRenderH3Lens:
     backend = "streamrender_h3"
-    def __init__(self, model_dir: Path | str = DEFAULT_STREAMRENDER_H3_DIR, sol_vae_dir: Path | str = DEFAULT_SOL_H3_VAE_DIR, steps: int = 2, endpoint: str = "", temporal_ema: float = 0.25) -> None:
-        self.model_dir, self.sol_vae_dir, self.steps, self.endpoint = Path(model_dir), Path(sol_vae_dir), int(steps), str(endpoint)
+    def __init__(self, model_dir: Path | str = DEFAULT_STREAMRENDER_H3_DIR, sol_vae_dir: Path | str = DEFAULT_SOL_H3_VAE_DIR, steps: int = 2, endpoint: str = "", auto_probe_local: bool = True, temporal_ema: float = 0.25) -> None:
+        self.model_dir, self.sol_vae_dir, self.steps = Path(model_dir), Path(sol_vae_dir), int(steps)
+        resolved_ep = str(endpoint) or os.environ.get("STREAMRENDER_H3_ENDPOINT", "")
+        if not resolved_ep and bool(auto_probe_local):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:18509/health", timeout=0.15) as _resp:
+                    if _resp.status == 200:
+                        resolved_ep = "http://127.0.0.1:18509"
+            except Exception:
+                pass
+        self.endpoint = resolved_ep
         self.temporal_ema = float(temporal_ema)
         self.asset_status = inspect_streamrender_h3_assets(model_dir, sol_vae_dir)
         self._prev_frame: np.ndarray | None = None
     def reset_stream(self) -> None:
         self._prev_frame = None
+        if self.endpoint and self.endpoint.startswith(("http://", "https://")):
+            try:
+                req = urllib.request.Request(f"{self.endpoint.rstrip('/')}/reset", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=2.0):
+                    pass
+            except Exception:
+                pass
     def relight_image(self, src: Image.Image, prompt: str, *, width: int = 1024, height: int = 576, seed: int = 42, strength: float | None = None, semantic_mask: Image.Image | None = None) -> tuple[Image.Image, dict[str, Any]]:
         t0 = time.perf_counter()
         if self.endpoint and self.endpoint.startswith(("http://", "https://")):
             try:
-                buf = io.BytesIO(); src.convert("RGB").save(buf, format="PNG")
-                payload = json.dumps({"image_b64": base64.b64encode(buf.getvalue()).decode(), "prompt": prompt, "width": width, "height": height, "seed": seed, "steps": self.steps}).encode()
+                buf = io.BytesIO(); src.convert("RGB").save(buf, format="JPEG", quality=92)
+                payload = json.dumps({"image_b64": base64.b64encode(buf.getvalue()).decode(), "prompt": prompt, "width": width, "height": height, "seed": seed, "steps": self.steps, "format": "jpeg", "quality": 92}).encode()
                 req = urllib.request.Request(f"{self.endpoint.rstrip('/')}/render", data=payload, headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode())
                 out = Image.open(io.BytesIO(base64.b64decode(data["image_b64"]))).convert("RGB").resize((width, height))
                 arr = np.asarray(out, dtype=np.float32); self._prev_frame = arr.copy()
-                return out, {"backend": "streamrender_h3", "runtime_mode": "endpoint", "assets_ready": self.asset_status["ready"], "steps": self.steps, "elapsed_ms": round((time.perf_counter()-t0)*1000.0, 1), "sobel_edge_corr": compute_edge_correlation(src, out), "color_l1": round(float(np.mean(np.abs(np.asarray(src.convert("RGB").resize((width,height)), dtype=np.float32)/255.0 - arr/255.0))), 5)}
+                wstats = data.get("stats") if isinstance(data.get("stats"), dict) else data
+                return out, {"backend": "streamrender_h3", "runtime_mode": "endpoint", "real_neural_weights": bool(wstats.get("real_neural_weights", True)), "worker_runtime_mode": str(wstats.get("runtime_mode", "endpoint")), "worker_elapsed_ms": float(wstats.get("elapsed_ms", 0.0)), "assets_ready": self.asset_status["ready"], "steps": self.steps, "elapsed_ms": round((time.perf_counter()-t0)*1000.0, 1), "sobel_edge_corr": compute_edge_correlation(src, out), "color_l1": round(float(np.mean(np.abs(np.asarray(src.convert("RGB").resize((width,height)), dtype=np.float32)/255.0 - arr/255.0))), 5)}
             except Exception:
                 pass  # graceful fallback
         arr = np.asarray(src.convert("RGB").resize((width, height), Image.Resampling.LANCZOS), dtype=np.float32)

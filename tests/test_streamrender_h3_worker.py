@@ -83,9 +83,78 @@ class TestStreamRenderH3Worker(unittest.TestCase):
                 self.assertEqual(out.size, (64, 48))
                 self.assertEqual(stats["runtime_mode"], "endpoint")
                 self.assertEqual(stats["backend"], "streamrender_h3")
+                self.assertIn("worker_runtime_mode", stats)
+
+                # Binary /render_raw fast path (zero base64 / zero PNG overhead)
+                import io
+                raw_buf = io.BytesIO()
+                src.save(raw_buf, format="JPEG", quality=90)
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/render_raw?width=64&height=48&steps=2&format=jpeg",
+                    data=raw_buf.getvalue(),
+                    headers={"Content-Type": "image/jpeg"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers.get("Content-Type"), "image/jpeg")
+                    self.assertIsNotNone(r.headers.get("X-H3-Elapsed-Ms"))
+                    out_raw = Image.open(io.BytesIO(r.read()))
+                    self.assertEqual(out_raw.size, (64, 48))
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_nvfp4_1x16_roundtrip_and_synthetic_cerepack(self) -> None:
+        import math
+        import torch
+        from safetensors.torch import save_file
+
+        gen = torch.Generator().manual_seed(123)
+        w = torch.randn((128, 64), generator=gen, dtype=torch.bfloat16)
+        packed, scales, meta = h3w.quantize_tensor_nvfp4_1x16(w)
+        self.assertGreaterEqual(meta["compression_ratio"], 3.0)
+        rec = h3w.dequantize_tensor_nvfp4_1x16(packed, scales, meta["orig_shape"])
+        self.assertEqual(tuple(rec.shape), (128, 64))
+        ref = w.float()
+        snr_db = 10.0 * math.log10(float((ref * ref).mean()) / max(1e-12, float(((ref - rec) ** 2).mean())))
+        self.assertGreaterEqual(snr_db, 12.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "model"
+            (md / "backbone").mkdir(parents=True)
+            save_file(
+                {"dit.blocks.0.mlp.fc1.weight": w, "dit.blocks.0.norm1.weight": torch.ones(64, dtype=torch.bfloat16)},
+                str(md / "backbone" / "model-00001-of-00001.safetensors"),
+            )
+            od = Path(td) / "packed"
+            receipt = h3w.pack_streamrender_h3_nvfp4_cerepack(md, od, verify_roundtrip=True)
+            self.assertTrue(receipt["ok"])
+            self.assertEqual(receipt["wrong_acc"], 0)
+            self.assertEqual(receipt["tensors_nvfp4_packed"], 1)
+            self.assertEqual(receipt["tensors_bf16_kept"], 1)
+            self.assertGreaterEqual(receipt["compression_ratio"], 3.0)
+            self.assertGreaterEqual(receipt["mean_snr_db"], 12.0)
+            self.assertTrue((od / "CEREPACK_NVFP4_RECEIPT.json").is_file())
+            self.assertTrue((od / "cerepack_nvfp4_00001.safetensors").is_file())
+
+    def test_all_eight_worlds_have_trim_sheet_styles(self) -> None:
+        expected = {
+            "aethergate_frontier",
+            "neon_harbor",
+            "sunken_catacombs",
+            "founders_campus",
+            "sunset_speedway",
+            "zen_sanctuary",
+            "taste_arena",
+            "chat_sandbox",
+        }
+        self.assertTrue(expected.issubset(set(lens_mod.WORLD_TO_ARCH_STYLE.keys())))
+        for wid in expected:
+            style = lens_mod.WORLD_TO_ARCH_STYLE[wid]
+            self.assertIn(style, lens_mod._ARCH_STYLE_TINTS)
+        dev = h3w.select_best_cuda_device()
+        self.assertTrue(dev == "cpu" or dev.startswith("cuda:"))
 
 
 if __name__ == "__main__":

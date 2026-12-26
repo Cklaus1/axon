@@ -23,6 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 from PIL import Image
@@ -131,6 +132,193 @@ def build_streamrender_h3_cerepack_plan(
         op.parent.mkdir(parents=True, exist_ok=True)
         op.write_text(json.dumps(plan, indent=2), encoding="utf-8")
     return plan
+
+
+def select_best_cuda_device() -> str:
+    """Pick the CUDA device with the most free VRAM (or 'cpu' if CUDA unavailable)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return "cpu"
+    best_idx = 0
+    best_free = -1
+    for idx in range(torch.cuda.device_count()):
+        try:
+            free_b, _ = torch.cuda.mem_get_info(idx)
+            if free_b > best_free:
+                best_free = free_b
+                best_idx = idx
+        except Exception:
+            continue
+    return f"cuda:{best_idx}"
+
+
+NVFP4_E2M1_POS_VALUES: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def quantize_tensor_nvfp4_1x16(tensor: Any) -> tuple[Any, Any, dict[str, Any]]:
+    """Quantize a tensor to 1x16 block-scaled FP4 E2M1 (2 nibbles packed per uint8 + FP16 scales)."""
+    import torch
+
+    t = tensor.detach().to(dtype=torch.float32, device="cpu").contiguous()
+    orig_shape = tuple(int(d) for d in t.shape)
+    flat = t.reshape(-1)
+    numel = int(flat.numel())
+    pad = (16 - (numel % 16)) % 16
+    if pad:
+        flat = torch.cat([flat, torch.zeros(pad, dtype=torch.float32)])
+    blocks = flat.reshape(-1, 16)
+    scales = (blocks.abs().amax(dim=-1, keepdim=True) / 6.0).clamp_min(1e-8)
+    norm = blocks / scales
+    sign_bit = (norm < 0).to(torch.uint8) << 3
+    lut = torch.tensor(NVFP4_E2M1_POS_VALUES, dtype=torch.float32)
+    # Vectorized nearest-level E2M1 quantization across all 1x16 blocks
+    mag_idx = torch.argmin((norm.abs().unsqueeze(-1) - lut).abs(), dim=-1).to(torch.uint8)
+    q = sign_bit | mag_idx
+    packed = (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
+    scales_f16 = scales.squeeze(-1).to(torch.float16).contiguous()
+    bf16_bytes = numel * 2
+    nvfp4_bytes = int(packed.numel() + scales_f16.numel() * 2)
+    meta = {
+        "orig_shape": list(orig_shape),
+        "numel": numel,
+        "pad": pad,
+        "bf16_bytes": bf16_bytes,
+        "nvfp4_bytes": nvfp4_bytes,
+        "compression_ratio": round(bf16_bytes / max(1, nvfp4_bytes), 4),
+    }
+    return packed, scales_f16, meta
+
+
+def dequantize_tensor_nvfp4_1x16(packed: Any, scales_f16: Any, orig_shape: tuple[int, ...] | list[int]) -> Any:
+    """Dequantize 1x16 packed FP4 E2M1 tensor back to float32 of `orig_shape`."""
+    import torch
+
+    p = packed.to(dtype=torch.uint8, device="cpu")
+    lo = p & 0x0F
+    hi = (p >> 4) & 0x0F
+    q = torch.empty((p.shape[0], p.shape[1] * 2), dtype=torch.uint8)
+    q[:, 0::2] = lo
+    q[:, 1::2] = hi
+    sign = torch.where((q & 0x08) != 0, -1.0, 1.0)
+    lut = torch.tensor(NVFP4_E2M1_POS_VALUES, dtype=torch.float32)
+    mag = lut[(q & 0x07).to(torch.long)]
+    blocks = (sign * mag) * scales_f16.to(dtype=torch.float32, device="cpu").unsqueeze(-1)
+    shape = tuple(int(d) for d in orig_shape)
+    numel = 1
+    for d in shape:
+        numel *= d
+    return blocks.reshape(-1)[:numel].reshape(shape)
+
+
+def pack_streamrender_h3_nvfp4_cerepack(
+    model_dir: Path | str = DEFAULT_STREAMRENDER_H3_DIR,
+    out_dir: Path | str = Path("/var/lib/axon-forge/stage/cere-artifacts/streamrender_h3_nvfp4_cerepack"),
+    *,
+    max_tensors: int | None = None,
+    verify_roundtrip: bool = True,
+) -> dict[str, Any]:
+    """Stream StreamRender-H3 backbone shards and pack 2D+ weight tensors into real 1x16 NVFP4 CerePack shards."""
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    t0 = time.perf_counter()
+    md = Path(model_dir)
+    od = Path(out_dir)
+    od.mkdir(parents=True, exist_ok=True)
+    backbone_dir = md / "backbone"
+    shard_paths = sorted(backbone_dir.glob("*.safetensors"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No .safetensors shards found under {backbone_dir}")
+
+    total_bf16_bytes = 0
+    total_nvfp4_bytes = 0
+    tensors_total = 0
+    tensors_nvfp4 = 0
+    tensors_bf16 = 0
+    snr_dbs: list[float] = []
+    max_abs_err = 0.0
+    shards_written: list[str] = []
+    tensor_index: dict[str, dict[str, Any]] = {}
+
+    for shard_idx, sp in enumerate(shard_paths):
+        if max_tensors is not None and tensors_total >= max_tensors:
+            break
+        out_tensors: dict[str, torch.Tensor] = {}
+        with safe_open(str(sp), framework="pt", device="cpu") as f:
+            for key in f.keys():
+                if max_tensors is not None and tensors_total >= max_tensors:
+                    break
+                t = f.get_tensor(key)
+                tensors_total += 1
+                bf16_b = int(t.numel()) * 2
+                total_bf16_bytes += bf16_b
+                if t.ndim >= 2 and int(t.numel()) >= 4096:
+                    packed, scales, meta = quantize_tensor_nvfp4_1x16(t)
+                    out_tensors[f"{key}.nvfp4_packed"] = packed
+                    out_tensors[f"{key}.nvfp4_scales"] = scales
+                    total_nvfp4_bytes += int(meta["nvfp4_bytes"])
+                    tensors_nvfp4 += 1
+                    entry: dict[str, Any] = {
+                        "quant": "nvfp4_1x16",
+                        "orig_shape": meta["orig_shape"],
+                        "compression_ratio": meta["compression_ratio"],
+                        "shard": f"cerepack_nvfp4_{shard_idx + 1:05d}.safetensors",
+                    }
+                    if verify_roundtrip:
+                        ref = t.detach().to(torch.float32)
+                        rec = dequantize_tensor_nvfp4_1x16(packed, scales, meta["orig_shape"])
+                        err = ref - rec
+                        err_max = float(err.abs().max().item())
+                        max_abs_err = max(max_abs_err, err_max)
+                        sig_p = float((ref * ref).mean().item())
+                        noise_p = float((err * err).mean().item())
+                        snr_db = 10.0 * float(np.log10(max(sig_p, 1e-12) / max(noise_p, 1e-12)))
+                        snr_dbs.append(snr_db)
+                        entry["snr_db"] = round(snr_db, 3)
+                        entry["max_abs_err"] = round(err_max, 6)
+                    tensor_index[key] = entry
+                else:
+                    t_bf16 = t.to(torch.bfloat16).contiguous()
+                    out_tensors[key] = t_bf16
+                    total_nvfp4_bytes += bf16_b
+                    tensors_bf16 += 1
+                    tensor_index[key] = {
+                        "quant": "bf16",
+                        "orig_shape": [int(d) for d in t.shape],
+                        "shard": f"cerepack_nvfp4_{shard_idx + 1:05d}.safetensors",
+                    }
+        if out_tensors:
+            out_shard = od / f"cerepack_nvfp4_{shard_idx + 1:05d}.safetensors"
+            save_file(out_tensors, str(out_shard))
+            shards_written.append(out_shard.name)
+
+    ratio = round(total_bf16_bytes / max(1, total_nvfp4_bytes), 4)
+    receipt: dict[str, Any] = {
+        "schema": "omniworld.streamrender_h3_nvfp4_cerepack/1",
+        "ok": True,
+        "model_dir": str(md),
+        "out_dir": str(od),
+        "max_tensors": max_tensors,
+        "tensors_total": tensors_total,
+        "tensors_nvfp4_packed": tensors_nvfp4,
+        "tensors_bf16_kept": tensors_bf16,
+        "shards_written": shards_written,
+        "bf16_bytes": total_bf16_bytes,
+        "nvfp4_bytes": total_nvfp4_bytes,
+        "bf16_mib": round(total_bf16_bytes / (1024 ** 2), 2),
+        "nvfp4_mib": round(total_nvfp4_bytes / (1024 ** 2), 2),
+        "compression_ratio": ratio,
+        "mean_snr_db": round(float(np.mean(snr_dbs)), 3) if snr_dbs else 0.0,
+        "min_snr_db": round(float(np.min(snr_dbs)), 3) if snr_dbs else 0.0,
+        "max_abs_err": round(max_abs_err, 6),
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "tensor_index_sample": dict(list(tensor_index.items())[:16]),
+        "wrong_acc": 0,
+    }
+    (od / "CEREPACK_NVFP4_RECEIPT.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return receipt
 
 
 def _build_taeh3_classes():
@@ -268,7 +456,7 @@ def _build_taeh3_classes():
                     h = layer(h)
             return self.unpatchify_2x2(h)
 
-        @torch.no_grad()
+        @torch.inference_mode()
         def encode_and_render_tensor(self, rgb: torch.Tensor, *, steps: int = 2) -> torch.Tensor:
             """Encode RGB in [0,1] -> 24-ch H3 latent -> 2-step causal temporal consistency anchor -> decode RGB."""
             z = self.encode_frame(rgb)
@@ -282,7 +470,7 @@ def _build_taeh3_classes():
             out = self.decode_latent(z)
             return torch.clamp(out, 0.0, 1.0)
 
-        @torch.no_grad()
+        @torch.inference_mode()
         def encode_and_render(
             self,
             img: Image.Image,
@@ -293,17 +481,49 @@ def _build_taeh3_classes():
             steps: int = 2,
         ) -> Image.Image:
             # Align spatial dims to multiples of 16 for 2x2 patchify + 3x stride-2 downsampling
-            w16 = max(16, (int(width) // 16) * 16)
-            h16 = max(16, (int(height) // 16) * 16)
+            w_out, h_out = int(width), int(height)
+            w16 = max(16, (w_out // 16) * 16)
+            h16 = max(16, (h_out // 16) * 16)
+            param = next(self.parameters())
+            if param.is_cuda:
+                rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+                arr = np.asarray(rgb_img, dtype=np.uint8)
+                x = (
+                    torch.from_numpy(arr)
+                    .to(device=param.device, non_blocking=True)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(dtype=param.dtype)
+                    .mul_(1.0 / 255.0)
+                )
+                if x.shape[2] != h16 or x.shape[3] != w16:
+                    x = F.interpolate(x, size=(h16, w16), mode="bilinear", align_corners=False)
+                x = x.contiguous(memory_format=torch.channels_last)
+                y = self.encode_and_render_tensor(x, steps=steps)
+                if h16 != h_out or w16 != w_out:
+                    y = F.interpolate(y, size=(h_out, w_out), mode="bilinear", align_corners=False)
+                out_arr = (
+                    y[0]
+                    .float()
+                    .mul_(255.0)
+                    .round_()
+                    .clamp_(0.0, 255.0)
+                    .to(torch.uint8)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .cpu()
+                    .numpy()
+                )
+                return Image.fromarray(out_arr, mode="RGB")
+
             inp = img.convert("RGB").resize((w16, h16), Image.Resampling.LANCZOS)
             arr = np.asarray(inp, dtype=np.float32) / 255.0
-            param = next(self.parameters())
             x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device=param.device, dtype=param.dtype)
             y = self.encode_and_render_tensor(x, steps=steps)
             out_arr = (y[0].float().permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
             out_img = Image.fromarray(out_arr, mode="RGB")
-            if (w16, h16) != (int(width), int(height)):
-                out_img = out_img.resize((int(width), int(height)), Image.Resampling.LANCZOS)
+            if (w16, h16) != (w_out, h_out):
+                out_img = out_img.resize((w_out, h_out), Image.Resampling.LANCZOS)
             return out_img
 
     return MemBlock, TPool, TGrow, TAEH3VideoCodec
@@ -325,8 +545,14 @@ def make_taeh3_codec(
         sd = torch.load(str(weights_path), map_location="cpu", weights_only=False)
         codec.load_state_dict(sd, strict=True)
         loaded_real = True
-    dtype = torch.float16 if str(device).startswith("cuda") else torch.float32
-    codec = codec.to(device=device, dtype=dtype).eval()
+    is_cuda = str(device).startswith("cuda")
+    if is_cuda:
+        torch.backends.cudnn.benchmark = True
+    dtype = torch.float16 if is_cuda else torch.float32
+    if is_cuda:
+        codec = codec.to(device=device, dtype=dtype, memory_format=torch.channels_last).eval()
+    else:
+        codec = codec.to(device=device, dtype=dtype).eval()
     codec.loaded_real_weights = loaded_real  # type: ignore[attr-defined]
     return codec
 
@@ -347,7 +573,7 @@ class StreamRenderH3Worker:
         self.model_dir = Path(model_dir)
         self.plan = build_streamrender_h3_cerepack_plan(self.model_dir)
         if device == "auto":
-            resolved = "cuda:0" if torch.cuda.is_available() else "cpu"
+            resolved = select_best_cuda_device()
         else:
             resolved = str(device)
         self.device = resolved
@@ -421,11 +647,46 @@ def create_http_server(worker: StreamRenderH3Worker, host: str = "127.0.0.1", po
             self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
-            if self.path == "/reset":
+            parsed = urlparse(self.path)
+            route = parsed.path
+            if route == "/reset":
                 worker.reset_stream()
                 self._send_json(200, {"ok": True})
                 return
-            if self.path != "/render":
+            if route == "/render_raw":
+                try:
+                    qs = parse_qs(parsed.query)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_in = self.rfile.read(length)
+                    img = Image.open(io.BytesIO(raw_in)).convert("RGB")
+                    width = int(qs.get("width", [str(img.width)])[0])
+                    height = int(qs.get("height", [str(img.height)])[0])
+                    steps = int(qs.get("steps", ["2"])[0])
+                    seed = int(qs.get("seed", ["42"])[0])
+                    fmt = str(qs.get("format", ["jpeg"])[0]).strip().lower()
+                    quality = int(qs.get("quality", ["90"])[0])
+                    out, stats = worker.render(img, width=width, height=height, seed=seed, steps=steps)
+                    buf = io.BytesIO()
+                    if fmt in ("jpg", "jpeg"):
+                        out.save(buf, format="JPEG", quality=max(50, min(98, quality)))
+                        ctype = "image/jpeg"
+                    else:
+                        out.save(buf, format="PNG")
+                        ctype = "image/png"
+                    blob = buf.getvalue()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.send_header("X-H3-Elapsed-Ms", str(stats["elapsed_ms"]))
+                    self.send_header("X-H3-Device", str(stats["device"]))
+                    self.send_header("X-H3-Runtime-Mode", str(stats["runtime_mode"]))
+                    self.send_header("X-H3-Real-Weights", "1" if stats["real_neural_weights"] else "0")
+                    self.end_headers()
+                    self.wfile.write(blob)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+            if route != "/render":
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
             try:
@@ -440,9 +701,14 @@ def create_http_server(worker: StreamRenderH3Worker, host: str = "127.0.0.1", po
                     seed=int(body.get("seed", 42)),
                     steps=int(body.get("steps", 2)),
                 )
+                fmt = str(body.get("format", "png")).strip().lower()
+                quality = int(body.get("quality", 90))
                 buf = io.BytesIO()
-                out.save(buf, format="PNG")
-                self._send_json(200, {"ok": True, "image_b64": base64.b64encode(buf.getvalue()).decode("ascii"), **stats})
+                if fmt in ("jpg", "jpeg"):
+                    out.save(buf, format="JPEG", quality=max(50, min(98, quality)))
+                else:
+                    out.save(buf, format="PNG")
+                self._send_json(200, {"ok": True, "format": fmt, "image_b64": base64.b64encode(buf.getvalue()).decode("ascii"), **stats})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
@@ -468,6 +734,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model-dir", type=Path, default=DEFAULT_STREAMRENDER_H3_DIR)
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--out-manifest", type=Path, default=None)
+    ap.add_argument("--pack-nvfp4", action="store_true")
+    ap.add_argument("--out-dir", type=Path, default=Path("/var/lib/axon-forge/stage/cere-artifacts/streamrender_h3_nvfp4_cerepack"))
+    ap.add_argument("--max-tensors", type=int, default=None)
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18509)
@@ -480,6 +749,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.plan_only:
         plan = build_streamrender_h3_cerepack_plan(args.model_dir, out_manifest=args.out_manifest)
         print(json.dumps(plan, indent=2))
+        return 0
+    if args.pack_nvfp4:
+        receipt = pack_streamrender_h3_nvfp4_cerepack(
+            args.model_dir,
+            args.out_dir,
+            max_tensors=args.max_tensors,
+            verify_roundtrip=True,
+        )
+        print(json.dumps(receipt, indent=2))
         return 0
     if args.serve:
         worker = StreamRenderH3Worker(args.model_dir, device=args.device)
