@@ -864,14 +864,94 @@ fn encode_prop_negation_cnf(hyps: &[MathPred], goal: &MathPred) -> Option<Vec<Ve
     Some(clauses)
 }
 
-/// Check if a conjecture's hypotheses are contradictory (vacuous under `P-I11` / `BP-3`!).
-pub fn check_hypotheses_vacuous(conj: &Conjecture) -> bool {
-    if conj.hypotheses.is_empty() {
-        return false;
+fn flatten_hyps<'a>(h: &'a MathPred, out: &mut Vec<&'a MathPred>) {
+    match h {
+        MathPred::And(a, b) => { flatten_hyps(a, out); flatten_hyps(b, out); }
+        _ => out.push(h),
     }
+}
+fn const_le_zero(e: &MathExpr) -> bool {
+    match e {
+        MathExpr::IntLit(k) => *k <= 0,
+        MathExpr::RatLit(n, d) => *d != 0 && (*n == 0 || (*n < 0) == (*d > 0)),
+        _ => false,
+    }
+}
+fn int_const(e: &MathExpr) -> Option<i64> {
+    match e {
+        MathExpr::IntLit(k) => Some(*k),
+        MathExpr::RatLit(n, d) if *d == 1 => Some(*n),
+        MathExpr::RatLit(n, d) if *d == -1 => n.checked_neg(),
+        _ => None,
+    }
+}
+
+/// Check if a conjecture's hypotheses are contradictory (vacuous under `P-I11` / `BP-3`!).
+/// Only exact constant/poly contradictions return true.
+pub fn check_hypotheses_vacuous(conj: &Conjecture) -> bool {
+    if conj.hypotheses.is_empty() { return false; }
     let var_idx = build_var_map(conj);
     let hyps = collect_nonneg_hyps(conj, &var_idx);
-    // Hypotheses are contradictory if `-1 >= 0` is provable from them!
+    // (0) Existing -1 >= 0 SOS/Farkas check.
     let neg_one = Poly::constant(BigRat::from_i64(-1));
-    prove_sos_or_farkas(&neg_one, &hyps).proved
+    if prove_sos_or_farkas(&neg_one, &hyps).proved { return true; }
+    let mut flat = Vec::new();
+    for h in &conj.hypotheses { flatten_hyps(h, &mut flat); }
+    // (a) Strict-inequality contradiction: diff>0 assumed, prove diff<=0 from hyps.
+    for h in &flat {
+        let diff = match h {
+            MathPred::Lt(a, b) => MathExpr::Sub(Box::new(b.clone()), Box::new(a.clone())),
+            MathPred::Gt(a, b) => MathExpr::Sub(Box::new(a.clone()), Box::new(b.clone())),
+            _ => continue,
+        };
+        if let Some(p) = diff.to_poly(&var_idx) {
+            let neg = p.scale(&BigRat::from_i64(-1));
+            if prove_sos_or_farkas(&neg, &hyps).proved { return true; }
+        }
+    }
+    // (b) abs(e) < 0 / const<=0 > abs(e)
+    for h in &flat {
+        match h {
+            MathPred::Lt(MathExpr::Abs(_), rhs) if const_le_zero(rhs) => return true,
+            MathPred::Gt(lhs, MathExpr::Abs(_)) if const_le_zero(lhs) => return true,
+            _ => {}
+        }
+    }
+    // (c) Conflicting modulo residues for same (expr, modulus).
+    let mut seen: BTreeMap<(String, i64), i64> = BTreeMap::new();
+    for h in &flat {
+        let MathPred::Eq(a, b) = h else { continue };
+        let (mod_e, r_e) = if matches!(a, MathExpr::Mod(..)) { (a, b) } else if matches!(b, MathExpr::Mod(..)) { (b, a) } else { continue };
+        let MathExpr::Mod(e, m) = mod_e else { continue };
+        let (Some(mv), Some(rv)) = (int_const(m), int_const(r_e)) else { continue };
+        if mv <= 0 { continue; }
+        let key = (e.format_lean(), mv);
+        let rem = rv.rem_euclid(mv);
+        if let Some(prev) = seen.get(&key) { if *prev != rem { return true; } }
+        seen.insert(key, rem);
+    }
+    false
+}
+
+#[cfg(test)]
+mod vacuity_tests {
+    use super::*;
+    use crate::ast_math::parse_pred;
+    fn conj(vars: Vec<(&str, VarDomain)>, hyps: Vec<&str>) -> Conjecture {
+        Conjecture { name: "t".into(), domain: "Real".into(),
+            vars: vars.into_iter().map(|(n,d)| (n.to_string(), d)).collect(),
+            hypotheses: hyps.into_iter().map(|s| parse_pred(s).unwrap()).collect(),
+            goal: parse_pred("True").unwrap_or(MathPred::True), description: String::new() }
+    }
+    #[test]
+    fn vacuity_traps_and_satisfiable() {
+        assert!(check_hypotheses_vacuous(&conj(vec![("x", VarDomain::Real)], vec!["0 < x", "x < 0"])));
+        assert!(check_hypotheses_vacuous(&conj(vec![("a", VarDomain::Real),("b", VarDomain::Real),("c", VarDomain::Real)], vec!["a < b", "b < c", "c < a"])));
+        assert!(check_hypotheses_vacuous(&conj(vec![("x", VarDomain::Real)], vec!["x^2 < 0"])));
+        assert!(check_hypotheses_vacuous(&conj(vec![("n", VarDomain::Nat)], vec!["n < 0"])));
+        assert!(check_hypotheses_vacuous(&conj(vec![("x", VarDomain::Real)], vec!["abs(x) < 0"])));
+        assert!(check_hypotheses_vacuous(&conj(vec![("n", VarDomain::Int)], vec!["n % 2 = 0", "n % 2 = 1"])));
+        assert!(!check_hypotheses_vacuous(&conj(vec![("x", VarDomain::Real)], vec!["0 < x", "x < 1"])));
+        assert!(!check_hypotheses_vacuous(&conj(vec![("a", VarDomain::Real),("b", VarDomain::Real)], vec!["a <= b", "b <= a"])));
+    }
 }

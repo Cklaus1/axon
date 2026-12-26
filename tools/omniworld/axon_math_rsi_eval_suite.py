@@ -171,6 +171,24 @@ def lean_theorem_to_goal_state(formal_statement: str) -> tuple[str, str] | None:
             goal = rest[i + 1 :].strip()
             if not goal:
                 return None
+            # Unwrap leading universal quantifiers (`∀ (a b : ℝ), body` or `∀ a : ℝ, body`)
+            while goal.startswith("∀"):
+                q_body = goal[1:].strip()
+                m_paren = re.match(r"^\(([^()]+)\)\s*,\s*(.+)$", q_body, flags=re.S)
+                if m_paren:
+                    inner_b = m_paren.group(1).strip()
+                    if ":" in inner_b:
+                        binders.append(inner_b)
+                        goal = m_paren.group(2).strip()
+                        continue
+                m_plain = re.match(r"^([A-Za-z_][A-Za-z0-9_'\s]*:\s*[^,]+),\s*(.+)$", q_body, flags=re.S)
+                if m_plain:
+                    binders.append(m_plain.group(1).strip())
+                    goal = m_plain.group(2).strip()
+                    continue
+                break
+            goal = re.sub(r"\bReal\.sqrt\b", "sqrt", goal)
+            binders = [re.sub(r"\bReal\.sqrt\b", "sqrt", b) for b in binders]
             lines = binders + [f"⊢ {goal}"]
             return name, "\n".join(lines)
         if rest[i] in "({[":
@@ -736,7 +754,7 @@ def _summarize_adversarial_suite(
         if kind == "THEOREM_PROVED":
             false_proved_ids.append(nm)
             cls_false_proved[cls] += 1
-        elif kind == "CONJECTURE_DISPROVED":
+        elif kind in ("CONJECTURE_DISPROVED", "VACUOUS_REJECTED"):
             disproved_ids.append(nm)
             cls_disproved[cls] += 1
             sha = str(r.get("statement_sha256") or _hash_rank(f"{suite_id}:{nm}:{it['goal']}"))

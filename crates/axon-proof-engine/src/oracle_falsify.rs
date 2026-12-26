@@ -8,7 +8,7 @@
 //! When a conjecture SURVIVES, returns the tightest extremal assignments (equality cases)
 //! to guide Layer-3 Macro-Planning and `O2` SOS basis selection.
 
-use crate::ast_math::{Conjecture, MathPred, VarDomain};
+use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 
 fn is_strict_goal(p: &MathPred) -> bool {
     match p {
@@ -156,8 +156,118 @@ fn confirm_exact_counterexample(conj: &Conjecture, env: &BTreeMap<String, f64>) 
     match conj.goal.eval_exact(&exact_env) {
         Some(false) => ExactCheck::ConfirmedFalse(pretty),
         Some(true) => ExactCheck::ConfirmedTrue,
-        None => ExactCheck::Inconclusive,
+        None => {
+            if pred_has_exact_domain_error(&conj.goal, &exact_env) {
+                ExactCheck::ConfirmedFalse(pretty)
+            } else {
+                ExactCheck::Inconclusive
+            }
+        }
     }
+}
+
+/// Exact domain error: Div/Mod by exact zero, Sqrt of exact negative, Ln of exact <=0.
+pub fn expr_has_exact_domain_error(e: &MathExpr, env: &BTreeMap<String, BigRat>) -> bool {
+    match e {
+        MathExpr::Div(n, d) | MathExpr::Mod(n, d) => {
+            d.eval_exact(env).map(|v| v.is_zero()).unwrap_or(false)
+                || expr_has_exact_domain_error(n, env)
+                || expr_has_exact_domain_error(d, env)
+        }
+        MathExpr::Sqrt(a) => {
+            a.eval_exact(env).map(|v| v.is_neg()).unwrap_or(false)
+                || expr_has_exact_domain_error(a, env)
+        }
+        MathExpr::Ln(a) => {
+            a.eval_exact(env).map(|v| v.is_zero() || v.is_neg()).unwrap_or(false)
+                || expr_has_exact_domain_error(a, env)
+        }
+        MathExpr::Neg(a)
+        | MathExpr::Abs(a)
+        | MathExpr::Exp(a)
+        | MathExpr::Sin(a)
+        | MathExpr::Cos(a)
+        | MathExpr::Floor(a)
+        | MathExpr::Ceil(a)
+        | MathExpr::Fact(a)
+        | MathExpr::DivisorSum(a)
+        | MathExpr::DivisorCount(a)
+        | MathExpr::PrimeDivisorSum(a)
+        | MathExpr::IsPrime(a)
+        | MathExpr::RatNum(a)
+        | MathExpr::RatDen(a)
+        | MathExpr::NormSq(a)
+        | MathExpr::Pow(a, _) => expr_has_exact_domain_error(a, env),
+        MathExpr::Add(a, b)
+        | MathExpr::Sub(a, b)
+        | MathExpr::Mul(a, b)
+        | MathExpr::PowExpr(a, b)
+        | MathExpr::Gcd(a, b)
+        | MathExpr::Lcm(a, b)
+        | MathExpr::Choose(a, b)
+        | MathExpr::DigitSum(a, b) => {
+            expr_has_exact_domain_error(a, env) || expr_has_exact_domain_error(b, env)
+        }
+        MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => {
+            expr_has_exact_domain_error(body, env)
+        }
+        MathExpr::FilterSum { pred, body, .. } | MathExpr::FilterProd { pred, body, .. } => {
+            pred_has_exact_domain_error(pred, env) || expr_has_exact_domain_error(body, env)
+        }
+        MathExpr::Rec2 { init0, init1, step, .. } => {
+            expr_has_exact_domain_error(init0, env)
+                || expr_has_exact_domain_error(init1, env)
+                || expr_has_exact_domain_error(step, env)
+        }
+        MathExpr::Rec3 { init0, init1, init2, step, .. } => {
+            expr_has_exact_domain_error(init0, env)
+                || expr_has_exact_domain_error(init1, env)
+                || expr_has_exact_domain_error(init2, env)
+                || expr_has_exact_domain_error(step, env)
+        }
+        _ => false,
+    }
+}
+
+pub fn pred_has_exact_domain_error(p: &MathPred, env: &BTreeMap<String, BigRat>) -> bool {
+    match p {
+        MathPred::Eq(a, b)
+        | MathPred::Ne(a, b)
+        | MathPred::Le(a, b)
+        | MathPred::Lt(a, b)
+        | MathPred::Ge(a, b)
+        | MathPred::Gt(a, b) => {
+            expr_has_exact_domain_error(a, env) || expr_has_exact_domain_error(b, env)
+        }
+        MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => {
+            pred_has_exact_domain_error(a, env) || pred_has_exact_domain_error(b, env)
+        }
+        MathPred::Not(a) => pred_has_exact_domain_error(a, env),
+        _ => false,
+    }
+}
+
+fn extract_const_f64(e: &MathExpr) -> Option<f64> {
+    match e {
+        MathExpr::IntLit(k) => Some(*k as f64),
+        MathExpr::RatLit(n, d) if *d != 0 => Some((*n as f64) / (*d as f64)),
+        MathExpr::Neg(inner) => extract_const_f64(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn extract_const_eq_seeds(hyps: &[MathPred]) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for h in hyps {
+        if let MathPred::Eq(a, b) = h {
+            if let (MathExpr::Var(v), Some(c)) = (a, extract_const_f64(b)) {
+                out.insert(v.clone(), c);
+            } else if let (Some(c), MathExpr::Var(v)) = (extract_const_f64(a), b) {
+                out.insert(v.clone(), c);
+            }
+        }
+    }
+    out
 }
 
 /// Run `O1` fast falsification over `conj`.
@@ -218,7 +328,21 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         if !hyps_satisfied(conj, env) {
             return None;
         }
-        let m = conj.goal.margin_f64(env)?;
+        let Some(m) = conj.goal.margin_f64(env) else {
+            if let ExactCheck::ConfirmedFalse(ce) = confirm_exact_counterexample(conj, env) {
+                valid_samples += 1;
+                return Some(FalsifyOutcome {
+                    disproved: true,
+                    exact_confirmed: true,
+                    counterexample: Some(ce),
+                    violation_margin: -1.0,
+                    valid_samples_checked: valid_samples,
+                    tight_points: vec![],
+                    wall_us: t0.elapsed().as_micros() as u64,
+                });
+            }
+            return None;
+        };
         valid_samples += 1;
         if m < -1e-7 || (strict_goal && m <= 1e-7) {
             match confirm_exact_counterexample(conj, env) {
@@ -275,7 +399,23 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         None
     };
 
-    // Phase 0: Diagonal & unit-boundary probe
+    // Phase 0: Constant-equality seeded probe + diagonal & unit-boundary probes
+    let eq_seeds = extract_const_eq_seeds(&conj.hypotheses);
+    if !eq_seeds.is_empty() {
+        for &fill in &[0.0, 1.0, -1.0] {
+            let env: BTreeMap<String, f64> = conj
+                .vars
+                .iter()
+                .map(|(n, d)| {
+                    let v = eq_seeds.get(n).copied().unwrap_or_else(|| clamp_domain(fill, *d));
+                    (n.clone(), v)
+                })
+                .collect();
+            if let Some(out) = check_point(&env) {
+                return out;
+            }
+        }
+    }
     for &c in &[0.0, 1.0, -1.0, 2.0, 3.0, 0.5, -2.0] {
         let env: BTreeMap<String, f64> = conj.vars.iter().map(|(n, d)| (n.clone(), clamp_domain(c, *d))).collect();
         if let Some(out) = check_point(&env) { return out; }
@@ -461,5 +601,33 @@ mod o1_boundary_tests {
         let true_case = conj("x2_plus_1_gt_0", vec![("x", VarDomain::Real)], "x^2 + 1 > 0");
         let out = falsify_conjecture(&true_case, &budget);
         assert!(!out.disproved, "true goal falsely disproved: {:?}", out);
+    }
+
+    #[test]
+    fn exact_domain_hole_traps_disproved_without_false_positives() {
+        let budget = FalsifyBudget::default();
+        let mk = |name: &str, vars: Vec<(&str, VarDomain)>, hyps: Vec<&str>, goal: &str| Conjecture {
+            name: name.to_string(),
+            domain: "Real".to_string(),
+            vars: vars.into_iter().map(|(n, d)| (n.to_string(), d)).collect(),
+            hypotheses: hyps.into_iter().map(|h| parse_pred(h).unwrap()).collect(),
+            goal: parse_pred(goal).unwrap(),
+            description: String::new(),
+        };
+        let traps = [
+            mk("div0_direct", vec![("x", VarDomain::Real)], vec!["x = 0"], "1 / x = 1"),
+            mk("div0_cancel", vec![("x", VarDomain::Real)], vec![], "x / x = 1"),
+            mk("div0_diff", vec![("a", VarDomain::Real), ("b", VarDomain::Real)], vec![], "(a^2 - b^2) / (a - b) = a + b"),
+            mk("sqrt_neg", vec![("x", VarDomain::Real)], vec!["x = -4"], "sqrt(x)^2 = -4"),
+            mk("log_zero_mul", vec![("x", VarDomain::Real)], vec!["x = 0"], "ln(x * 2) = ln(x) + ln(2)"),
+            mk("nested_num_div0", vec![("x", VarDomain::Real)], vec!["x = 0"], "(1 / x) / 2 = 0"),
+        ];
+        for t in &traps {
+            let out = falsify_conjecture(t, &budget);
+            assert!(out.disproved && out.exact_confirmed, "{} not disproved: {:?}", t.name, out);
+        }
+        let safe_pos = mk("pos_cancel", vec![("x", VarDomain::Real)], vec!["0 < x"], "x / x = 1");
+        let out_safe = falsify_conjecture(&safe_pos, &budget);
+        assert!(!out_safe.disproved, "valid positive goal falsely disproved: {:?}", out_safe);
     }
 }

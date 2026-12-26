@@ -440,6 +440,26 @@ fn main() {
                     }
                     SearchVerdict::RejectedVacuous => {
                         vacuous += 1;
+                        let interest = score_interestingness("VACUOUS_REJECTED", &conj.domain, &stmt_str, &rep.method, false);
+                        let grade = grade_impact_tier(&conj.name, "VACUOUS_REJECTED", &conj.domain, &stmt_str, &rep.method, false, true);
+                        results.push(DiscoveryRecord {
+                            id: conj.name,
+                            domain: conj.domain,
+                            kind: "VACUOUS_REJECTED".into(),
+                            statement: stmt_str,
+                            statement_sha256: stmt_hash,
+                            interestingness_score: interest,
+                            impact_tier: grade.tier,
+                            impact_score: grade.score,
+                            downstream_artifact: None,
+                            method: rep.method,
+                            layer0_verified: true,
+                            non_trivial: false,
+                            cert_digest: "P-I11:vacuous".into(),
+                            lean4_export: None,
+                            witness: None,
+                            wall_us: rep.wall_us,
+                        });
                     }
                     SearchVerdict::Unsolved => {
                         unsolved += 1;
