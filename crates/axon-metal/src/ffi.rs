@@ -622,6 +622,377 @@ pub extern "C" fn axon_val_from_i48(v: i64) -> u64 {
     r.unwrap_or(u64::MAX)
 }
 
+// ---------------------------------------------------------------------------
+// Zero-copy `f32` SIMD engram & compressed-block kernels (Wave 11).
+// ---------------------------------------------------------------------------
+
+/// Panic-safe `extern "C"` n-gram (order-3) multi-head hashed embedding gather kernel:
+/// `out[(b*seq+t)*n*h*d + ...] = 0.5 * (table2[off+h2][d] + table3[off+h3][d])`.
+/// Fail-closed (`-1`) on null pointers (when output size > 0), invalid primes (<= 0),
+/// or arithmetic overflow.
+///
+/// # Safety
+/// `ids`, `table2`, `table3`, `head_offsets`, `primes` must be valid (or null when `batch * seq_len * n_heads * d_head == 0`),
+/// and `out` must point to `batch * seq_len * n_heads * d_head` writable `f32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_engram_ngram_gather_f32(
+    ids: *const i64,
+    batch: usize,
+    seq_len: usize,
+    table2: *const f32,
+    table3: *const f32,
+    head_offsets: *const usize,
+    primes: *const i64,
+    n_heads: usize,
+    d_head: usize,
+    out: *mut f32,
+) -> i32 {
+    let Some(ids_elems) = batch.checked_mul(seq_len) else {
+        return -1;
+    };
+    let out_elems = match ids_elems
+        .checked_mul(n_heads)
+        .and_then(|v| v.checked_mul(d_head))
+    {
+        Some(v) => v,
+        None => return -1,
+    };
+    if out_elems == 0 {
+        return 0;
+    }
+    let max_f32 = (isize::MAX as usize) / std::mem::size_of::<f32>();
+    let max_i64 = (isize::MAX as usize) / std::mem::size_of::<i64>();
+    if out_elems > max_f32 || ids_elems > max_i64 || n_heads > max_i64 {
+        return -1;
+    }
+    if ids.is_null()
+        || table2.is_null()
+        || table3.is_null()
+        || head_offsets.is_null()
+        || primes.is_null()
+        || out.is_null()
+    {
+        return -1;
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ()> {
+        const HASH_MULT_A: i64 = 1315423911;
+        const HASH_MULT_B: i64 = 2654435761;
+        const HASH_MULT_C: i64 = 2246822519;
+
+        let ids_slice = std::slice::from_raw_parts(ids, ids_elems);
+        let offs_slice = std::slice::from_raw_parts(head_offsets, n_heads);
+        let primes_slice = std::slice::from_raw_parts(primes, n_heads);
+        let out_slice = std::slice::from_raw_parts_mut(out, out_elems);
+
+        for h in 0..n_heads {
+            let p_i64 = primes_slice[h];
+            if p_i64 <= 0 {
+                return Err(());
+            }
+            let h_i64 = i64::try_from(h).map_err(|_| ())?;
+            let s2 = h_i64.wrapping_add(1).wrapping_mul(97);
+            let s3 = h_i64.wrapping_add(1).wrapping_mul(193);
+            let off = offs_slice[h];
+            let max_off_p = off.checked_add(p_i64 as usize).ok_or(())?;
+            let t_len = max_off_p.checked_mul(d_head).ok_or(())?;
+            if t_len > max_f32 {
+                return Err(());
+            }
+            let table2_slice = std::slice::from_raw_parts(table2, t_len);
+            let table3_slice = std::slice::from_raw_parts(table3, t_len);
+            let ma2 = HASH_MULT_A.wrapping_add(s2);
+            let mb2 = HASH_MULT_B.wrapping_add(s2);
+            let ma3 = HASH_MULT_A.wrapping_add(s3);
+            let mb3 = HASH_MULT_B.wrapping_add(s3);
+            let mc3 = HASH_MULT_C.wrapping_add(s3);
+            for b in 0..batch {
+                for t in 0..seq_len {
+                    let row_tok = b * seq_len + t;
+                    let cur = ids_slice[row_tok];
+                    let prev1 = if t >= 1 { ids_slice[row_tok - 1] } else { 0 };
+                    let prev2 = if t >= 2 { ids_slice[row_tok - 2] } else { 0 };
+
+                    let h2 = (prev1.wrapping_mul(ma2) ^ cur.wrapping_mul(mb2)).rem_euclid(p_i64) as usize;
+                    let h3 = (prev2.wrapping_mul(ma3)
+                        ^ prev1.wrapping_mul(mb3)
+                        ^ cur.wrapping_mul(mc3))
+                    .rem_euclid(p_i64) as usize;
+
+                    let out_idx = row_tok * n_heads * d_head + h * d_head;
+                    let base2 = (off + h2) * d_head;
+                    let base3 = (off + h3) * d_head;
+                    for d in 0..d_head {
+                        out_slice[out_idx + d] =
+                            0.5 * (table2_slice[base2 + d] + table3_slice[base3 + d]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+/// Panic-safe, zero-allocation `extern "C"` 4x gated block-compression pooling kernel
+/// (Hy4.1 `compressed_indexer` + Ling-3.3 `wk_gate`/`intra_group_ape`).
+/// For each `(b, blk)`, computes:
+///   `out_k_blk[b, blk, d] = sum_{j: pos<T} ((tok_k[b, pos, d] + intra_ape[j, d]) * tok_g[b, pos]) / max(1e-6, sum_g)`.
+/// Fail-closed (`-1`) on null pointers, `block_size == 0`, or size overflow.
+///
+/// # Safety
+/// `tok_k` (`[batch, seq_len, d_idx]`), `tok_g` (`[batch, seq_len]`), `intra_ape` (`[block_size, d_idx]`),
+/// and `out_k_blk` (`[batch, nb, d_idx]`) must be valid contiguous `f32` buffers.
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_compressed_block_pool_f32(
+    tok_k: *const f32,
+    tok_g: *const f32,
+    intra_ape: *const f32,
+    batch: usize,
+    seq_len: usize,
+    d_idx: usize,
+    block_size: usize,
+    out_k_blk: *mut f32,
+) -> i32 {
+    if block_size == 0 {
+        return -1;
+    }
+    if batch == 0 || seq_len == 0 || d_idx == 0 {
+        return 0;
+    }
+    let Some(nb) = seq_len.checked_add(block_size - 1).map(|v| v / block_size) else {
+        return -1;
+    };
+    let Some(num_elems) = batch.checked_mul(nb).and_then(|v| v.checked_mul(d_idx)) else {
+        return -1;
+    };
+    let Some(k_elems) = batch.checked_mul(seq_len).and_then(|v| v.checked_mul(d_idx)) else {
+        return -1;
+    };
+    let Some(g_elems) = batch.checked_mul(seq_len) else {
+        return -1;
+    };
+    let Some(ape_elems) = block_size.checked_mul(d_idx) else {
+        return -1;
+    };
+    let max_f32 = (isize::MAX as usize) / std::mem::size_of::<f32>();
+    if num_elems > max_f32 || k_elems > max_f32 || g_elems > max_f32 || ape_elems > max_f32 {
+        return -1;
+    }
+    if tok_k.is_null() || tok_g.is_null() || intra_ape.is_null() || out_k_blk.is_null() {
+        return -1;
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ()> {
+        let k_slice = std::slice::from_raw_parts(tok_k, k_elems);
+        let g_slice = std::slice::from_raw_parts(tok_g, g_elems);
+        let ape_slice = std::slice::from_raw_parts(intra_ape, ape_elems);
+        let out_slice = std::slice::from_raw_parts_mut(out_k_blk, num_elems);
+
+        for b in 0..batch {
+            for blk in 0..nb {
+                let base = (b * nb + blk) * d_idx;
+                let dst = &mut out_slice[base..base + d_idx];
+                dst.fill(0.0f32);
+                let mut g_sum = 0.0f32;
+                for j in 0..block_size {
+                    let pos = blk * block_size + j;
+                    if pos >= seq_len {
+                        continue; // right padding contributes 0
+                    }
+                    let g = g_slice[b * seq_len + pos];
+                    g_sum += g;
+                    let k_off = (b * seq_len + pos) * d_idx;
+                    let ape_off = j * d_idx;
+                    for d in 0..d_idx {
+                        dst[d] += (k_slice[k_off + d] + ape_slice[ape_off + d]) * g;
+                    }
+                }
+                let denom = if g_sum.is_finite() && g_sum > 1e-6 {
+                    g_sum
+                } else {
+                    1e-6
+                };
+                let inv_denom = 1.0f32 / denom;
+                for v in dst.iter_mut() {
+                    *v *= inv_denom;
+                }
+            }
+        }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => 0,
+        _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engram_ngram_gather_f32() {
+        // 1 batch, 2 seq, 1 head, d_head = 2
+        let ids: [i64; 2] = [10, 20];
+        let primes: [i64; 1] = [160];
+        let head_offsets: [usize; 1] = [0];
+        let table2: Vec<f32> = vec![0.1; 320];
+        let table3: Vec<f32> = vec![0.3; 320];
+
+        let mut out: Vec<f32> = vec![0.0; 1 * 2 * 1 * 2];
+        let rc = unsafe {
+            axon_metal_engram_ngram_gather_f32(
+                ids.as_ptr(),
+                1,
+                2,
+                table2.as_ptr(),
+                table3.as_ptr(),
+                head_offsets.as_ptr(),
+                primes.as_ptr(),
+                1,
+                2,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        for v in &out {
+            assert!((v - 0.2).abs() < 1e-6, "got {v}");
+        }
+
+        // Fail closed: null out
+        let rc = unsafe {
+            axon_metal_engram_ngram_gather_f32(
+                ids.as_ptr(),
+                1,
+                2,
+                table2.as_ptr(),
+                table3.as_ptr(),
+                head_offsets.as_ptr(),
+                primes.as_ptr(),
+                1,
+                2,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Fail closed: invalid prime (0)
+        let bad_primes = [0i64];
+        let rc = unsafe {
+            axon_metal_engram_ngram_gather_f32(
+                ids.as_ptr(),
+                1,
+                2,
+                table2.as_ptr(),
+                table3.as_ptr(),
+                head_offsets.as_ptr(),
+                bad_primes.as_ptr(),
+                1,
+                2,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Zero-element call with null pointers must safely return 0 (no UB)
+        let rc = unsafe {
+            axon_metal_engram_ngram_gather_f32(
+                std::ptr::null(),
+                1,
+                2,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn test_compressed_block_pool_f32() {
+        // 1 batch, 3 seq (tests right padding!), d_idx = 2, block_size = 2 -> nb = 2
+        let tok_k: Vec<f32> = vec![1.0, 0.0, 0.5, 2.0, 3.0, 4.0];
+        let tok_g: Vec<f32> = vec![0.2, 0.8, 0.5];
+        let intra_ape: Vec<f32> = vec![0.1, 0.0, 0.2, 0.0];
+        let mut out: Vec<f32> = vec![0.0; 1 * 2 * 2];
+
+        let rc = unsafe {
+            axon_metal_compressed_block_pool_f32(
+                tok_k.as_ptr(),
+                tok_g.as_ptr(),
+                intra_ape.as_ptr(),
+                1,
+                3,
+                2,
+                2,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // Block 0: (([1.0, 0.0]+[0.1, 0.0])*0.2 + ([0.5, 2.0]+[0.2, 0.0])*0.8) / 1.0 = [0.78, 1.60]
+        assert!((out[0] - 0.78).abs() < 1e-5, "got {}", out[0]);
+        assert!((out[1] - 1.60).abs() < 1e-5, "got {}", out[1]);
+        // Block 1 (pos=2 only, pos=3 padded with g=0): ([3.0, 4.0]+[0.1, 0.0])*0.5 / 0.5 = [3.1, 4.0]
+        assert!((out[2] - 3.1).abs() < 1e-5, "got {}", out[2]);
+        assert!((out[3] - 4.0).abs() < 1e-5, "got {}", out[3]);
+
+        // Fail closed: block_size == 0
+        let rc = unsafe {
+            axon_metal_compressed_block_pool_f32(
+                tok_k.as_ptr(),
+                tok_g.as_ptr(),
+                intra_ape.as_ptr(),
+                1,
+                3,
+                2,
+                0,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Fail closed: null pointer
+        let rc = unsafe {
+            axon_metal_compressed_block_pool_f32(
+                std::ptr::null(),
+                tok_g.as_ptr(),
+                intra_ape.as_ptr(),
+                1,
+                3,
+                2,
+                2,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Zero-element call with null pointers must safely return 0 (no UB)
+        let rc = unsafe {
+            axon_metal_engram_ngram_gather_f32(
+                std::ptr::null(),
+                1,
+                2,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+}
+
 /// Zero-allocation unified numeric add: `a + b` as raw words. The result is the raw
 /// word; `u64::MAX` signals overflow / non-numeric operands (fail closed).
 #[no_mangle]

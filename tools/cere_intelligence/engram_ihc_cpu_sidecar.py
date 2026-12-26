@@ -11,12 +11,24 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_metal_rsi_accel = None
+try:
+    _mg_dir = Path(__file__).resolve().parent.parent / "metalgym"
+    if _mg_dir.is_dir() and str(_mg_dir) not in sys.path:
+        sys.path.insert(0, str(_mg_dir))
+    import metal_rsi_accel as _metal_rsi_accel  # noqa: PLC0415
+except Exception:
+    _metal_rsi_accel = None
 
 SCHEMA = "axon.engram_ihc_cpu_sidecar/1"
 # 8 distinct odd primes (one per lookup head) for collision-resistant n-gram hashing.
@@ -86,8 +98,8 @@ class EngramIHCCPUSidecar(nn.Module):
         self.predict_head = nn.Linear(d_model, vocab_size, bias=False)
         self.to("cpu")
 
-    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
-        """Causal O(1) prime-hashed 2-gram + 3-gram CPU lookup -> [B, T, d_model]."""
+    def lookup_pytorch(self, ids: torch.Tensor) -> torch.Tensor:
+        """Pure-PyTorch reference causal O(1) prime-hashed 2-gram + 3-gram lookup -> [B, T, d_model]."""
         if ids.device.type != "cpu":
             raise ValueError("EngramIHCCPUSidecar is strictly CPU-only")
         ids = ids.long()
@@ -108,6 +120,56 @@ class EngramIHCCPUSidecar(nn.Module):
             v3 = self.tables_3gram[h](_hash3(prev2, prev1, ids, p, h))
             heads.append(self.lookup_per_head_norms[h](0.5 * (v2 + v3)))
         return torch.cat(heads, dim=-1)
+
+    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
+        """Causal O(1) prime-hashed 2-gram + 3-gram CPU lookup -> [B, T, d_model].
+
+        In inference (`not self.training and not torch.is_grad_enabled()`), dispatches the
+        8-head hash+gather pass through `libaxon_metal.so` (`axon_metal_engram_ngram_gather_f32`).
+        """
+        if ids.device.type != "cpu":
+            raise ValueError("EngramIHCCPUSidecar is strictly CPU-only")
+        ids = ids.long()
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and _metal_rsi_accel is not None
+            and self.tables_2gram[0].weight.dtype == torch.float32
+        ):
+            try:
+                accel = _metal_rsi_accel.get_metal_rsi_accel()
+                if accel.available:
+                    # Cache flat contiguous tables keyed by parameter version counters for zero-copy speed
+                    ver = tuple(t.weight._version for t in self.tables_2gram) + tuple(
+                        t.weight._version for t in self.tables_3gram
+                    )
+                    cache = getattr(self, "_metal_table_cache", None)
+                    if cache is None or cache[0] != ver:
+                        t2 = np.ascontiguousarray(
+                            torch.cat([t.weight.detach() for t in self.tables_2gram], dim=0).numpy(),
+                            dtype=np.float32,
+                        )
+                        t3 = np.ascontiguousarray(
+                            torch.cat([t.weight.detach() for t in self.tables_3gram], dim=0).numpy(),
+                            dtype=np.float32,
+                        )
+                        offsets = np.cumsum([0, *self.primes[:-1]], dtype=np.uintp)
+                        primes_np = np.asarray(self.primes, dtype=np.int64)
+                        self._metal_table_cache = (ver, t2, t3, offsets, primes_np)
+                    _, t2, t3, offsets, primes_np = self._metal_table_cache
+                    gathered = accel.engram_ngram_gather_f32_numpy(
+                        ids, int(ids.shape[1]), t2, t3, offsets, primes_np, self.n_heads, self.d_head
+                    )
+                    if gathered is not None:
+                        h_t = torch.from_numpy(gathered)
+                        heads = [
+                            self.lookup_per_head_norms[h](h_t[:, :, h, :])
+                            for h in range(self.n_heads)
+                        ]
+                        return torch.cat(heads, dim=-1)
+            except Exception:
+                pass
+        return self.lookup_pytorch(ids)
 
     def forward(
         self,
@@ -189,15 +251,23 @@ def run_self_test() -> dict[str, Any]:
     max_abs_diff = max(max_abs_diff_4, max_abs_diff_3)
     assert max_abs_diff == 0.0, f"expected exact identity, got {max_abs_diff}"
 
-    # (b) O(1) CPU lookup latency for batch of 64 tokens
+    # (b) O(1) CPU lookup latency & @metal C-ABI parity vs PyTorch reference
+    model.eval()
     batch_ids = torch.randint(1, 64, (64, 16))
+    with torch.no_grad():
+        ref_out = model.lookup_pytorch(batch_ids)
+        metal_out = model.lookup(batch_ids)
+        metal_parity_diff = float((ref_out - metal_out).abs().max().item())
+    assert metal_parity_diff <= 1e-5, f"metal/pytorch engram parity drift: {metal_parity_diff}"
     model.lookup(batch_ids)  # warmup
     t0 = time.perf_counter()
     iters = 20
-    for _ in range(iters):
-        model.lookup(batch_ids)
+    with torch.no_grad():
+        for _ in range(iters):
+            model.lookup(batch_ids)
     latency_ms = (time.perf_counter() - t0) / iters * 1000.0
     assert latency_ms < 20.0, f"CPU lookup too slow: {latency_ms:.3f}ms"
+    model.train()
 
     # (c) Leakage-free CPU adaptation on factual/code 2-gram & 3-gram associations:
     # Context has length 3; target token is NEVER the final context token.
@@ -262,6 +332,7 @@ def run_self_test() -> dict[str, Any]:
         "schema": SCHEMA,
         "wrong_acc": wrong_acc,
         "identity_max_abs_diff": max_abs_diff,
+        "metal_parity_max_abs_diff": metal_parity_diff,
         "lookup_latency_ms_per_batch64": round(latency_ms, 4),
         "recall_before": round(recall_before, 4),
         "recall_after": round(recall_after, 4),

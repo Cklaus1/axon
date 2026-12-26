@@ -29,6 +29,7 @@ import torch.nn.functional as F
 SCHEMA = "axon.compressed_gated_sparse_indexer/1"
 
 _metal_ops = None
+_metal_rsi_accel = None
 try:
     _mg_dir = Path(__file__).resolve().parent.parent / "metalgym"
     if _mg_dir.is_dir() and str(_mg_dir) not in sys.path:
@@ -36,6 +37,10 @@ try:
     import torch_metal_ops as _metal_ops  # noqa: PLC0415
 except Exception:
     _metal_ops = None
+try:
+    import metal_rsi_accel as _metal_rsi_accel  # noqa: PLC0415
+except Exception:
+    _metal_rsi_accel = None
 
 
 class WeightedRMSNorm(nn.Module):
@@ -103,16 +108,38 @@ class CompressedGatedSparseIndexer(nn.Module):
 
         tok_k = self.token_key_norm(self.token_key_projection(h))  # [B, T, d_idx]
         tok_g = torch.sigmoid(self.key_gate_projection(h))  # [B, T, 1]
-        if pad > 0:
-            tok_k = F.pad(tok_k, (0, 0, 0, pad))
-            tok_g = F.pad(tok_g, (0, 0, 0, pad))
 
-        tok_k_grp = tok_k.view(B, nb, bs, self.d_idx) + self.intra_group_ape.to(tok_k.dtype).view(
-            1, 1, bs, self.d_idx
-        )
-        tok_g_grp = tok_g.view(B, nb, bs, 1)
-        g_sum = tok_g_grp.sum(dim=2).clamp_min(1e-6)
-        k_blk = self.key_norm((tok_k_grp * tok_g_grp).sum(dim=2) / g_sum)  # [B, nb, d_idx]
+        # Native zero-copy C-ABI 4x gated block-pool fastpath (CPU float32 inference only)
+        pooled = None
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and h.device.type == "cpu"
+            and h.dtype == torch.float32
+            and _metal_rsi_accel is not None
+        ):
+            try:
+                accel = _metal_rsi_accel.get_metal_rsi_accel()
+                if accel.available:
+                    pooled_np = accel.compressed_block_pool_f32_numpy(
+                        tok_k, tok_g.squeeze(-1), self.intra_group_ape, bs
+                    )
+                    if pooled_np is not None:
+                        pooled = torch.from_numpy(pooled_np)
+            except Exception:
+                pooled = None
+
+        if pooled is None:
+            if pad > 0:
+                tok_k = F.pad(tok_k, (0, 0, 0, pad))
+                tok_g = F.pad(tok_g, (0, 0, 0, pad))
+            tok_k_grp = tok_k.view(B, nb, bs, self.d_idx) + self.intra_group_ape.to(tok_k.dtype).view(
+                1, 1, bs, self.d_idx
+            )
+            tok_g_grp = tok_g.view(B, nb, bs, 1)
+            g_sum = tok_g_grp.sum(dim=2).clamp_min(1e-6)
+            pooled = (tok_k_grp * tok_g_grp).sum(dim=2) / g_sum
+        k_blk = self.key_norm(pooled)  # [B, nb, d_idx]
 
         q_idx = self.query_projection(h)  # [B, T, d_idx]
         head_w = F.softplus(self.head_weight_projection(h)).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
@@ -249,11 +276,20 @@ def run_self_test() -> dict[str, Any]:
             max_leak = max(max_leak, leak)
             assert leak == 0.0, f"future leak at cut={cut}: {leak}"
 
-    # (b) 4x block compression check on T=64 (nb == 16 for block_size=4)
+    # (b) 4x block compression check on T=64 (nb == 16 for block_size=4) + @metal C-ABI parity
     with torch.no_grad():
         x64 = torch.randn(1, 64, 64)
-        _ = attn(x64)
+        y_metal = attn(x64)
         stats64 = dict(attn.last_stats)
+    # Parity vs PyTorch reference path (grad enabled forces PyTorch path, non-multiple-of-4 T=23 tests padding)
+    x23 = torch.randn(2, 23, 64)
+    with torch.no_grad():
+        y23_metal = attn(x23)
+    attn.train()
+    y23_pt = attn(x23).detach()
+    attn.eval()
+    metal_parity_diff = float((y23_metal - y23_pt).abs().max().item())
+    assert metal_parity_diff <= 1e-5, f"metal/pytorch block-pool parity drift: {metal_parity_diff}"
     assert stats64["n_blocks"] == 16, stats64
     assert stats64["compression_ratio"] >= 3.5, stats64
 
@@ -334,6 +370,7 @@ def run_self_test() -> dict[str, Any]:
         "schema": SCHEMA,
         "wrong_acc": 0,
         "max_causal_leak": max_leak,
+        "metal_parity_max_abs_diff": metal_parity_diff,
         "stats_t64": stats64,
         "needle_acc": round(needle_acc, 4),
         "cuda_allocations": cuda_params,
