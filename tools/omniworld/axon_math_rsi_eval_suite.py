@@ -188,7 +188,12 @@ def lean_theorem_to_goal_state(formal_statement: str) -> tuple[str, str] | None:
                     continue
                 break
             goal = re.sub(r"\bReal\.sqrt\b", "sqrt", goal)
-            binders = [re.sub(r"\bReal\.sqrt\b", "sqrt", b) for b in binders]
+            goal = goal.replace("==", "=")
+            goal = re.sub(r"\bchoose\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\b", r"choose(\1, \2)", goal)
+            m_not_eq = re.match(r"^¬\s*\((.+?)\s*=\s*(.+)\)$", goal)
+            if m_not_eq:
+                goal = f"({m_not_eq.group(1).strip()}) != ({m_not_eq.group(2).strip()})"
+            binders = [re.sub(r"\bReal\.sqrt\b", "sqrt", b).replace("==", "=") for b in binders]
             lines = binders + [f"⊢ {goal}"]
             return name, "\n".join(lines)
         if rest[i] in "({[":

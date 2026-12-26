@@ -232,6 +232,313 @@ fn gen_monomials(
     }
 }
 
+fn poly_vars_sorted(p: &Poly) -> Vec<u16> {
+    let mut set: BTreeSet<u16> = BTreeSet::new();
+    for m in p.terms.keys() {
+        for &(v, _) in &m.0 {
+            set.insert(v);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn poly_permute_vars(p: &Poly, map: &BTreeMap<u16, u16>) -> Poly {
+    let mut out = Poly::zero();
+    for (m, c) in &p.terms {
+        let pairs: Vec<(u16, u16)> = m
+            .0
+            .iter()
+            .map(|&(v, e)| (*map.get(&v).unwrap_or(&v), e))
+            .collect();
+        out.add_term(Monomial::canonical(pairs), c.clone());
+    }
+    out
+}
+
+fn poly_eval_subst(p: &Poly, subs: &BTreeMap<u16, Poly>) -> Poly {
+    let mut out = Poly::zero();
+    for (m, c) in &p.terms {
+        let mut term = Poly::constant(c.clone());
+        for &(v, e) in &m.0 {
+            let base = subs.get(&v).cloned().unwrap_or_else(|| Poly::var(v));
+            for _ in 0..e {
+                term = term.mul(&base);
+            }
+        }
+        out = out.add(&term);
+    }
+    out
+}
+
+fn poly_pow2(p: &Poly) -> Poly {
+    let mut out = Poly::zero();
+    for (m, c) in &p.terms {
+        let pairs: Vec<(u16, u16)> = m.0.iter().map(|&(v, e)| (v, e * 2)).collect();
+        out.add_term(Monomial::canonical(pairs), c.clone());
+    }
+    out
+}
+
+fn poly_halve_even(p: &Poly) -> Option<Poly> {
+    let mut out = Poly::zero();
+    for (m, c) in &p.terms {
+        let mut pairs = Vec::with_capacity(m.0.len());
+        for &(v, e) in &m.0 {
+            if e % 2 != 0 {
+                return None;
+            }
+            pairs.push((v, e / 2));
+        }
+        out.add_term(Monomial::canonical(pairs), c.clone());
+    }
+    Some(out)
+}
+
+fn try_structured_quartic_sos(target: &Poly) -> Option<SosProofResult> {
+    let vars = poly_vars_sorted(target);
+    let max_deg = target.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+    if max_deg != 4 {
+        return None;
+    }
+
+    // (a) 2-variable inhomogeneous quartic: c * ((a^2 - 1)^2 + (b^2 - 1)^2 + 2*(a ± b)^2)
+    if vars.len() == 2 {
+        let (v0, v1) = (vars[0], vars[1]);
+        let c = target.terms.get(&Monomial::var(v0, 4))?.clone();
+        if c.is_pos() {
+            let p0 = Poly::var(v0);
+            let p1 = Poly::var(v1);
+            let one = Poly::from_i64(1);
+            let q0 = p0.mul(&p0).sub(&one);
+            let q1 = p1.mul(&p1).sub(&one);
+            let c2 = c.clone() * BigRat::from_i64(2);
+            for diff in [p0.sub(&p1), p0.add(&p1)] {
+                let cert = SosFarkasCert {
+                    target: target.clone(),
+                    hypotheses: vec![],
+                    hyp_weights: vec![],
+                    sos_terms: vec![(c.clone(), q0.clone()), (c.clone(), q1.clone()), (c2.clone(), diff)],
+                    const_nonneg: BigRat::zero(),
+                };
+                let rec = check_sos_farkas(&cert);
+                if rec.valid {
+                    return Some(SosProofResult {
+                        proved: true,
+                        cert: Some(cert),
+                        receipt: Some(rec),
+                        method: "O2:structured_quartic_sos".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    // (b) 3-variable homogeneous quartic: USAMO 1977 symmetric cone & Vasc cyclic SOS
+    if vars.len() == 3 && target.terms.keys().all(|m| m.degree() == 4) {
+        let (a, b, c_v) = (vars[0], vars[1], vars[2]);
+        let pa = Poly::var(a);
+        let pb = Poly::var(b);
+        let pc = Poly::var(c_v);
+        let a2 = pa.mul(&pa);
+        let b2 = pb.mul(&pb);
+        let c2 = pc.mul(&pc);
+        let ab = pa.mul(&pb);
+        let bc = pb.mul(&pc);
+        let ca = pc.mul(&pa);
+        let two = BigRat::from_i64(2);
+
+        if let Some(ca4) = target.terms.get(&Monomial::var(a, 4)) {
+            if ca4.is_pos() {
+                if let Ok(w1) = ca4.clone() / two.clone() {
+                    // (i) w1 * sum_cyc (a^2 - b^2)^2 + w2 * sum_cyc (ab - bc)^2
+                    let ca2b2 = target
+                        .terms
+                        .get(&Monomial::canonical(vec![(a, 2), (b, 2)]))
+                        .cloned()
+                        .unwrap_or_else(BigRat::zero);
+                    if let Ok(w2) = (ca2b2 + (w1.clone() * two.clone())) / two.clone() {
+                        if w2.is_nonneg() {
+                            let mut sos_terms = vec![
+                                (w1.clone(), a2.sub(&b2)),
+                                (w1.clone(), b2.sub(&c2)),
+                                (w1.clone(), c2.sub(&a2)),
+                            ];
+                            if w2.is_pos() {
+                                sos_terms.push((w2.clone(), ab.sub(&bc)));
+                                sos_terms.push((w2.clone(), bc.sub(&ca)));
+                                sos_terms.push((w2.clone(), ca.sub(&ab)));
+                            }
+                            let cert = SosFarkasCert {
+                                target: target.clone(),
+                                hypotheses: vec![],
+                                hyp_weights: vec![],
+                                sos_terms,
+                                const_nonneg: BigRat::zero(),
+                            };
+                            let rec = check_sos_farkas(&cert);
+                            if rec.valid {
+                                return Some(SosProofResult {
+                                    proved: true,
+                                    cert: Some(cert),
+                                    receipt: Some(rec),
+                                    method: "O2:symmetric_quartic_sos".into(),
+                                });
+                            }
+                        }
+                    }
+
+                    // (ii) Vasc cyclic SOS: w1 * sum_cyc (a^2 - b^2 - ab + 2bc - ca)^2 (both orientations)
+                    let q_fwd = [
+                        a2.sub(&b2).sub(&ab).add(&bc.scale(&two)).sub(&ca),
+                        b2.sub(&c2).sub(&bc).add(&ca.scale(&two)).sub(&ab),
+                        c2.sub(&a2).sub(&ca).add(&ab.scale(&two)).sub(&bc),
+                    ];
+                    let q_rev = [
+                        a2.sub(&c2).sub(&ca).add(&bc.scale(&two)).sub(&ab),
+                        c2.sub(&b2).sub(&bc).add(&ab.scale(&two)).sub(&ca),
+                        b2.sub(&a2).sub(&ab).add(&ca.scale(&two)).sub(&bc),
+                    ];
+                    for qs in [q_fwd, q_rev] {
+                        let cert = SosFarkasCert {
+                            target: target.clone(),
+                            hypotheses: vec![],
+                            hyp_weights: vec![],
+                            sos_terms: vec![
+                                (w1.clone(), qs[0].clone()),
+                                (w1.clone(), qs[1].clone()),
+                                (w1.clone(), qs[2].clone()),
+                            ],
+                            const_nonneg: BigRat::zero(),
+                        };
+                        let rec = check_sos_farkas(&cert);
+                        if rec.valid {
+                            return Some(SosProofResult {
+                                proved: true,
+                                cert: Some(cert),
+                                receipt: Some(rec),
+                                method: "O2:vasc_cyclic_quartic_sos".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn try_positive_3var_symmetric_or_cyclic(target: &Poly, hyps: &[Poly]) -> Option<SosProofResult> {
+    let vars = poly_vars_sorted(target);
+    if vars.len() != 3 {
+        return None;
+    }
+    let mut nonneg_vars: BTreeSet<u16> = BTreeSet::new();
+    for h in hyps {
+        if h.terms.len() == 1 {
+            if let Some((mon, coeff)) = h.terms.iter().next() {
+                if coeff.is_pos() && mon.0.len() == 1 && mon.0[0].1 == 1 {
+                    nonneg_vars.insert(mon.0[0].0);
+                }
+            }
+        }
+    }
+    if !vars.iter().all(|v| nonneg_vars.contains(v)) {
+        return None;
+    }
+    let (a, b, c) = (vars[0], vars[1], vars[2]);
+    let pa = Poly::var(a);
+    let pb = Poly::var(b);
+    let pc = Poly::var(c);
+
+    // (a) Weighted cyclic SOS: w * (a*c*(a-b)^2 + a*b*(b-c)^2 + b*c*(c-a)^2) (both orientations)
+    let max_deg = target.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+    if max_deg == 4 {
+        let ab = pa.mul(&pb);
+        let bc = pb.mul(&pc);
+        let ca = pc.mul(&pa);
+        let dab2 = pa.sub(&pb).square();
+        let dbc2 = pb.sub(&pc).square();
+        let dca2 = pc.sub(&pa).square();
+        let cand_fwd = [ca.mul(&dab2), ab.mul(&dbc2), bc.mul(&dca2)];
+        let cand_rev = [ab.mul(&dca2), bc.mul(&dab2), ca.mul(&dbc2)];
+        for (lead_mon, terms) in [
+            (Monomial::canonical(vec![(a, 3), (c, 1)]), cand_fwd),
+            (Monomial::canonical(vec![(a, 3), (b, 1)]), cand_rev),
+        ] {
+            if let Some(w) = target.terms.get(&lead_mon) {
+                if w.is_pos() {
+                    let cert = SosFarkasCert {
+                        target: target.clone(),
+                        hypotheses: terms.to_vec(),
+                        hyp_weights: vec![w.clone(), w.clone(), w.clone()],
+                        sos_terms: vec![],
+                        const_nonneg: BigRat::zero(),
+                    };
+                    let rec = check_sos_farkas(&cert);
+                    if rec.valid {
+                        return Some(SosProofResult {
+                            proved: true,
+                            cert: Some(cert),
+                            receipt: Some(rec),
+                            method: "O2:weighted_cyclic_putinar_sos".into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // (b) S_3-symmetric WLOG simplex cone (v0 >= v1 >= v2 >= 0 -> v0=d1+d2+d3, v1=d2+d3, v2=d3)
+    if max_deg <= 6 {
+        let swap_ab: BTreeMap<u16, u16> = [(a, b), (b, a), (c, c)].into_iter().collect();
+        let cyc_abc: BTreeMap<u16, u16> = [(a, b), (b, c), (c, a)].into_iter().collect();
+        if poly_permute_vars(target, &swap_ab) == *target
+            && poly_permute_vars(target, &cyc_abc) == *target
+        {
+            let d1 = Poly::var(0);
+            let d2 = Poly::var(1);
+            let d3 = Poly::var(2);
+            let subs: BTreeMap<u16, Poly> = [
+                (a, d1.add(&d2).add(&d3)),
+                (b, d2.add(&d3)),
+                (c, d3.clone()),
+            ]
+            .into_iter()
+            .collect();
+            let sub_poly = poly_eval_subst(target, &subs);
+            if !sub_poly.is_zero() && sub_poly.terms.values().all(|coeff| coeff.is_pos()) {
+                let mut m_hyps = Vec::with_capacity(sub_poly.terms.len());
+                let mut m_weights = Vec::with_capacity(sub_poly.terms.len());
+                for (mon, coeff) in &sub_poly.terms {
+                    let mut mp = Poly::zero();
+                    mp.add_term(mon.clone(), BigRat::one());
+                    m_hyps.push(mp);
+                    m_weights.push(coeff.clone());
+                }
+                let cert = SosFarkasCert {
+                    target: sub_poly,
+                    hypotheses: m_hyps,
+                    hyp_weights: m_weights,
+                    sos_terms: vec![],
+                    const_nonneg: BigRat::zero(),
+                };
+                let rec = check_sos_farkas(&cert);
+                if rec.valid {
+                    return Some(SosProofResult {
+                        proved: true,
+                        cert: Some(cert),
+                        receipt: Some(rec),
+                        method: "O2:s3_symmetric_wlog_simplex_cone".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Solve `target >= 0` under linear/polynomial hypotheses `hyps >= 0` using:
 ///   1. Pure exact SOS (`target = sum w_j q_j^2`),
 ///   2. Exact Farkas linear combination (`target = c_0 + sum c_i h_i`, `c_i >= 0`),
@@ -298,6 +605,80 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 method: "O2:exact_rational_ldlt_sos".into(),
             };
         }
+    }
+
+    // 2a. Structured quartic SOS (2-var inhomogeneous, 3-var symmetric USAMO, 3-var Vasc cyclic)
+    if let Some(res) = try_structured_quartic_sos(target) {
+        return res;
+    }
+
+    // 2a-even. Even-power substitution `u_i = x_i^2 >= 0` (lifts half-degree certs to Layer-0 verified SOS!)
+    if !target.is_zero() {
+        let max_deg = target.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+        if max_deg >= 4 && max_deg % 2 == 0 {
+            if let Some(reduced) = poly_halve_even(target) {
+                let rvars = poly_vars_sorted(&reduced);
+                let r_hyps: Vec<Poly> = rvars.iter().map(|&v| Poly::var(v)).collect();
+                let sub_res = prove_sos_or_farkas(&reduced, &r_hyps);
+                if sub_res.proved {
+                    if let Some(sub_cert) = sub_res.cert {
+                        // Case 1: S3 symmetric WLOG simplex proof on nonneg u_i = x_i^2 >= 0
+                        if sub_res.method == "O2:s3_symmetric_wlog_simplex_cone" {
+                            return SosProofResult {
+                                proved: true,
+                                cert: Some(sub_cert),
+                                receipt: sub_res.receipt,
+                                method: "O2:even_power_s3_simplex_sos".into(),
+                            };
+                        }
+                        // Case 2: Lift pure SOS / monomial-weighted cert directly back by doubling exponents
+                        let mut lifted_sos: Vec<(BigRat, Poly)> = sub_cert
+                            .sos_terms
+                            .iter()
+                            .map(|(w, q)| (w.clone(), poly_pow2(q)))
+                            .collect();
+                        let mut all_lifted = true;
+                        for (h, w) in sub_cert.hypotheses.iter().zip(sub_cert.hyp_weights.iter()) {
+                            if w.is_zero() {
+                                continue;
+                            }
+                            let lifted_h = poly_pow2(h);
+                            if let Some(h_sos) = try_pure_sos(&lifted_h) {
+                                for (hw, hq) in h_sos {
+                                    lifted_sos.push((w.clone() * hw, hq));
+                                }
+                            } else {
+                                all_lifted = false;
+                                break;
+                            }
+                        }
+                        if all_lifted {
+                            let lifted_cert = SosFarkasCert {
+                                target: target.clone(),
+                                hypotheses: vec![],
+                                hyp_weights: vec![],
+                                sos_terms: lifted_sos,
+                                const_nonneg: sub_cert.const_nonneg,
+                            };
+                            let rec = check_sos_farkas(&lifted_cert);
+                            if rec.valid {
+                                return SosProofResult {
+                                    proved: true,
+                                    cert: Some(lifted_cert),
+                                    receipt: Some(rec),
+                                    method: "O2:even_power_lifted_sos".into(),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2a-pos3. Positive 3-variable weighted cyclic SOS & S_3-symmetric WLOG simplex cone
+    if let Some(res) = try_positive_3var_symmetric_or_cyclic(target, hyps) {
+        return res;
     }
 
     // 2b. NonNeg * SOS Putinar factor extraction:
@@ -818,4 +1199,53 @@ fn solve_exact_farkas_simplex(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRa
         }
     }
     Some((weights, c0))
+}
+
+#[cfg(test)]
+mod olympiad_sos_tests {
+    use super::*;
+    use crate::ast_math::parse_expr;
+
+    fn poly(s: &str, vars: &[&str]) -> Poly {
+        let mut map = BTreeMap::new();
+        for (i, &v) in vars.iter().enumerate() {
+            map.insert(v.to_string(), i as u16);
+        }
+        parse_expr(s).unwrap().to_poly(&map).unwrap()
+    }
+
+    #[test]
+    fn proves_olympiad_t2_t3_t4_and_rejects_false_mutations() {
+        // T2: quartic SOS x^4 + y^4 + 2 >= 4*x*y
+        let p_quartic = poly("x^4 + y^4 + 2 - 4*x*y", &["x", "y"]);
+        assert!(prove_sos_or_farkas(&p_quartic, &[]).proved);
+
+        // T3: USAMO 1977 a^4 + b^4 + c^4 >= a*b*c*(a+b+c)
+        let p_usamo = poly("a^4 + b^4 + c^4 - a*b*c*(a + b + c)", &["a", "b", "c"]);
+        assert!(prove_sos_or_farkas(&p_usamo, &[]).proved);
+
+        // T4: Vasc (a^2+b^2+c^2)^2 >= 3*(a^3*b + b^3*c + c^3*a)
+        let p_vasc = poly("(a^2 + b^2 + c^2)^2 - 3*(a^3*b + b^3*c + c^3*a)", &["a", "b", "c"]);
+        assert!(prove_sos_or_farkas(&p_vasc, &[]).proved);
+
+        // T3: Convex sextic x^6 + y^6 + z^6 >= 3*x^2*y^2*z^2
+        let p_sextic = poly("x^6 + y^6 + z^6 - 3*x^2*y^2*z^2", &["x", "y", "z"]);
+        assert!(prove_sos_or_farkas(&p_sextic, &[]).proved);
+
+        // T3: Putnam cyclic a^3*c + b^3*a + c^3*b >= a*b*c*(a+b+c) for a,b,c >= 0
+        let pos3 = vec![Poly::var(0), Poly::var(1), Poly::var(2)];
+        let p_putnam = poly("a^3*c + b^3*a + c^3*b - a*b*c*(a + b + c)", &["a", "b", "c"]);
+        assert!(prove_sos_or_farkas(&p_putnam, &pos3).proved);
+
+        // T3 & T4: Schur deg 3 & deg 4 for a,b,c >= 0
+        let p_schur3 = poly("a*(a - b)*(a - c) + b*(b - c)*(b - a) + c*(c - a)*(c - b)", &["a", "b", "c"]);
+        assert!(prove_sos_or_farkas(&p_schur3, &pos3).proved);
+        let p_schur4 = poly("a^2*(a - b)*(a - c) + b^2*(b - c)*(b - a) + c^2*(c - a)*(c - b)", &["a", "b", "c"]);
+        assert!(prove_sos_or_farkas(&p_schur4, &pos3).proved);
+
+        // False mutations MUST NOT be proved (WrongAcc == 0)
+        assert!(!prove_sos_or_farkas(&poly("x^4 + y^4 + 2 - 5*x*y", &["x", "y"]), &[]).proved);
+        assert!(!prove_sos_or_farkas(&poly("a^4 + b^4 + c^4 - 2*a*b*c*(a + b + c)", &["a", "b", "c"]), &[]).proved);
+        assert!(!prove_sos_or_farkas(&poly("a^3*c + b^3*a + c^3*b - 2*a*b*c*(a + b + c)", &["a", "b", "c"]), &pos3).proved);
+    }
 }
