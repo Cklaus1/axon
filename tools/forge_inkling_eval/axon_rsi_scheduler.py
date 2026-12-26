@@ -276,6 +276,16 @@ def ranked_jobs(args: argparse.Namespace, now: float | None = None) -> list[dict
     multi = _load_json(args.multi_eval, {})
     state = load_state(args)
     candidates = _collect_candidates(roi_data, manifest_data, state)
+    hibernated_until: dict[str, float] = (
+        {str(k): _num(v) for k, v in (state.get("hibernated_until_ts") or {}).items()}
+        if isinstance(state.get("hibernated_until_ts"), dict)
+        else {}
+    )
+    candidates = [
+        j
+        for j in candidates
+        if hibernated_until.get(str(j.get("name") or j.get("job_name") or j.get("id") or "unknown"), 0.0) <= (now if now is not None else time.time())
+    ]
     out = [
         {
             "name": str(j["name"]),
@@ -311,7 +321,24 @@ def save_state(args: argparse.Namespace, state: dict[str, Any]) -> None:
 
 def _status(args: argparse.Namespace) -> dict[str, Any]:
     gpu_free, cpu_free = _probe_slots(args)
-    jobs = ranked_jobs(args)
+    now_t = time.time()
+    st = load_state(args)
+    hibernated_until: dict[str, float] = (
+        {str(k): _num(v) for k, v in (st.get("hibernated_until_ts") or {}).items()}
+        if isinstance(st.get("hibernated_until_ts"), dict)
+        else {}
+    )
+    jobs = ranked_jobs(args, now_t)
+    hibernated = [
+        {
+            "name": n,
+            "until_ts": u,
+            "remaining_hours": round(max(0.0, u - now_t) / 3600.0, 3),
+            "consecutive_zero_yield": int((st.get("consecutive_zero_yield") or {}).get(n, 0)) if isinstance(st.get("consecutive_zero_yield"), dict) else 0,
+        }
+        for n, u in hibernated_until.items()
+        if u > now_t
+    ]
     return {
         "schema": "axon.rsi.scheduler_status/1",
         "paused": os.path.exists(args.pause_file),
@@ -321,6 +348,7 @@ def _status(args: argparse.Namespace) -> dict[str, Any]:
         "gpu0_slot_free": gpu_free,
         "cpu_heavy_free_slots": cpu_free,
         "total_queued_jobs": len(jobs),
+        "hibernated_jobs": hibernated,
         "top_jobs": [
             {"name": j["name"], "unit": j["unit"], "lane": j["lane"], "score": j["score"]}
             for j in jobs[:10]
@@ -369,12 +397,18 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         return {"status": "PAUSED", "paused": True, "dispatched": [], "planned": []}
 
     gpu_free, cpu_free = _probe_slots(args)
+    now_t = time.time()
+    hibernated_until: dict[str, float] = (
+        {str(k): _num(v) for k, v in (state.get("hibernated_until_ts") or {}).items()}
+        if isinstance(state.get("hibernated_until_ts"), dict)
+        else {}
+    )
     remaining = {"gpu0_train": 1 if gpu_free else 0, "cpu_heavy": cpu_free}
     dispatched: list[dict[str, Any]] = []
     planned: list[dict[str, Any]] = []
     max_disp = args.max_dispatch if args.max_dispatch is not None else 3
 
-    for job in ranked_jobs(args):
+    for job in ranked_jobs(args, now_t):
         if len(dispatched) + len(planned) >= max_disp:
             break
         if remaining.get(job["lane"], 0) <= 0:
@@ -508,6 +542,23 @@ def _self_test() -> int:
         assert os.path.exists(state) and json.loads(Path(state).read_text())["paused"] is False
         assert not any(n.startswith("state.json.tmp") for n in os.listdir(td))
 
+        # 6. Auto-hibernation: 5 consecutive zero-yield cycles excludes from --tick --dry-run
+        for i in range(5):
+            r = _run_cli(*base, "--record-yield", f"cold-cpu:0", "--hibernate-threshold", "5")
+            assert r["ok"] is True, r
+        assert any(h["name"] == "cold-cpu" for h in _run_cli(*base, "--status")["hibernated_jobs"]), "expected cold-cpu hibernated"
+        plan = _run_cli(*base, "--tick", "--dry-run", "--max-dispatch", "10")
+        assert all(j["name"] != "cold-cpu" for j in plan["planned"]), f"cold-cpu must be skipped while hibernated: {plan}"
+
+        # 7. Positive yield or explicit --wake clears hibernation and restores eligibility immediately
+        _run_cli(*base, "--wake", "cold-cpu")
+        st_wake = _run_cli(*base, "--status")
+        assert all(h["name"] != "cold-cpu" for h in st_wake["hibernated_jobs"]), "--wake must clear hibernation"
+        _run_cli(*base, "--record-yield", "cold-cpu:1", "--hibernate-threshold", "5")
+        st_pos = _run_cli(*base, "--status")
+        assert "cold-cpu" not in [h["name"] for h in st_pos["hibernated_jobs"]], "positive yield must reset hibernation"
+        assert any(t["name"] == "cold-cpu" for t in st_pos["top_jobs"]), "positive yield must restore eligibility in top_jobs"
+
     print(json.dumps({"self_test": "ok"}))
     return 0
 
@@ -529,10 +580,41 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tick", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-dispatch", type=int, default=None)
+    p.add_argument("--hibernate-threshold", type=int, default=5)
+    p.add_argument("--hibernate-hours", type=float, default=24.0)
+    p.add_argument("--record-yield", default=None)
+    p.add_argument("--wake", default=None)
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)
     if args.self_test:
         return _self_test()
+    if args.record_yield:
+        job, _, yield_str = args.record_yield.partition(":")
+        yield_int = int(float(yield_str)) if yield_str else 0
+        s = load_state(args)
+        cnt = s.setdefault("consecutive_zero_yield", {})
+        hib = s.setdefault("hibernated_until_ts", {})
+        if yield_int <= 0:
+            cnt[job] = int(cnt.get(job, 0)) + 1
+            if int(cnt[job]) >= max(1, args.hibernate_threshold):
+                hib[job] = time.time() + args.hibernate_hours * 3600.0
+        else:
+            cnt[job] = 0
+            hib.pop(job, None)
+        s["last_yield_record"] = datetime.now(timezone.utc).isoformat()
+        save_state(args, s)
+        print(json.dumps({"ok": True, "job": job, "yield": yield_int, "zero_yield_streak": cnt[job]}))
+        return 0
+    if args.wake:
+        s = load_state(args)
+        if isinstance(s.get("hibernated_until_ts"), dict):
+            s["hibernated_until_ts"].pop(args.wake, None)
+        if isinstance(s.get("consecutive_zero_yield"), dict):
+            s["consecutive_zero_yield"][args.wake] = 0
+        s["last_wake"] = datetime.now(timezone.utc).isoformat()
+        save_state(args, s)
+        print(json.dumps({"woken": args.wake}))
+        return 0
     if args.pause:
         os.makedirs(os.path.dirname(args.pause_file) or ".", exist_ok=True)
         Path(args.pause_file).write_text("paused\n", encoding="utf-8")
