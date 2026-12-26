@@ -2225,7 +2225,12 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
         it.fold(first, |acc, t| MathExpr::Add(Box::new(acc), Box::new(t)))
     }
 
-    fn lower_ln_arg(arg: &MathExpr, atoms: &mut BTreeMap<String, (String, bool)>, nonzero_vars: &[String]) -> Option<MathExpr> {
+    fn lower_ln_arg(
+        arg: &MathExpr,
+        atoms: &mut BTreeMap<String, (String, bool)>,
+        ne1_vars: &[String],
+        ne0_vars: &[String],
+    ) -> Option<MathExpr> {
         if let Some(c) = eval_const_i64(arg) {
             if c >= 1 {
                 return Some(prime_factor_log(c, atoms));
@@ -2233,24 +2238,38 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             return None;
         }
         match arg {
-            MathExpr::Mul(a, b) => Some(MathExpr::Add(
-                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
-                Box::new(lower_ln_arg(b, atoms, nonzero_vars)?),
-            )),
-            MathExpr::Div(a, b) => Some(MathExpr::Sub(
-                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
-                Box::new(lower_ln_arg(b, atoms, nonzero_vars)?),
-            )),
+            // Soundness: `ln(a * b) = ln(a) + ln(b)` and `ln(a / b) = ln(a) - ln(b)` hold ONLY
+            // when both `a != 0` and `b != 0` (`Real.log 0 = 0` in Lean 4 Mathlib!).
+            MathExpr::Mul(a, b) => {
+                if is_known_nonzero_log_arg(a, ne0_vars) && is_known_nonzero_log_arg(b, ne0_vars) {
+                    Some(MathExpr::Add(
+                        Box::new(lower_ln_arg(a, atoms, ne1_vars, ne0_vars)?),
+                        Box::new(lower_ln_arg(b, atoms, ne1_vars, ne0_vars)?),
+                    ))
+                } else {
+                    None
+                }
+            }
+            MathExpr::Div(a, b) => {
+                if is_known_nonzero_log_arg(a, ne0_vars) && is_known_nonzero_log_arg(b, ne0_vars) {
+                    Some(MathExpr::Sub(
+                        Box::new(lower_ln_arg(a, atoms, ne1_vars, ne0_vars)?),
+                        Box::new(lower_ln_arg(b, atoms, ne1_vars, ne0_vars)?),
+                    ))
+                } else {
+                    None
+                }
+            }
             MathExpr::Pow(a, k) => Some(MathExpr::Mul(
                 Box::new(MathExpr::IntLit(*k as i64)),
-                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+                Box::new(lower_ln_arg(a, atoms, ne1_vars, ne0_vars)?),
             )),
             MathExpr::PowExpr(a, exp) => {
                 let k = eval_const_i64(exp)?;
                 if k >= 0 {
                     Some(MathExpr::Mul(
                         Box::new(MathExpr::IntLit(k)),
-                        Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+                        Box::new(lower_ln_arg(a, atoms, ne1_vars, ne0_vars)?),
                     ))
                 } else {
                     None
@@ -2258,7 +2277,7 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             }
             MathExpr::Var(v) => {
                 let key = format!("var_{v}");
-                let is_nz = nonzero_vars.iter().any(|nv| nv == v);
+                let is_nz = ne1_vars.iter().any(|nv| nv == v);
                 let vname = if let Some((vn, prev_nz)) = atoms.get_mut(&key) {
                     if is_nz { *prev_nz = true; }
                     vn.clone()
@@ -2273,15 +2292,20 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
-    fn lower_expr_ln(e: &MathExpr, atoms: &mut BTreeMap<String, (String, bool)>, nonzero_vars: &[String]) -> Option<MathExpr> {
+    fn lower_expr_ln(
+        e: &MathExpr,
+        atoms: &mut BTreeMap<String, (String, bool)>,
+        ne1_vars: &[String],
+        ne0_vars: &[String],
+    ) -> Option<MathExpr> {
         Some(match e {
-            MathExpr::Ln(inner) => lower_ln_arg(inner, atoms, nonzero_vars)?,
-            MathExpr::Neg(a) => MathExpr::Neg(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?)),
-            MathExpr::Add(a, b) => MathExpr::Add(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
-            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
-            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
-            MathExpr::Div(a, b) => MathExpr::Div(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
-            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), *k),
+            MathExpr::Ln(inner) => lower_ln_arg(inner, atoms, ne1_vars, ne0_vars)?,
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?)),
+            MathExpr::Add(a, b) => MathExpr::Add(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?), Box::new(lower_expr_ln(b, atoms, ne1_vars, ne0_vars)?)),
+            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?), Box::new(lower_expr_ln(b, atoms, ne1_vars, ne0_vars)?)),
+            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?), Box::new(lower_expr_ln(b, atoms, ne1_vars, ne0_vars)?)),
+            MathExpr::Div(a, b) => MathExpr::Div(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?), Box::new(lower_expr_ln(b, atoms, ne1_vars, ne0_vars)?)),
+            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(lower_expr_ln(a, atoms, ne1_vars, ne0_vars)?), *k),
             MathExpr::SumRange { var, lo, hi, body } if *lo <= *hi && (*hi - *lo) <= 128 => {
                 // Expand bounded `SumRange` over log ratios `c_k * (v_num / v_den)` and combine exact `BigRat` sums!
                 fn as_scaled_var(e: &MathExpr) -> Option<(BigRat, String)> {
@@ -2309,7 +2333,7 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
                 let mut lowered_terms: Vec<MathExpr> = Vec::with_capacity(n_terms.min(25));
                 for k in *lo..=*hi {
                     let sub_e = body.substitute(var, &MathExpr::IntLit(k));
-                    let lt = lower_expr_ln(&sub_e, atoms, nonzero_vars)?;
+                    let lt = lower_expr_ln(&sub_e, atoms, ne1_vars, ne0_vars)?;
                     if all_ratio {
                         let mut matched = false;
                         if let MathExpr::Div(num, den) = &lt {
@@ -2374,9 +2398,15 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
     // Check which variables satisfy `v != 1` or `v > 0`
     let mut ne1_vars: Vec<String> = Vec::new();
     let mut pos_vars: Vec<String> = Vec::new();
+    let mut ne0_vars: Vec<String> = Vec::new();
     for (v, d) in &conj.vars {
-        if *d == VarDomain::PosReal && !pos_vars.contains(v) {
-            pos_vars.push(v.clone());
+        if *d == VarDomain::PosReal {
+            if !pos_vars.contains(v) {
+                pos_vars.push(v.clone());
+            }
+            if !ne0_vars.contains(v) {
+                ne0_vars.push(v.clone());
+            }
         }
     }
     for h in &flat_hyps {
@@ -2385,11 +2415,44 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             | MathPred::Ne(MathExpr::IntLit(1), MathExpr::Var(v)) => {
                 if !ne1_vars.contains(v) { ne1_vars.push(v.clone()); }
             }
+            MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Ne(MathExpr::IntLit(0), MathExpr::Var(v))
+            | MathPred::Lt(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Gt(MathExpr::IntLit(0), MathExpr::Var(v)) => {
+                if !ne0_vars.contains(v) { ne0_vars.push(v.clone()); }
+            }
+            MathPred::Eq(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Eq(MathExpr::IntLit(c), MathExpr::Var(v)) if *c != 0 => {
+                if !ne0_vars.contains(v) { ne0_vars.push(v.clone()); }
+            }
             MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c))
             | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
                 if *c >= 0 =>
             {
                 if !pos_vars.contains(v) { pos_vars.push(v.clone()); }
+                if !ne0_vars.contains(v) { ne0_vars.push(v.clone()); }
+            }
+            MathPred::Eq(MathExpr::Mul(a, b), rhs) | MathPred::Eq(rhs, MathExpr::Mul(a, b)) => {
+                // In an integral domain, `a * b == c` with `c != 0` implies every multiplicative factor is nonzero!
+                if let Some(c) = eval_const_i64(rhs) {
+                    if c != 0 {
+                        fn collect_mul_vars(e: &MathExpr, out: &mut Vec<String>) {
+                            match e {
+                                MathExpr::Var(v) => {
+                                    if !out.contains(v) { out.push(v.clone()); }
+                                }
+                                MathExpr::Mul(x, y) => {
+                                    collect_mul_vars(x, out);
+                                    collect_mul_vars(y, out);
+                                }
+                                MathExpr::Pow(x, k) if *k >= 1 => collect_mul_vars(x, out),
+                                _ => {}
+                            }
+                        }
+                        collect_mul_vars(a, &mut ne0_vars);
+                        collect_mul_vars(b, &mut ne0_vars);
+                    }
+                }
             }
             _ => {}
         }
@@ -2409,17 +2472,35 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
+    /// Whether `e` is provably nonzero under the known-nonzero variable facts `ne0_vars`:
+    /// nonzero constant, variable in `ne0_vars`, or recursive `Mul`/`Div`/`Pow`/`PowExpr` of nonzero args.
+    fn is_known_nonzero_log_arg(e: &MathExpr, ne0_vars: &[String]) -> bool {
+        if let Some(c) = eval_const_i64(e) {
+            return c != 0;
+        }
+        match e {
+            MathExpr::Var(v) => ne0_vars.iter().any(|nv| nv == v),
+            MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
+                is_known_nonzero_log_arg(a, ne0_vars) && is_known_nonzero_log_arg(b, ne0_vars)
+            }
+            MathExpr::Pow(a, _) | MathExpr::Neg(a) | MathExpr::PowExpr(a, _) => {
+                is_known_nonzero_log_arg(a, ne0_vars)
+            }
+            _ => false,
+        }
+    }
+
     let mut atoms: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let MathPred::Eq(ga, gb) = &conj.goal else { return fail };
     let (nga, ngb) = if has_ln_pred(&conj.goal) {
-        let (Some(a), Some(b)) = (lower_expr_ln(ga, &mut atoms, &ne1_vars), lower_expr_ln(gb, &mut atoms, &ne1_vars)) else {
+        let (Some(a), Some(b)) = (lower_expr_ln(ga, &mut atoms, &ne1_vars, &ne0_vars), lower_expr_ln(gb, &mut atoms, &ne1_vars, &ne0_vars)) else {
             return fail;
         };
         (a, b)
     } else if is_strictly_pos_mul_expr(ga, &pos_vars) && is_strictly_pos_mul_expr(gb, &pos_vars) {
         // Soundness: `ln` is strictly increasing (injective) on `(0, +inf)`, so for positive `ga, gb`,
         // `ln(ga) == ln(gb)` implies `ga == gb` (e.g. `aime_1984_p5`: `a * b == 512`)!
-        let (Some(a), Some(b)) = (lower_ln_arg(ga, &mut atoms, &ne1_vars), lower_ln_arg(gb, &mut atoms, &ne1_vars)) else {
+        let (Some(a), Some(b)) = (lower_ln_arg(ga, &mut atoms, &ne1_vars, &ne0_vars), lower_ln_arg(gb, &mut atoms, &ne1_vars, &ne0_vars)) else {
             return fail;
         };
         (a, b)
@@ -2431,7 +2512,7 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
     for h in &flat_hyps {
         if has_ln_pred(h) {
             if let MathPred::Eq(a, b) = h {
-                if let (Some(na), Some(nb)) = (lower_expr_ln(a, &mut atoms, &ne1_vars), lower_expr_ln(b, &mut atoms, &ne1_vars)) {
+                if let (Some(na), Some(nb)) = (lower_expr_ln(a, &mut atoms, &ne1_vars, &ne0_vars), lower_expr_ln(b, &mut atoms, &ne1_vars, &ne0_vars)) {
                     new_hyps.push(MathPred::Eq(na, nb));
                 }
             }
@@ -2439,7 +2520,7 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             // Lift positive product equation `a * b == c` (`c >= 2`) to `ln(a) + ln(b) == ln(c)`!
             if let Some(c) = eval_const_i64(rhs) {
                 if c >= 2 {
-                    if let (Some(la), Some(lb)) = (lower_ln_arg(a, &mut atoms, &ne1_vars), lower_ln_arg(b, &mut atoms, &ne1_vars)) {
+                    if let (Some(la), Some(lb)) = (lower_ln_arg(a, &mut atoms, &ne1_vars, &ne0_vars), lower_ln_arg(b, &mut atoms, &ne1_vars, &ne0_vars)) {
                         let lc = prime_factor_log(c, &mut atoms);
                         new_hyps.push(MathPred::Eq(MathExpr::Add(Box::new(la), Box::new(lb)), lc));
                     }
@@ -4078,4 +4159,55 @@ pub fn prove_divisor_enum(conj: &Conjecture) -> NumberProofResult {
     }
 
     fail
+}
+
+#[cfg(test)]
+mod o6i_log_tests {
+    use super::*;
+    use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
+
+    #[test]
+    fn test_log_homomorphism_rejects_zero_mul() {
+        // `x = 0 |- ln(x * 2) = ln(x) + ln(2)` is FALSE (ln 0 undefined / 0 in Lean), must NOT be proved.
+        let false_conj = Conjecture {
+            name: "o6i_zero_mul".into(),
+            domain: "math".into(),
+            vars: vec![("x".to_string(), VarDomain::Real)],
+            hypotheses: vec![MathPred::Eq(MathExpr::Var("x".into()), MathExpr::IntLit(0))],
+            goal: MathPred::Eq(
+                MathExpr::Ln(Box::new(MathExpr::Mul(
+                    Box::new(MathExpr::Var("x".into())),
+                    Box::new(MathExpr::IntLit(2)),
+                ))),
+                MathExpr::Add(
+                    Box::new(MathExpr::Ln(Box::new(MathExpr::Var("x".into())))),
+                    Box::new(MathExpr::Ln(Box::new(MathExpr::IntLit(2)))),
+                ),
+            ),
+            description: String::new(),
+        };
+        let res = prove_log_algebraic(&false_conj);
+        assert!(!res.proved, "soundness: x = 0 must not prove ln(x * 2) = ln(x) + ln(2)");
+
+        // `0 < x |- ln(x * 2) = ln(x) + ln(2)` IS proved via the homomorphism lowering.
+        let true_conj = Conjecture {
+            name: "o6i_pos_mul".into(),
+            domain: "math".into(),
+            vars: vec![("x".to_string(), VarDomain::PosReal)],
+            hypotheses: vec![],
+            goal: MathPred::Eq(
+                MathExpr::Ln(Box::new(MathExpr::Mul(
+                    Box::new(MathExpr::Var("x".into())),
+                    Box::new(MathExpr::IntLit(2)),
+                ))),
+                MathExpr::Add(
+                    Box::new(MathExpr::Ln(Box::new(MathExpr::Var("x".into())))),
+                    Box::new(MathExpr::Ln(Box::new(MathExpr::IntLit(2)))),
+                ),
+            ),
+            description: String::new(),
+        };
+        let res2 = prove_log_algebraic(&true_conj);
+        assert!(res2.proved, "0 < x must prove ln(x * 2) = ln(x) + ln(2)");
+    }
 }
