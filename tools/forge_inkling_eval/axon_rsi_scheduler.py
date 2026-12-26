@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import glob
+import gzip
 import json
 import os
 import shlex
@@ -29,6 +31,9 @@ DEFAULT_STATE = "/var/lib/axon-forge/telemetry/axon_rsi_scheduler_state.json"
 DEFAULT_PAUSE = "/var/lib/axon-forge/telemetry/RSI_GLOBAL_PAUSE"
 DEFAULT_GPU0_LOCK = "/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock"
 DEFAULT_LOCK_DIR = "/run/lock"
+DEFAULT_TELEMETRY_DIR = '/var/lib/axon-forge/telemetry'
+DEFAULT_TRIAGE_ALERTS = '/var/lib/axon-forge/telemetry/axon_rsi_triage_alerts.jsonl'
+ROTATABLE_TELEMETRY_FILES = ('loopgate_tee_trajectories.jsonl', 'request_outcome_links.jsonl', 'fusen_routing.jsonl', 'pipeline_spans.jsonl')
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "axon_rsi_guard.py")
 LANES = ("gpu0_train", "cpu_heavy")
 CAPACITY = {"gpu0_train": 1, "cpu_heavy": 2}
@@ -328,12 +333,18 @@ def _status(args: argparse.Namespace) -> dict[str, Any]:
         if isinstance(st.get("hibernated_until_ts"), dict)
         else {}
     )
+    hibernated_reasons: dict[str, str] = (
+        {str(k): str(v) for k, v in (st.get("hibernated_reasons") or {}).items()}
+        if isinstance(st.get("hibernated_reasons"), dict)
+        else {}
+    )
     jobs = ranked_jobs(args, now_t)
     hibernated = [
         {
             "name": n,
             "until_ts": u,
             "remaining_hours": round(max(0.0, u - now_t) / 3600.0, 3),
+            "reason": hibernated_reasons.get(n, "zero_yield"),
             "consecutive_zero_yield": int((st.get("consecutive_zero_yield") or {}).get(n, 0)) if isinstance(st.get("consecutive_zero_yield"), dict) else 0,
         }
         for n, u in hibernated_until.items()
@@ -389,20 +400,24 @@ def _dispatch(args: argparse.Namespace, job: dict[str, Any]) -> dict[str, Any]:
 
 
 def do_tick(args: argparse.Namespace) -> dict[str, Any]:
+    hygiene: dict[str, Any] | None = None
+    if getattr(args, "with_hygiene", False):
+        hygiene = do_hygiene(args)
+
     state = load_state(args)
     ts_utc = datetime.now(timezone.utc).isoformat()
     if os.path.exists(args.pause_file):
         state.update({"paused": True, "last_tick": ts_utc, "status": "PAUSED", "planned": [], "dispatched": []})
+        if hygiene is not None:
+            state["last_hygiene"] = hygiene
         save_state(args, state)
-        return {"status": "PAUSED", "paused": True, "dispatched": [], "planned": []}
+        out_paused: dict[str, Any] = {"status": "PAUSED", "paused": True, "dispatched": [], "planned": []}
+        if hygiene is not None:
+            out_paused["hygiene"] = hygiene
+        return out_paused
 
     gpu_free, cpu_free = _probe_slots(args)
     now_t = time.time()
-    hibernated_until: dict[str, float] = (
-        {str(k): _num(v) for k, v in (state.get("hibernated_until_ts") or {}).items()}
-        if isinstance(state.get("hibernated_until_ts"), dict)
-        else {}
-    )
     remaining = {"gpu0_train": 1 if gpu_free else 0, "cpu_heavy": cpu_free}
     dispatched: list[dict[str, Any]] = []
     planned: list[dict[str, Any]] = []
@@ -431,8 +446,10 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         "planned": planned,
         "dispatched": dispatched,
     })
+    if hygiene is not None:
+        state["last_hygiene"] = hygiene
     save_state(args, state)
-    return {
+    out: dict[str, Any] = {
         "status": "OK",
         "paused": False,
         "gpu0_slot_free": gpu_free,
@@ -440,6 +457,9 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         "dispatched": dispatched,
         "planned": planned,
     }
+    if hygiene is not None:
+        out["hygiene"] = hygiene
+    return out
 
 
 def _run_cli(*a: str) -> dict[str, Any]:
@@ -559,8 +579,262 @@ def _self_test() -> int:
         assert "cold-cpu" not in [h["name"] for h in st_pos["hibernated_jobs"]], "positive yield must reset hibernation"
         assert any(t["name"] == "cold-cpu" for t in st_pos["top_jobs"]), "positive yield must restore eligibility in top_jobs"
 
+        # 8. Telemetry JSONL copytruncate+gzip rotation & frozen baseline protection
+        tdir = os.path.join(td, "telemetry")
+        alerts_log = os.path.join(td, "triage_alerts.jsonl")
+        os.makedirs(tdir, exist_ok=True)
+        payload = ('{"event":"loopgate_tee","pad":"' + "x" * 1024 + '"}\n') * 70
+        tee_path = os.path.join(tdir, "loopgate_tee_trajectories.jsonl")
+        Path(tee_path).write_text(payload, encoding="utf-8")
+        frozen_name = sorted(FROZEN_BASELINES)[0]
+        frozen_path = os.path.join(tdir, frozen_name)
+        frozen_body = '{"frozen": true, "pad": "' + "z" * 80000 + '"}\n'
+        Path(frozen_path).write_text(frozen_body, encoding="utf-8")
+
+        hyg_args = argparse.Namespace(
+            roi_schedule=roi,
+            manifest=manifest,
+            math_audit=audit,
+            multi_eval=multi,
+            state_path=state,
+            pause_file=pause,
+            gpu0_lock=gpu_lock,
+            lock_dir=lockdir,
+            dispatch_cmd=None,
+            telemetry_dir=tdir,
+            max_jsonl_mb=0.05,
+            keep_archives=2,
+            triage_alerts=alerts_log,
+            hibernate_hours=24.0,
+        )
+        h1 = do_hygiene(hyg_args, failed_units=[])
+        assert h1["status"] == "OK" and len(h1["rotated_files"]) == 1, h1
+        assert os.path.getsize(tee_path) == 0, "active jsonl must be truncated to 0 bytes"
+        gz_files = sorted(glob.glob(os.path.join(tdir, "loopgate_tee_trajectories.jsonl.*.gz")))
+        assert len(gz_files) == 1, gz_files
+        assert (os.stat(gz_files[0]).st_mode & 0o777) == 0o644, oct(os.stat(gz_files[0]).st_mode)
+        with gzip.open(gz_files[0], "rt", encoding="utf-8") as gz_fh:
+            assert gz_fh.read() == payload, "gunzipped archive must match original content"
+        assert Path(frozen_path).read_text(encoding="utf-8") == frozen_body, "frozen baseline must remain untouched"
+
+        # Second pass on 0-byte file must not create another archive
+        h2 = do_hygiene(hyg_args, failed_units=[])
+        assert h2["rotated_files"] == [], h2
+        assert len(glob.glob(os.path.join(tdir, "loopgate_tee_trajectories.jsonl.*.gz"))) == 1
+
+        # 9. CLI-drift (rc=2) auto-hibernation + deduplicated alert emission
+        injected_failed = [
+            {"unit": "axon-broken-cli.service", "exit_status": 2, "result": "exit-code"},
+            {"unit": "axon-transient-fail.service", "exit_status": 1, "result": "exit-code"},
+        ]
+        h3 = do_hygiene(hyg_args, failed_units=injected_failed, now=now)
+        assert len(h3["triaged_cli_drift"]) == 1 and h3["triaged_cli_drift"][0]["job"] == "axon-broken-cli", h3
+        st_triaged = _run_cli(*base, "--status")
+        hib_map = {h["name"]: h for h in st_triaged["hibernated_jobs"]}
+        assert "axon-broken-cli" in hib_map and hib_map["axon-broken-cli"]["reason"] == "cli_drift_rc2", st_triaged
+        assert "axon-transient-fail" not in hib_map, st_triaged
+        assert (os.stat(alerts_log).st_mode & 0o777) == 0o644
+        alert_lines = [json.loads(ln) for ln in Path(alerts_log).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(alert_lines) == 1 and alert_lines[0]["unit"] == "axon-broken-cli.service", alert_lines
+
+        # Re-running triage while already hibernated must not duplicate the alert
+        h4 = do_hygiene(hyg_args, failed_units=injected_failed, now=now + 60.0)
+        assert h4["triaged_cli_drift"] == [], h4
+        alert_lines_2 = [ln for ln in Path(alerts_log).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(alert_lines_2) == 1, alert_lines_2
+
+        # Frozen baseline guard on rotate_bloated_telemetry
+        raised = False
+        try:
+            rotate_bloated_telemetry(tdir, max_mb=0.01, filenames=(frozen_name,))
+        except PermissionError:
+            raised = True
+        assert raised, "rotate_bloated_telemetry must reject frozen baselines"
+
     print(json.dumps({"self_test": "ok"}))
     return 0
+
+
+def rotate_bloated_telemetry(
+    telemetry_dir: str,
+    max_mb: float = 40.0,
+    keep_archives: int = 3,
+    filenames: tuple[str, ...] = ROTATABLE_TELEMETRY_FILES,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    threshold = int(max_mb * 1024 * 1024)
+    for filename in filenames:
+        _guard_not_frozen(filename)
+        path = os.path.join(telemetry_dir, filename)
+        try:
+            if not os.path.isfile(path):
+                continue
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if size <= threshold:
+            continue
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_path = f"{path}.{ts}.gz"
+        tmp = f"{archive_path}.tmp.{os.getpid()}"
+        try:
+            with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=1) as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, archive_path)
+            with open(path, "r+b") as fh:
+                fh.truncate(0)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            continue
+        pruned = 0
+        try:
+            archives = sorted(glob.glob(os.path.join(telemetry_dir, f"{filename}.*.gz")), key=os.path.getmtime)
+            excess = archives[:-keep_archives] if keep_archives > 0 else archives
+            for old in excess:
+                try:
+                    os.unlink(old)
+                    pruned += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        results.append({
+            "file": filename,
+            "size_mb": round(size / (1024 * 1024), 3),
+            "archive": os.path.basename(archive_path),
+            "pruned": pruned,
+        })
+    return results
+
+
+_RSI_UNIT_PREFIXES = ("axon-", "cere-", "loopgate-", "evo-", "human-os-", "trainloop-")
+
+
+def _probe_failed_rsi_units() -> list[dict[str, Any]]:
+    try:
+        out = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--state=failed", "--no-legend", "--no-pager", "--plain"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if out.returncode != 0:
+            return []
+    except Exception:
+        return []
+    units: list[str] = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        unit = parts[0]
+        if unit.startswith(_RSI_UNIT_PREFIXES) and unit.endswith(".service"):
+            units.append(unit)
+    results: list[dict[str, Any]] = []
+    for unit in units:
+        try:
+            show = subprocess.run(
+                ["systemctl", "show", unit, "-p", "ExecMainStatus", "-p", "Result", "--value"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if show.returncode != 0:
+                continue
+            vals = show.stdout.strip().splitlines()
+            status_raw = vals[0].strip() if len(vals) > 0 else "0"
+            result_raw = vals[1].strip() if len(vals) > 1 else ""
+            try:
+                exit_status = int(status_raw)
+            except ValueError:
+                exit_status = 0
+            results.append({"unit": unit, "exit_status": exit_status, "result": result_raw})
+        except Exception:
+            continue
+    return results
+
+
+def triage_failed_units(
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    *,
+    failed_units: list[dict[str, Any]] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    units = failed_units if failed_units is not None else _probe_failed_rsi_units()
+    now_t = now if now is not None else time.time()
+    ts_utc = datetime.fromtimestamp(now_t, tz=timezone.utc).isoformat()
+    hib = state.setdefault("hibernated_until_ts", {})
+    reasons = state.setdefault("hibernated_reasons", {})
+    hib_hours = float(getattr(args, "hibernate_hours", 24.0))
+    alerts: list[dict[str, Any]] = []
+
+    for entry in units:
+        try:
+            if int(entry.get("exit_status", 0)) != 2:
+                continue
+        except (TypeError, ValueError):
+            continue
+        unit = str(entry.get("unit") or "").strip()
+        if not unit:
+            continue
+        job = unit.removesuffix(".service")
+        if _num(hib.get(job, 0.0)) > now_t and reasons.get(job) == "cli_drift_rc2":
+            continue
+        hib[job] = now_t + hib_hours * 3600.0
+        reasons[job] = "cli_drift_rc2"
+        alerts.append({
+            "ts_utc": ts_utc,
+            "unit": unit,
+            "job": job,
+            "exit_status": 2,
+            "result": str(entry.get("result") or ""),
+            "reason": "cli_drift_rc2",
+            "hibernated_hours": hib_hours,
+        })
+
+    if alerts:
+        alerts_path = getattr(args, "triage_alerts", None) or DEFAULT_TRIAGE_ALERTS
+        _guard_not_frozen(alerts_path)
+        try:
+            os.makedirs(os.path.dirname(alerts_path) or ".", exist_ok=True)
+            with open(alerts_path, "a", encoding="utf-8") as fh:
+                for alert in alerts:
+                    fh.write(json.dumps(alert) + "\n")
+            os.chmod(alerts_path, 0o644)
+        except OSError:
+            pass
+    return alerts
+
+
+def do_hygiene(
+    args: argparse.Namespace,
+    *,
+    failed_units: list[dict[str, Any]] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    state = load_state(args)
+    rotated = rotate_bloated_telemetry(
+        getattr(args, "telemetry_dir", DEFAULT_TELEMETRY_DIR),
+        max_mb=float(getattr(args, "max_jsonl_mb", 40.0)),
+        keep_archives=int(getattr(args, "keep_archives", 3)),
+    )
+    triaged = triage_failed_units(args, state, failed_units=failed_units, now=now)
+    ts_utc = datetime.fromtimestamp(now if now is not None else time.time(), tz=timezone.utc).isoformat()
+    result = {
+        "status": "OK",
+        "ts_utc": ts_utc,
+        "rotated_files": rotated,
+        "triaged_cli_drift": triaged,
+    }
+    state["last_hygiene"] = result
+    save_state(args, state)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -585,6 +859,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--record-yield", default=None)
     p.add_argument("--wake", default=None)
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--telemetry-dir", default=DEFAULT_TELEMETRY_DIR)
+    p.add_argument("--triage-alerts", default=DEFAULT_TRIAGE_ALERTS)
+    p.add_argument("--max-jsonl-mb", "--max-telemetry-mb", dest="max_jsonl_mb", type=float, default=40.0)
+    p.add_argument("--keep-archives", type=int, default=3)
+    p.add_argument("--hygiene", action="store_true")
+    p.add_argument("--with-hygiene", action="store_true")
     args = p.parse_args(argv)
     if args.self_test:
         return _self_test()
@@ -594,13 +874,16 @@ def main(argv: list[str] | None = None) -> int:
         s = load_state(args)
         cnt = s.setdefault("consecutive_zero_yield", {})
         hib = s.setdefault("hibernated_until_ts", {})
+        reasons = s.setdefault("hibernated_reasons", {})
         if yield_int <= 0:
             cnt[job] = int(cnt.get(job, 0)) + 1
             if int(cnt[job]) >= max(1, args.hibernate_threshold):
                 hib[job] = time.time() + args.hibernate_hours * 3600.0
+                reasons[job] = "zero_yield"
         else:
             cnt[job] = 0
             hib.pop(job, None)
+            reasons.pop(job, None)
         s["last_yield_record"] = datetime.now(timezone.utc).isoformat()
         save_state(args, s)
         print(json.dumps({"ok": True, "job": job, "yield": yield_int, "zero_yield_streak": cnt[job]}))
@@ -609,6 +892,8 @@ def main(argv: list[str] | None = None) -> int:
         s = load_state(args)
         if isinstance(s.get("hibernated_until_ts"), dict):
             s["hibernated_until_ts"].pop(args.wake, None)
+        if isinstance(s.get("hibernated_reasons"), dict):
+            s["hibernated_reasons"].pop(args.wake, None)
         if isinstance(s.get("consecutive_zero_yield"), dict):
             s["consecutive_zero_yield"][args.wake] = 0
         s["last_wake"] = datetime.now(timezone.utc).isoformat()
@@ -636,10 +921,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         print(json.dumps(_status(args), indent=2))
         return 0
+    if args.hygiene:
+        print(json.dumps(do_hygiene(args), indent=2))
+        return 0
     if args.tick:
         print(json.dumps(do_tick(args), indent=2))
         return 0
-    p.error("one of --pause/--resume/--status/--tick/--self-test required")
+    p.error("one of --pause/--resume/--status/--hygiene/--tick/--self-test required")
     return 2
 
 
