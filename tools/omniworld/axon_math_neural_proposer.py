@@ -310,6 +310,91 @@ def _extract_cut_lemmas_from_text(content: str) -> list[str]:
     return out[:4]
 
 
+def _score_item_tractability(item: dict[str, Any]) -> int:
+    """Tractability tier (0 = most tractable, 2 = deprioritized): prefers small algebraic/polynomial
+    goals over hopeless >=4-var high-degree or mixed-transcendental `nonlinear_multivariate_general` shapes."""
+    text = str(item.get("goal", ""))
+    try:
+        n_vars = len([v for v in (item.get("vars", []) or []) if isinstance(v, (list, tuple)) and v])
+    except TypeError:
+        n_vars = 0
+    transcendental = any(op in text for op in ("sin(", "cos(", "tan(", "ln(", "exp(", "pi ", "log"))
+    high_deg = re.search(r"\^\s*(?:[4-9]|\d{2,})\b", text) is not None
+    if n_vars >= 4 and (transcendental or high_deg):
+        return 2
+    if n_vars <= 3 and not transcendental and not high_deg:
+        return 0
+    return 1
+
+
+def _retrieve_amdb_hints(
+    item: dict[str, Any],
+    discoveries_path: Path | None = None,
+    limit: int = 3,
+) -> list[str]:
+    """Fail-soft retrieval of up to `limit` Layer-0 proved AMDB statements sharing operator/domain signatures."""
+    path = (
+        discoveries_path
+        if discoveries_path is not None
+        else Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
+    )
+    if not path.is_file():
+        return []
+    goal = str(item.get("goal", ""))
+    domain = str(item.get("domain", ""))
+    goal_ops = [o for o in ("exp", "ln", "sqrt", "abs", "%", "^") if o in goal]
+    hints: list[str] = []
+    try:
+        for line in reversed(path.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]):
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if not rec.get("layer0_verified") or rec.get("kind") != "THEOREM_PROVED":
+                continue
+            rec_domain = str(rec.get("domain", ""))
+            if domain and rec_domain and rec_domain != domain:
+                continue
+            stmt = str(rec.get("goal_statement") or rec.get("statement") or "").strip()
+            if not stmt or stmt == goal or len(stmt) > 180:
+                continue
+            if goal_ops and not any(o in stmt for o in goal_ops):
+                continue
+            if stmt not in hints:
+                hints.append(stmt)
+            if len(hints) >= limit:
+                break
+    except OSError:
+        return []
+    return hints
+
+
+def _deterministic_cut_seeds(item: dict[str, Any]) -> list[str]:
+    """Up to 2 sound, variable-matched ASCII algebraic cut seeds for tractable 1-3 variable goals
+    (SOS / quadratic / exponential bounds) verified alongside LLM cuts at zero extra LLM latency."""
+    names: list[str] = []
+    for v in item.get("vars", []) or []:
+        if isinstance(v, (list, tuple)) and v and isinstance(v[0], str) and re.fullmatch(r"[A-Za-z_]\w*", str(v[0])):
+            names.append(str(v[0]))
+    hyps = " ".join(str(h) for h in (item.get("hypotheses", []) or []))
+    goal = str(item.get("goal", ""))
+    text = f"{hyps} {goal}"
+    seeds: list[str] = []
+    if len(names) == 1 and re.search(rf"\b{re.escape(names[0])}\b", text):
+        seeds.append(f"{names[0]}^2 >= 0")
+    elif len(names) == 2 and re.search(rf"\b{re.escape(names[0])}\b", text) and re.search(rf"\b{re.escape(names[1])}\b", text):
+        seeds.append(f"({names[0]} - {names[1]})^2 >= 0")
+    if re.search(r"exp\(", text) and names and f"exp({names[0]})" in text:
+        seed = f"exp({names[0]}) >= 1 + {names[0]}"
+        if seed not in seeds:
+            seeds.append(seed)
+    return seeds[:2]
+
+
 def _rank_items_by_backoff(
     items: list[dict[str, Any]],
     trace_log_path: Path | None,
@@ -339,14 +424,14 @@ def _rank_items_by_backoff(
     except OSError:
         return list(items)
 
-    def _priority(idx_item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
+    def _priority(idx_item: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int]:
         orig_idx, it = idx_item
         nm = str(it.get("name") or "")
         if nm in proved_names:
-            return (2, 9999, orig_idx)
+            return (3, 9999, 9999, orig_idx)
         fc = fail_counts.get(nm, 0)
         tier = 0 if fc < cooldown_threshold else 1
-        return (tier, fc, orig_idx)
+        return (_score_item_tractability(it), tier, fc, orig_idx)
 
     return [it for _, it in sorted(enumerate(items), key=_priority)]
 
@@ -359,6 +444,7 @@ def query_local_llm_for_cut_lemmas(
     endpoint_offset: int = 0,
     accumulated_cuts: list[str] | None = None,
     adapter_arm: str = "base",
+    discoveries_path: Path | None = None,
 ) -> tuple[list[str], str]:
     """Ask local GPU1/GPU0 LLM for 1-4 ordered intermediate cut lemmas (supports chain accumulation + O1 Reflexion!)."""
     domain = item.get("domain", "frontier_math")
@@ -383,6 +469,9 @@ def query_local_llm_for_cut_lemmas(
         user_payload["already_proved_and_in_hypotheses"] = accumulated_cuts[-4:]
     if reflexion_feedback:
         user_payload["previous_attempt_feedback"] = str(reflexion_feedback)[:240]
+    amdb_hints = _retrieve_amdb_hints(item, discoveries_path)
+    if amdb_hints:
+        user_payload["relevant_amdb_lemmas"] = amdb_hints
     user_msg = json.dumps(user_payload)
 
     # Rotate across dual GPU1 lanes (:18307, :18308) then GPU0 (:18309) for balanced throughput;
@@ -774,6 +863,10 @@ def _solve_one_neural_item(
                     effective_arm = "base_fallback"
                 else:
                     effective_arm = adapter_arm
+            if round_idx == 0:
+                for _seed in _deterministic_cut_seeds(item):
+                    if _seed not in lemmas:
+                        lemmas = [_seed, *lemmas]
             if len(lemmas) > 1:
                 lemmas = rank_cut_lemmas_with_prover_champion(
                     str(item.get("goal", "")), list(active_hyps), list(lemmas)
@@ -1239,6 +1332,22 @@ def self_test() -> int:
     assert _is_trivial_or_duplicate_cut("x == x", "x == 1", [])
     assert _is_trivial_or_duplicate_cut("x == 1", "x == 1", [])
     assert isinstance(is_math_lora_served(timeout_s=0.2), bool)
+    _easy = {"name": "e", "domain": "algebra", "vars": [["a", "real"], ["b", "real"]], "hypotheses": [], "goal": "a^2 + b^2 >= 2 * a * b"}
+    _hard = {
+        "name": "h",
+        "domain": "frontier_math",
+        "vars": [["x", "real"], ["y", "real"], ["z", "real"], ["w", "real"], ["t", "real"]],
+        "hypotheses": [],
+        "goal": "exp(x * y) + z^5 * w^2 >= sin(t)",
+    }
+    assert _score_item_tractability(_easy) == 0, _score_item_tractability(_easy)
+    assert _score_item_tractability(_hard) == 2, _score_item_tractability(_hard)
+    assert _score_item_tractability(_easy) < _score_item_tractability(_hard)
+    _seeds = _deterministic_cut_seeds({"name": "s", "domain": "algebra", "vars": [["x", "real"], ["y", "real"]], "hypotheses": [], "goal": "x^2 + y^2 >= 2 * x * y"})
+    assert _seeds and all(s.isascii() and ("x" in s or "y" in s) for s in _seeds), _seeds
+    assert "(x - y)^2 >= 0" in _seeds, _seeds
+    _exp_seeds = _deterministic_cut_seeds({"name": "e2", "domain": "analysis", "vars": [["u", "real"]], "hypotheses": [], "goal": "exp(u) >= 1 + u"})
+    assert "exp(u) >= 1 + u" in _exp_seeds, _exp_seeds
     # Verify fallback extractor recovers bulleted/quoted cut lemmas when LLM skips strict JSON brackets
     fb_lemmas = _extract_cut_lemmas_from_text("Here are two steps:\n1. a + b == 27\n- a^2 + b^2 >= 2 * a * b\n")
     assert fb_lemmas == ["a + b == 27", "a^2 + b^2 >= 2 * a * b"], fb_lemmas

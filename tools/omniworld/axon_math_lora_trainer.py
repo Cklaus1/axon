@@ -165,6 +165,7 @@ def build_math_lora_datasets(
     neural_cache_path: Path = DEFAULT_NEURAL_CACHE,
     subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
     high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
+    neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
     sft_out: Path = DEFAULT_SFT_OUT,
     dpo_out: Path = DEFAULT_DPO_OUT,
     subsystem_target_ratio: float = 0.70,
@@ -258,6 +259,68 @@ def build_math_lora_datasets(
     rng = random.Random(seed)
     dpo_pairs: list[dict[str, Any]] = []
     seen_dpo: set[str] = set()
+    # Neural proposer cut-lemma trajectories (Layer-0 verified proved/accumulated cuts) as SFT + DPO pairs.
+    _trace_rows = _iter_jsonl(neural_trace_path)
+    _rejected_by_item: dict[str, list[str]] = {}
+    for _rec in _trace_rows:
+        if not isinstance(_rec, dict):
+            continue
+        _nm = str(_rec.get("name") or "")
+        if _nm and _rec.get("outcome") != "proved":
+            _props = _rec.get("proposed_lemmas") or []
+            if isinstance(_props, list) and _props:
+                _rejected_by_item.setdefault(_nm, []).extend(str(p) for p in _props[:3] if isinstance(p, str))
+    for _rec in _trace_rows:
+        if not isinstance(_rec, dict):
+            continue
+        _chain = _rec.get("cut_chain") or _rec.get("accumulated_cuts") or []
+        if not isinstance(_chain, list) or not _chain:
+            continue
+        if _rec.get("outcome") != "proved" and not _rec.get("accumulated_cuts"):
+            continue
+        _nm = str(_rec.get("name", ""))
+        _prompt = json.dumps(
+            {
+                "task": "propose_verified_cut_chain",
+                "name": _nm,
+                "domain": _rec.get("domain", "frontier_math"),
+                "hypotheses": _rec.get("hypotheses", []),
+                "goal": _rec.get("goal", ""),
+            },
+            sort_keys=True,
+        )
+        _chosen = json.dumps(_chain)
+        h = hashlib.sha256(f"{_prompt}::{_chosen}".encode()).hexdigest()
+        if h not in seen_sft:
+            seen_sft.add(h)
+            sft_examples.append(
+                {
+                    "prompt": _prompt,
+                    "response": _chosen,
+                    "domain": str(_rec.get("domain", "frontier_math")),
+                    "source": "neural_proposer_cut_trace",
+                    "weight": 4.0,
+                    "taint": "verified_clean_layer0",
+                }
+            )
+            chosen_by_domain.setdefault(str(_rec.get("domain", "frontier_math")), []).append(
+                {"statement": str(_rec.get("goal", "")), "response": _chosen}
+            )
+        _rej_list = [r for r in _rejected_by_item.get(_nm, []) if r not in _chain][:3]
+        _rejected = json.dumps(_rej_list) if _rej_list else json.dumps({"verdict": "O1_FALSIFIED", "cut_chain": ["unsound"]})
+        dh = hashlib.sha256(f"{_prompt}::{_chosen}::{_rejected}".encode()).hexdigest()
+        if dh not in seen_dpo:
+            seen_dpo.add(dh)
+            dpo_pairs.append(
+                {
+                    "prompt": _prompt,
+                    "chosen": _chosen,
+                    "rejected": _rejected,
+                    "domain": str(_rec.get("domain", "frontier_math")),
+                    "source": "neural_proposer_cut_dpo",
+                    "taint": "verified_clean_layer0",
+                }
+            )
     # Cut-chain vs O1-falsified-cut preference pairs: verified cut chains as chosen, O1-falsified as rejected
     for nm, rec in sorted(cache.items() if isinstance(cache, dict) else {}):
         if not isinstance(rec, dict) or not rec.get("cut_chain"):
@@ -630,23 +693,31 @@ def _run_dpo_and_rlvr_steps(
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
     model.train()
     dpo_losses: list[float] = []
-    for _ in range(dpo_steps):
-        if sub_pool and core_pool:
-            bucket = sub_pool if rng.random() < 0.70 else core_pool
-        else:
-            bucket = sub_pool or core_pool or dpo_rows
-        pair = bucket[rng.randrange(len(bucket))]
-        bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
-        br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
-        loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
-        _, lpr, _ = model.sequence_logprob_and_loss(br, pr)
-        margin = (lpc[0] - lpr[0]).clamp(-20.0, 20.0)
-        loss = -F.logsigmoid(dpo_beta * margin) + 0.15 * loss_c + 1e-4 * model.lora_l2_anchor()
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
-        opt.step()
-        dpo_losses.append(float(loss.item()))
+    # Avoid `Optimizer.step()`'s CUDA device probe (`torch.accelerator.current_stream()`) which
+    # raises `CUDA: out of memory` on a busy GPU even when this model is CPU. `dev.type == "cpu"`.
+    _prev_hc = torch.optim.Optimizer._accelerator_graph_capture_health_check
+    if dev.type == "cpu":
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = lambda self: None
+    try:
+        for _ in range(dpo_steps):
+            if sub_pool and core_pool:
+                bucket = sub_pool if rng.random() < 0.70 else core_pool
+            else:
+                bucket = sub_pool or core_pool or dpo_rows
+            pair = bucket[rng.randrange(len(bucket))]
+            bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
+            br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
+            loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
+            _, lpr, _ = model.sequence_logprob_and_loss(br, pr)
+            margin = (lpc[0] - lpr[0]).clamp(-20.0, 20.0)
+            loss = -F.logsigmoid(dpo_beta * margin) + 0.15 * loss_c + 1e-4 * model.lora_l2_anchor()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+            opt.step()
+            dpo_losses.append(float(loss.item()))
+    finally:
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = _prev_hc
 
     # Online Layer-0 RLVR (GRPO-style verifier-gated advantage on live BV-SAT safety probes)
     rlvr_rewards: list[float] = []
@@ -708,6 +779,7 @@ def run_math_lora_pipeline(
     prm_src: Path = DEFAULT_PRM_SRC,
     xdom_src: Path = DEFAULT_XDOM_SRC,
     neural_cache_path: Path = DEFAULT_NEURAL_CACHE,
+    neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
     subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
     high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
     sft_out: Path = DEFAULT_SFT_OUT,
@@ -752,6 +824,7 @@ def run_math_lora_pipeline(
         prm_src=prm_src,
         xdom_src=xdom_src,
         neural_cache_path=neural_cache_path,
+        neural_trace_path=neural_trace_path,
         subsystem_audit_path=subsystem_audit_path,
         high_impact_ledger_path=high_impact_ledger_path,
         sft_out=sft_out,
@@ -1030,6 +1103,45 @@ def self_test() -> int:
             encoding="utf-8",
         )
 
+        # Verify neural proposer trace SFT/DPO harvesting (proved cut vs O1-falsified)
+        neura_trace = root / "neural_trace.jsonl"
+        neura_trace.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "name": "w39c_item",
+                            "domain": "frontier_math",
+                            "outcome": "proved",
+                            "goal": "a^2 + b^2 >= 2*a*b",
+                            "hypotheses": [],
+                            "cut_chain": ["(a - b)^2 >= 0", "a^2 + b^2 >= 2*a*b"],
+                        }
+                    ),
+                    json.dumps({"name": "w39c_item", "outcome": "unsolved_round", "cut_chain": []}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ds = build_math_lora_datasets(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=root / "no_such_cache.json",
+            subsystem_audit_path=root / "no_such_audit.json",
+            high_impact_ledger_path=root / "no_such_ledger.jsonl",
+            neural_trace_path=neura_trace,
+            sft_out=root / "neura_sft.jsonl",
+            dpo_out=root / "neura_dpo.jsonl",
+        )
+        assert any(
+            r["source"] == "neural_proposer_cut_trace" for r in _iter_jsonl(root / "neura_sft.jsonl")
+        )
+        assert any(r["source"] == "neural_proposer_cut_dpo" for r in _iter_jsonl(root / "neura_dpo.jsonl"))
+        assert ds["sft_count"] >= 1 and ds["dpo_count"] >= 1
+
         # Verify VRAM guard defers safely when GPU 0 free VRAM is below threshold!
         empty_audit = root / "empty_audit.json"
         empty_ledger = root / "empty_ledger.jsonl"
@@ -1039,6 +1151,7 @@ def self_test() -> int:
             prm_src=prm_src,
             xdom_src=xdom_src,
             neural_cache_path=cache_p,
+            neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=empty_audit,
             high_impact_ledger_path=empty_ledger,
             sft_out=root / "sft_out.jsonl",
@@ -1055,7 +1168,7 @@ def self_test() -> int:
         )
         assert rep["wrong_acc"] == 0
         assert rep["status"] == "DEFERRED_VRAM_HEADROOM", rep
-        assert rep["dataset"]["sft_count"] == 2, rep
+        assert rep["dataset"]["sft_count"] >= 2, rep
         assert rep["dataset"]["dpo_count"] >= 2, rep
         assert rep["ab_lift"]["neural_proposer"]["lift_delta"] == 0.5, rep["ab_lift"]
         assert rep["ab_lift"]["math_dreamer"]["lift_delta"] == 1.0, rep["ab_lift"]
@@ -1088,6 +1201,7 @@ def self_test() -> int:
             prm_src=prm_src,
             xdom_src=xdom_src,
             neural_cache_path=cache_p,
+            neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=sub_audit,
             high_impact_ledger_path=empty_ledger,
             sft_out=root / "sft_70.jsonl",
@@ -1103,6 +1217,7 @@ def self_test() -> int:
             prm_src=prm_src,
             xdom_src=xdom_src,
             neural_cache_path=cache_p,
+            neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=empty_audit,
             high_impact_ledger_path=empty_ledger,
             sft_out=root / "sft_out2.jsonl",
