@@ -10826,6 +10826,47 @@ window.__cereAxonGfxViewport = (() => {
     getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, measuredFps, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null, streamWidth: streamW, streamHeight: streamH }),
   };
 })();
+// [Live #3] Multiplayer Presence + Genre Gameplay Loops
+window.__cereMultiplayer = (() => {
+  let lastPeers = []; let peerCount = 0; let lastSyncMs = 0;
+  const syncNow = async (opts) => {
+    opts = opts || {};
+    try {
+      const r = await fetch('/v1/cereworld/multiplayer/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ world_id: _initWorldId, player_id: opts.playerId || (typeof activePlayerId !== 'undefined' ? activePlayerId : null) || 'player_1', display_name: opts.displayName || 'Explorer', pos: [typeof playerX !== 'undefined' ? (playerX || 0) : 0, typeof playerY !== 'undefined' ? (playerY || 0) : 0, typeof playerZ !== 'undefined' ? (playerZ || 0) : 0], yaw: typeof playerRotY !== 'undefined' ? (playerRotY || 0) : 0, anim_state: opts.animState || 'idle', voice_active: Boolean(opts.voiceActive), emote: opts.emote || null }) });
+      const data = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (data && Array.isArray(data.peers)) lastPeers = data.peers; else if (data && Array.isArray(data.players)) lastPeers = data.players;
+      peerCount = Array.isArray(lastPeers) ? lastPeers.length : Number(data.peer_count || data.peerCount || 0);
+      lastSyncMs = Date.now(); return data;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  return { syncNow, getState: () => ({ peerCount, peers: lastPeers.slice(), lastSyncMs }) };
+})();
+window.__cereLiveLoop = (() => {
+  let mode = 'idle'; let lastState = null; let lastJuice = null;
+  const trigger = async (action, extra) => {
+    try {
+      const r = await fetch('/v1/cereworld/gameplay/loop_tick', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ world_id: _initWorldId, player_id: (typeof activePlayerId !== 'undefined' ? activePlayerId : null) || 'player_1', action: action || 'tick' }, extra || {})) });
+      const data = r.ok ? await r.json() : { ok: false, status: r.status };
+      lastState = data; if (data && data.state) mode = data.state;
+      if (data && data.juice_cue) { lastJuice = data.juice_cue; if (data.juice_cue.camera_shake > 0 && typeof window.__cereCameraShake === 'function') { try { window.__cereCameraShake(data.juice_cue.camera_shake, 0.20); } catch (_) {} } if (data.juice_cue.hit_stop_ms > 0 && typeof window.__cereTriggerHitstop === 'function') { try { window.__cereTriggerHitstop(data.juice_cue.hit_stop_ms); } catch (_) {} } }
+      return data;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  return { start: () => trigger('start'), tick: (extra) => trigger('tick', extra), action: trigger, getState: () => ({ mode, state: lastState, lastJuice }) };
+})();
+window.__cereCreatorStudio = (() => {
+  let isOpen = false; let lastScaffold = null; let lastCritic = null; let lastPatch = null; let drawerEl = null;
+  const renderScores = () => { try { const el = document.getElementById('cere-studio-scores'); if (!el) return; const parts = []; if (lastCritic) parts.push('4-Lens Critic: ' + JSON.stringify(lastCritic, null, 2)); if (lastScaffold) parts.push('Scaffold: ' + JSON.stringify(lastScaffold, null, 2)); if (lastPatch) parts.push('Patch: ' + JSON.stringify(lastPatch, null, 2)); el.textContent = parts.join('\n\n'); } catch (_) {} };
+  const scaffoldWorld = async (newWorldId, genre) => { try { const qs = new URLSearchParams({ world_id: String(newWorldId || _initWorldId), genre: String(genre || 'cinematic') }); const r = await fetch('/v1/cereworld/recipe_bench/scaffold?' + qs.toString()); lastScaffold = r.ok ? await r.json() : { ok: false, status: r.status }; renderScores(); return lastScaffold; } catch (e) { return { ok: false, error: String(e) }; } };
+  const setLookDev = async (opts) => { opts = opts || {}; try { const vp = window.__cereAxonGfxViewport; if (vp && typeof vp.setLens === 'function' && opts.lens) await vp.setLens(opts.lens); if (vp && typeof vp.setSeason === 'function' && opts.season) await vp.setSeason(opts.season); return { ok: true, lens: opts.lens || null, season: opts.season || null }; } catch (e) { return { ok: false, error: String(e) }; } };
+  const applyGodModePatch = async (patch) => { try { const r = await fetch('/v1/cereworld/studio/god_mode_patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ world_id: _initWorldId }, patch || {})) }); lastPatch = r.ok ? await r.json() : { ok: false, status: r.status }; renderScores(); return lastPatch; } catch (e) { return { ok: false, error: String(e) }; } };
+  const run4LensCritic = async (live) => { try { const r = await fetch('/v1/cereworld/studio/run_4lens_critic', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ world_id: _initWorldId, live: Boolean(live) }) }); lastCritic = r.ok ? await r.json() : { ok: false, status: r.status }; renderScores(); return lastCritic; } catch (e) { return { ok: false, error: String(e) }; } };
+  const ensureDrawer = () => { if (drawerEl && document.body.contains(drawerEl)) return drawerEl; drawerEl = document.createElement('div'); drawerEl.id = 'cere-creator-studio-drawer'; drawerEl.style.cssText = 'position:fixed;top:12px;right:12px;z-index:9999;width:340px;max-width:92vw;padding:14px;border-radius:14px;background:rgba(10,14,24,.82);backdrop-filter:blur(10px);color:#eef2ff;font-family:system-ui,sans-serif;box-shadow:0 12px 40px rgba(0,0,0,.5);display:none;'; drawerEl.innerHTML = '<h3 style="margin:0 0 8px">Creator Studio</h3><div style="font-size:12px;opacity:.85;margin-bottom:8px">Prompt-to-Blockbuster</div><div style="display:flex;flex-wrap:wrap;gap:6px"><button data-act="scaffold" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Scaffold 62-Dim World</button><button data-act="day" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Season: Day</button><button data-act="winter" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Season: Winter</button><button data-act="night" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Season: Night</button><button data-act="critic" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Run 4-Lens Blockbuster Critic</button><button data-act="close" style="padding:7px 10px;border-radius:8px;border:0;cursor:pointer">Close</button></div><pre id="cere-studio-scores" style="white-space:pre-wrap;font-size:12px;margin-top:10px"></pre>'; drawerEl.addEventListener('click', async (e) => { const act = e.target && e.target.getAttribute ? e.target.getAttribute('data-act') : null; if (!act) return; if (act === 'close') return close(); if (act === 'scaffold') { lastScaffold = await scaffoldWorld(_initWorldId, 'cinematic'); renderScores(); } else if (act === 'day' || act === 'winter' || act === 'night') { await setLookDev({ season: act }); } else if (act === 'critic') { lastCritic = await run4LensCritic(true); renderScores(); } }); document.body.appendChild(drawerEl); return drawerEl; };
+  const open = () => { isOpen = true; const el = ensureDrawer(); el.style.display = 'block'; renderScores(); return { ok: true, open: true }; };
+  const close = () => { isOpen = false; if (drawerEl) drawerEl.style.display = 'none'; return { ok: true, open: false }; };
+  const toggle = () => (isOpen ? close() : open());
+  return { scaffoldWorld, setLookDev, applyGodModePatch, run4LensCritic, open, close, toggle, getState: () => ({ open: isOpen, lastScaffold, lastCritic, lastPatch }) };
+})();
 
 // [Live #5] Real-Time Motion Matching (Pose Search over 320+ BVHs) + Analytical 2-Bone Foot-IK
 window.__cereMotionMatching = (() => {
