@@ -221,6 +221,13 @@ def compute_frontier_rubric(
         round(100.0 * float(mt_rlvr.get("pass_rate", 0.0)), 2)
         if isinstance(mt_rlvr, dict) and mt_rlvr.get("pass_rate") is not None else None
     )
+    # HTTP 404 / outage: zero rollouts with http errors must NOT zero the score
+    if (
+        isinstance(mt_rlvr, dict)
+        and int(mt_rlvr.get("total_rollouts") or 0) == 0
+        and int(mt_rlvr.get("http_errors") or 0) > 0
+    ):
+        mt_pass_pct = None
     a1_parts = [v for v in (cw_solo_a1_pct, local_30_pct, mt_pass_pct) if v is not None]
     if cw_solo_a1_pct is not None and mt_pass_pct is not None:
         axis_1_score = _clamp_pct(0.55 * cw_solo_a1_pct + 0.15 * (local_30_pct or cw_solo_a1_pct) + 0.30 * mt_pass_pct)

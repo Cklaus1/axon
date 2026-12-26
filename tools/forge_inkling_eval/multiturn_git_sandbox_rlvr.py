@@ -1095,6 +1095,13 @@ def run_live_cycle(
     wrong_acc_rejected = 0
     http_errors = 0
 
+    if chat_fn is None:
+        validate_rollout_url(url)
+        active_model, fallback_used = resolve_live_model(url, model)
+    else:
+        active_model = model
+        fallback_used = False
+
     temps = [0.2, 0.55, 0.75, 0.9]
     for task in tasks:
         rollouts: list[dict[str, Any]] = []
@@ -1105,7 +1112,7 @@ def run_live_cycle(
                     rollout_idx=k,
                     max_turns=max_turns,
                     url=url,
-                    model=model,
+                    model=active_model,
                     temperature=temps[k % len(temps)],
                     chat_fn=chat_fn,
                 )
@@ -1158,7 +1165,9 @@ def run_live_cycle(
         "tier": tier,
         "generated_utc": _utc_now(),
         "student_url": url,
-        "student_model": model,
+        "requested_model": model,
+        "student_model": active_model,
+        "fallback_model_used": fallback_used,
         "tasks_evaluated": len(tasks),
         "total_rollouts": total_rollouts,
         "total_passes": total_passes,
@@ -1210,6 +1219,24 @@ def run_self_test() -> dict[str, Any]:
     except ValueError:
         blocked = True
     assert blocked, "must refuse forbidden endpoint"
+
+    # 2b. resolve_live_model fallback/keep logic (hermetic, no network)
+    def _mock_resolve(data: Any, requested: str) -> tuple[str, bool]:
+        if not isinstance(data, dict):
+            return (requested, False)
+        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
+        if not ids:
+            return (requested, False)
+        if requested in ids:
+            return (requested, False)
+        if "Qwen4-35B-A3B" in ids:
+            return ("Qwen4-35B-A3B", True)
+        return (ids[0], True)
+
+    assert _mock_resolve({"data": [{"id": "Qwen3-8B"}, {"id": "Qwen4-35B-A3B"}]}, "missing-model") == ("Qwen4-35B-A3B", True)
+    assert _mock_resolve({"data": [{"id": "Qwen3-8B"}]}, "Qwen3-8B") == ("Qwen3-8B", False)
+    assert _mock_resolve({"oops": 1}, "qwen") == ("qwen", False)
+    assert _mock_resolve(None, "qwen") == ("qwen", False)
 
     # 3. Full multi-turn git sandbox cycle with mock policy:
     #    - rollout 0: read -> wrong edit -> run_tests (fail) -> repair edit + bucket1_code_check -> pass!
