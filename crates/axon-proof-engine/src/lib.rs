@@ -17,6 +17,8 @@ pub mod oracle_sos;
 pub mod search;
 pub mod synthesizer;
 pub mod tactics;
+pub mod theory_calculus;
+pub mod theory_linalg;
 pub mod theory_poly;
 pub mod theory_sets;
 
@@ -93,6 +95,12 @@ pub use synthesizer::{calibrate_next_difficulty, synthesize_frontier_conjectures
 pub use tactics::{
     check_hypotheses_vacuous, run_tactic, MiniEGraph, ProofFixHint, TacticKind, TacticOutcome,
 };
+pub use theory_calculus::{
+    eval_definite_integral_poly, eval_exact_elementary, eval_rational_limit, exact_poly_antideriv,
+    is_globally_nonneg_smooth, prove_convex_global_min, simplify_expr, symbolic_deriv,
+    ConvexMinResult,
+};
+pub use theory_linalg::{build_and_verify_householder, RatMatrix};
 pub use theory_poly::{
     prove_univariate_nonneg_sturm, single_var_of_expr, try_prove_univariate_poly_ineq, UniPoly,
 };
@@ -2470,5 +2478,100 @@ mod tests {
             description: "Wave 33 Sturm exact sextic positivity".into(),
         };
         assert_eq!(sess.prove_conjecture(&c_sturm, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave34_native_theory_calculus_and_theory_linalg() {
+        use axon_proof_kernel::BigRat;
+
+        // Theory 3a: Symbolic derivative & convex global minimization (`exp(x) - x >= 1` at `x* = 0`,
+        // AND quartic `x^4 - 4*x + 5 >= 2` at `x* = 1`, plus adversarial non-convex `x^3 - 3*x` MUST FAIL!)
+        let exp_minus_x = parse_expr("exp(x) - x").unwrap();
+        let cvx_exp = prove_convex_global_min(&exp_minus_x, "x", &BigRat::zero());
+        assert!(cvx_exp.proved && cvx_exp.deriv_zero_at_xstar && cvx_exp.second_deriv_nonneg);
+        assert_eq!(cvx_exp.min_value, Some(BigRat::one()));
+
+        let quartic = parse_expr("x^4 - 4*x + 5").unwrap();
+        let cvx_q = prove_convex_global_min(&quartic, "x", &BigRat::one());
+        assert!(cvx_q.proved);
+        assert_eq!(cvx_q.min_value, Some(BigRat::from_i64(2)));
+
+        // Adversarial non-convex: `x^3 - 3*x` has `f'(1) == 0` but `f''(x) = 6*x` is NOT globally `>= 0`!
+        let non_cvx = parse_expr("x^3 - 3*x").unwrap();
+        let r_bad_cvx = prove_convex_global_min(&non_cvx, "x", &BigRat::one());
+        assert!(!r_bad_cvx.proved && r_bad_cvx.deriv_zero_at_xstar && !r_bad_cvx.second_deriv_nonneg);
+
+        // Theory 3b: Fundamental Theorem of Calculus exact integral `∫_0^2 (3*x^2 + 2*x) dx = 8 + 4 = 12`
+        let f_int = parse_expr("3*x^2 + 2*x").unwrap();
+        let (ival, ftc_ok) =
+            eval_definite_integral_poly(&f_int, "x", &BigRat::zero(), &BigRat::from_i64(2)).unwrap();
+        assert!(ftc_ok);
+        assert_eq!(ival, BigRat::from_i64(12));
+
+        // Theory 3c: Exact L'Hôpital limit `lim_{x -> 2} (x^3 - 8) / (x - 2) = 12` (1 L'Hôpital step)
+        // and double-root `lim_{x -> 1} (x^3 - 3*x + 2) / (x - 1)^2 = 3` (2 L'Hôpital steps), plus divergent pole = None!
+        let (lim1, s1) = eval_rational_limit(
+            &parse_expr("x^3 - 8").unwrap(),
+            &parse_expr("x - 2").unwrap(),
+            "x",
+            &BigRat::from_i64(2),
+        )
+        .unwrap();
+        assert_eq!(lim1, BigRat::from_i64(12));
+        assert_eq!(s1, 1);
+        let (lim2, s2) = eval_rational_limit(
+            &parse_expr("x^3 - 3*x + 2").unwrap(),
+            &parse_expr("(x - 1)^2").unwrap(),
+            "x",
+            &BigRat::one(),
+        )
+        .unwrap();
+        assert_eq!(lim2, BigRat::from_i64(3));
+        assert_eq!(s2, 2);
+        assert!(eval_rational_limit(
+            &parse_expr("x + 1").unwrap(),
+            &parse_expr("x - 2").unwrap(),
+            "x",
+            &BigRat::from_i64(2),
+        )
+        .is_none());
+
+        // Theory 4a: Exact determinant, trace, Frobenius norm, PSD, Gershgorin, Rayleigh
+        let psd_m = RatMatrix::from_i64_rows(&[&[4, 2], &[2, 3]]).unwrap();
+        assert_eq!(psd_m.det(), Some(BigRat::from_i64(8)));
+        assert_eq!(psd_m.trace(), Some(BigRat::from_i64(7)));
+        assert_eq!(psd_m.frobenius_norm_sq(), BigRat::from_i64(33));
+        assert!(psd_m.is_psd());
+        let (g_lo, g_hi) = psd_m.gershgorin_bounds().unwrap();
+        assert_eq!(g_lo, BigRat::from_i64(1));
+        assert_eq!(g_hi, BigRat::from_i64(6));
+        let rq = psd_m.rayleigh_quotient(&[BigRat::one(), BigRat::one()]).unwrap();
+        assert_eq!(rq, BigRat::from_frac(11, 2).unwrap());
+        assert!(rq >= g_lo && rq <= g_hi);
+
+        // Adversarial non-PSD symmetric matrix (`det = 1*1 - 4 = -3 < 0`) MUST FAIL `is_psd`!
+        let non_psd = RatMatrix::from_i64_rows(&[&[1, 2], &[2, 1]]).unwrap();
+        assert_eq!(non_psd.det(), Some(BigRat::from_i64(-3)));
+        assert!(!non_psd.is_psd());
+
+        // Theory 4b: Axon @metal 4x4 Hadamard scaled orthogonality (`H4^T * H4 == 4 * I_4`, `det == 16`)
+        let h4 = RatMatrix::from_i64_rows(&[
+            &[1, 1, 1, 1],
+            &[1, -1, 1, -1],
+            &[1, 1, -1, -1],
+            &[1, -1, -1, 1],
+        ])
+        .unwrap();
+        assert!(h4.verify_scaled_orthogonal(&BigRat::from_i64(4)));
+        assert_eq!(h4.det(), Some(BigRat::from_i64(16)));
+
+        // Theory 4c: Exact rational Householder reflection `H = I - 2/(v^T v) v v^T` (`H^T = H`, `H^2 = I`, `det = -1`)
+        let hh = build_and_verify_householder(&[
+            BigRat::from_i64(1),
+            BigRat::from_i64(2),
+            BigRat::from_i64(-2),
+        ])
+        .unwrap();
+        assert_eq!(hh.det(), Some(BigRat::from_i64(-1)));
     }
 }
