@@ -54,6 +54,16 @@ DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
 DEFAULT_FUSEN_MODEL = "claude-fusen-local"
 DEFAULT_LORA_SIDECAR_ENDPOINT = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_LORA_SIDECAR_MODEL = "axon-reviewer-lora"
+DEFAULT_THINK_REVIEW_ENDPOINT = os.environ.get(
+    "AXON_LOCAL_THINK_REVIEW_ENDPOINT",
+    "http://127.0.0.1:18309/v1/chat/completions",
+)
+DEFAULT_THINK_REVIEW_MODEL = os.environ.get(
+    "AXON_LOCAL_THINK_REVIEW_MODEL", "Qwen4-35B-A3B"
+)
+LOCAL_THINK_REVIEW_MAX_TOKENS = int(
+    os.environ.get("AXON_LOCAL_THINK_REVIEW_MAX_TOKENS", "1024")
+)
 DEFAULT_CALIBRATION_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/CALIBRATION_BENCH_REPORT.json")
 DEFAULT_PRM_HEADS_PATH = Path("/var/lib/axon-forge/telemetry/prm_calibrated_heads.json")
 
@@ -764,6 +774,28 @@ def _probe_sidecar_reviewer_status(
         return (None, False)
 
 
+def _should_escalate_local_think_review(
+    diff_text: str,
+    lora_verdict: str,
+    *,
+    max_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
+) -> tuple[bool, str]:
+    """Return (escalate, reason) for the Tier-1.5 thinking reviewer escalation."""
+    if lora_verdict != ndv.VERDICT_APPROVE:
+        return (False, "")
+    if os.environ.get("AXON_LOCAL_THINK_REVIEW_DISABLE", "0") == "1":
+        return (False, "")
+    if len(diff_text.encode("utf-8")) > max_bytes:
+        return (True, "large_diff")
+    # Count touched files: prefer +++ b/ lines, fall back to diff --git lines.
+    touched = sum(1 for ln in diff_text.splitlines() if ln.startswith("+++ b/"))
+    if touched == 0:
+        touched = sum(1 for ln in diff_text.splitlines() if ln.startswith("diff --git "))
+    if touched >= 2:
+        return (True, "multi_file_diff")
+    return (False, "")
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -774,8 +806,12 @@ def _call_local_fusen_reviewer(
     timeout_s: float = 60.0,
     lora_endpoint: str | None = None,
     lora_model: str = DEFAULT_LORA_SIDECAR_MODEL,
+    think_endpoint: str | None = None,
+    think_model: str = DEFAULT_THINK_REVIEW_MODEL,
 ) -> dict[str, Any]:
     _assert_not_gpu1_endpoint(endpoint, "local reviewer")
+    if think_endpoint is not None and think_endpoint.strip():
+        _assert_not_gpu1_endpoint(think_endpoint.strip(), "GPU-0 thinking reviewer")
     t0 = time.perf_counter()
     clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
@@ -817,6 +853,64 @@ def _call_local_fusen_reviewer(
             lclean = _THINK_RE.sub("", lraw).strip() or lraw
             lverdict = _extract_verdict_clean(lclean)
             if lclean and lverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                # Tier-1.5: if the fast 4B sidecar APPROVED, optionally escalate to a
+                # thinking-enabled reviewer on a complex diff.
+                _esc, _esc_reason = _should_escalate_local_think_review(diff_text, lverdict)
+                _can_escalate = _esc and (lora_endpoint is None or think_endpoint is not None)
+                if _can_escalate:
+                    eff_think_endpoint = (
+                        think_endpoint.strip()
+                        if think_endpoint is not None
+                        else os.environ.get("AXON_LOCAL_THINK_REVIEW_ENDPOINT", DEFAULT_THINK_REVIEW_ENDPOINT).strip()
+                    )
+                    if eff_think_endpoint:
+                        _assert_not_gpu1_endpoint(eff_think_endpoint, "GPU-0 thinking reviewer")
+                        try:
+                            think_payload: dict[str, Any] = {
+                                "model": think_model,
+                                "temperature": 0.0,
+                                "max_tokens": LOCAL_THINK_REVIEW_MAX_TOKENS,
+                                "chat_template_kwargs": {"enable_thinking": True},
+                                "messages": [
+                                    {"role": "system", "content": (
+                                        f"{REVIEW_RUBRIC}\n[DEFECT CHECKLIST]\n{LOCAL_DEFECT_CHECKLIST}"
+                                    )},
+                                    {"role": "user", "content": (
+                                        f"static pre-check findings: {static_note}\n"
+                                        f"test summary: {summary}\n\n"
+                                        f"git diff:\n{clipped_diff}"
+                                    )},
+                                ],
+                            }
+                            treq = urllib.request.Request(
+                                eff_think_endpoint,
+                                data=json.dumps(think_payload).encode("utf-8"),
+                                method="POST",
+                                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                            )
+                            with urllib.request.urlopen(treq, timeout=min(timeout_s, 45.0)) as tresp:
+                                tdoc = json.loads(tresp.read().decode("utf-8", errors="replace"))
+                            tmsg = ((tdoc.get("choices") or [{}])[0].get("message") or {})
+                            traw = str(tmsg.get("content") or "").strip()
+                            if not traw:
+                                # Fall back to reasoning_content if content is empty.
+                                traw = str(tmsg.get("reasoning_content") or "").strip()
+                            tclean = _THINK_RE.sub("", traw).strip() or traw
+                            tverdict = _extract_verdict_clean(tclean)
+                            if tverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                                return {
+                                    "ok": True,
+                                    "verdict": tverdict,
+                                    "response_text": tclean,
+                                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                                    "model": str(tdoc.get("model") or think_model),
+                                    "local_backend": "gpu0_cereworld35b_think",
+                                    "think_escalation_reason": _esc_reason,
+                                    "local_adapter_sha256": str(ldoc.get("adapter_sha256") or ""),
+                                }
+                        except Exception:
+                            # Fail soft: fall through to original gpu0_lora_sidecar result.
+                            pass
                 return {
                     "ok": True,
                     "verdict": lverdict,
@@ -1469,6 +1563,27 @@ def run_dual_review(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_think_escalation_helper_and_gpu1_forbid(self) -> None:
+        import contextlib
+        from unittest.mock import patch
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(
+                os.environ, {"AXON_LOCAL_THINK_REVIEW_DISABLE": "0", "AXON_LOCAL_THINK_REVIEW_ENDPOINT": "http://127.0.0.1:18309/v1/chat/completions"},
+            ))
+            self.assertEqual(_should_escalate_local_think_review("diff --git a/x\n--- a/x\n+++ b/x\n@@\n-old\n+new", ndv.VERDICT_CHANGES_REQUESTED), (False, ""))
+            with patch.dict(os.environ, {"AXON_LOCAL_THINK_REVIEW_DISABLE": "1"}):
+                self.assertEqual(_should_escalate_local_think_review("diff --git a/a\n+++ b/a\n@@\n-x\n+y" * 200, ndv.VERDICT_APPROVE), (False, ""))
+            small_diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@\n-old\n+new"
+            self.assertEqual(_should_escalate_local_think_review(small_diff, ndv.VERDICT_APPROVE), (False, ""))
+            multi_diff = "diff --git a/f1.py b/f1.py\n--- a/f1.py\n+++ b/f1.py\n@@\n+x=1\ndiff --git a/f2.py b/f2.py\n--- a/f2.py\n+++ b/f2.py\n@@\n+y=2"
+            self.assertEqual(_should_escalate_local_think_review(multi_diff, ndv.VERDICT_APPROVE), (True, "multi_file_diff"))
+            big_diff = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@\n+" + ("x" * (LOCAL_REVIEWER_MAX_APPROVE_BYTES + 1))
+            self.assertEqual(_should_escalate_local_think_review(big_diff, ndv.VERDICT_APPROVE), (True, "large_diff"))
+            only_git_diff = "diff --git a/a.py b/a.py\ndiff --git b/c.py b/c.py"
+            self.assertEqual(_should_escalate_local_think_review(only_git_diff, ndv.VERDICT_APPROVE), (True, "multi_file_diff"))
+            with self.assertRaises(ValueError):
+                _call_local_fusen_reviewer("", "ok", {"ok": True, "findings": []}, lora_endpoint=None, think_endpoint="http://127.0.0.1:18307/v1/chat/completions")
+
     def test_static_checks_parallel_dual_review_and_disagreement_distillation(self) -> None:
         # 1. Static diff checker catches GPU 1 mutation + coauthor + non-hermetic test path
         bad_diff = (
