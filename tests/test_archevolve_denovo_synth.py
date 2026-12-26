@@ -1,4 +1,5 @@
 import json
+import json
 import sys
 import tempfile
 import unittest
@@ -152,6 +153,22 @@ class TestArchEvolveDeNovoSynth(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertTrue(rows[0]["verified"])
             self.assertEqual(rows[0]["score_delta"], 4.0)
+
+
+    def test_looped_arch_guidance_and_idempotent_seed(self) -> None:
+        self.assertIn("Gated DeltaProduct", synth.HARDWARE_LAWS_GUIDANCE)
+        self.assertIn("Elastic Latent Recurrence", synth.HARDWARE_LAWS_GUIDANCE)
+        self.assertEqual(synth.SLOT_TO_ARCHEVOLVE_DOMAIN["looped_gdp_llm"], "llm")
+        self.assertEqual(synth.SLOT_TO_ARCHEVOLVE_DOMAIN["looped_fermion_kv_sparse"], "long_ctx_sparse_attn")
+        with tempfile.TemporaryDirectory() as td:
+            qp = Path(td) / "queue.json"
+            qp.write_text(json.dumps({"targets": [{"slot": "eco_verifier_prm", "priority": "high"}]}), encoding="utf-8")
+            first = synth.seed_looped_arch_targets(qp)
+            second = synth.seed_looped_arch_targets(qp)
+            self.assertEqual(first, second)
+            slots = [t["slot"] for t in second["targets"]]
+            self.assertEqual(slots, ["eco_verifier_prm", "looped_gdp_llm", "looped_fermion_kv_sparse"])
+            self.assertEqual({d for d, _ in synth.load_targeted_synth_domains(qp)}, {"verifier", "llm", "long_ctx_sparse_attn"})
 
 
 if __name__ == "__main__":

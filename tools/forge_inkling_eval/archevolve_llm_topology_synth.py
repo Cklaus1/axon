@@ -54,6 +54,8 @@ SLOT_TO_ARCHEVOLVE_DOMAIN: dict[str, str] = {
     "eco_verifier_prm": "verifier",
     "matrix_game_wan22_temporal": "video_av_dit",
     "dream_surrogate": "surrogate",
+    "looped_gdp_llm": "llm",
+    "looped_fermion_kv_sparse": "long_ctx_sparse_attn",
 }
 HARDWARE_LAWS_GUIDANCE = (
     "VERIFIED BLACKWELL / CEREWORLD HARDWARE LAWS (MUST OBEY):\n"
@@ -62,6 +64,8 @@ HARDWARE_LAWS_GUIDANCE = (
     "- Zero-init Dirac identity residual gating (step-0 output == input) prevents shock on pretrained backbones.\n"
     "- Strict causality requires left-only F.pad(h, (k-1, 0)) for Conv1d or lower-triangular masks; never pool across future t'.\n"
     "- Favor fused vectorized primitives (Conv1d, depthwise conv, GRU, einsum/SDPA, linear gates); avoid Python for-loops over T.\n"
+    "- Looped Elastic Latent Recurrence + Gated DeltaProduct (GDP): share block weights across 2-4 bounded recurrent latent passes with a learned residual exit gate to increase compute-per-token without adding parameter count.\n"
+    "- Fermion-KV / low-rank causal state compression: compress recurrent state projections with orthogonal/normalized residual gates to cut KV bytes/token while preserving long-range recall.\n"
 )
 
 DOMAIN_PAPER_QUERIES: dict[str, str] = {
@@ -586,6 +590,35 @@ def select_lagging_domains(
         if dom not in seen:
             seen.append(dom)
     return seen
+
+
+def seed_looped_arch_targets(
+    queue_path: Path | str = DEFAULT_TARGETED_QUEUE_PATH,
+) -> dict[str, Any]:
+    """Idempotently append high-priority looped-architecture targets to the queue."""
+    p = Path(queue_path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    targets = data.get("targets") or []
+    if not isinstance(targets, list):
+        targets = []
+    existing = {t.get("slot") for t in targets if isinstance(t, dict)}
+    for slot, domain in (
+        ("looped_gdp_llm", "llm"),
+        ("looped_fermion_kv_sparse", "long_ctx_sparse_attn"),
+    ):
+        if slot not in existing:
+            targets.append({"slot": slot, "domain": domain, "priority": "high",
+                            "reason": "looped_arch_frontier"})
+            existing.add(slot)
+    data["targets"] = targets
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return data
 
 
 def load_targeted_synth_domains(

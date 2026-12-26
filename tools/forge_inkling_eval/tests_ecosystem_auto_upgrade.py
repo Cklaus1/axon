@@ -97,6 +97,16 @@ class Base(unittest.TestCase):
             operator_token=kw.pop("operator_token", ""), **kw)
 
 
+class TestResolveAxonBranch(unittest.TestCase):
+    def test_defaults_to_main_and_honors_env(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(eau._resolve_axon_branch(), "main")
+        with mock.patch.dict("os.environ", {"AXON_AUTO_UPGRADE_AXON_BRANCH": "  cere-t4  "}):
+            self.assertEqual(eau._resolve_axon_branch(), "cere-t4")
+        with mock.patch.dict("os.environ", {"AXON_AUTO_UPGRADE_AXON_BRANCH": "   "}):
+            self.assertEqual(eau._resolve_axon_branch(), "main")
+
+
 class TestBlackout(Base):
     def test_blocked_times(self):
         # at() is 2025-03-04 (EST): 3:50-7:05 ET == 08:50Z..12:04Z.

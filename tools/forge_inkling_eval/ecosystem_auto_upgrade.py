@@ -97,6 +97,10 @@ CERE_GPU0_STATUS = Path("/run/cere-inkling-dev/status.json")
 WARM_WEIGHTLAB_UNIT = "axon-forge-warm-weightlab.service"
 
 AXON_REPO = "/home/cklaus/projects/axon"
+
+
+def _resolve_axon_branch() -> str:
+    return os.environ.get('AXON_AUTO_UPGRADE_AXON_BRANCH', 'main').strip() or 'main'
 SELFBENCH_SCRIPT = Path(AXON_REPO) / "tools" / "axon_selfbench" / "axon_selfbench.py"
 CERE_REPO = "/home/cklaus/projects/aicoding/cere/ai-cere"
 EVO_CERE_REPO = "/home/cklaus/projects/aicoding/ai-cere"
@@ -998,9 +1002,10 @@ class AutoUpgrader:
         if not head:
             self._record(comp.name, "error", "", f"git HEAD unavailable: {err}", t0)
             return
-        if branch != comp.branch:
+        expected_branch = _resolve_axon_branch() if comp.repo == AXON_REPO and comp.branch == 'main' else comp.branch
+        if branch != expected_branch:
             self._record(comp.name, "skipped_wrong_branch", head,
-                         f"on '{branch}', expected '{comp.branch}'", t0)
+                         f"on '{branch}', expected '{expected_branch}'", t0)
             return
         last = self.last_shas.get(comp.name, "")
         if not last:
