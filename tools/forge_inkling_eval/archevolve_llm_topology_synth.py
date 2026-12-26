@@ -66,6 +66,7 @@ HARDWARE_LAWS_GUIDANCE = (
     "- Favor fused vectorized primitives (Conv1d, depthwise conv, GRU, einsum/SDPA, linear gates); avoid Python for-loops over T.\n"
     "- Looped Elastic Latent Recurrence + Gated DeltaProduct (GDP): share block weights across 2-4 bounded recurrent latent passes with a learned residual exit gate to increase compute-per-token without adding parameter count.\n"
     "- Fermion-KV / low-rank causal state compression: compress recurrent state projections with orthogonal/normalized residual gates to cut KV bytes/token while preserving long-range recall.\n"
+    "- Hy4.1/Ling-3.3 4x gated block compression + intra_group_ape sparse indexer; sandwich norms (post_proj_norm/post_fc2_norm); swiglu_limit=10 activation clamping.\n"
 )
 
 DOMAIN_PAPER_QUERIES: dict[str, str] = {

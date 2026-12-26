@@ -1302,6 +1302,84 @@ class CandidateOperator(TokenMixerContract):
         return x + self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
 ''',
 
+    "hy41_ling33_compressed_gated_indexer_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """Hy4.1/Ling-3.3 4x gated block-compressed sparse indexer + intra_group_ape + sandwich post_proj_norm."""
+    operator_kind = "token_mixer"
+    domain_mode = "long_ctx_sparse_attn"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.d_idx = max(16, min(32, d_model // 2))
+        self.block_size = 4
+        self.norm = nn.LayerNorm(d_model)
+        self.post_proj_norm = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        # Hy4.1 compressed_indexer + Ling-3.3 wk_gate / intra_group_ape
+        self.query_projection = nn.Linear(d_model, self.d_idx, bias=False)
+        self.token_key_projection = nn.Linear(d_model, self.d_idx, bias=False)
+        self.token_key_norm = nn.LayerNorm(self.d_idx)
+        self.key_gate_projection = nn.Linear(d_model, 1, bias=False)
+        self.intra_group_ape = nn.Parameter(torch.zeros(4, self.d_idx))
+        self.key_norm = nn.LayerNorm(self.d_idx)
+        self.head_weight_projection = nn.Linear(d_model, n_heads, bias=False)
+        self.prior_scale = nn.Parameter(torch.tensor(0.25))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        q = q * torch.rsqrt(q.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        k = k * torch.rsqrt(k.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+
+        bs = self.block_size
+        nb = (T + bs - 1) // bs
+        pad = nb * bs - T
+        tok_k = self.token_key_norm(self.token_key_projection(h))
+        tok_g = torch.sigmoid(self.key_gate_projection(h))
+        if pad > 0:
+            tok_k = F.pad(tok_k, (0, 0, 0, pad))
+            tok_g = F.pad(tok_g, (0, 0, 0, pad))
+        tok_k_grp = tok_k.view(B, nb, bs, self.d_idx) + self.intra_group_ape.view(1, 1, bs, self.d_idx)
+        tok_g_grp = tok_g.view(B, nb, bs, 1)
+        k_blk = self.key_norm((tok_k_grp * tok_g_grp).sum(dim=2) / tok_g_grp.sum(dim=2).clamp_min(1e-6))
+
+        q_idx = self.query_projection(h)
+        head_w = F.softplus(self.head_weight_projection(h)).transpose(1, 2).unsqueeze(-1)
+        blk_scores = (torch.matmul(q_idx, k_blk.transpose(-2, -1)) / math.sqrt(float(self.d_idx))).unsqueeze(1) * head_w
+
+        pos = torch.arange(T, device=x.device)
+        q_blk = pos // bs
+        k_blk_idx = torch.arange(nb, device=x.device)
+        past_blk = (q_blk.unsqueeze(1) > k_blk_idx.unsqueeze(0)).view(1, 1, T, nb)
+        k_sel = min(nb, max(4, nb // 4))
+        _, top_blk = torch.topk(blk_scores.masked_fill(~past_blk, -1e4), k=k_sel, dim=-1)
+        sel_blk = torch.zeros(B, self.n_heads, T, nb, device=x.device, dtype=torch.bool).scatter_(-1, top_blk, True) & past_blk
+        sel_tok = sel_blk.repeat_interleave(bs, dim=-1)[..., :T]
+        causal = (pos.unsqueeze(1) >= pos.unsqueeze(0)).view(1, 1, T, T)
+        local_win = ((pos.unsqueeze(1) - pos.unsqueeze(0)) < (2 * bs)).view(1, 1, T, T) & causal
+        sinks = (pos.unsqueeze(0) < bs).view(1, 1, 1, T) & causal
+        keep = (sel_tok | local_win | sinks) & causal
+        blk_prior = torch.where(past_blk, blk_scores, torch.zeros_like(blk_scores)).repeat_interleave(bs, dim=-1)[..., :T]
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(float(self.hd)) + self.prior_scale * blk_prior
+        scores = scores.masked_fill(~keep, -1e4)
+        out = torch.matmul(torch.softmax(scores, dim=-1), v)
+        proj = self.post_proj_norm(self.o_proj(out.transpose(1, 2).reshape(B, T, self.n_heads * self.hd)))
+        return x + proj
+''',
+
     "dosa_block_pooled_rerank_attn": '''
 class CandidateOperator(TokenMixerContract):
     """DoSA++ block-pooled causal routing + exact top-K rerank + gated local window."""
