@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_ROI = "/home/cklaus/projects/axon/.artifacts/rsi_telemetry/rsi_roi_schedule.json"
+DEFAULT_ROI = "/var/lib/axon-forge/telemetry/rsi_roi_schedule.json"
 DEFAULT_MANIFEST = "/var/lib/axon-forge/telemetry/AXON_RSI_ISOLATION_MANIFEST.json"
 DEFAULT_MATH_AUDIT = "/var/lib/axon-forge/telemetry/AXON_MATH_PERF_GAP_AUDIT.json"
 DEFAULT_MULTI_EVAL = "/var/lib/axon-forge/telemetry/AXON_MATH_MULTI_EVAL_RSI.json"
@@ -422,6 +422,9 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
     dispatched: list[dict[str, Any]] = []
     planned: list[dict[str, Any]] = []
     max_disp = args.max_dispatch if args.max_dispatch is not None else 3
+    active_lanes = {x.strip() for x in str(getattr(args, "active_lanes", "") or "").split(",") if x.strip()}
+    raw_max_active = getattr(args, "max_active_dispatch", 1)
+    max_active_dispatch = max(0, int(raw_max_active)) if raw_max_active is not None else 1
 
     for job in ranked_jobs(args, now_t):
         if len(dispatched) + len(planned) >= max_disp:
@@ -431,6 +434,13 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         remaining[job["lane"]] -= 1
         if args.dry_run:
             planned.append({"name": job["name"], "unit": job["unit"], "lane": job["lane"], "score": job["score"]})
+        elif active_lanes:
+            if job["lane"] in active_lanes and len(dispatched) < max_active_dispatch:
+                rec = _dispatch(args, job)
+                dispatched.append(rec)
+                state.setdefault("last_dispatched_ts", {})[job["name"]] = ts_utc
+            else:
+                planned.append({"name": job["name"], "unit": job["unit"], "lane": job["lane"], "score": job["score"]})
         else:
             rec = _dispatch(args, job)
             dispatched.append(rec)
@@ -445,6 +455,7 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         "cpu_heavy_free_slots": cpu_free,
         "planned": planned,
         "dispatched": dispatched,
+        "active_lanes": sorted(active_lanes),
     })
     if hygiene is not None:
         state["last_hygiene"] = hygiene
@@ -456,6 +467,7 @@ def do_tick(args: argparse.Namespace) -> dict[str, Any]:
         "cpu_heavy_free_slots": cpu_free,
         "dispatched": dispatched,
         "planned": planned,
+        "active_lanes": sorted(active_lanes),
     }
     if hygiene is not None:
         out["hygiene"] = hygiene
@@ -650,6 +662,33 @@ def _self_test() -> int:
         except PermissionError:
             raised = True
         assert raised, "rotate_bloated_telemetry must reject frozen baselines"
+
+        # 10. Guarded active cpu_heavy dispatch: respects slot capacity, dispatches <=1 cpu_heavy, shadow-plans gpu0_train
+        Path(roi).write_text(json.dumps({"jobs": [
+            {"name": "gpu-job", "lane": "gpu0_train", "burst_loops": 10, "outer_loop_triggers": 5, "last_dispatched_ts": now - 3600},
+            {"name": "cpu-a", "lane": "cpu_heavy", "burst_loops": 9, "outer_loop_triggers": 4, "last_dispatched_ts": now - 3600},
+            {"name": "cpu-b", "lane": "cpu_heavy", "burst_loops": 8, "outer_loop_triggers": 3, "last_dispatched_ts": now - 3600},
+        ]}), encoding="utf-8")
+        r10 = _run_cli(*base, "--tick", "--active-lanes", "cpu_heavy", "--max-active-dispatch", "1", "--dispatch-cmd", "true {unit}")
+        assert len(r10["dispatched"]) == 1 and r10["dispatched"][0]["lane"] == "cpu_heavy" and r10["dispatched"][0]["rc"] == 0, r10
+        assert any(j["name"] == "gpu-job" and j["lane"] == "gpu0_train" for j in r10["planned"]), r10
+        assert len(r10["planned"]) == 2, r10
+        assert r10.get("active_lanes") == ["cpu_heavy"], r10
+        assert json.loads(Path(state).read_text()).get("active_lanes") == ["cpu_heavy"]
+
+        # Holding both cpu_heavy slots must block active cpu_heavy dispatch (capacity strictly respected)
+        fds2 = []
+        for i in range(2):
+            f = os.open(os.path.join(lockdir, f"axon-cpu-heavy-{i}.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            fds2.append(f)
+        try:
+            r10_full = _run_cli(*base, "--tick", "--active-lanes", "cpu_heavy", "--max-active-dispatch", "1", "--dispatch-cmd", "true {unit}")
+            assert r10_full["dispatched"] == [], f"must not dispatch when cpu_heavy slots full: {r10_full}"
+            assert len(r10_full["planned"]) == 1 and r10_full["planned"][0]["lane"] == "gpu0_train", r10_full
+        finally:
+            for f in fds2:
+                os.close(f)
 
     print(json.dumps({"self_test": "ok"}))
     return 0
@@ -854,6 +893,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tick", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-dispatch", type=int, default=None)
+    p.add_argument("--active-lanes", default="")
+    p.add_argument("--max-active-dispatch", type=int, default=1)
     p.add_argument("--hibernate-threshold", type=int, default=5)
     p.add_argument("--hibernate-hours", type=float, default=24.0)
     p.add_argument("--record-yield", default=None)
