@@ -1,0 +1,17 @@
+[Unit]
+Description=Axon ROI-Ordered RSI Queue Scheduler Tick (1 GPU-0 Slot + 2 CPU-Heavy Slots, Shadow Plan Mode)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_scheduler.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Slice=axon-rsi-cpu.slice
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_scheduler.py --tick --dry-run
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""ROI-ordered queue-based RSI Scheduler (Option D, stdlib only).
+
+Enforces strict concurrency across lanes:
+  - 1 exclusive GPU-0 training slot (`/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock`)
+  - 2 heavy CPU slots (`/run/lock/axon-cpu-heavy-{0,1}.lock`)
+  - Instant global pause/resume (`/var/lib/axon-forge/telemetry/RSI_GLOBAL_PAUSE`)
+  - Native systemd-slice dispatch via `axon_rsi_guard.py` + `systemctl start --no-block`
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_ROI = "/home/cklaus/projects/axon/.artifacts/rsi_telemetry/rsi_roi_schedule.json"
+DEFAULT_MANIFEST = "/var/lib/axon-forge/telemetry/AXON_RSI_ISOLATION_MANIFEST.json"
+DEFAULT_MATH_AUDIT = "/var/lib/axon-forge/telemetry/AXON_MATH_PERF_GAP_AUDIT.json"
+DEFAULT_MULTI_EVAL = "/var/lib/axon-forge/telemetry/AXON_MATH_MULTI_EVAL_RSI.json"
+DEFAULT_STATE = "/var/lib/axon-forge/telemetry/axon_rsi_scheduler_state.json"
+DEFAULT_PAUSE = "/var/lib/axon-forge/telemetry/RSI_GLOBAL_PAUSE"
+DEFAULT_GPU0_LOCK = "/home/cklaus/projects/aicoding/cere/wt/gpu0-dev.lock"
+DEFAULT_LOCK_DIR = "/run/lock"
+GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "axon_rsi_guard.py")
+LANES = ("gpu0_train", "cpu_heavy")
+CAPACITY = {"gpu0_train": 1, "cpu_heavy": 2}
+FROZEN_BASELINES = frozenset({
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+    "Cargo.lock",
+})
+
+
+def _guard_not_frozen(path: str) -> None:
+    if os.path.basename(path) in FROZEN_BASELINES:
+        raise PermissionError(f"Refusing to modify protected file: {path}")
+
+
+def _load_json(path: str, default: Any = None) -> Any:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _free_ram_gb() -> float:
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _gpu0_free_vram_mb() -> int | None:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if out.returncode != 0:
+            return None
+        for line in out.stdout.strip().splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 2 and parts[0] == "0":
+                return int(float(parts[1]))
+    except Exception:
+        pass
+    return None
+
+
+def _probe_free(path: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    except Exception:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _slot_paths(args: argparse.Namespace) -> dict[str, list[str]]:
+    return {
+        "gpu0_train": [args.gpu0_lock],
+        "cpu_heavy": [os.path.join(args.lock_dir, f"axon-cpu-heavy-{i}.lock") for i in range(2)],
+    }
+
+
+def _probe_slots(args: argparse.Namespace) -> tuple[bool, int]:
+    paths = _slot_paths(args)
+    gpu_free = _probe_free(paths["gpu0_train"][0])
+    cpu_free = sum(1 for p in paths["cpu_heavy"] if _probe_free(p))
+    return gpu_free, cpu_free
+
+
+def _norm_key(s: str) -> str:
+    return s.lower().removesuffix(".service").replace("-", "_")
+
+
+def _num(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _parse_ts(v: Any) -> float | None:
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return None
+    return None
+
+
+def _job_lane(raw_lane: Any) -> str:
+    lane = str(raw_lane or "cpu_heavy").strip().lower()
+    if lane in ("gpu0", "gpu0_train", "gpu"):
+        return "gpu0_train"
+    return "cpu_heavy"
+
+
+def _collect_candidates(
+    roi_data: Any,
+    manifest_data: Any,
+    state_data: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Merge explicit ROI jobs with live isolated `gpu0_train`/`cpu_heavy` units from manifest."""
+    by_norm: dict[str, dict[str, Any]] = {}
+    last_disp_map = state_data.get("last_dispatched_ts") if isinstance(state_data.get("last_dispatched_ts"), dict) else {}
+
+    # 1. Explicit job list in roi_schedule (e.g. unit tests or custom schedule)
+    if isinstance(roi_data, dict) and isinstance(roi_data.get("jobs"), list):
+        for j in roi_data["jobs"]:
+            if not isinstance(j, dict):
+                continue
+            if j.get("enabled") is False or j.get("due") is False:
+                continue
+            name = str(j.get("name") or j.get("job_name") or j.get("id") or "unknown")
+            k = _norm_key(name)
+            entry = dict(j)
+            entry["name"] = name
+            entry["lane"] = _job_lane(j.get("lane") or j.get("resource_lane"))
+            if "last_dispatched_ts" not in entry and name in last_disp_map:
+                entry["last_dispatched_ts"] = last_disp_map[name]
+            by_norm[k] = entry
+
+    # 2. Live host units from AXON_RSI_ISOLATION_MANIFEST.json (gpu0_train + cpu_heavy lanes)
+    if isinstance(manifest_data, dict) and isinstance(manifest_data.get("units"), list):
+        for u in manifest_data["units"]:
+            if not isinstance(u, dict):
+                continue
+            lane = str(u.get("lane") or "")
+            if lane not in LANES:
+                continue
+            unit_name = str(u.get("unit") or "")
+            if not unit_name:
+                continue
+            stem = unit_name.removesuffix(".service")
+            k = _norm_key(stem)
+            if k not in by_norm:
+                by_norm[k] = {
+                    "name": stem,
+                    "unit": unit_name,
+                    "lane": lane,
+                    "slice": u.get("slice"),
+                    "burst_loops": 0,
+                    "outer_loop_triggers": 0,
+                    "last_dispatched_ts": last_disp_map.get(stem),
+                }
+            else:
+                by_norm[k].setdefault("unit", unit_name)
+
+    # 3. Enrich burst_loops & outer_loop_triggers from live attention_schema in rsi_roi_schedule.json
+    attn = roi_data.get("attention_schema") if isinstance(roi_data, dict) else None
+    if isinstance(attn, dict):
+        for bl in attn.get("burst_loops") or []:
+            bk = _norm_key(str(bl))
+            for k, entry in by_norm.items():
+                if bk and (bk in k or k in bk):
+                    entry["burst_loops"] = _num(entry.get("burst_loops", 0)) + 5.0
+        for trig in attn.get("outer_loop_triggers") or []:
+            if not isinstance(trig, dict):
+                continue
+            tk = _norm_key(str(trig.get("loop") or ""))
+            for k, entry in by_norm.items():
+                if tk and (tk in k or k in tk):
+                    entry["outer_loop_triggers"] = _num(entry.get("outer_loop_triggers", 0)) + 2.0
+
+    return list(by_norm.values())
+
+
+def score_job(
+    job: dict[str, Any],
+    audit: Any,
+    multi: Any,
+    now: float | None = None,
+) -> float:
+    now = now if now is not None else time.time()
+    burst = _num(job.get("burst_loops", job.get("burst", 0)))
+    triggers = _num(job.get("outer_loop_triggers", job.get("triggers", 0)))
+    base = min(40.0, burst * 2.0 + triggers * 4.0 + _num(job.get("priority", 0)) * 0.5)
+
+    boost = 0.0
+    name = _norm_key(str(job.get("name") or ""))
+
+    # Boost from CRITICAL/HIGH findings in AXON_MATH_PERF_GAP_AUDIT.json
+    findings = audit.get("findings", []) if isinstance(audit, dict) else []
+    if isinstance(findings, list):
+        for f in findings:
+            if not isinstance(f, dict):
+                continue
+            sev = str(f.get("severity") or "").upper()
+            if sev not in ("CRITICAL", "HIGH"):
+                continue
+            hay = _norm_key(" ".join(str(f.get(k, "")) for k in ("id", "name", "category", "summary", "target")))
+            is_math_job = "math" in name
+            matched = (name and name in hay) or (is_math_job and ("frontier" in hay or "math" in hay or "o1" in hay))
+            if matched:
+                boost += 15.0 if sev == "CRITICAL" else 10.0
+
+    # Boost from AXON_MATH_MULTI_EVAL_RSI.json (low O1 recall or OOD headroom)
+    if isinstance(multi, dict):
+        suites = multi.get("suites")
+        suite_list: list[dict[str, Any]] = []
+        if isinstance(suites, dict):
+            suite_list = [v for v in suites.values() if isinstance(v, dict)]
+        elif isinstance(suites, list):
+            suite_list = [v for v in suites if isinstance(v, dict)]
+        for s in suite_list:
+            sname = _norm_key(str(s.get("suite") or s.get("name") or ""))
+            if "o1_falsify_recall_pct" in s:
+                sc = _num(s.get("o1_falsify_recall_pct"), 100.0) / 100.0
+            elif "pass_pct" in s:
+                sc = _num(s.get("pass_pct"), 100.0) / 100.0
+            else:
+                sc = _num(s.get("score", 1.0), 1.0)
+            if sc < 0.85 and (
+                (name and (name in sname or sname in name))
+                or ("math" in name and ("ood" in sname or "mutation" in sname or "olympiad" in sname))
+            ):
+                boost += 10.0 * (0.85 - sc) / 0.85
+
+    ts = _parse_ts(job.get("last_dispatched_ts", job.get("last_dispatched", job.get("last_run_ts"))))
+    age_hr = max(0.0, now - ts) / 3600.0 if ts is not None else 12.0
+    starve = min(30.0, age_hr * 1.25)
+    return round(max(0.0, min(100.0, base + min(30.0, boost) + starve)), 3)
+
+
+def ranked_jobs(args: argparse.Namespace, now: float | None = None) -> list[dict[str, Any]]:
+    roi_data = _load_json(args.roi_schedule, {})
+    manifest_data = _load_json(args.manifest, {})
+    audit = _load_json(args.math_audit, {})
+    multi = _load_json(args.multi_eval, {})
+    state = load_state(args)
+    candidates = _collect_candidates(roi_data, manifest_data, state)
+    out = [
+        {
+            "name": str(j["name"]),
+            "unit": str(j.get("unit") or f"{j['name']}.service"),
+            "lane": _job_lane(j.get("lane")),
+            "score": score_job(j, audit, multi, now),
+            "job": j,
+        }
+        for j in candidates
+    ]
+    out.sort(key=lambda r: (-r["score"], r["name"]))
+    return out
+
+
+def load_state(args: argparse.Namespace) -> dict[str, Any]:
+    s = _load_json(args.state_path, {})
+    return s if isinstance(s, dict) else {}
+
+
+def save_state(args: argparse.Namespace, state: dict[str, Any]) -> None:
+    _guard_not_frozen(args.state_path)
+    d = os.path.dirname(args.state_path) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = f"{args.state_path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, args.state_path)
+
+
+def _status(args: argparse.Namespace) -> dict[str, Any]:
+    gpu_free, cpu_free = _probe_slots(args)
+    jobs = ranked_jobs(args)
+    return {
+        "schema": "axon.rsi.scheduler_status/1",
+        "paused": os.path.exists(args.pause_file),
+        "free_ram_gb": round(_free_ram_gb(), 2),
+        "load1": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else 0.0,
+        "gpu0_free_vram_mb": _gpu0_free_vram_mb(),
+        "gpu0_slot_free": gpu_free,
+        "cpu_heavy_free_slots": cpu_free,
+        "total_queued_jobs": len(jobs),
+        "top_jobs": [
+            {"name": j["name"], "unit": j["unit"], "lane": j["lane"], "score": j["score"]}
+            for j in jobs[:10]
+        ],
+    }
+
+
+def _dispatch(args: argparse.Namespace, job: dict[str, Any]) -> dict[str, Any]:
+    unit = job["unit"]
+    lane = "gpu0" if job["lane"] == "gpu0_train" else "cpu_heavy"
+    if args.dispatch_cmd:
+        cmd = shlex.split(args.dispatch_cmd.format(unit=unit, job=job["name"], lane=lane))
+    else:
+        cmd = [
+            sys.executable,
+            GUARD,
+            "--lane",
+            lane,
+            "--job-name",
+            job["name"],
+            "--pause-file",
+            args.pause_file,
+            "--lock-file",
+            args.gpu0_lock,
+            "--lock-dir",
+            args.lock_dir,
+            "--",
+            "systemctl",
+            "start",
+            "--no-block",
+            unit,
+        ]
+    try:
+        rc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False).returncode
+    except Exception:
+        rc = -1
+    return {"name": job["name"], "unit": unit, "lane": job["lane"], "score": job["score"], "rc": rc}
+
+
+def do_tick(args: argparse.Namespace) -> dict[str, Any]:
+    state = load_state(args)
+    ts_utc = datetime.now(timezone.utc).isoformat()
+    if os.path.exists(args.pause_file):
+        state.update({"paused": True, "last_tick": ts_utc, "status": "PAUSED", "planned": [], "dispatched": []})
+        save_state(args, state)
+        return {"status": "PAUSED", "paused": True, "dispatched": [], "planned": []}
+
+    gpu_free, cpu_free = _probe_slots(args)
+    remaining = {"gpu0_train": 1 if gpu_free else 0, "cpu_heavy": cpu_free}
+    dispatched: list[dict[str, Any]] = []
+    planned: list[dict[str, Any]] = []
+    max_disp = args.max_dispatch if args.max_dispatch is not None else 3
+
+    for job in ranked_jobs(args):
+        if len(dispatched) + len(planned) >= max_disp:
+            break
+        if remaining.get(job["lane"], 0) <= 0:
+            continue
+        remaining[job["lane"]] -= 1
+        if args.dry_run:
+            planned.append({"name": job["name"], "unit": job["unit"], "lane": job["lane"], "score": job["score"]})
+        else:
+            rec = _dispatch(args, job)
+            dispatched.append(rec)
+            state.setdefault("last_dispatched_ts", {})[job["name"]] = ts_utc
+
+    state.update({
+        "schema": "axon.rsi.scheduler_state/1",
+        "paused": False,
+        "last_tick": ts_utc,
+        "status": "OK",
+        "gpu0_slot_free": gpu_free,
+        "cpu_heavy_free_slots": cpu_free,
+        "planned": planned,
+        "dispatched": dispatched,
+    })
+    save_state(args, state)
+    return {
+        "status": "OK",
+        "paused": False,
+        "gpu0_slot_free": gpu_free,
+        "cpu_heavy_free_slots": cpu_free,
+        "dispatched": dispatched,
+        "planned": planned,
+    }
+
+
+def _run_cli(*a: str) -> dict[str, Any]:
+    out = subprocess.run([sys.executable, os.path.abspath(__file__), *a], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, f"cli failed rc={out.returncode}: {out.stderr}"
+    return json.loads(out.stdout.strip())
+
+
+def _self_test() -> int:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        roi = os.path.join(td, "roi.json")
+        manifest = os.path.join(td, "manifest.json")
+        audit = os.path.join(td, "audit.json")
+        multi = os.path.join(td, "multi.json")
+        state = os.path.join(td, "state.json")
+        pause = os.path.join(td, "pause")
+        lockdir = os.path.join(td, "locks")
+        gpu_lock = os.path.join(td, "gpu0.lock")
+        os.makedirs(lockdir, exist_ok=True)
+
+        now = time.time()
+        jobs = [
+            {
+                "name": "hot-gpu",
+                "lane": "gpu0_train",
+                "burst_loops": 10,
+                "outer_loop_triggers": 5,
+                "last_dispatched_ts": now - 3600,
+            },
+            {
+                "name": "cold-cpu",
+                "lane": "cpu_heavy",
+                "burst_loops": 0,
+                "outer_loop_triggers": 0,
+                "last_dispatched_ts": now,
+            },
+        ]
+        Path(roi).write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        Path(manifest).write_text(json.dumps({"units": []}), encoding="utf-8")
+        Path(audit).write_text(json.dumps({"findings": [{"severity": "CRITICAL", "target": "hot-gpu"}]}), encoding="utf-8")
+        Path(multi).write_text(json.dumps({"suites": [{"name": "hot-gpu O1", "score": 0.2}]}), encoding="utf-8")
+
+        base = [
+            "--roi-schedule", roi,
+            "--manifest", manifest,
+            "--math-audit", audit,
+            "--multi-eval", multi,
+            "--state-path", state,
+            "--pause-file", pause,
+            "--gpu0-lock", gpu_lock,
+            "--lock-dir", lockdir,
+        ]
+
+        # 1. ROI ordering
+        st = _run_cli(*base, "--status")
+        assert st["top_jobs"][0]["name"] == "hot-gpu", f"expected hot-gpu first: {st}"
+
+        # 2. Pause blocks tick, resume restores
+        assert _run_cli(*base, "--pause") == {"paused": True}
+        assert _run_cli(*base, "--tick", "--dry-run")["status"] == "PAUSED"
+        assert _run_cli(*base, "--resume") == {"paused": False}
+        assert _run_cli(*base, "--tick", "--dry-run")["status"] == "OK"
+
+        # 3. GPU-0 1-slot exclusivity: hold gpu0 lock -> no gpu0_train, 2 cpu_heavy allowed
+        Path(roi).write_text(
+            json.dumps({
+                "jobs": jobs + [
+                    {"name": "cpu2", "lane": "cpu_heavy", "burst_loops": 2},
+                    {"name": "cpu3", "lane": "cpu_heavy", "burst_loops": 1},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        fd = os.open(gpu_lock, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            r = _run_cli(*base, "--tick", "--dry-run")
+            assert all(j["lane"] != "gpu0_train" for j in r["planned"]), r
+            assert len(r["planned"]) == 2, r
+        finally:
+            os.close(fd)
+
+        # 4. cpu_heavy 2-slot cap: hold both cpu locks -> no cpu_heavy dispatched
+        fds = []
+        for i in range(2):
+            f = os.open(os.path.join(lockdir, f"axon-cpu-heavy-{i}.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            fds.append(f)
+        try:
+            r = _run_cli(*base, "--tick", "--dry-run")
+            assert all(j["lane"] != "cpu_heavy" for j in r["planned"]), r
+            assert len(r["planned"]) == 1 and r["planned"][0]["lane"] == "gpu0_train", r
+        finally:
+            for f in fds:
+                os.close(f)
+
+        # 5. Atomic state persistence
+        assert os.path.exists(state) and json.loads(Path(state).read_text())["paused"] is False
+        assert not any(n.startswith("state.json.tmp") for n in os.listdir(td))
+
+    print(json.dumps({"self_test": "ok"}))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="ROI-ordered RSI Scheduler (Option D)")
+    p.add_argument("--roi-schedule", default=DEFAULT_ROI)
+    p.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    p.add_argument("--math-audit", default=DEFAULT_MATH_AUDIT)
+    p.add_argument("--multi-eval", default=DEFAULT_MULTI_EVAL)
+    p.add_argument("--state-path", default=DEFAULT_STATE)
+    p.add_argument("--pause-file", default=DEFAULT_PAUSE)
+    p.add_argument("--gpu0-lock", default=DEFAULT_GPU0_LOCK)
+    p.add_argument("--lock-dir", default=DEFAULT_LOCK_DIR)
+    p.add_argument("--dispatch-cmd", default=None)
+    p.add_argument("--pause", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--tick", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--max-dispatch", type=int, default=None)
+    p.add_argument("--self-test", action="store_true")
+    args = p.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if args.pause:
+        os.makedirs(os.path.dirname(args.pause_file) or ".", exist_ok=True)
+        Path(args.pause_file).write_text("paused\n", encoding="utf-8")
+        s = load_state(args)
+        s["paused"] = True
+        save_state(args, s)
+        print(json.dumps({"paused": True}))
+        return 0
+    if args.resume:
+        try:
+            os.remove(args.pause_file)
+        except FileNotFoundError:
+            pass
+        s = load_state(args)
+        s["paused"] = False
+        save_state(args, s)
+        print(json.dumps({"paused": False}))
+        return 0
+    if args.status:
+        print(json.dumps(_status(args), indent=2))
+        return 0
+    if args.tick:
+        print(json.dumps(do_tick(args), indent=2))
+        return 0
+    p.error("one of --pause/--resume/--status/--tick/--self-test required")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

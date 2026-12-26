@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon ROI-Ordered RSI Queue Scheduler Tick every 10 minutes (staggered at :04/:14/:24/:34/:44/:54 ET)
+
+[Timer]
+OnCalendar=*-*-* *:04/10:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
