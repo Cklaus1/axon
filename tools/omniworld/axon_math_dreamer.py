@@ -19,8 +19,11 @@ Mirrors `axon_coding_metal_dreamer` on top of Layer-0 `axon-proof` (`WrongAcc ==
 from __future__ import annotations
 
 import argparse
+import ast
+from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -518,6 +521,116 @@ def dream_conjectures_for_bridge(
     return [x for x in arr[:2] if isinstance(x, dict)], backend
 
 
+def _eval_ce_ast(node: ast.AST, env: dict[str, Fraction]) -> Fraction | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return Fraction(str(node.value))
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _eval_ce_ast(node.operand, env)
+        return -v if v is not None else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _eval_ce_ast(node.operand, env)
+    if isinstance(node, ast.BinOp):
+        a = _eval_ce_ast(node.left, env)
+        b = _eval_ce_ast(node.right, env)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.Div):
+            return a / b if b != 0 else None
+        if isinstance(node.op, ast.Pow) and b.denominator == 1 and 0 <= b.numerator <= 8:
+            return a ** b.numerator
+    return None
+
+
+def deterministic_sharpen_from_o1(cand: dict[str, Any], ce_str: str) -> list[dict[str, Any]]:
+    """Wave 37B: Fast deterministic O1-counterexample repairs (domain guards + residual bound tightening)
+    tested BEFORE/ALONGSIDE LLM sharpening — zero extra GPU latency, 100% Layer-0 re-verified!"""
+    try:
+        ce_raw = json.loads(ce_str)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(ce_raw, dict):
+        return []
+    env: dict[str, Fraction] = {}
+    for k, v in ce_raw.items():
+        try:
+            env[str(k)] = Fraction(str(v))
+        except (ValueError, ZeroDivisionError):
+            continue
+    if not env:
+        return []
+
+    repairs: list[dict[str, Any]] = []
+    base_name = cand["name"].split(".")[-1]
+    vars_list = list(cand.get("vars") or [])
+    hyps_list = list(cand.get("hypotheses") or [])
+    goal = str(cand.get("goal") or "").strip()
+
+    # Repair 1: Add non-negativity domain guards for real variables that took negative values at the O1 counterexample
+    neg_real_vars = [
+        vn for vn, dom in vars_list if dom in ("real", "int") and vn in env and env[vn] < 0
+    ]
+    if neg_real_vars:
+        new_vars = [
+            [vn, "nonneg_real" if (vn in neg_real_vars and dom == "real") else ("nat" if (vn in neg_real_vars and dom == "int") else dom)]
+            for vn, dom in vars_list
+        ]
+        new_hyps = list(hyps_list) + [f"{vn} >= 0" for vn in neg_real_vars if f"{vn} >= 0" not in hyps_list]
+        repairs.append(
+            {
+                "name": f"{base_name}_o1_nonneg_guard",
+                "vars": new_vars,
+                "hypotheses": new_hyps,
+                "goal": goal,
+                "bridge_rationale": f"Deterministic O1 domain guard ({', '.join(neg_real_vars)} >= 0)",
+            }
+        )
+
+    # Repair 2: Shift constant bound on `lhs >= rhs` / `lhs <= rhs` using exact rational O1 residual
+    for op in (">=", "<="):
+        if op in goal and "&&" not in goal and "||" not in goal and "->" not in goal:
+            lhs_s, rhs_s = [p.strip() for p in goal.split(op, 1)]
+            try:
+                l_val = _eval_ce_ast(ast.parse(lhs_s.replace("^", "**"), mode="eval").body, env)
+                r_val = _eval_ce_ast(ast.parse(rhs_s.replace("^", "**"), mode="eval").body, env)
+            except SyntaxError:
+                l_val, r_val = None, None
+            if l_val is not None and r_val is not None:
+                if op == ">=" and r_val > l_val:
+                    delta = math.ceil(r_val - l_val)
+                    if 1 <= delta <= 1000:
+                        repairs.append(
+                            {
+                                "name": f"{base_name}_o1_tightened_ge",
+                                "vars": vars_list,
+                                "hypotheses": hyps_list,
+                                "goal": f"({lhs_s}) + {delta} >= ({rhs_s})",
+                                "bridge_rationale": f"Deterministic O1 residual tightening (+{delta})",
+                            }
+                        )
+                elif op == "<=" and l_val > r_val:
+                    delta = math.ceil(l_val - r_val)
+                    if 1 <= delta <= 1000:
+                        repairs.append(
+                            {
+                                "name": f"{base_name}_o1_tightened_le",
+                                "vars": vars_list,
+                                "hypotheses": hyps_list,
+                                "goal": f"({lhs_s}) <= ({rhs_s}) + {delta}",
+                                "bridge_rationale": f"Deterministic O1 residual tightening (+{delta})",
+                            }
+                        )
+            break
+    return repairs[:2]
+
+
 def sharpen_falsified_dream(
     cand: dict[str, Any],
     counterexample: str,
@@ -785,7 +898,8 @@ def run_math_dream_cycle(
             )
             decision = "FALSIFIED_BY_O1"
 
-            # Phase 4: Multi-Candidate O1-Counterexample Reflexion Sharpening!
+            # Phase 4: Deterministic O1-residual sharpener FIRST + Multi-Candidate LLM Reflexion Sharpening!
+            det_repairs = deterministic_sharpen_from_o1(cand, str(ce))
             if sharpener_fn is not None:
                 repaired_raw, sharp_bk = sharpener_fn(cand, str(ce))
             else:
@@ -794,11 +908,11 @@ def run_math_dream_cycle(
                 )
             if sharp_bk and sharp_bk != "none_available":
                 backends_used.add(sharp_bk)
-            repaired_list: list[dict[str, Any]] = []
+            repaired_list: list[dict[str, Any]] = list(det_repairs)
             if isinstance(repaired_raw, list):
-                repaired_list = [x for x in repaired_raw[:3] if isinstance(x, dict)]
+                repaired_list.extend(x for x in repaired_raw[:3] if isinstance(x, dict))
             elif isinstance(repaired_raw, dict):
-                repaired_list = [repaired_raw]
+                repaired_list.append(repaired_raw)
 
             sharp_batch: list[dict[str, Any]] = []
             for s_idx, rep_obj in enumerate(repaired_list):

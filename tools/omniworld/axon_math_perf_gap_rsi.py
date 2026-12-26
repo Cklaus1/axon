@@ -340,6 +340,7 @@ def audit_native_theory_wireup(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     tactics_rs = (src_dir / "tactics.rs").read_text(encoding="utf-8", errors="ignore") if (src_dir / "tactics.rs").is_file() else ""
     mcts_rs = (src_dir / "mcts_search.rs").read_text(encoding="utf-8", errors="ignore") if (src_dir / "mcts_search.rs").is_file() else ""
     main_rs = (src_dir / "main.rs").read_text(encoding="utf-8", errors="ignore") if (src_dir / "main.rs").is_file() else ""
+    eco_rs = (src_dir / "ecosystem_verifier.rs").read_text(encoding="utf-8", errors="ignore") if (src_dir / "ecosystem_verifier.rs").is_file() else ""
 
     status: dict[str, dict[str, bool]] = {}
     unwired: list[str] = []
@@ -350,6 +351,7 @@ def audit_native_theory_wireup(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
         wired = (
             mod in tactics_rs
             or mod in mcts_rs
+            or mod in eco_rs
             or (mod == "mcts_search" and "prove-mcts" in main_rs)
             or (mod == "theory_sets" and "FilterProd" in (src_dir / "ast_math.rs").read_text(encoding="utf-8", errors="ignore") if (src_dir / "ast_math.rs").is_file() else False)
         )

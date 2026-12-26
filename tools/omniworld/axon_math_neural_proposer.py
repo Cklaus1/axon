@@ -364,13 +364,14 @@ def query_local_llm_for_cut_lemmas(
     domain = item.get("domain", "frontier_math")
     domain_hints = policy.get("domain_hints", {}).get(domain, "")
     sys_msg = (
-        "You are an expert formal math cut-lemma proposer for Axon Proof Engine. "
+        "You are an expert formal math cut-lemma & MCTS-blueprint proposer for Axon Proof Engine. "
         "Given variables, hypotheses, and a target goal, output ONLY a JSON array of 1 to 4 "
         "short ORDERED intermediate predicate strings using ASCII math operators "
-        "(+, -, *, /, ^, %, ==, !=, <=, >=, <, >, abs(), exp(), ln(), sqrt()). "
-        "Each proved lemma is automatically added to hypotheses for the next lemma and the final goal, "
-        "so build a step-by-step algebraic chain (e.g. isolate one variable or simplify one sub-expression per step). "
-        "No prose, no markdown fences, ONLY the JSON array."
+        "(+, -, *, /, ^, %, ==, !=, <=, >=, <, >, &&, ||, ->, abs(), exp(), ln(), sqrt()). "
+        "Prefer MCTS-friendly lemmas that unlock branching/closure: explicit witness equalities, "
+        "non-negative SOS/Cauchy factors (e.g. w * (a - b)^2 >= 0), convex lower bounds (exp(x) - x >= 1), "
+        "exact polynomial factorizations, or sign splits. Each proved lemma is added to hypotheses "
+        "for subsequent steps and checked by multi-step MCTS. No prose, no markdown fences, ONLY the JSON array."
     )
     user_payload: dict[str, Any] = {
         "vars": item.get("vars", []),
@@ -938,6 +939,67 @@ def _solve_one_neural_item(
                     round_gained_cut = True
                     any_progress_this_round = True
                     round_outcomes.append({"cut": cut, "status": "step1_ok_accumulated"})
+                    # Wave 37B: After accumulating a Layer-0 proved cut, try native MCTS to close multi-step tail!
+                    if proposer_fn is None:
+                        mcts_after = try_prove_item_mcts({**item, "hypotheses": list(active_hyps)}, bin_path, max_nodes=64)
+                        if mcts_after is not None:
+                            winning_chain = list(accumulated_cuts)
+                            plan = mcts_after.get("tactic_plan") or []
+                            full_digest = hashlib.sha256(
+                                ("::".join(chain_digests) + "::mcts::" + json.dumps(plan)).encode()
+                            ).hexdigest()
+                            chain_str = " ; ".join(winning_chain)
+                            trace_rows.append(
+                                {
+                                    "ts_et": ts_et,
+                                    "name": item.get("name"),
+                                    "domain": item.get("domain"),
+                                    "goal": item.get("goal"),
+                                    "backend": backend_used,
+                                    "adapter_arm": effective_arm,
+                                    "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
+                                    "round": round_idx + 1,
+                                    "beam_slot": b_idx,
+                                    "beam_width": beam_width,
+                                    "beam_states_explored": beam_states_explored,
+                                    "proposed_lemmas": lemmas,
+                                    "winning_cut": cut,
+                                    "cut_chain": winning_chain,
+                                    "outcome": "proved",
+                                }
+                            )
+                            return {
+                                "backend": backend_used,
+                                "adapter_arm": effective_arm,
+                                "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
+                                "beam_states_explored": beam_states_explored,
+                                "proved_record": {
+                                    "id": f"neural_sym.{item['name']}",
+                                    "domain": item.get("domain", "frontier_math"),
+                                    "kind": "THEOREM_PROVED",
+                                    "statement": item["goal"],
+                                    "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
+                                    "interestingness_score": 0.95,
+                                    "method": (
+                                        f"O_neural+MCTS({backend}, arm={effective_arm}, r{round_idx + 1}, "
+                                        f"chain={len(winning_chain)}) cuts[{chain_str}] -> Layer0 MCTS Verified"
+                                    ),
+                                    "layer0_verified": True,
+                                    "non_trivial": True,
+                                    "cert_digest": full_digest,
+                                    "witness": f"cut_chain={json.dumps(winning_chain)} mcts={json.dumps(plan)}",
+                                    "cut_chain": winning_chain,
+                                    "item_name": item["name"],
+                                    "vars": item.get("vars", []),
+                                    "hypotheses": list(item.get("hypotheses", [])),
+                                    "adapter_arm": effective_arm,
+                                    "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
+                                    "ts_et": ts_et,
+                                },
+                                "falsified_lemmas": falsified_lemmas,
+                                "cliff_prms": cliff_prms,
+                                "trace_rows": trace_rows,
+                            }
                 else:
                     unsolved_cuts += 1
                     round_outcomes.append({"cut": cut, "status": "step1_unsolved"})

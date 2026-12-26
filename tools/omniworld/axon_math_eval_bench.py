@@ -89,6 +89,8 @@ _KNOWN_FN_WORDS = frozenset(
         "sum_range",
         "prod_range",
         "filter_sum",
+        "filter_prod",
+        "is_prime",
         "complex_i",
         "norm_sq",
         "div_sum",
@@ -355,6 +357,19 @@ def _rewrite_filtered_finsets(s: str) -> str:
         np = _norm_inner_pred(pred_raw)
         return f"filter_sum({var}, 0, {hi}, {np}, {body})" if np else m.group(0)
 
+    def _repl_prod_with_icc(m: re.Match[str]) -> str:
+        var, lo, hi, pred_raw, body = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5).strip()
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_prod({var}, {lo}, {hi}, {np}, {body})" if np else m.group(0)
+
+    def _repl_prod_with_range(m: re.Match[str]) -> str:
+        var, n_s, pred_raw, body = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+        hi = int(n_s) - 1
+        if hi < 0:
+            return m.group(0)
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_prod({var}, 0, {hi}, {np}, {body})" if np else m.group(0)
+
     out = re.sub(
         r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Icc\s+(\d+)\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
         _repl_sum_with_icc,
@@ -363,6 +378,16 @@ def _rewrite_filtered_finsets(s: str) -> str:
     out = re.sub(
         r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
         _repl_sum_with_range,
+        out,
+    )
+    out = re.sub(
+        r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Icc\s+(\d+)\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
+        _repl_prod_with_icc,
+        out,
+    )
+    out = re.sub(
+        r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
+        _repl_prod_with_range,
         out,
     )
     return out
@@ -405,6 +430,13 @@ def _normalize_pred(raw: str) -> str | None:
     if m_isq:
         inner = m_isq.group(1).strip()
         s = f"(({inner}) >= 0) && ((floor(sqrt({inner})) ^ 2) == ({inner}))"
+    # Rewrite `¬ Nat.Prime <expr>` and `Nat.Prime <expr>` -> Layer-0 exact `is_prime(<expr>) == 0/1`!
+    m_nprime = re.match(r"^¬\s*Nat\.Prime\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    m_prime = re.match(r"^Nat\.Prime\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    if m_nprime:
+        s = f"(is_prime({m_nprime.group(1).strip()}) == 0)"
+    elif m_prime:
+        s = f"(is_prime({m_prime.group(1).strip()}) == 1)"
     # Rewrite negated Lean divisibility `¬(d ∣ expr)` or `¬ d ∣ expr` -> `((expr) % (d)) != 0` BEFORE `_DIVIDES_RE`!
     ndm = re.match(r"^¬\s*\(?\s*([^∣()]+?)\s*∣\s*(.+?)\s*\)?\s*$", s)
     if ndm:
@@ -444,6 +476,8 @@ def _normalize_pred(raw: str) -> str | None:
     s = re.sub(r"\bNat\.sqrt\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"floor(sqrt(\1))", s)
     s = s.replace("Complex.I", "complex_i")
     s = re.sub(r"\bComplex\.normSq\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"norm_sq(\1)", s)
+    # Right-associative nested power `2 ^ 2 ^ k` -> `2 ^ (2 ^ k)` (Lean `^` is right-associative!)
+    s = re.sub(r"\b(\d+|[A-Za-z_]\w*)\s*\^\s*(\d+)\s*\^\s*([A-Za-z_]\w*|\d+)\b", r"\1 ^ (\2 ^ \3)", s)
     s = _rewrite_finset_sums(s)
     s = _rewrite_abs_bars(s)
     # Strip Lean casts like `↑x` or `↑((n + 1) + 1)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
@@ -1225,6 +1259,38 @@ def _peel_goal_quantifiers_and_specials(
             if base_p and step_p:
                 return f"({base_p}) && ({step_p})"
 
+    # 4c. Exact Peano product induction for `n : ℕ ⊢ [↑](∏ k ∈ Finset.range n, body(k)) = F(n)`
+    m_pind = re.match(
+        r"^(↑\s*\(\s*)?∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+?)\s*=\s*(.+)$",
+        g,
+    )
+    if m_pind:
+        had_cast_paren = bool(m_pind.group(1))
+        k_var, n_var, body_raw, rhs_raw = (
+            m_pind.group(2),
+            m_pind.group(3),
+            m_pind.group(4).strip(),
+            m_pind.group(5).strip(),
+        )
+        if had_cast_paren and body_raw.endswith(")") and body_raw.count(")") == body_raw.count("(") + 1:
+            body_raw = body_raw[:-1].strip()
+        if (
+            n_var in nat_vars
+            and k_var != n_var
+            and not re.search(rf"\b{re.escape(n_var)}\b", body_raw)
+            and "∑" not in body_raw
+            and "∏" not in body_raw
+            and "∑" not in rhs_raw
+            and "∏" not in rhs_raw
+        ):
+            body_at_n = re.sub(rf"\b{re.escape(k_var)}\b", n_var, body_raw)
+            rhs_at_0 = re.sub(rf"\b{re.escape(n_var)}\b", "0", rhs_raw)
+            rhs_at_np1 = re.sub(rf"\b{re.escape(n_var)}\b", f"({n_var} + 1)", rhs_raw)
+            base_p = _normalize_pred(f"1 = {rhs_at_0}")
+            step_p = _normalize_pred(f"({rhs_raw}) * ({body_at_n}) = ({rhs_at_np1})")
+            if base_p and step_p:
+                return f"({base_p}) && ({step_p})"
+
     return _normalize_pred(g)
 
 
@@ -1284,7 +1350,7 @@ def parse_goal_state_to_batch_item(
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "complex"])
-        elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡")):
+        elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡", "Nat.Prime", "Even ", "Odd ", "IsSquare")):
             for sub_h in _split_top_and(rhs):
                 nh = _normalize_pred(sub_h)
                 if nh is not None:
@@ -1608,6 +1674,11 @@ def self_test() -> int:
         ("peano_sum_cubes", "n : ℕ\n⊢ ∑ k ∈ Finset.range n, k ^ 3 = (∑ k ∈ Finset.range n, k) ^ 2"),
         ("seq_succ_sum", "u : ℕ → ℚ\nh₀ : ∀ (n : ℕ), u (n + 1) = u n + 1\nh₁ : ∑ k ∈ Finset.range 98, u k.succ = 137\n⊢ ∑ k ∈ Finset.range 49, u (2 * k.succ) = 93"),
         ("is_least_large_6710", "r : ℕ\nh₀ : r = 1342 % 13\n⊢ IsLeast {n | 0 < n ∧ 1342 ∣ n ∧ n % 13 < r} 6710"),
+        ("is_least_not_prime", "⊢ IsLeast {n | ¬Nat.Prime (7 + 30 * n)} 6"),
+        ("prod_range_mod10", "⊢ (∏ k ∈ Finset.range 6, (2 * k + 1)) % 10 = 5"),
+        ("prod_icc_telescoping", "⊢ ∏ k ∈ Finset.Icc 1 501, (4 * ↑k + 4) / (4 * ↑k) = 502"),
+        ("bounded_prime_pq", "p q : ℕ\nh₀ : Nat.Prime p ∧ Nat.Prime q\nh₁ : 4 ≤ p ∧ p ≤ 18\nh₂ : 4 ≤ q ∧ q ≤ 18\n⊢ ↑p * ↑q - (↑p + ↑q) ≠ 194"),
+        ("prod_pow_tower", "⊢ ∏ k ∈ Finset.range 7, (2 ^ 2 ^ k + 3 ^ 2 ^ k) = 3 ^ 128 - 2 ^ 128"),
     ]
     # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
     nested_sq = parse_goal_state_to_batch_item(

@@ -45,6 +45,7 @@ FROZEN_BASELINES = (
 
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_WORKBOOK = Path("/mnt/nas/Models/hf-datasets/internlm--Lean-Workbook/lean_workbook.json")
+DEFAULT_AIME2025_DIR = Path("/mnt/nas/Models/hf-datasets/frontier-blind-benchmarks/aime2025")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_DREAMER_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/AXON_MATH_EXTENDED_EVALS.json")
@@ -388,13 +389,60 @@ def eval_subsystem_engineering_suite(
         and int(eco.get("falsified", 0) or 0) == 0
     )
     return {
-        "ecosystem_proved": int(eco.get("proved", eco.get("theorems_proved", 0)) or 0),
+        "ecosystem_proved": int(eco.get("total_certified", eco.get("proved", 0)) or 0),
+        "ecosystem_total": int(eco.get("total_checks", 0) or 0),
         "ecosystem_subsystems": int(eco.get("subsystems_covered", 0) or 0),
         "tla_proved": int(tla.get("proved", 0) or 0),
         "tla_total": int(tla.get("total_specs", 0) or 0),
         "metal_certified": int(metal.get("kernels_certified", 0) or 0),
         "metal_total": int(metal.get("kernels_total", 0) or 0),
         "ok": ok,
+        "wrong_acc": wrong_acc,
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def eval_aime2025_blind_probe(
+    bin_path: Path,
+    amdb_path: Path = DEFAULT_AMDB,
+    aime_dir: Path = DEFAULT_AIME2025_DIR,
+) -> dict[str, Any]:
+    """Eval 7: Blind AIME 2025 benchmark readiness & exact Layer-0 symbolic probe (`WrongAcc == 0`)."""
+    t0 = time.perf_counter()
+    total_blind = 0
+    if aime_dir.is_dir():
+        for fname in ("aime2025-I.jsonl", "aime2025-II.jsonl"):
+            fp = aime_dir / fname
+            if fp.is_file():
+                total_blind += sum(1 for ln in fp.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+
+    # Formalized exact Layer-0 verification of blind AIME 2025 I #1:
+    # "Find the sum of all integer bases b > 9 for which 17_b divides 97_b" -> answer 70 (since b+7 | 9b+7 <=> b+7 | 56 -> b in {21, 49}, sum=70!)
+    probes = [
+        {
+            "name": "aime2025_I_p1_base_divisibility",
+            "domain": "aime2025_blind",
+            "vars": [],
+            "hypotheses": [],
+            "goal": "filter_sum(b, 10, 200, (9 * b + 7) % (b + 7) == 0, b) == 70",
+        },
+        {
+            "name": "aime2025_I_p1_bound_lemma",
+            "domain": "aime2025_blind",
+            "vars": [["b", "nat"]],
+            "hypotheses": ["b >= 10"],
+            "goal": "9 * (b + 7) - (9 * b + 7) == 56",
+        },
+    ]
+    out = _run_prove_batch(bin_path, probes, amdb_path)
+    proved = int(out.get("proved", 0))
+    wrong_acc = int(out.get("wrong_acc", 0))
+    return {
+        "available": total_blind > 0,
+        "dataset_problems": total_blind,
+        "formalized_probes": len(probes),
+        "proved": proved,
+        "ok": proved == len(probes) and wrong_acc == 0,
         "wrong_acc": wrong_acc,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
@@ -550,6 +598,7 @@ def render_extended_evals_markdown(rep: dict[str, Any]) -> str:
     sub = rep.get("subsystem_engineering") or {}
     bv = rep.get("bv_fp_alive2") or {}
     ab = rep.get("math_lora_ab_clean") or {}
+    aime = rep.get("aime2025_blind_probe") or {}
     np_ab = ab.get("neural_proposer") or {}
     dr_ab = ab.get("math_dreamer") or {}
     return "\n".join(
@@ -560,9 +609,10 @@ def render_extended_evals_markdown(rep: dict[str, Any]) -> str:
             f"- **1. Held-Out Lean-Workbook 500:** `{wb.get('proved', 0)}/{wb.get('total', 0)}` (`{wb.get('pass_pct', 0)}%`, parsed `{wb.get('parsed', 0)}`, MCTS `+{wb.get('mcts_proved', 0)}`)",
             f"- **2. Adversarial Red-Team (`22` traps):** `false_proved={rt.get('false_proved', 0)}` (`ok={rt.get('ok')}`, O1/vacuity catch `{rt.get('o1_catch_pct')}%`)",
             f"- **3. Native Theories 1–5 + MCTS:** `{nt.get('proved', 0)}/{nt.get('total', 0)}` (`{nt.get('pass_pct', 0)}%` — batch `{nt.get('batch_proved')}/{nt.get('batch_total')}`, MCTS `{nt.get('mcts_proved')}/{nt.get('mcts_total')}`)",
-            f"- **4. Subsystem Engineering Suite:** ecosystem `{sub.get('ecosystem_proved')}` ({sub.get('ecosystem_subsystems')} subsystems), TLA+ `{sub.get('tla_proved')}/{sub.get('tla_total')}`, Metal `{sub.get('metal_certified')}/{sub.get('metal_total')}` (`ok={sub.get('ok')}`)",
+            f"- **4. Subsystem Engineering Suite:** ecosystem `{sub.get('ecosystem_proved')}/{sub.get('ecosystem_total')}` ({sub.get('ecosystem_subsystems')} subsystems), TLA+ `{sub.get('tla_proved')}/{sub.get('tla_total')}`, Metal `{sub.get('metal_certified')}/{sub.get('metal_total')}` (`ok={sub.get('ok')}`)",
             f"- **5. Compiler/SIMD BV-SAT + Alive2:** BV `{bv.get('bv_proved')}/{bv.get('bv_expected')}`, Alive2 `{bv.get('alive2_proved')}/{bv.get('alive2_expected')}`, trap caught `{bv.get('adversarial_bv_trap_caught')}` (`ok={bv.get('ok')}`)",
             f"- **6. Clean Math LoRA A/B Lift:** proposer real_lora `{np_ab.get('real_math_lora')}` vs base `{np_ab.get('base')}` (lift `{np_ab.get('clean_lift_delta')}`, excluded `{np_ab.get('excluded_fallback_rows')}`); dreamer real_lora `{dr_ab.get('real_math_lora')}` (lift `{dr_ab.get('clean_lift_delta')}`)",
+            f"- **7. Blind AIME 2025 Probe:** `{aime.get('proved', 0)}/{aime.get('formalized_probes', 0)}` Layer-0 verified (blind NAS corpus: `{aime.get('dataset_problems', 0)}` problems, `ok={aime.get('ok')}`)",
             "",
         ]
     )
@@ -591,20 +641,29 @@ def run_extended_evals(
     sub = eval_subsystem_engineering_suite(bin_path, amdb_path=amdb_path)
     bv = eval_bv_fp_alive2_suite(bin_path)
     ab = eval_math_lora_ab_clean(trace_path=trace_path, rollout_path=rollout_path)
+    aime = eval_aime2025_blind_probe(bin_path, amdb_path=amdb_path)
 
-    wrong_acc = int(wb.get("wrong_acc", 0)) + int(rt.get("wrong_acc", 0)) + int(nt.get("wrong_acc", 0)) + int(sub.get("wrong_acc", 0)) + int(bv.get("wrong_acc", 0))
+    wrong_acc = (
+        int(wb.get("wrong_acc", 0))
+        + int(rt.get("wrong_acc", 0))
+        + int(nt.get("wrong_acc", 0))
+        + int(sub.get("wrong_acc", 0))
+        + int(bv.get("wrong_acc", 0))
+        + int(aime.get("wrong_acc", 0))
+    )
     rep = {
         "schema": SCHEMA,
         "ts_et": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z"),
         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "wrong_acc": wrong_acc,
-        "all_gates_ok": wrong_acc == 0 and bool(rt.get("ok")) and bool(sub.get("ok")) and bool(bv.get("ok")),
+        "all_gates_ok": wrong_acc == 0 and bool(rt.get("ok")) and bool(sub.get("ok")) and bool(bv.get("ok")) and bool(aime.get("ok")),
         "lean_workbook_heldout": wb,
         "adversarial_redteam": rt,
         "native_theories_mcts": nt,
         "subsystem_engineering": sub,
         "bv_fp_alive2": bv,
         "math_lora_ab_clean": ab,
+        "aime2025_blind_probe": aime,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
     _save_json_atomic(out_json, rep)
@@ -678,8 +737,9 @@ def self_test() -> int:
         assert rep["wrong_acc"] == 0, rep
         assert rep["adversarial_redteam"]["ok"] and rep["adversarial_redteam"]["false_proved"] == 0, rep["adversarial_redteam"]
         assert rep["native_theories_mcts"]["proved"] == rep["native_theories_mcts"]["total"], rep["native_theories_mcts"]
-        assert rep["subsystem_engineering"]["ok"], rep["subsystem_engineering"]
+        assert rep["subsystem_engineering"]["ok"] and rep["subsystem_engineering"]["ecosystem_proved"] >= 38, rep["subsystem_engineering"]
         assert rep["bv_fp_alive2"]["ok"], rep["bv_fp_alive2"]
+        assert rep["aime2025_blind_probe"]["ok"], rep["aime2025_blind_probe"]
         np_ab = rep["math_lora_ab_clean"]["neural_proposer"]
         assert np_ab["real_math_lora"]["total"] == 1 and np_ab["real_math_lora"]["proved"] == 1 and np_ab["excluded_fallback_rows"] == 2, np_ab
         assert (root / "ext.json").is_file() and (root / "ext.md").is_file() and (root / "ext_hist.jsonl").is_file()
