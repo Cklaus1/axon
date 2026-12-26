@@ -66,6 +66,7 @@ LOCAL_THINK_REVIEW_MAX_TOKENS = int(
 )
 DEFAULT_CALIBRATION_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/CALIBRATION_BENCH_REPORT.json")
 DEFAULT_PRM_HEADS_PATH = Path("/var/lib/axon-forge/telemetry/prm_calibrated_heads.json")
+DEFAULT_CANARY_STATUS_PATH = Path('/var/lib/axon-forge/telemetry/REVIEWER_CANARY_STATUS.json')
 
 
 def _score_calibrated_dual_review_prm(row: dict[str, Any], heads_path: Path = DEFAULT_PRM_HEADS_PATH) -> float | None:
@@ -673,6 +674,40 @@ def _is_lora_reviewer_graduated(receipt_path: Path | None = None) -> bool:
         return False
 
 
+def evaluate_reviewer_canary(records: list[dict], *, min_recall: float = 0.60, max_false_approve_rate: float = 0.05) -> dict:
+    bugs_expected = bugs_caught = false_approves = clean_expected = clean_approved = 0
+    for r in records:
+        exp, pred = r.get("expected"), r.get("predicted")
+        if exp == "CHANGES_REQUESTED":
+            bugs_expected += 1
+            if pred == "CHANGES_REQUESTED":
+                bugs_caught += 1
+            elif pred == "APPROVE":
+                false_approves += 1
+        elif exp == "APPROVE":
+            clean_expected += 1
+            if pred == "APPROVE":
+                clean_approved += 1
+    bug_recall = (bugs_caught / bugs_expected) if bugs_expected else 1.0
+    false_approve_rate = (false_approves / bugs_expected) if bugs_expected else 0.0
+    return {
+        "total": len(records), "bugs_expected": bugs_expected, "bugs_caught": bugs_caught,
+        "false_approves": false_approves, "clean_expected": clean_expected,
+        "clean_approved": clean_approved, "bug_recall": bug_recall,
+        "false_approve_rate": false_approve_rate,
+        "demote_lora_sidecar": bool(bugs_expected > 0 and (bug_recall < min_recall or false_approve_rate > max_false_approve_rate)),
+    }
+
+
+def _is_lora_sidecar_demoted_by_canary(status_path: Path | str | None = None) -> bool:
+    try:
+        path = Path(status_path) if status_path is not None else Path(os.environ.get("AXON_REVIEWER_CANARY_STATUS", str(DEFAULT_CANARY_STATUS_PATH)))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return bool(data.get("demote_lora_sidecar", False)) if isinstance(data, dict) else False
+    except Exception:
+        return False
+
+
 def _is_lora_reviewer_primary_ready(
     receipt_path: Path | None = None,
     *,
@@ -815,6 +850,36 @@ def _call_local_fusen_reviewer(
     t0 = time.perf_counter()
     clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
+
+    if lora_endpoint is None and _is_lora_sidecar_demoted_by_canary():
+        eff_think_endpoint = (
+            think_endpoint.strip()
+            if think_endpoint is not None and think_endpoint.strip()
+            else os.environ.get("AXON_LOCAL_THINK_REVIEW_ENDPOINT", DEFAULT_THINK_REVIEW_ENDPOINT).strip()
+        )
+        if eff_think_endpoint:
+            _assert_not_gpu1_endpoint(eff_think_endpoint, "GPU-0 thinking reviewer")
+            try:
+                think_payload: dict[str, Any] = {
+                    "model": think_model, "temperature": 0.0,
+                    "max_tokens": LOCAL_THINK_REVIEW_MAX_TOKENS,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                    "messages": [
+                        {"role": "system", "content": f"{REVIEW_RUBRIC}\n[DEFECT CHECKLIST]\n{LOCAL_DEFECT_CHECKLIST}"},
+                        {"role": "user", "content": f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
+                    ],
+                }
+                treq = urllib.request.Request(eff_think_endpoint, data=json.dumps(think_payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json", "Accept": "application/json"})
+                with urllib.request.urlopen(treq, timeout=min(timeout_s, 45.0)) as tresp:
+                    tdoc = json.loads(tresp.read().decode("utf-8", errors="replace"))
+                tmsg = ((tdoc.get("choices") or [{}])[0].get("message") or {})
+                traw = str(tmsg.get("content") or "").strip() or str(tmsg.get("reasoning_content") or "").strip()
+                tclean = _THINK_RE.sub("", traw).strip() or traw
+                tverdict = _extract_verdict_clean(tclean)
+                if tverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                    return {"ok": True, "verdict": tverdict, "response_text": tclean, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "model": str(tdoc.get("model") or think_model), "local_backend": "gpu0_cereworld35b_think_canary_demoted"}
+            except Exception:
+                pass  # fail soft to fallback below
 
     # Gap #1: Prefer live GPU-0 PEFT LoRA sidecar (`axon-reviewer-lora` on :18499) when enabled,
     # failing closed transparently back to `:18496` `fusen-local` if unreachable or unparseable.
@@ -1583,6 +1648,25 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(_should_escalate_local_think_review(only_git_diff, ndv.VERDICT_APPROVE), (True, "multi_file_diff"))
             with self.assertRaises(ValueError):
                 _call_local_fusen_reviewer("", "ok", {"ok": True, "findings": []}, lora_endpoint=None, think_endpoint="http://127.0.0.1:18307/v1/chat/completions")
+
+    def test_reviewer_canary_gate(self) -> None:
+        healthy = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 10 + [{"expected": "APPROVE", "predicted": "APPROVE"}] * 5)
+        self.assertEqual((healthy["total"], healthy["bugs_expected"], healthy["bugs_caught"], healthy["clean_expected"], healthy["clean_approved"]), (15, 10, 10, 5, 5))
+        self.assertEqual((healthy["bug_recall"], healthy["false_approve_rate"], healthy["demote_lora_sidecar"]), (1.0, 0.0, False))
+        low = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "APPROVE"}] * 5 + [{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 5)
+        self.assertTrue(low["demote_lora_sidecar"])  # recall 0.5 < 0.60
+        high_fa = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "APPROVE"}] * 2 + [{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 18)
+        self.assertTrue(high_fa["demote_lora_sidecar"])  # FA 0.1 > 0.05 despite recall 0.9
+        self.assertFalse(evaluate_reviewer_canary([])["demote_lora_sidecar"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "canary.json"
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))  # missing -> fail-open
+            p.write_text("{bad", encoding="utf-8")
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))  # malformed -> fail-open
+            p.write_text(json.dumps({"demote_lora_sidecar": True}), encoding="utf-8")
+            self.assertTrue(_is_lora_sidecar_demoted_by_canary(p))
+            p.write_text(json.dumps({"demote_lora_sidecar": False}), encoding="utf-8")
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))
 
     def test_static_checks_parallel_dual_review_and_disagreement_distillation(self) -> None:
         # 1. Static diff checker catches GPU 1 mutation + coauthor + non-hermetic test path
