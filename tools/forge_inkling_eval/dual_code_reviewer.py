@@ -1198,6 +1198,26 @@ def _harvest_disagreement(
     return True
 
 
+def compute_effective_max_approve_bytes(
+    stats: dict[str, Any] | None,
+    *,
+    base_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
+    lifted_bytes: int = 16384,
+    min_window: int = 20,
+    min_local_ok_pct: float = 95.0,
+) -> int:
+    if base_bytes != 8192:
+        return base_bytes
+    if not isinstance(stats, dict):
+        return base_bytes
+    try:
+        if int(stats.get("window_reviews") or 0) >= min_window and int(stats.get("false_approve_count") or 0) == 0 and float(stats.get("local_ok_rate_pct") or 0.0) >= min_local_ok_pct:
+            return lifted_bytes
+    except (TypeError, ValueError):
+        return base_bytes
+    return base_bytes
+
+
 def compute_dual_review_stats(
     history_path: Path = DEFAULT_HISTORY_PATH,
     distill_path: Path = DEFAULT_DISTILL_PATH,
@@ -1225,6 +1245,7 @@ def compute_dual_review_stats(
             "false_approve_count": 0,
             "false_approve_rate_pct": 0.0,
             "false_reject_rate_pct": 0.0,
+            "local_ok_rate_pct": 0.0,
             "local_median_ms": None,
             "neon_median_ms": None,
             "distill_pairs_harvested": distill_count,
@@ -1247,6 +1268,7 @@ def compute_dual_review_stats(
         "false_approve_count": fa,
         "false_approve_rate_pct": round((fa / n) * 100.0, 2),
         "false_reject_rate_pct": round((fr / n) * 100.0, 2),
+        "local_ok_rate_pct": round((sum(1 for r in recent if r.get("local_ok")) / n) * 100.0, 2),
         "local_median_ms": round(statistics.median(loc_ms), 1) if loc_ms else None,
         "neon_median_ms": round(statistics.median(neo_ms), 1) if neo_ms else None,
         "distill_pairs_harvested": distill_count,
@@ -1300,6 +1322,8 @@ def run_dual_review(
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
+    pre_stats = compute_dual_review_stats(history_path=history_path, distill_path=distill_path) if history_path.is_file() else None
+    eff_max_approve_bytes = compute_effective_max_approve_bytes(pre_stats)
     static_report = run_static_diff_checks(diff_text)
     # Wave 28: Cortex CX-01 plain-verify anti-gaming + CX-03 Policy-B write-scope gate
     try:
@@ -1526,7 +1550,7 @@ def run_dual_review(
     # Large-diff abstention guard: if the diff exceeds the local reviewer's
     # reliable window, demote APPROVE -> WARN.  raw_lv untouched for distillation.
     diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
-    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes)
+    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes, max_bytes=eff_max_approve_bytes)
 
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
     raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
@@ -1580,6 +1604,7 @@ def run_dual_review(
         "local_raw_verdict": raw_lv,
         "local_verdict": lv,
         "large_diff_abstained": large_diff_abstained,
+        "effective_max_approve_bytes": eff_max_approve_bytes,
         "local_latency_ms": local_res.get("latency_ms"),
         "verify_ok": verify_report["ok"] if verify_report else None,
         "verify_results": verify_report.get("results", []) if verify_report else None,
@@ -1635,6 +1660,27 @@ def run_dual_review(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_gated_large_diff_abstention_lift(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "history.jsonl"; dp = Path(td) / "distill.jsonl"
+            rows = [{"local_ok": True, "false_approve": False, "agreed": True, "false_reject": False} for _ in range(20)]
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            stats = compute_dual_review_stats(history_path=hp, distill_path=dp)
+            self.assertEqual(stats["local_ok_rate_pct"], 100.0)
+            self.assertEqual(compute_effective_max_approve_bytes(stats), 16384)  # (a)
+            rows[0]["false_approve"] = True
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            self.assertEqual(compute_effective_max_approve_bytes(compute_dual_review_stats(history_path=hp, distill_path=dp)), 8192)  # (b)
+            rows = [{"local_ok": i < 18, "false_approve": False, "agreed": True, "false_reject": False} for i in range(20)]
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            s3 = compute_dual_review_stats(history_path=hp, distill_path=dp)
+            self.assertLess(s3["local_ok_rate_pct"], 95.0)
+            self.assertEqual(compute_effective_max_approve_bytes(s3), 8192)  # (c)
+            self.assertEqual(compute_effective_max_approve_bytes(stats, base_bytes=4096), 4096)  # (d)
+            self.assertEqual(compute_effective_max_approve_bytes(None), 8192)
+            self.assertEqual(compute_effective_max_approve_bytes({"window_reviews": 19, "false_approve_count": 0, "local_ok_rate_pct": 100.0}), 8192)
+
     def test_think_escalation_helper_and_gpu1_forbid(self) -> None:
         import contextlib
         from unittest.mock import patch
