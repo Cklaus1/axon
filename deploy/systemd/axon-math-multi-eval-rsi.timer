@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Axon Math 5-Suite Multi-Axis RSI Evaluator every 2 hours at :20 ET (staggered, pure CPU)
+
+[Timer]
+OnCalendar=*-*-* 00/2:20:00 America/New_York
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

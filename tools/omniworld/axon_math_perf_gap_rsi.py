@@ -71,6 +71,8 @@ DEFAULT_MATH_LORA_MIRROR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/AXON_MATH_PERF_GAP_AUDIT.json")
 DEFAULT_OUT_MD = Path("/var/lib/axon-forge/telemetry/AXON_MATH_PERF_GAP_AUDIT.md")
 DEFAULT_HISTORY_OUT = Path("/var/lib/axon-math/receipts/perf_gap_audit_history.jsonl")
+DEFAULT_MULTI_EVAL = Path("/var/lib/axon-forge/telemetry/AXON_MATH_MULTI_EVAL_RSI.json")
+DEFAULT_MULTI_EVAL_HISTORY = Path("/var/lib/axon-math/receipts/multi_eval_rsi_history.jsonl")
 
 MICODE_RUNNER = REPO_ROOT / "tools" / "forge_inkling_eval" / "micode_first_runner.py"
 DUAL_REVIEWER = REPO_ROOT / "tools" / "forge_inkling_eval" / "dual_code_reviewer.py"
@@ -84,6 +86,7 @@ CORE_MATH_TIMERS = (
     "axon-math-stage4-audit.timer",
     "axon-math-intake-sync.timer",
     "axon-math-extended-evals.timer",
+    "axon-math-multi-eval-rsi.timer",
 )
 
 NATIVE_THEORY_MODULES = (
@@ -371,6 +374,8 @@ def collect_axon_math_audit(
     extended_evals_path: Path = DEFAULT_EXTENDED_EVALS,
     neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
     high_impact_path: Path = DEFAULT_HIGH_IMPACT,
+    multi_eval_path: Path = DEFAULT_MULTI_EVAL,
+    multi_eval_history_path: Path = DEFAULT_MULTI_EVAL_HISTORY,
     dreamed_path: Path = DEFAULT_DREAMED,
     minif2f_dir: Path = DEFAULT_MINIF2F_DIR,
     math_lora_dir: Path = DEFAULT_MATH_LORA_DIR,
@@ -412,6 +417,8 @@ def collect_axon_math_audit(
     stage4 = _load_json_safe(stage4_audit_path) or {}
     lora_rec = _load_json_safe(lora_receipt_path) or {}
     ext_evals = _load_json_safe(extended_evals_path) or {}
+    multi_eval = _load_json_safe(multi_eval_path) or {}
+    multi_hist = _load_jsonl_tail(multi_eval_history_path, limit=40)
     history = _load_jsonl_tail(rsi_history_path, limit=40)
 
     # 1. CRITICAL: WrongAcc soundness invariant across all receipts
@@ -422,6 +429,7 @@ def collect_axon_math_audit(
         "stage4": int(stage4.get("wrong_acc", 0) or 0),
         "lora_trainer": int(lora_rec.get("wrong_acc", 0) or 0),
         "extended_evals": int(ext_evals.get("wrong_acc", 0) or 0),
+        "multi_eval": int(multi_eval.get("wrong_acc", 0) or 0),
     }
     if any(v != 0 for v in wrong_accs.values()):
         add_finding(
@@ -712,6 +720,109 @@ def collect_axon_math_audit(
                 ab_cl,
             )
 
+    # 12. Multi-Axis RSI Evaluation Suite (5 suites)
+    multi_eval_ood_proved = None
+    multi_eval_o1_recall_pct = None
+    multi_eval_applied_proved = None
+    multi_eval_olympiad_proved = None
+    if multi_eval:
+        if int(multi_eval.get("false_proved_total", 0) or 0) > 0:
+            add_finding(
+                "multi_eval_false_proved",
+                "CRITICAL",
+                "soundness",
+                f"Multi-Axis RSI Evaluation Suite proved {multi_eval.get('false_proved_total')} false statements",
+                {"false_proved_total": multi_eval.get("false_proved_total")},
+            )
+        suites = multi_eval.get("suites") or {}
+        if not isinstance(suites, dict):
+            suites = {}
+
+        def _suite_proved(suite_key: str, *field_names: str) -> int | None:
+            suite = suites.get(suite_key) or {}
+            if isinstance(suite, dict):
+                for fn in field_names:
+                    if suite.get(fn) is not None:
+                        try:
+                            return int(suite.get(fn) or 0)
+                        except (TypeError, ValueError):
+                            pass
+            for fn in field_names:
+                if multi_eval.get(fn) is not None:
+                    try:
+                        return int(multi_eval.get(fn) or 0)
+                    except (TypeError, ValueError):
+                        pass
+            return None
+
+        def _hist_proved(record: dict[str, Any], suite_key: str, *field_names: str) -> int | None:
+            if not isinstance(record, dict):
+                return None
+            rec_suites = record.get("suites") or {}
+            if isinstance(rec_suites, dict):
+                suite = rec_suites.get(suite_key) or {}
+                if isinstance(suite, dict):
+                    for fn in field_names:
+                        if suite.get(fn) is not None:
+                            try:
+                                return int(suite.get(fn) or 0)
+                            except (TypeError, ValueError):
+                                pass
+            for fn in field_names:
+                if record.get(fn) is not None:
+                    try:
+                        return int(record.get(fn) or 0)
+                    except (TypeError, ValueError):
+                        pass
+            return None
+
+        mut = suites.get("mutation_falsify") or {}
+        if isinstance(mut, dict):
+            multi_eval_o1_recall_pct = mut.get("o1_falsify_recall_pct")
+            if int(mut.get("total", 0) or 0) > 0 and float(mut.get("o1_falsify_recall_pct", 100.0) or 0.0) < 85.0:
+                add_finding(
+                    "multi_eval_o1_falsify_recall_low",
+                    "HIGH",
+                    "frontier_math_gap",
+                    f"Multi-eval O1 falsify recall dropped to {mut.get('o1_falsify_recall_pct')}% (< 85%)",
+                    mut,
+                )
+        multi_eval_applied_proved = _suite_proved("applied_pillars", "applied_pillars_proved", "proved")
+        multi_eval_olympiad_proved = _suite_proved("olympiad_putnam", "olympiad_putnam_proved", "proved")
+        multi_eval_ood_proved = _suite_proved("lean_workbook_ood", "lean_workbook_ood_proved", "ood_proved", "proved")
+        for suite_key, field_names, label in (
+            ("applied_pillars", ("applied_pillars_proved", "proved"), "applied_pillars_proved"),
+            ("olympiad_putnam", ("olympiad_putnam_proved", "proved"), "olympiad_putnam_proved"),
+            ("lean_workbook_ood", ("lean_workbook_ood_proved", "ood_proved", "proved"), "lean_workbook_ood_proved"),
+        ):
+            current = _suite_proved(suite_key, *field_names)
+            if current is None:
+                continue
+            peaks = [_hist_proved(r, suite_key, *field_names) for r in multi_hist]
+            peaks = [p for p in peaks if p is not None]
+            if peaks and current < max(peaks):
+                add_finding(
+                    "multi_eval_suite_regression",
+                    "HIGH",
+                    "frontier_math_gap",
+                    f"Multi-eval {label} regressed from peak {max(peaks)} to {current}",
+                    {"suite": suite_key, "field": label, "current": current, "peak": max(peaks)},
+                )
+        applied = suites.get("applied_pillars") or {}
+        if isinstance(applied, dict):
+            breakdown = applied.get("pillar_breakdown") or {}
+            if isinstance(breakdown, dict):
+                for pillar, vals in breakdown.items():
+                    if isinstance(vals, dict) and float(vals.get("pass_pct", 100.0) or 0.0) < 80.0:
+                        add_finding(
+                            "multi_eval_applied_pillar_gap",
+                            "MEDIUM",
+                            "frontier_math_gap",
+                            f"Multi-eval applied pillar '{pillar}' pass rate {vals.get('pass_pct')}% (< 80%)",
+                            {"pillar": pillar, **vals},
+                        )
+                        break
+
     findings.sort(key=lambda f: (SEVERITY_RANK.get(f["severity"], 9), f["id"]))
     counts = dict(collections.Counter(f["severity"] for f in findings))
     return {
@@ -732,6 +843,10 @@ def collect_axon_math_audit(
             "checks_per_sec": (bench or {}).get("checks_per_sec"),
             "cold_amdb_load_ms": (bench or {}).get("cold_amdb_load_ms"),
             "rsi_wall_ms": rsi_wall,
+            "multi_eval_ood_proved": multi_eval_ood_proved,
+            "multi_eval_o1_recall_pct": multi_eval_o1_recall_pct,
+            "multi_eval_applied_proved": multi_eval_applied_proved,
+            "multi_eval_olympiad_proved": multi_eval_olympiad_proved,
         },
         "frontier_gaps": {
             "minif2f_clusters": minif2f_gaps,
