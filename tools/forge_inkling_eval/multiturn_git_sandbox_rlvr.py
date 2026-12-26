@@ -61,6 +61,38 @@ def validate_rollout_url(url: str) -> None:
             raise ValueError(f"HARD BLOCK: refusing rollout against forbidden endpoint {url!r}")
 
 
+def resolve_live_model(
+    url: str,
+    requested_model: str,
+    timeout_s: float = 3.0,
+    *,
+    fetch_json: Callable[[str, float], Any] | None = None,
+) -> tuple[str, bool]:
+    """Query `<origin>/v1/models` and fall back to the live served model if `requested_model` is absent."""
+    models_url = url.replace("/v1/chat/completions", "/v1/models")
+    try:
+        if fetch_json is not None:
+            data = fetch_json(models_url, timeout_s)
+        else:
+            req = urllib.request.Request(models_url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return (requested_model, False)
+        ids = [
+            str(item.get("id"))
+            for item in (data.get("data") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        if not ids or requested_model in ids:
+            return (requested_model, False)
+        if "Qwen4-35B-A3B" in ids:
+            return ("Qwen4-35B-A3B", True)
+        return (ids[0], True)
+    except Exception:
+        return (requested_model, False)
+
+
 def _build_tier1_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
     """Build parameterized multi-file Python git-sandbox bugfix tasks with visible + hidden tests."""
     s = int(seed if seed is not None else int(time.time()) // 3600)
@@ -1220,23 +1252,27 @@ def run_self_test() -> dict[str, Any]:
         blocked = True
     assert blocked, "must refuse forbidden endpoint"
 
-    # 2b. resolve_live_model fallback/keep logic (hermetic, no network)
-    def _mock_resolve(data: Any, requested: str) -> tuple[str, bool]:
-        if not isinstance(data, dict):
-            return (requested, False)
-        ids = [str(x.get("id")) for x in (data.get("data") or []) if isinstance(x, dict) and x.get("id")]
-        if not ids:
-            return (requested, False)
-        if requested in ids:
-            return (requested, False)
-        if "Qwen4-35B-A3B" in ids:
-            return ("Qwen4-35B-A3B", True)
-        return (ids[0], True)
-
-    assert _mock_resolve({"data": [{"id": "Qwen3-8B"}, {"id": "Qwen4-35B-A3B"}]}, "missing-model") == ("Qwen4-35B-A3B", True)
-    assert _mock_resolve({"data": [{"id": "Qwen3-8B"}]}, "Qwen3-8B") == ("Qwen3-8B", False)
-    assert _mock_resolve({"oops": 1}, "qwen") == ("qwen", False)
-    assert _mock_resolve(None, "qwen") == ("qwen", False)
+    # 2b. Real resolve_live_model fallback/keep logic (hermetic via fetch_json, no network)
+    assert resolve_live_model(
+        DEFAULT_URL,
+        "missing-model",
+        fetch_json=lambda _u, _t: {"data": [{"id": "Qwen3-8B"}, {"id": "Qwen4-35B-A3B"}]},
+    ) == ("Qwen4-35B-A3B", True)
+    assert resolve_live_model(
+        DEFAULT_URL,
+        "Qwen3-8B",
+        fetch_json=lambda _u, _t: {"data": [{"id": "Qwen3-8B"}]},
+    ) == ("Qwen3-8B", False)
+    assert resolve_live_model(
+        DEFAULT_URL,
+        "qwen",
+        fetch_json=lambda _u, _t: {"oops": 1},
+    ) == ("qwen", False)
+    assert resolve_live_model(
+        DEFAULT_URL,
+        "qwen",
+        fetch_json=lambda _u, _t: (_ for _ in ()).throw(OSError("down")),
+    ) == ("qwen", False)
 
     # 3. Full multi-turn git sandbox cycle with mock policy:
     #    - rollout 0: read -> wrong edit -> run_tests (fail) -> repair edit + bucket1_code_check -> pass!
