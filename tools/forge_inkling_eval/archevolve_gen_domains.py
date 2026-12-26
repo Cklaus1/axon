@@ -163,6 +163,56 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.45 * (0.5 + 0.5 * torch.tanh(gate)) * self.out_proj(out)
 ''',
 
+    "image_2d_frontier_olora_householder_sandwich": '''
+class CandidateOperator(TokenMixerContract):
+    """Frontier 2D DiT: bidirectional SDPA + AdaLN + Householder + zero-init oLoRA + clamped SwiGLU + sandwich norm."""
+    operator_kind = "token_mixer"
+    domain_mode = "image_2d_dit"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.pre_norm = nn.LayerNorm(d_model)
+        self.post_proj_norm = nn.LayerNorm(d_model)
+        self.adaln = nn.Linear(d_model, 3 * d_model, bias=True)
+        nn.init.zeros_(self.adaln.weight)
+        nn.init.zeros_(self.adaln.bias)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.rank = max(4, d_model // 4)
+        self.ora_down = nn.Linear(d_model, self.rank, bias=False)
+        self.ora_up = nn.Linear(self.rank, d_model, bias=False)
+        nn.init.zeros_(self.ora_up.weight)
+        self.house_v = nn.Parameter(torch.randn(d_model) * (d_model ** -0.5))
+        self.house_alpha = nn.Parameter(torch.zeros(1))
+        self.swi_gate = nn.Linear(d_model, d_model)
+        self.swi_up = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        H = self.n_heads
+        hd = D // H
+        h = self.pre_norm(x)
+        shift, scale, gate = self.adaln(h.mean(dim=1, keepdim=True)).chunk(3, dim=-1)
+        h_mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        q, k, v = self.qkv(h_mod).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        u = F.normalize(self.house_v, dim=-1, eps=1e-6).to(attn.dtype)
+        reflected = attn - 2.0 * (attn * u).sum(dim=-1, keepdim=True) * u
+        mixed = attn + self.house_alpha * (reflected - attn) + self.ora_up(F.mish(self.ora_down(attn)))
+        swi = F.silu(self.swi_gate(mixed).clamp(-10.0, 10.0)) * self.swi_up(mixed).clamp(-10.0, 10.0)
+        return x + (0.5 + 0.5 * torch.tanh(gate)) * self.post_proj_norm(self.out_proj(swi))
+''',
+
     "image_2d_householder_glyph_conv": '''
 class CandidateOperator(TokenMixerContract):
     """Symmetric local glyph conv + Householder orthogonal channel rotation + global layout cross-gate."""
@@ -679,6 +729,53 @@ class CandidateOperator(TokenMixerContract):
         ).transpose(1, 2).contiguous().view(B, T, D)
         g = torch.sigmoid(self.col_gate(h))
         return x + 0.45 * self.mlp(attn * g)
+''',
+
+    "tabular_frontier_olora_householder_sandwich": '''
+class CandidateOperator(TokenMixerContract):
+    """Frontier tabular mixer: column SDPA + Householder + zero-init oLoRA + clamped SwiGLU + sandwich norm."""
+    operator_kind = "token_mixer"
+    domain_mode = "tabular_synth_gen"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.pre_norm = nn.LayerNorm(d_model)
+        self.post_proj_norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.col_gate = nn.Linear(d_model, d_model, bias=True)
+        self.rank = max(4, d_model // 4)
+        self.ora_down = nn.Linear(d_model, self.rank, bias=False)
+        self.ora_up = nn.Linear(self.rank, d_model, bias=False)
+        nn.init.zeros_(self.ora_up.weight)
+        self.house_v = nn.Parameter(torch.randn(d_model) * (d_model ** -0.5))
+        self.house_alpha = nn.Parameter(torch.zeros(1))
+        self.swi_gate = nn.Linear(d_model, d_model)
+        self.swi_up = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        H = self.n_heads
+        hd = D // H
+        h = self.pre_norm(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        gated = attn * torch.sigmoid(self.col_gate(h))
+        u = F.normalize(self.house_v, dim=-1, eps=1e-6).to(gated.dtype)
+        reflected = gated - 2.0 * (gated * u).sum(dim=-1, keepdim=True) * u
+        mixed = gated + self.house_alpha * (reflected - gated) + self.ora_up(F.mish(self.ora_down(gated)))
+        swi = F.silu(self.swi_gate(mixed).clamp(-10.0, 10.0)) * self.swi_up(mixed).clamp(-10.0, 10.0)
+        return x + 0.45 * self.post_proj_norm(self.out_proj(swi))
 ''',
 
     "tabular_householder_dp_mixer": '''

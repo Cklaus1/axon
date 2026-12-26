@@ -67,6 +67,8 @@ HARDWARE_LAWS_GUIDANCE = (
     "- Looped Elastic Latent Recurrence + Gated DeltaProduct (GDP): share block weights across 2-4 bounded recurrent latent passes with a learned residual exit gate to increase compute-per-token without adding parameter count.\n"
     "- Fermion-KV / low-rank causal state compression: compress recurrent state projections with orthogonal/normalized residual gates to cut KV bytes/token while preserving long-range recall.\n"
     "- Hy4.1/Ling-3.3 4x gated block compression + intra_group_ape sparse indexer; sandwich norms (post_proj_norm/post_fc2_norm); swiglu_limit=10 activation clamping.\n"
+    "- DYNAMIC-SHAPE INVARIANT: NEVER hardcode T=32, D=64, H=4, or hd=16! ALWAYS derive B, T, D = x.shape "
+    "and hd = D // self.n_heads dynamically because Stage-0 verifies variable B, T, and D.\n"
 )
 
 DOMAIN_PAPER_QUERIES: dict[str, str] = {
@@ -115,6 +117,7 @@ DOMAIN_OBJECTIVE_HINTS: dict[str, str] = {
 BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({
     "codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder",
     "cyber_code_taint_cfg_gnn", "compiler_egraph_cost_model",
+    "tabular_synth_gen", "causal_uplift",
 })
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -435,6 +438,10 @@ def synthesize_topology_for_domain(
     """Prompt an LLM to invent a novel paper-grounded PyTorch operator and strictly verify Stage-0."""
     caller = chat_fn or (lambda p: _http_chat(url, model, p, fallback_model=fallback_model))
     causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
+    shape_invariant = (
+        "DYNAMIC-SHAPE INVARIANT: NEVER hardcode T=32, D=64, H=4, or hd=16; ALWAYS derive B, T, D = x.shape "
+        "and hd = D // self.n_heads dynamically because Stage-0 verifies variable B, T, and D.\n"
+    )
     paper_id = str(paper.get("arxiv_id") or paper.get("paper_id") or "novel")
     title = str(paper.get("title") or "Novel Sequence Operator")
     summary = str(paper.get("summary") or "")[:900]
@@ -445,6 +452,7 @@ def synthesize_topology_for_domain(
     hint_str = f"\nObjective: {objective_hint}\n" if objective_hint else ""
 
     prompt = (
+        f"{shape_invariant}"
         f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
         f"for ArchEvolve domain `{domain}` inspired by the research paper below.\n\n"
         f"Paper: {title} ({paper_id})\n"
@@ -476,6 +484,7 @@ def synthesize_topology_for_domain(
         attempts = attempt
         try:
             cur_prompt = prompt if attempt == 1 else (
+                f"{shape_invariant}"
                 f"Your previous synthesized `CandidateOperator` for `{domain}` FAILED strict verification:\n"
                 f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
                 "Fix the exact error above while keeping the novel paper-inspired mechanism intact. "
@@ -710,6 +719,11 @@ def synthesize_denovo_topology_for_domain(
     caller = chat_fn or (lambda p: _http_chat(url, model, p, fallback_model=fallback_model))
     causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
 
+    shape_invariant = (
+        "DYNAMIC-SHAPE INVARIANT: NEVER hardcode T=32, D=64, H=4, or hd=16; ALWAYS derive B, T, D = x.shape "
+        "and hd = D // self.n_heads dynamically because Stage-0 verifies variable B, T, and D.\n"
+    )
+
     champ_blocks: list[str] = []
     for idx, el in enumerate((top_elites or [])[:2], 1):
         nm = str(el.get("name") or f"elite_{idx}")
@@ -742,6 +756,7 @@ def synthesize_denovo_topology_for_domain(
     hint_str = f"\nObjective: {objective_hint}\n" if objective_hint else ""
 
     prompt = (
+        f"{shape_invariant}"
         f"You are CereWorld-35B operating in TIER-3 DE-NOVO ARCHITECTURE INVENTION mode for domain `{domain}`.\n"
         "There is NO human paper to copy. Analyze the top existing operators' mathematical bottlenecks below, "
         "hypothesize a genuinely NEW mathematical mechanism (or cross-domain fusion), and implement it cleanly.\n\n"
@@ -773,6 +788,7 @@ def synthesize_denovo_topology_for_domain(
         attempts = attempt
         try:
             cur_prompt = prompt if attempt == 1 else (
+                f"{shape_invariant}"
                 f"Your previous de-novo `CandidateOperator` for `{domain}` FAILED strict verification:\n"
                 f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
                 "Fix the exact error above while preserving your novel mechanism. "
