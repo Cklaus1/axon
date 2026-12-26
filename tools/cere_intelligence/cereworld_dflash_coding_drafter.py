@@ -60,6 +60,60 @@ class Causal4TapTargetBackbone(nn.Module):
         return self.lm_head(x), torch.stack(taps, dim=2)  # [B, T, V], [B, T, 4, D]
 
 
+class DFLYDrafterLogitCorrectionHead(nn.Module):
+    """SwiGLU-residual logit correction over `[hidden_norm(h), embed_norm(a)]` (hy4.1 `dfly_layers.logit_correction`)."""
+
+    def __init__(
+        self,
+        d_model: int,
+        vocab_size: int,
+        horizon: int = 4,
+        rank: int = 128,
+    ) -> None:
+        super().__init__()
+        self.horizon = horizon
+        self.embed_norm = nn.LayerNorm(d_model)
+        self.hidden_norm = nn.LayerNorm(d_model)
+        self.gate_proj = nn.Linear(2 * d_model, rank)
+        self.up_proj = nn.Linear(2 * d_model, rank)
+        self.down_proj = nn.Linear(rank, d_model)
+        self.out_proj = nn.Linear(d_model, vocab_size, bias=False)
+        self.register_buffer(
+            "slot_idx",
+            torch.arange(horizon, dtype=torch.long),
+            persistent=False,
+        )
+        self.slot_scale = nn.Parameter(torch.zeros(horizon))
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        anchor_embed: torch.Tensor,
+        slot_idx: int,
+    ) -> torch.Tensor:
+        z = torch.cat(
+            [self.hidden_norm(hidden), self.embed_norm(anchor_embed)],
+            dim=-1,
+        )
+        gl = self.gate_proj(z)
+        delta = self.out_proj(self.down_proj(F.silu(gl) * self.up_proj(z)))
+        scale = self.slot_scale[self.slot_idx[slot_idx]]
+        return scale * delta
+
+
+class DFLYConfidenceHead(nn.Module):
+    """Calibrated acceptance `p_accept` in `(0, 1)` per slot, shape `[B, T, horizon]`."""
+
+    def __init__(self, d_model: int, horizon: int = 4) -> None:
+        super().__init__()
+        self.horizon = horizon
+        self.conf_proj = nn.Linear(d_model, horizon)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Returns `probs` shape `[B, T, horizon]` in `(0, 1)`."""
+        return torch.sigmoid(self.conf_proj(hidden))
+
+
 class DFlashHiddenConditionedDrafter(nn.Module):
     """4-tap target-hidden-state-conditioned DFlash/MTP-4 parallel block drafter with Householder wrap."""
 
@@ -70,6 +124,9 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         d_tap: int = 128,
         n_taps: int = 4,
         horizon: int = 4,
+        enable_logit_correction: bool = False,
+        logit_correction_rank: int = 128,
+        enable_confidence_head: bool = False,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -98,6 +155,14 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         self.householder_v = nn.Parameter(torch.randn(d_model) * (d_model ** -0.5))
         self.householder_alpha = nn.Parameter(torch.zeros(1))
         self.heads = nn.ModuleList([nn.Linear(d_model, vocab_size, bias=False) for _ in range(horizon)])
+        self.enable_logit_correction = enable_logit_correction
+        if enable_logit_correction:
+            self.logit_correction = DFLYDrafterLogitCorrectionHead(
+                d_model, vocab_size, horizon, rank=logit_correction_rank,
+            )
+        self.enable_confidence_head = enable_confidence_head
+        if enable_confidence_head:
+            self.confidence_head = DFLYConfidenceHead(d_model, horizon)
 
     def _mix_taps(self, target_taps: torch.Tensor) -> torch.Tensor:
         # target_taps: [B, T, n_taps, d_tap]
@@ -106,8 +171,13 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         rms = torch.rsqrt(mixed.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
         return mixed * rms * self.tap_norm_weight
 
-    def forward(self, ids: torch.Tensor, target_taps: torch.Tensor | None = None) -> list[torch.Tensor]:
-        x = self.embed(ids)
+    def _encode_hidden(
+        self,
+        ids: torch.Tensor,
+        target_taps: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        anchor_embed = self.embed(ids)
+        x = anchor_embed
         if target_taps is not None:
             ctx = self._mix_taps(target_taps)
             gamma, beta = self.tap_proj(ctx).chunk(2, dim=-1)
@@ -124,7 +194,33 @@ class DFlashHiddenConditionedDrafter(nn.Module):
         u = F.normalize(self.householder_v, dim=0, eps=1e-6)
         reflected = x - 2.0 * (x * u).sum(dim=-1, keepdim=True) * u
         x = x + self.householder_alpha * (reflected - x)
-        return [head(x) for head in self.heads]
+        return x, anchor_embed
+
+    def _compute_slot_logits(
+        self,
+        hidden: torch.Tensor,
+        anchor_embed: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        if self.enable_logit_correction:
+            return [
+                head(hidden) + self.logit_correction(hidden, anchor_embed, s)
+                for s, head in enumerate(self.heads)
+            ]
+        return [head(hidden) for head in self.heads]
+
+    def forward(self, ids: torch.Tensor, target_taps: torch.Tensor | None = None) -> list[torch.Tensor]:
+        x, anchor_embed = self._encode_hidden(ids, target_taps)
+        return self._compute_slot_logits(x, anchor_embed)
+
+    def forward_with_confidence(
+        self,
+        ids: torch.Tensor,
+        target_taps: torch.Tensor | None = None,
+    ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
+        x, anchor_embed = self._encode_hidden(ids, target_taps)
+        logits = self._compute_slot_logits(x, anchor_embed)
+        conf = self.confidence_head(x) if self.enable_confidence_head else None
+        return logits, conf
 
 
 class DFlashCodingDrafter(nn.Module):
@@ -475,6 +571,63 @@ def run_self_test() -> dict[str, Any]:
         ho1, ho2 = hm(x1, t1), hm(x2, t2)
         hidden_leak = max(float((a[:, :8, :] - b[:, :8, :]).abs().max().item()) for a, b in zip(ho1, ho2))
         assert hidden_leak <= 1e-6, f"Hidden-conditioned DFlash causal leak: {hidden_leak}"
+
+    # 1b. Zero-init logit correction yields exact identical logits vs base drafter;
+    # 5 gradient steps with logit_correction + confidence_head strictly reduce loss
+    # and produce calibrated confidence probabilities in (0, 1).
+    torch.manual_seed(7)
+    m_base = DFlashHiddenConditionedDrafter(
+        vocab_size=256, d_model=64, d_tap=64, n_taps=4, horizon=4,
+        enable_logit_correction=False, enable_confidence_head=False,
+    )
+    m_lc = DFlashHiddenConditionedDrafter(
+        vocab_size=256, d_model=64, d_tap=64, n_taps=4, horizon=4,
+        enable_logit_correction=True, logit_correction_rank=128, enable_confidence_head=True,
+    )
+    m_lc.load_state_dict(m_base.state_dict(), strict=False)
+    m_base.eval()
+    m_lc.eval()
+    x_lc = torch.randint(0, 256, (2, 16))
+    with torch.no_grad():
+        logits_base = m_base(x_lc)
+        logits_lc, conf_init = m_lc.forward_with_confidence(x_lc)
+        max_diff = max(
+            float((a - b).abs().max().item()) for a, b in zip(logits_base, logits_lc)
+        )
+    assert max_diff == 0.0, f"zero-init logit correction must yield exact identity; diff={max_diff}"
+    assert conf_init is not None and conf_init.shape == (2, 16, 4)
+
+    m_lc.train()
+    ids_lc = torch.randint(0, 256, (2, 20))
+    opt = torch.optim.Adam(m_lc.parameters(), lr=1e-2)
+
+    def _drafter_loss() -> torch.Tensor:
+        slot_logits, conf_probs = m_lc.forward_with_confidence(ids_lc)
+        assert conf_probs is not None
+        ce = torch.tensor(0.0)
+        bce = torch.tensor(0.0)
+        for s, lg in enumerate(slot_logits):
+            shift = s + 1
+            pred = lg[:, :-shift, :]
+            tgt = ids_lc[:, shift:]
+            ce = ce + F.cross_entropy(pred.reshape(-1, pred.shape[-1]), tgt.reshape(-1))
+            accept_tgt = (pred.argmax(dim=-1) == tgt).float()
+            bce = bce + F.binary_cross_entropy(conf_probs[:, :-shift, s], accept_tgt)
+        return (ce + 0.1 * bce) / float(m_lc.horizon)
+
+    with torch.no_grad():
+        loss0 = float(_drafter_loss().item())
+    for _ in range(5):
+        opt.zero_grad()
+        loss = _drafter_loss()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        loss1 = float(_drafter_loss().item())
+        _, probs = m_lc.forward_with_confidence(ids_lc)
+    assert loss1 < loss0, f"loss must strictly decrease: {loss0} -> {loss1}"
+    assert probs is not None and float(probs.min().item()) > 0.0 and float(probs.max().item()) < 1.0
+    assert probs.shape == (ids_lc.shape[0], ids_lc.shape[1], m_lc.horizon)
 
     # 2. Synthetic coding pattern convergence check (both standalone & hidden-conditioned)
     with tempfile.TemporaryDirectory() as td:

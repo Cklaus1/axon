@@ -641,16 +641,21 @@ def load_targeted_synth_domains(
     out: list[tuple[str, dict[str, Any]]] = []
     seen_doms: set[str] = set()
     for t in ordered:
-        slot = str(t.get("slot") or "").strip()
-        if not slot:
-            continue
-        dom = SLOT_TO_ARCHEVOLVE_DOMAIN.get(slot)
-        if not dom:
-            low = slot.lower()
-            for cand_dom in ("verifier", "surrogate", "music_sfx", "video_av_dit", "router", "diffusion", "world", "llm"):
-                if cand_dom in low:
-                    dom = cand_dom
-                    break
+        # Frontiers can seed explicit `domain` directly (e.g. long_ctx_sparse_attn, verifier)
+        explicit = str(t.get("domain") or "").strip()
+        if explicit:
+            dom = explicit
+        else:
+            slot = str(t.get("slot") or "").strip()
+            if not slot:
+                continue
+            dom = SLOT_TO_ARCHEVOLVE_DOMAIN.get(slot)
+            if not dom:
+                low = slot.lower()
+                for cand_dom in ("verifier", "surrogate", "music_sfx", "video_av_dit", "router", "diffusion", "world", "llm"):
+                    if cand_dom in low:
+                        dom = cand_dom
+                        break
         if dom and dom not in seen_doms:
             seen_doms.add(dom)
             out.append((dom, t))
@@ -1042,6 +1047,14 @@ def run_self_test() -> dict[str, Any]:
 
     s0_crash = run_stage0_contract_gate(_CrashOp, torch.device("cpu"))
     assert s0_crash.passed is False and "forward_error" in s0_crash.reason, s0_crash
+
+    # 2b. Targeted synth queue honours explicit `domain` (not just slot name)
+    import tempfile as _tf2
+    with _tf2.TemporaryDirectory() as _td:
+        qpath = Path(_td) / "q.json"
+        qpath.write_text(json.dumps({"targets": [{"slot": "unknown_slot_xyz", "domain": "llm"}, {"slot": "unknown_slot_abc"}]}) + "\n")
+        loaded = load_targeted_synth_domains(str(qpath))
+        assert any(d == "llm" for d, _ in loaded), loaded
 
     # 2. Repair loop recovers from Round-1 leaky draft -> Round-2 verified causal topology
     good_src = (
