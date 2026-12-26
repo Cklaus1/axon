@@ -113,6 +113,7 @@ BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({
 })
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _BENIGN_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+__future__\s+import\s+annotations|"
     r"import\s+(?:math|torch)|"
@@ -177,9 +178,18 @@ def sample_tkg_papers_for_domain(
 
 
 def _clean_synthesized_source(raw_text: str) -> str:
-    """Extract `class CandidateOperator(TokenMixerContract):` and strip only the 4 pre-injected sandbox imports."""
-    m = _CODE_FENCE_RE.search(raw_text or "")
-    code = m.group(1) if m else (raw_text or "")
+    """Strip <think> reasoning blocks, then extract `class CandidateOperator(TokenMixerContract):` and strip only the 4 pre-injected sandbox imports."""
+    text = _THINK_BLOCK_RE.sub("", raw_text or "")
+    # Handle a dangling unclosed `</think>` at the start of the response.
+    last_close = text.rfind("</think>")
+    if last_close >= 0:
+        text = text[last_close + len("</think>"):]
+    blocks = _CODE_FENCE_RE.findall(text)
+    if blocks:
+        cand = [b for b in blocks if "class CandidateOperator" in b]
+        code = cand[-1] if cand else blocks[-1]
+    else:
+        code = text
     idx = code.find("class CandidateOperator")
     if idx > 0:
         # Preserve any non-benign lines before class so AST safety still catches unsafe imports!
@@ -343,7 +353,7 @@ def _http_chat(
     prompt: str,
     *,
     temperature: float = 0.45,
-    max_tokens: int = 3072,
+    max_tokens: int = 4096,
     timeout_s: float = 120.0,
     fallback_model: str | None = None,
 ) -> str:
@@ -358,7 +368,7 @@ def _http_chat(
             payload["reasoning_effort"] = "low"
         else:
             payload["thinking_budget"] = 512
-            payload["separate_reasoning"] = False
+            payload["separate_reasoning"] = True
             payload["chat_template_kwargs"] = {"enable_thinking": True}
         req = urllib.request.Request(
             target_url,

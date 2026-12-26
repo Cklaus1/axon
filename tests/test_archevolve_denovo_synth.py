@@ -57,6 +57,29 @@ class TestArchEvolveDeNovoSynth(unittest.TestCase):
             self.assertEqual(doms[:2], ["verifier", "music_sfx"])
             self.assertEqual(doms[2], "surrogate")
 
+    def test_clean_synthesized_source_ignores_think_and_preserves_unsafe_imports(self) -> None:
+        broken_in_think = (
+            "<think>First I will write a partial class that leaks future time steps.\n"
+            "class CandidateOperator(TokenMixerContract):\n"
+            "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+            "        return x.mean(dim=1, keepdim=True).expand_as(x)\n</think>\n"
+            "Here is the final strict-causal operator:\n```python\n{_GOOD_DENOVO_SRC}```\n"
+        ).replace("{_GOOD_DENOVO_SRC}", _GOOD_DENOVO_SRC)
+        cleaned = synth._clean_synthesized_source(broken_in_think)
+        self.assertNotIn("<think>", cleaned)
+        self.assertIn("class CandidateOperator(TokenMixerContract):", cleaned)
+        # The clean operator (without the unsafe import) passes verification
+        self.assertTrue(synth.verify_synthesized_candidate(cleaned)["ok"])
+
+        # An unsafe `import os` before the class is preserved and rejected by the AST sandbox
+        unsafe = (
+            "<think>reasoning...\n```python\nimport os\nclass CandidateOperator(TokenMixerContract):\n"
+            "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return x\n```\n"
+        )
+        cleaned_unsafe = synth._clean_synthesized_source(unsafe)
+        self.assertIn("import os", cleaned_unsafe)
+        self.assertFalse(synth.verify_synthesized_candidate(cleaned_unsafe)["ok"])
+
     def test_synthesize_denovo_with_traceback_repair_and_hardware_laws(self) -> None:
         prompts_seen: list[str] = []
 
