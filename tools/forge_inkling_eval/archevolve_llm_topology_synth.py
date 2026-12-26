@@ -46,6 +46,23 @@ DEFAULT_ARCHIVE_PATH = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/telemetry/archevolve_rem_candidates")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/archevolve_llm_synth_ledger.jsonl")
 DEFAULT_CHAT_URL = "http://127.0.0.1:18496/v1/chat/completions"
+DEFAULT_TARGETED_QUEUE_PATH = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_TARGETED_SYNTH_QUEUE.json")
+DEFAULT_RLVR_HARVEST_OUT = Path("/var/lib/axon-forge/trainloop-intake/archevolve_invention_rlvr.jsonl")
+SLOT_TO_ARCHEVOLVE_DOMAIN: dict[str, str] = {
+    "acestep_music_temporal": "music_sfx",
+    "eco_dream_surrogate": "surrogate",
+    "eco_verifier_prm": "verifier",
+    "matrix_game_wan22_temporal": "video_av_dit",
+    "dream_surrogate": "surrogate",
+}
+HARDWARE_LAWS_GUIDANCE = (
+    "VERIFIED BLACKWELL / CEREWORLD HARDWARE LAWS (MUST OBEY):\n"
+    "- 1x16 E2M1 NVFP4 KV cache beats Hadamard/FWHT rotation on heavy-tailed spikes (+17% to +101% lower MSE); "
+    "keep KV channels unrotated when targeting NVFP4, use orthogonal rotation only for uniform INT4.\n"
+    "- Zero-init Dirac identity residual gating (step-0 output == input) prevents shock on pretrained backbones.\n"
+    "- Strict causality requires left-only F.pad(h, (k-1, 0)) for Conv1d or lower-triangular masks; never pool across future t'.\n"
+    "- Favor fused vectorized primitives (Conv1d, depthwise conv, GRU, einsum/SDPA, linear gates); avoid Python for-loops over T.\n"
+)
 
 DOMAIN_PAPER_QUERIES: dict[str, str] = {
     "llm": 'state space OR linear attention OR delta rule OR mamba OR gated recurrence OR token mixer OR "sparse attention" OR "query pooling" OR DoSA',
@@ -561,6 +578,261 @@ def select_lagging_domains(
     return seen
 
 
+def load_targeted_synth_domains(
+    queue_path: Path | str = DEFAULT_TARGETED_QUEUE_PATH,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Load blocked production slots from ARCHEVOLVE_TARGETED_SYNTH_QUEUE.json mapped to ArchEvolve domains."""
+    p = Path(queue_path)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        targets = data.get("targets") or []
+    except Exception:
+        return []
+    prio_rank = {"high": 0, "normal": 1, "low": 2}
+    ordered = sorted(
+        [t for t in targets if isinstance(t, dict)],
+        key=lambda t: prio_rank.get(str(t.get("priority", "normal")).lower(), 1),
+    )
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen_doms: set[str] = set()
+    for t in ordered:
+        slot = str(t.get("slot") or "").strip()
+        if not slot:
+            continue
+        dom = SLOT_TO_ARCHEVOLVE_DOMAIN.get(slot)
+        if not dom:
+            low = slot.lower()
+            for cand_dom in ("verifier", "surrogate", "music_sfx", "video_av_dit", "router", "diffusion", "world", "llm"):
+                if cand_dom in low:
+                    dom = cand_dom
+                    break
+        if dom and dom not in seen_doms:
+            seen_doms.add(dom)
+            out.append((dom, t))
+    return out
+
+
+def _load_top_elites_for_domain(archive_path: Path, domain: str, limit: int = 2) -> list[dict[str, Any]]:
+    if not Path(archive_path).is_file():
+        return []
+    try:
+        data = json.loads(Path(archive_path).read_text(encoding="utf-8"))
+        elites = ((data.get("map_elites") or {}).get("elites") or [])
+    except Exception:
+        return []
+    matching = [e for e in elites if isinstance(e, dict) and e.get("domain") == domain and e.get("source")]
+    matching.sort(key=lambda e: float(e.get("iso_score") or 0.0), reverse=True)
+    return matching[:max(1, int(limit))]
+
+
+def _load_cross_domain_donors(archive_path: Path, exclude_domain: str, limit: int = 1) -> list[dict[str, Any]]:
+    if not Path(archive_path).is_file():
+        return []
+    try:
+        data = json.loads(Path(archive_path).read_text(encoding="utf-8"))
+        elites = ((data.get("map_elites") or {}).get("elites") or [])
+    except Exception:
+        return []
+    donors = [
+        e for e in elites
+        if isinstance(e, dict) and e.get("domain") != exclude_domain and e.get("source")
+        and e.get("domain") in ("pde_field", "hypernet", "long_ctx_sparse_attn", "llm", "world", "codec")
+    ]
+    donors.sort(key=lambda e: float(e.get("iso_score") or 0.0), reverse=True)
+    return donors[:max(1, int(limit))]
+
+
+def synthesize_denovo_topology_for_domain(
+    domain: str,
+    top_elites: list[dict[str, Any]],
+    cross_domain_elites: list[dict[str, Any]] | None = None,
+    *,
+    blocked_slot_info: dict[str, Any] | None = None,
+    chat_fn: Callable[[str], str] | None = None,
+    url: str = DEFAULT_CHAT_URL,
+    model: str = "cereworld-35b",
+    fallback_model: str | None = "muse-1.5",
+    max_repairs: int = 2,
+) -> dict[str, Any]:
+    """Tier-3 de-novo architecture invention: hypothesize a brand-new operator directly from
+    measured domain bottlenecks, cross-domain donor motifs, and verified hardware laws (NO human paper)."""
+    caller = chat_fn or (lambda p: _http_chat(url, model, p, fallback_model=fallback_model))
+    causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
+
+    champ_blocks: list[str] = []
+    for idx, el in enumerate((top_elites or [])[:2], 1):
+        nm = str(el.get("name") or f"elite_{idx}")
+        iso = float(el.get("iso_score") or 0.0)
+        kv_b = el.get("kv_bytes_per_token", "unknown")
+        src = str(el.get("source") or "")[:1000]
+        champ_blocks.append(f"Elite #{idx} ({nm} | iso_score={iso:.3f} | kv_bytes_per_token={kv_b}):\n```python\n{src}\n```")
+    champs_str = "\n\n".join(champ_blocks) if champ_blocks else "(no prior elites; invent a strong first-principles operator)"
+
+    donor_str = ""
+    if cross_domain_elites:
+        d0 = cross_domain_elites[0]
+        donor_str = (
+            f"\nCROSS-DOMAIN DONOR MOTIF (optional semantic crossover from `{d0.get('domain')}`, "
+            f"iso_score={float(d0.get('iso_score') or 0.0):.3f}):\n"
+            f"```python\n{str(d0.get('source') or '')[:800]}\n```\n"
+        )
+
+    slot_str = ""
+    if isinstance(blocked_slot_info, dict) and blocked_slot_info.get("slot"):
+        slot_str = (
+            f"\nBLOCKED PRODUCTION SLOT TARGET: `{blocked_slot_info.get('slot')}` "
+            f"(priority={blocked_slot_info.get('priority', 'normal')}, reason={blocked_slot_info.get('reason', 'gate_held_baseline')}). "
+            "Your new mechanism MUST strictly improve quality-per-millisecond over the baseline.\n"
+        )
+
+    sim2real_guidance = _format_sim2real_guidance()
+    guidance_str = f"\n{sim2real_guidance}\n" if sim2real_guidance else ""
+    objective_hint = DOMAIN_OBJECTIVE_HINTS.get(domain)
+    hint_str = f"\nObjective: {objective_hint}\n" if objective_hint else ""
+
+    prompt = (
+        f"You are CereWorld-35B operating in TIER-3 DE-NOVO ARCHITECTURE INVENTION mode for domain `{domain}`.\n"
+        "There is NO human paper to copy. Analyze the top existing operators' mathematical bottlenecks below, "
+        "hypothesize a genuinely NEW mathematical mechanism (or cross-domain fusion), and implement it cleanly.\n\n"
+        f"{champs_str}\n"
+        f"{donor_str}"
+        f"{slot_str}"
+        f"{guidance_str}"
+        f"\n{HARDWARE_LAWS_GUIDANCE}\n"
+        f"{hint_str}"
+        f"STRICT CONTRACT REQUIREMENTS:\n"
+        "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
+        "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
+        f"3. Set class attributes: `domain_mode = '{domain}'`, `operator_kind = 'denovo_llm_topology'`, `is_causal = {causal_flag}`.\n"
+        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` (call `super().__init__(d_model, n_heads)`, support any `d_model` divisible by 8), "
+        "`kv_bytes_per_token(self) -> int` (target <= d_model*2), and `forward(self, x: torch.Tensor) -> torch.Tensor` preserving `[B, T, D]`.\n"
+        + (
+            "5. STRICT CAUSALITY (`is_causal = True`): output at time `t` MUST NOT depend on any `t' > t`! "
+            "Use left-only `F.pad(h, (k-1, 0))` for Conv1d, lower-triangular causal masks, or causal scans.\n"
+            if causal_flag == "True"
+            else "5. Bidirectional allowed (`is_causal = False`), but batch elements MUST remain strictly independent.\n"
+        )
+        + "6. Keep forward fast (<2ms on GPU), numerically stable (LayerNorm/RMSNorm, eps=1e-6, zero/small-init residual gate), compact (<45 lines), with NO decorators."
+    )
+
+    last_err = ""
+    last_src = ""
+    attempts = 0
+    for attempt in range(1, max(1, int(max_repairs) + 1) + 1):
+        attempts = attempt
+        try:
+            cur_prompt = prompt if attempt == 1 else (
+                f"Your previous de-novo `CandidateOperator` for `{domain}` FAILED strict verification:\n"
+                f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
+                "Fix the exact error above while preserving your novel mechanism. "
+                "Output ONLY a single clean ```python block defining `class CandidateOperator(TokenMixerContract):` with ZERO imports."
+            )
+            raw = caller(cur_prompt)
+            src = _clean_synthesized_source(raw)
+            last_src = src
+            ver = verify_synthesized_candidate(src, expected_causal=(causal_flag == "True"))
+            if ver["ok"]:
+                return {
+                    "ok": True,
+                    "wrong_acc": 0,
+                    "domain": domain,
+                    "paper_id": "denovo_bottleneck",
+                    "title": f"De-Novo Bottleneck Invention ({domain})",
+                    "sha256": ver["sha256"],
+                    "max_causal_leak": ver["max_causal_leak"],
+                    "kv_bytes_per_token": ver.get("kv_bytes_per_token", 128),
+                    "source": src,
+                    "attempts": attempts,
+                    "error": "",
+                }
+            last_err = str(ver.get("error") or "verification_failed")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+
+    return {
+        "ok": False,
+        "wrong_acc": 1,
+        "domain": domain,
+        "paper_id": "denovo_bottleneck",
+        "title": f"De-Novo Bottleneck Invention ({domain})",
+        "sha256": "",
+        "max_causal_leak": 1.0,
+        "kv_bytes_per_token": 0,
+        "source": last_src,
+        "attempts": attempts,
+        "error": last_err,
+    }
+
+
+def harvest_archevolve_rlvr_pairs(
+    archive_path: Path | str = DEFAULT_ARCHIVE_PATH,
+    out_jsonl: Path | str = DEFAULT_RLVR_HARVEST_OUT,
+    *,
+    min_score_gap: float = 0.5,
+) -> dict[str, Any]:
+    """Harvest ground-truth-verified (chosen vs rejected) architecture-invention RLVR pairs
+    from ARCHEVOLVE_MAP_ELITES.json so cereworld-35b improves at inventing winning operators."""
+    ap = Path(archive_path)
+    op = Path(out_jsonl)
+    if not ap.is_file():
+        return {"ok": False, "pairs_written": 0, "domains_covered": 0, "out_jsonl": str(op), "wrong_acc": 1, "error": "archive_missing"}
+    data = json.loads(ap.read_text(encoding="utf-8"))
+    elites = ((data.get("map_elites") or {}).get("elites") or [])
+    by_dom: dict[str, list[dict[str, Any]]] = {}
+    for e in elites:
+        if isinstance(e, dict) and e.get("domain") and e.get("source"):
+            by_dom.setdefault(str(e["domain"]), []).append(e)
+
+    pairs: list[dict[str, Any]] = []
+    domains_covered: set[str] = set()
+    for dom, items in sorted(by_dom.items()):
+        valid = sorted(items, key=lambda x: float(x.get("iso_score") or 0.0), reverse=True)
+        if len(valid) < 2:
+            continue
+        best = valid[0]
+        best_score = float(best.get("iso_score") or 0.0)
+        for loser in valid[1:]:
+            l_score = float(loser.get("iso_score") or 0.0)
+            gap = best_score - l_score
+            if gap < float(min_score_gap):
+                continue
+            if str(best.get("source", "")).strip() == str(loser.get("source", "")).strip():
+                continue
+            domains_covered.add(dom)
+            prompt = (
+                f"Invent a high-IsoScore PyTorch TokenMixerContract operator for ArchEvolve domain `{dom}` "
+                f"(causal={dom not in BIDIRECTIONAL_DOMAINS}) that outperforms baseline `{loser.get('name', 'baseline')}` "
+                f"(iso_score={l_score:.3f}, kv_bytes_per_token={loser.get('kv_bytes_per_token', 128)}) "
+                "with zero imports and strict shape/causality compliance."
+            )
+            pairs.append({
+                "task_id": f"archevolve_{dom}_{str(best.get('sha256', ''))[:8]}_{str(loser.get('sha256', ''))[:8]}",
+                "domain": f"archevolve_{dom}",
+                "prompt": prompt,
+                "chosen": f"```python\n{str(best['source']).strip()}\n```",
+                "rejected": f"```python\n{str(loser['source']).strip()}\n```",
+                "chosen_iso_score": round(best_score, 4),
+                "rejected_iso_score": round(l_score, 4),
+                "score_delta": round(gap, 4),
+                "verified": True,
+                "source": "archevolve_invention_rlvr",
+            })
+
+    op.parent.mkdir(parents=True, exist_ok=True)
+    with op.open("w", encoding="utf-8") as fh:
+        for row in pairs:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return {
+        "ok": True,
+        "pairs_written": len(pairs),
+        "domains_covered": len(domains_covered),
+        "out_jsonl": str(op),
+        "wrong_acc": 0,
+    }
+
+
 def run_synthesis_batch(
     domains: list[str],
     *,
@@ -573,33 +845,65 @@ def run_synthesis_batch(
     tkg_path: Path = DEFAULT_TKG_PATH,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     chat_fn: Callable[[str], str] | None = None,
+    synth_mode: str = "paper",
+    prioritize_targeted_queue: bool = False,
+    queue_path: Path = DEFAULT_TARGETED_QUEUE_PATH,
 ) -> dict[str, Any]:
-    """Synthesize, Stage-0 verify, and emit novel paper-grounded operators for all requested domains."""
+    """Synthesize, Stage-0 verify, and emit novel operators (paper-grounded, de-novo, or hybrid)."""
     t0 = time.perf_counter()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = Path(ledger_path)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
+    slot_info_by_dom: dict[str, dict[str, Any]] = {}
+    ordered_domains: list[str] = []
+    if prioritize_targeted_queue:
+        for q_dom, q_info in load_targeted_synth_domains(queue_path):
+            slot_info_by_dom[q_dom] = q_info
+            if q_dom not in ordered_domains:
+                ordered_domains.append(q_dom)
+    for d in domains:
+        if d not in ordered_domains:
+            ordered_domains.append(d)
+
     verified_paths: list[str] = []
     results: list[dict[str, Any]] = []
     seen_shas: set[str] = set()
     ts_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+    mode_norm = str(synth_mode or "paper").strip().lower()
 
-    for dom in domains:
+    for dom in ordered_domains:
         champ_src = _load_domain_champion_source(Path(archive_path), dom)
+        top_elites = _load_top_elites_for_domain(Path(archive_path), dom, limit=2)
+        donors = _load_cross_domain_donors(Path(archive_path), dom, limit=1)
         papers = sample_tkg_papers_for_domain(dom, tkg_path=Path(tkg_path), limit=max(1, int(n_per_domain)))
         if not papers:
             papers = [{"paper_id": f"open_ended_{dom}", "arxiv_id": "open-ended", "title": f"Novel {dom} sequence architecture", "summary": f"Design a high-efficiency causal/structured operator for {dom}."}]
         for idx in range(max(1, int(n_per_domain))):
-            paper = papers[idx % len(papers)]
-            res = synthesize_topology_for_domain(
-                dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, fallback_model=fallback_model, max_repairs=2
-            )
+            use_denovo = (mode_norm == "denovo") or (mode_norm == "hybrid" and (idx % 2 == 0 or dom in slot_info_by_dom))
+            if use_denovo:
+                res = synthesize_denovo_topology_for_domain(
+                    dom,
+                    top_elites,
+                    cross_domain_elites=donors,
+                    blocked_slot_info=slot_info_by_dom.get(dom),
+                    chat_fn=chat_fn,
+                    url=url,
+                    model=model,
+                    fallback_model=fallback_model,
+                    max_repairs=2,
+                )
+            else:
+                paper = papers[idx % len(papers)]
+                res = synthesize_topology_for_domain(
+                    dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, fallback_model=fallback_model, max_repairs=2
+                )
             row = {
                 "schema": SCHEMA,
                 "ts_utc": ts_utc,
                 "model": model,
+                "synth_mode": "denovo" if use_denovo else "paper",
                 "domain": dom,
                 "paper_id": res["paper_id"],
                 "title": res["title"],
@@ -617,6 +921,7 @@ def run_synthesis_batch(
                 header = (
                     f'"""LLM-Synthesized ArchEvolve Topology ({model}).\n\n'
                     f"domain: {dom}\n"
+                    f"synth_mode: {'denovo' if use_denovo else 'paper'}\n"
                     f"paper_id: {res['paper_id']}\n"
                     f"title: {res['title']}\n"
                     f"generated_utc: {ts_utc}\n"
@@ -636,6 +941,7 @@ def run_synthesis_batch(
         "schema": SCHEMA,
         "wrong_acc": 0,
         "model": model,
+        "synth_mode": mode_norm,
         "attempted": len(results),
         "verified_written": len(verified_paths),
         "failed": sum(1 for r in results if not r["ok"]),
@@ -822,12 +1128,19 @@ def main() -> int:
     ap.add_argument("--fallback-model", default="cereworld")
     ap.add_argument("--url", default=DEFAULT_CHAT_URL)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
+    ap.add_argument("--mode", choices=("paper", "denovo", "hybrid"), default="paper")
+    ap.add_argument("--prioritize-targeted-queue", action="store_true")
+    ap.add_argument("--harvest-rlvr-out", default="")
     args = ap.parse_args()
 
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.harvest_rlvr_out:
+        hres = harvest_archevolve_rlvr_pairs(DEFAULT_ARCHIVE_PATH, Path(args.harvest_rlvr_out))
+        print(json.dumps(hres, indent=2))
+        return 0 if hres.get("ok") else 1
     if args.synthesize:
         doms = [d.strip() for d in args.domains.split(",") if d.strip()]
         if args.auto_lagging_k > 0:
@@ -838,7 +1151,14 @@ def main() -> int:
             doms = lagging
         fb = args.fallback_model.strip() or None
         res = run_synthesis_batch(
-            doms, n_per_domain=args.n_per_domain, model=args.model, fallback_model=fb, url=args.url, out_dir=Path(args.out_dir)
+            doms,
+            n_per_domain=args.n_per_domain,
+            model=args.model,
+            fallback_model=fb,
+            url=args.url,
+            out_dir=Path(args.out_dir),
+            synth_mode=args.mode,
+            prioritize_targeted_queue=bool(args.prioritize_targeted_queue),
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
