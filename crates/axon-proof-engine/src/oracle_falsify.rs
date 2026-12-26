@@ -8,7 +8,15 @@
 //! When a conjecture SURVIVES, returns the tightest extremal assignments (equality cases)
 //! to guide Layer-3 Macro-Planning and `O2` SOS basis selection.
 
-use crate::ast_math::{Conjecture, VarDomain};
+use crate::ast_math::{Conjecture, MathPred, VarDomain};
+
+fn is_strict_goal(p: &MathPred) -> bool {
+    match p {
+        MathPred::Gt(..) | MathPred::Lt(..) | MathPred::Ne(..) => true,
+        MathPred::And(a, b) => is_strict_goal(a) || is_strict_goal(b),
+        _ => false,
+    }
+}
 use axon_proof_kernel::BigRat;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -159,6 +167,7 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
     let mut best_margin = f64::INFINITY;
     let mut best_env: Option<BTreeMap<String, f64>> = None;
     let mut tight_points: Vec<BTreeMap<String, f64>> = Vec::new();
+    let strict_goal = is_strict_goal(&conj.goal);
 
     // 0-variable closed conjecture: evaluate directly.
     if conj.vars.is_empty() {
@@ -211,9 +220,21 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         }
         let m = conj.goal.margin_f64(env)?;
         valid_samples += 1;
-        if m < -1e-7 {
+        if m < -1e-7 || (strict_goal && m <= 1e-7) {
             match confirm_exact_counterexample(conj, env) {
                 ExactCheck::ConfirmedFalse(ce) => {
+                    if m >= -1e-7 {
+                        return Some(FalsifyOutcome {
+                            disproved: true,
+                            exact_confirmed: true,
+                            counterexample: Some(ce),
+                            violation_margin: m,
+                            valid_samples_checked: valid_samples,
+                            tight_points: vec![],
+                            wall_us: t0.elapsed().as_micros() as u64,
+                        });
+                    }
+                    // m < -1e-7 also exact-confirmed: fall through to accept below
                     return Some(FalsifyOutcome {
                         disproved: true,
                         exact_confirmed: true,
@@ -253,6 +274,20 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         }
         None
     };
+
+    // Phase 0: Diagonal & unit-boundary probe
+    for &c in &[0.0, 1.0, -1.0, 2.0, 3.0, 0.5, -2.0] {
+        let env: BTreeMap<String, f64> = conj.vars.iter().map(|(n, d)| (n.clone(), clamp_domain(c, *d))).collect();
+        if let Some(out) = check_point(&env) { return out; }
+    }
+    if conj.vars.len() <= 8 {
+        for i in 0..conj.vars.len() {
+            let mut env: BTreeMap<String, f64> = conj.vars.iter().map(|(n, d)| (n.clone(), clamp_domain(0.0, *d))).collect();
+            let (name, dom) = &conj.vars[i];
+            env.insert(name.clone(), clamp_domain(1.0, *dom));
+            if let Some(out) = check_point(&env) { return out; }
+        }
+    }
 
     // Phase 1: Small Cartesian grid (for <= 4 variables, capped at 1,500 points)
     if conj.vars.len() <= 4 {
@@ -311,7 +346,7 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
                     cur.insert(name.clone(), cand);
                     if hyps_satisfied(conj, &cur) {
                         if let Some(m) = conj.goal.margin_f64(&cur) {
-                            if m < -1e-7 {
+                            if m < -1e-7 || (strict_goal && m <= 1e-7) {
                                 match confirm_exact_counterexample(conj, &cur) {
                                     ExactCheck::ConfirmedFalse(ce) => {
                                         return FalsifyOutcome {
@@ -360,6 +395,19 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
                 }
             }
         }
+        if strict_goal && best_margin <= 1e-5 {
+            if let ExactCheck::ConfirmedFalse(ce) = confirm_exact_counterexample(conj, &cur) {
+                return FalsifyOutcome {
+                    disproved: true,
+                    exact_confirmed: true,
+                    counterexample: Some(ce),
+                    violation_margin: best_margin,
+                    valid_samples_checked: valid_samples,
+                    tight_points: vec![],
+                    wall_us: t0.elapsed().as_micros() as u64,
+                };
+            }
+        }
     }
 
     FalsifyOutcome {
@@ -370,5 +418,48 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         valid_samples_checked: valid_samples,
         tight_points,
         wall_us: t0.elapsed().as_micros() as u64,
+    }
+}
+
+#[cfg(test)]
+mod o1_boundary_tests {
+    use super::*;
+    use crate::ast_math::parse_pred;
+
+    fn conj(name: &str, vars: Vec<(&str, VarDomain)>, goal: &str) -> Conjecture {
+        Conjecture {
+            name: name.to_string(),
+            domain: "Real".to_string(),
+            vars: vars.into_iter().map(|(n, d)| (n.to_string(), d)).collect(),
+            hypotheses: vec![],
+            goal: parse_pred(goal).unwrap(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn strict_boundary_cases_exactly_disproved() {
+        let budget = FalsifyBudget::default();
+        let cases = [
+            conj("x2_gt_0", vec![("x", VarDomain::Real)], "x^2 > 0"),
+            conj(
+                "cauchy_schwarz_strict",
+                vec![
+                    ("a", VarDomain::Real),
+                    ("b", VarDomain::Real),
+                    ("x", VarDomain::Real),
+                    ("y", VarDomain::Real),
+                ],
+                "(a^2 + b^2)*(x^2 + y^2) > (a*x + b*y)^2",
+            ),
+            conj("shifted_sq_gt_0", vec![("x", VarDomain::Real)], "(x - 3)^2 > 0"),
+        ];
+        for c in &cases {
+            let out = falsify_conjecture(c, &budget);
+            assert!(out.disproved && out.exact_confirmed, "{} not disproved: {:?}", c.name, out);
+        }
+        let true_case = conj("x2_plus_1_gt_0", vec![("x", VarDomain::Real)], "x^2 + 1 > 0");
+        let out = falsify_conjecture(&true_case, &budget);
+        assert!(!out.disproved, "true goal falsely disproved: {:?}", out);
     }
 }
