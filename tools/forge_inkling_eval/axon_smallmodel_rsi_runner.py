@@ -314,8 +314,8 @@ def compute_decision_head_promotion_floor(
     improvements. Falls back to `max(legacy_floor, prev_auc)` when live eval is unavailable.
     """
     if incumbent_live_auc is not None and math.isfinite(incumbent_live_auc):
-        return round(max(min_floor, float(incumbent_live_auc) + 0.005), 5)
-    return round(max(legacy_floor, float(prev_auc)), 5)
+        return round(min(0.995, max(min_floor, float(incumbent_live_auc) + 0.005)), 5)
+    return round(min(0.995, max(legacy_floor, float(prev_auc))), 5)
 
 
 def _eval_incumbent_decision_head_auc(
@@ -323,18 +323,33 @@ def _eval_incumbent_decision_head_auc(
     served_dir: Path,
     examples: list[tuple[str, int]],
     labels: tuple[str, ...],
+    split_seed: int = 1337,
 ) -> float | None:
-    """Score the currently served decision-head checkpoint on a deterministic balanced tail split."""
+    """Score the currently served decision-head checkpoint on the exact SHA-256 20% val split."""
     if not (served_dir / model_type).is_dir() or len(examples) < 10 or len(labels) < 2:
         return None
     try:
         import axon_smallmodel_infer as sm_inf
         import axon_train_decision_heads as adh
 
-        pos = [(t, y) for t, y in examples if int(y) == 1][-80:]
-        neg = [(t, y) for t, y in examples if int(y) == 0][-80:]
-        subset = pos + neg
-        if len(pos) < 5 or len(neg) < 5:
+        seen_txt: set[str] = set()
+        deduped: list[tuple[str, int]] = []
+        for t, y in examples:
+            if t not in seen_txt:
+                seen_txt.add(t)
+                deduped.append((t, int(y)))
+        c0 = sorted(
+            [e for e in deduped if e[1] == 0],
+            key=lambda x: hashlib.sha256(f"{split_seed}:{x[0]}".encode()).hexdigest(),
+        )
+        c1 = sorted(
+            [e for e in deduped if e[1] == 1],
+            key=lambda x: hashlib.sha256(f"{split_seed}:{x[0]}".encode()).hexdigest(),
+        )
+        va0 = c0[: max(1, int(len(c0) * 0.20))]
+        va1 = c1[: max(1, int(len(c1) * 0.20))]
+        subset = va0 + va1
+        if len(va0) < 2 or len(va1) < 2:
             return None
         y_true: list[int] = []
         scores: list[float] = []
@@ -1014,9 +1029,10 @@ class _SelfTest(unittest.TestCase):
         floor2 = compute_decision_head_promotion_floor(0.89544, 0.68)
         self.assertEqual(floor2, 0.685)
         self.assertLess(0.68, floor2)
-        # Without live incumbent eval, retain legacy conservative floor
+        # Without live incumbent eval, retain legacy conservative floor (clamped <= 0.995)
         self.assertEqual(compute_decision_head_promotion_floor(0.89544, None), 0.89544)
         self.assertEqual(compute_decision_head_promotion_floor(0.50, None), 0.70)
+        self.assertEqual(compute_decision_head_promotion_floor(0.89544, 1.0), 0.995)
 
 
 def main(argv: list[str] | None = None) -> int:
