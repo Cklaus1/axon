@@ -2268,4 +2268,43 @@ mod tests {
         assert!(r_tv_bad.eval_verified);
         assert_ne!(r_tv_bad.src_val, r_tv_bad.tgt_val);
     }
+
+    #[test]
+    fn wave31b_filter_sum_exact_layer0_verification() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Filtered Finset sum: MiniF2F `test/8f95c8938a0788e9` (`∑ k ∈ Icc 1 49 with 3 ∣ k, k % 10 = 78`)
+        let c1 = Conjecture {
+            name: "minif2f_filter_sum_mod10".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_sum(k, 1, 49, k % 3 == 0, k % 10) == 78").unwrap(),
+            description: "Wave 31B FilterSum exact sum".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c1, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. Filtered Finset cardinality: MiniF2F `validation/ed97b12e80195484`
+        let c2 = Conjecture {
+            name: "minif2f_filter_card_mod19".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_sum(x, 100, 999, x % 19 == 7, 1) == 48").unwrap(),
+            description: "Wave 31B FilterSum exact card".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c2, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Adversarial false FilterSum: 49 != 48 MUST NOT prove!
+        let c_bad = Conjecture {
+            name: "minif2f_filter_card_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_sum(x, 100, 999, x % 19 == 7, 1) == 49").unwrap(),
+            description: "adversarial wrong filter_sum count".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
+    }
 }

@@ -43,7 +43,7 @@ FROZEN_BASELINES = (
 )
 
 _SUM_RANGE_RE = re.compile(
-    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*([^=<>≤≥≠∑∏]+?)(?=\s*(?:[+\-]\s*[∑∏]|[=<>≤≥≠]|$))"
 )
 _SUM_ICC_RE = re.compile(
     r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
@@ -86,6 +86,7 @@ _KNOWN_FN_WORDS = frozenset(
         "rat_den",
         "sum_range",
         "prod_range",
+        "filter_sum",
         "complex_i",
         "norm_sq",
         "div_sum",
@@ -293,10 +294,85 @@ def _rewrite_dot_accessor(s: str, suffix: str, fn_name: str) -> str:
     return out
 
 
+def _rewrite_filtered_finsets(s: str) -> str:
+    """Faithfully lower concrete filtered Finset `.card` and `∑ ... with ...` into Layer-0 `filter_sum(...)`."""
+    out = s
+
+    def _norm_inner_pred(p: str) -> str | None:
+        return _normalize_pred(p.strip())
+
+    # `{x ∈ Finset.Icc A B | P}.card` -> `filter_sum(x, A, B, norm(P), 1)`
+    def _repl_card_icc(m: re.Match[str]) -> str:
+        var, lo, hi, pred_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_sum({var}, {lo}, {hi}, {np}, 1)" if np else m.group(0)
+
+    def _repl_card_range(m: re.Match[str]) -> str:
+        var, n_s, pred_raw = m.group(1), m.group(2), m.group(3)
+        hi = int(n_s) - 1
+        if hi < 0:
+            return m.group(0)
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_sum({var}, 0, {hi}, {np}, 1)" if np else m.group(0)
+
+    def _repl_card_ico(m: re.Match[str]) -> str:
+        var, lo, hi_s, pred_raw = m.group(1), m.group(2), m.group(3), m.group(4)
+        hi = int(hi_s) - 1
+        if hi < int(lo):
+            return m.group(0)
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_sum({var}, {lo}, {hi}, {np}, 1)" if np else m.group(0)
+
+    out = re.sub(
+        r"\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*\|\s*([^}]+)\}\.card\b",
+        _repl_card_icc,
+        out,
+    )
+    out = re.sub(
+        r"\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s*\|\s*([^}]+)\}\.card\b",
+        _repl_card_range,
+        out,
+    )
+    out = re.sub(
+        r"\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Ico\s+(\d+)\s+(\d+)\s*\|\s*([^}]+)\}\.card\b",
+        _repl_card_ico,
+        out,
+    )
+
+    # `∑ k ∈ Finset.Icc A B with P, body` / `∑ k ∈ Finset.range N with P, body`
+    def _repl_sum_with_icc(m: re.Match[str]) -> str:
+        var, lo, hi, pred_raw, body = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5).strip()
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_sum({var}, {lo}, {hi}, {np}, {body})" if np else m.group(0)
+
+    def _repl_sum_with_range(m: re.Match[str]) -> str:
+        var, n_s, pred_raw, body = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+        hi = int(n_s) - 1
+        if hi < 0:
+            return m.group(0)
+        np = _norm_inner_pred(pred_raw)
+        return f"filter_sum({var}, 0, {hi}, {np}, {body})" if np else m.group(0)
+
+    out = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Icc\s+(\d+)\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
+        _repl_sum_with_icc,
+        out,
+    )
+    out = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s+with\s+([^,]+),\s*([^=<>≤≥≠]+)",
+        _repl_sum_with_range,
+        out,
+    )
+    return out
+
+
 def _normalize_pred(raw: str) -> str | None:
     s = raw.strip()
     if not s:
         return None
+    # Rewrite concrete filtered Finsets (`{x ∈ Finset... | P}.card`, `∑ k ∈ Finset... with P, body`)
+    # BEFORE `_split_top_and` and `∣`/`≡` so `with P ∧ Q` stays inside `filter_sum(...)`!
+    s = _rewrite_filtered_finsets(s)
     # Recursively normalize top-level conjunctions (`f = -10 ∧ z = 7`, `Even (d 2021) ∧ Odd (d 2022)`)
     top_parts = _split_top_and(s)
     if len(top_parts) > 1:
@@ -335,7 +411,12 @@ def _normalize_pred(raw: str) -> str | None:
             d_part = dm.group(1).strip()
             e_part = dm.group(2).strip()
             s = f"({e_part}) % ({d_part}) == 0"
-    # Native Mathlib divisor / prime-divisor sums & counts (BEFORE generic Finset sum rewrites!)
+    # Native Mathlib divisor / proper-divisor / prime-divisor sums & counts (BEFORE generic Finset sum rewrites!)
+    s = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(?:Nat\.properDivisors\s+(\([^()]+\)|[A-Za-z0-9_]+)|(\([^()]+\)|[A-Za-z0-9_]+)\.properDivisors)\s*,\s*\1\b",
+        lambda m: f"(div_sum({m.group(2) or m.group(3)}) - ({m.group(2) or m.group(3)}))",
+        s,
+    )
     s = re.sub(
         r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(?:Nat\.divisors\s+(\([^()]+\)|[A-Za-z0-9_]+)|(\([^()]+\)|[A-Za-z0-9_]+)\.divisors)\s+with\s+Nat\.Prime\s+\1\s*,\s*\1\b",
         lambda m: f"prime_div_sum({m.group(2) or m.group(3)})",
@@ -358,9 +439,8 @@ def _normalize_pred(raw: str) -> str | None:
     s = re.sub(r"\bComplex\.normSq\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"norm_sq(\1)", s)
     s = _rewrite_finset_sums(s)
     s = _rewrite_abs_bars(s)
-    # Strip Lean casts like `↑x` or `(↑x : ℝ)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
-    s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
-    s = re.sub(r"↑(\([^()]+\))", r"\1", s)
+    # Strip Lean casts like `↑x` or `↑((n + 1) + 1)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
+    s = re.sub(r"↑\s*(?=[A-Za-z0-9_(])", "", s)
     # Rewrite rational numerator/denominator accessors with balanced-paren support (`rec2(...).den`, `(a).num`)
     s = _rewrite_dot_accessor(s, "num", "rat_num")
     s = _rewrite_dot_accessor(s, "den", "rat_den")
@@ -380,7 +460,7 @@ def _normalize_pred(raw: str) -> str | None:
     s = re.sub(r"\bNat\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
     s = re.sub(r"\bNat\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
     s = re.sub(r"\bNat\.choose\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"choose(\1, \2)", s)
-    s = re.sub(r"(\d+)\s*!", r"fact(\1)", s)
+    s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*|\d+)\s*!(?!=)", r"fact(\1)", s)
     # Rewrite dot-syntax `x.gcd y`, `fact(20).gcd y`, `(21 * n + 4).gcd (14 * n + 3)`, `x.lcm y`, `Int.natAbs x`
     _lhs_atom = r"((?:fact|abs|floor)\([^()]+\)|\([^()]+\)|[A-Za-z0-9_]+)"
     _rhs_atom = r"((?:fact|abs|floor)\([^()]+\)|\([^()]+\)|[A-Za-z0-9_]+)"
@@ -742,6 +822,148 @@ def _apply_sequence_lowering(
     return cur_lines, cur_goal
 
 
+def _apply_divisor_finset_unfolding(
+    merged_lines: list[str],
+    goal_raw: str,
+) -> tuple[list[str], str]:
+    """Definitional unfolding for `S : Finset ℕ` with `∀ (n : ℕ), n ∈ S ↔ n ∣ N`:
+    rewrites `∑ k ∈ S, k` -> `div_sum(N)` and `S.card` -> `div_count(N)`."""
+    finset_vars: set[str] = set()
+    for ln in merged_lines:
+        if ":" in ln:
+            lhs, rhs = (p.strip() for p in ln.split(":", 1))
+            if rhs == "Finset ℕ":
+                for v in lhs.split():
+                    if v.isidentifier():
+                        finset_vars.add(v)
+    if not finset_vars:
+        return merged_lines, goal_raw
+    div_target: dict[str, str] = {}
+    drop_idxs: set[int] = set()
+    for idx, ln in enumerate(merged_lines):
+        if ":" not in ln:
+            continue
+        _, rhs = (p.strip() for p in ln.split(":", 1))
+        m = re.match(
+            r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*ℕ\s*\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*([A-Za-z_][A-Za-z0-9_]*)\s*↔\s*([A-Za-z_][A-Za-z0-9_]*)\s*∣\s*(\d+)$",
+            rhs,
+        )
+        if m:
+            v = m.group(1) or m.group(2)
+            v1, sname, v2, n_s = m.group(3), m.group(4), m.group(5), m.group(6)
+            if v == v1 == v2 and sname in finset_vars:
+                div_target[sname] = n_s
+                drop_idxs.add(idx)
+    if not div_target:
+        return merged_lines, goal_raw
+    cur_goal = goal_raw
+    for sname, n_s in div_target.items():
+        cur_goal = re.sub(
+            rf"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*{re.escape(sname)}\s*,\s*\1\b",
+            f"div_sum({n_s})",
+            cur_goal,
+        )
+        cur_goal = re.sub(rf"\b{re.escape(sname)}\.card\b", f"div_count({n_s})", cur_goal)
+    kept = [ln for idx, ln in enumerate(merged_lines) if idx not in drop_idxs]
+    return kept, cur_goal
+
+
+def _peel_goal_quantifiers_and_specials(
+    goal_raw: str,
+    vars_out: list[list[str]],
+    hyps_out: list[str],
+) -> str | None:
+    """Faithfully peel leading `∀` binders, concrete `ℕ` `IsLeast`, bounded `∃`, and Peano `Finset.range n`
+    induction into Layer-0 AST without dropping any mathematical obligation."""
+    g = goal_raw.strip()
+    existing_vars = {v[0] for v in vars_out}
+
+    # 1. Peel leading `∀` binders: `∀ x > 0, P`, `∀ n ≥ 1, P`, `∀ (x : ℝ), P`
+    for _ in range(4):
+        m_gt = re.match(r"^∀\s+([A-Za-z_][A-Za-z0-9_]*)\s*(>|≥|<|≤)\s*(-?\d+)\s*,\s*(.+)$", g)
+        if m_gt:
+            v, op, bound, rest = m_gt.group(1), m_gt.group(2), m_gt.group(3), m_gt.group(4).strip()
+            dom = "pos_real" if op == ">" and bound == "0" and ("√" in rest or "/" in rest or "Real." in rest) else (
+                "nat" if op == "≥" and int(bound) >= 0 and "/" not in rest and "√" not in rest else "real"
+            )
+            if v not in existing_vars:
+                vars_out.append([v, dom])
+                existing_vars.add(v)
+            op_ascii = ">=" if op == "≥" else ("<=" if op == "≤" else op)
+            hyps_out.append(f"{v} {op_ascii} {bound}")
+            g = rest
+            continue
+        m_typed = re.match(r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_ ]*?)\s*:\s*(ℝ|Real|ℚ|Rat|ℤ|Int|ℕ|Nat)\s*\)\s*,\s*(.+)$", g)
+        if m_typed:
+            vnames, vty, rest = m_typed.group(1).split(), m_typed.group(2), m_typed.group(3).strip()
+            dom = "nat" if vty in ("ℕ", "Nat") else ("int" if vty in ("ℤ", "Int") else "real")
+            for vn in vnames:
+                if vn.isidentifier() and vn not in existing_vars:
+                    vars_out.append([vn, dom])
+                    existing_vars.add(vn)
+            g = rest
+            continue
+        break
+
+    # 2. Concrete bounded existential on ℕ: `∃ n < N, P(n)` or `∃ n ≤ N, P(n)` (`N <= 500`)
+    m_ex = re.match(r"^∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*(<|≤)\s*(\d+)\s*,\s*(.+)$", g)
+    if m_ex:
+        var, op, n_s, body = m_ex.group(1), m_ex.group(2), m_ex.group(3), m_ex.group(4).strip()
+        hi = int(n_s) - 1 if op == "<" else int(n_s)
+        if 0 <= hi <= 500:
+            np = _normalize_pred(body)
+            if np:
+                return f"filter_sum({var}, 0, {hi}, {np}, 1) >= 1"
+
+    # 3. Concrete ℕ `IsLeast {x | P(x)} K` (`0 <= K <= 500`): iff `P(K) && ∀ x < K, ¬P(x)`
+    m_least = re.match(r"^IsLeast\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+?)\}\s*(\d+)\s*$", g)
+    if m_least:
+        var, pred_raw, k_s = m_least.group(1), m_least.group(2).strip(), m_least.group(3)
+        k_val = int(k_s)
+        if 0 <= k_val <= 500:
+            np = _normalize_pred(pred_raw)
+            if np:
+                p_at_k = re.sub(rf"\b{re.escape(var)}\b", str(k_val), np)
+                if k_val == 0:
+                    return p_at_k
+                return f"({p_at_k}) && (filter_sum({var}, 0, {k_val - 1}, {np}, 1) == 0)"
+
+    # 4. Exact Peano induction for `n : ℕ ⊢ [↑](∑ k ∈ Finset.range n, body(k)) = F(n)` (where `n` is not free in `body`)
+    nat_vars = {v[0] for v in vars_out if v[1] == "nat"}
+    m_ind = re.match(
+        r"^(↑\s*\(\s*)?∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+?)\s*=\s*(.+)$",
+        g,
+    )
+    if m_ind:
+        had_cast_paren = bool(m_ind.group(1))
+        k_var, n_var, body_raw, rhs_raw = (
+            m_ind.group(2),
+            m_ind.group(3),
+            m_ind.group(4).strip(),
+            m_ind.group(5).strip(),
+        )
+        if had_cast_paren and body_raw.endswith(")") and body_raw.count(")") == body_raw.count("(") + 1:
+            body_raw = body_raw[:-1].strip()
+        if (
+            n_var in nat_vars
+            and k_var != n_var
+            and not re.search(rf"\b{re.escape(n_var)}\b", body_raw)
+            and "∑" not in body_raw
+            and "∏" not in body_raw
+            and "∑" not in rhs_raw
+            and "∏" not in rhs_raw
+        ):
+            body_at_n = re.sub(rf"\b{re.escape(k_var)}\b", n_var, body_raw)
+            rhs_at_0 = re.sub(rf"\b{re.escape(n_var)}\b", "0", rhs_raw)
+            rhs_at_np1 = re.sub(rf"\b{re.escape(n_var)}\b", f"({n_var} + 1)", rhs_raw)
+            base_p = _normalize_pred(f"0 = {rhs_at_0}")
+            step_p = _normalize_pred(f"({rhs_raw}) + ({body_at_n}) = ({rhs_at_np1})")
+            if base_p and step_p:
+                return f"({base_p}) && ({step_p})"
+
+    return _normalize_pred(g)
+
+
 def parse_goal_state_to_batch_item(
     name: str, goal_state: str, domain: str
 ) -> dict[str, Any] | None:
@@ -767,10 +989,8 @@ def parse_goal_state_to_batch_item(
             merged_lines.append(ln)
 
     merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, " ".join(goal_raw.splitlines()))
+    merged_lines, goal_unfolded = _apply_divisor_finset_unfolding(merged_lines, goal_unfolded)
     merged_lines, goal_unfolded = _apply_sequence_lowering(merged_lines, goal_unfolded)
-    goal_norm = _normalize_pred(goal_unfolded)
-    if not goal_norm:
-        return None
 
     for ln in merged_lines:
         if ":" not in ln:
@@ -803,6 +1023,10 @@ def parse_goal_state_to_batch_item(
                 nh = _normalize_pred(sub_h)
                 if nh is not None:
                     hyps_out.append(nh)
+
+    goal_norm = _peel_goal_quantifiers_and_specials(goal_unfolded, vars_out, hyps_out)
+    if not goal_norm:
+        return None
 
     return {
         "name": name,
@@ -1103,6 +1327,12 @@ def self_test() -> int:
         ("aime_1991_p6", "r : ℝ\nh₀ : ∑ k ∈ Finset.Icc 19 91, ⌊r + k / 100⌋ = 546\n⊢ ⌊100 * r⌋ = 743"),
         ("closed_form_fn", "f : ℝ → ℝ\nh₀ : ∀ (x : ℝ), f x = 5 * x + 4\n⊢ f 1 = 9"),
         ("parity_fn", "f : ℤ → ℤ\nh₀ : ∀ (n : ℤ), Odd n → f n = n ^ 2\nh₁ : ∀ (n : ℤ), Even n → f n = n ^ 2 - 4 * n - 1\n⊢ f 4 = -1"),
+        ("proper_divisors_198", "⊢ ∑ k ∈ Nat.properDivisors 198, k = 270"),
+        ("filter_card_mod19", "⊢ {x ∈ Finset.Icc 100 999 | x % 19 = 7}.card = 48"),
+        ("filter_sum_div3", "⊢ ∑ k ∈ Finset.Icc 1 49 with 3 ∣ k, k % 10 = 78"),
+        ("is_least_mod47", "⊢ IsLeast {x | 30 * x ≡ 42 [MOD 47]} 39"),
+        ("exists_mod398", "⊢ ∃ n < 398, n * 7 % 398 = 1"),
+        ("peano_sum_odds", "n : ℕ\n⊢ ∑ k ∈ Finset.range n, (2 * k + 1) = n ^ 2"),
     ]
     # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
     nested_sq = parse_goal_state_to_batch_item(
@@ -1132,7 +1362,7 @@ def self_test() -> int:
         )
         out = json.loads(res.stdout)
         assert out["wrong_acc"] == 0
-        assert out["proved"] == 14, f"expected 14/14 proved, got {out}"
+        assert out["proved"] == 20, f"expected 20/20 proved, got {out}"
         print(json.dumps({"self_test": "PASS", "proved": out["proved"], "wall_ms": out["wall_ms"]}))
     return 0
 
