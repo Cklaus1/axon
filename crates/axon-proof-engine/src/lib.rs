@@ -7,6 +7,7 @@ pub mod domains;
 pub mod ecosystem_verifier;
 pub mod extract;
 pub mod frontier_hunter;
+pub mod mcts_search;
 pub mod oracle_analysis;
 pub mod oracle_bv_fp;
 pub mod oracle_cas;
@@ -18,6 +19,7 @@ pub mod search;
 pub mod synthesizer;
 pub mod tactics;
 pub mod theory_calculus;
+pub mod theory_func_ind;
 pub mod theory_linalg;
 pub mod theory_poly;
 pub mod theory_sets;
@@ -59,6 +61,7 @@ pub use frontier_hunter::{
     run_frontier_hunter_suite, verify_graceful_labeling, CryptoAuditDiscovery,
     ExtremalConstantDiscovery, FrontierHuntReceipt, GracefulTreeDiscovery,
 };
+pub use mcts_search::{prove_conjecture_mcts, MctsConfig, MctsProofReport};
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_bv_fp::{
     audit_bounded_forall_obligation, audit_bv_obligation, audit_fp_accum_obligation,
@@ -99,6 +102,11 @@ pub use theory_calculus::{
     eval_definite_integral_poly, eval_exact_elementary, eval_rational_limit, exact_poly_antideriv,
     is_globally_nonneg_smooth, prove_convex_global_min, simplify_expr, symbolic_deriv,
     ConvexMinResult,
+};
+pub use theory_func_ind::{
+    apply_injective_cancel, certify_primality, is_prime_u64, prove_peano_prod_identity,
+    prove_peano_sum_identity, verify_primality_cert, AffineEquiv, PeanoInductionResult,
+    PrimalityCert,
 };
 pub use theory_linalg::{build_and_verify_householder, RatMatrix};
 pub use theory_poly::{
@@ -2573,5 +2581,81 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(hh.det(), Some(BigRat::from_i64(-1)));
+    }
+
+    #[test]
+    fn wave35_theory_func_ind_mcts_and_perf() {
+        use axon_proof_kernel::BigRat;
+
+        let mut sess = ProofSession::new_stateless();
+        let fb = FalsifyBudget::default();
+
+        // Theory 5a: Exact certified primality + Layer-0 `is_prime(...)` AST evaluation (`FilterSum` prime counting π(30) = 10!)
+        assert!(is_prime_u64(97));
+        assert!(is_prime_u64(1_000_000_007));
+        assert!(!is_prime_u64(91));
+        assert!(verify_primality_cert(&certify_primality(1_000_000_007)));
+        let comp_cert = certify_primality(91);
+        assert!(verify_primality_cert(&comp_cert));
+        assert_eq!(
+            comp_cert,
+            PrimalityCert::Composite { n: 91, factor_a: 7, factor_b: 13 }
+        );
+        let pi30 = Conjecture {
+            name: "wave35_prime_count_30".into(),
+            domain: "theory_func_ind".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_sum(p, 1, 30, is_prime(p) == 1, 1) == 10").unwrap(),
+            description: "Exact prime count pi(30) == 10 via Theory 5 IsPrime".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&pi30, &fb).verdict, SearchVerdict::Proved);
+
+        // Theory 5b: AffineEquiv exact bijection + native Rust symbolic Peano sum induction (`∑_{k<n} k^2 = n*(n-1)*(2*n-1)/6`)
+        let eqv = AffineEquiv::new(BigRat::from_i64(3), BigRat::from_i64(-5)).unwrap();
+        assert!(eqv.verify_bijection(&BigRat::from_frac(7, 4).unwrap()));
+        assert!(AffineEquiv::new(BigRat::zero(), BigRat::one()).is_none());
+
+        let sum_sq = prove_peano_sum_identity(
+            &mut sess,
+            "k",
+            "n",
+            &parse_expr("k^2").unwrap(),
+            &parse_expr("n * (n - 1) * (2 * n - 1) / 6").unwrap(),
+        );
+        assert!(sum_sq.proved && sum_sq.base_proved && sum_sq.step_proved);
+        // Adversarial false sum identity MUST NOT prove!
+        let sum_bad = prove_peano_sum_identity(
+            &mut sess,
+            "k",
+            "n",
+            &parse_expr("k^2").unwrap(),
+            &parse_expr("n * (n - 1) * (2 * n + 1) / 6").unwrap(),
+        );
+        assert!(!sum_bad.proved);
+
+        // Gap 3: Interactive multi-step MCTS proof-state tree search (`exp` cancel + `And` + `ConvexGlobalMin` + `abs` split)
+        let mcts_goal = Conjecture {
+            name: "wave35_mcts_multistep_exp_and_convex".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("(exp(x^2 + y^2) >= exp(2 * x * y)) && (exp(x) - x >= 1)").unwrap(),
+            description: "Multi-step SplitAnd + exp injective cancel + ConvexGlobalMin".into(),
+        };
+        let rep_ok = prove_conjecture_mcts(&mut sess, &mcts_goal, &MctsConfig::default());
+        assert!(rep_ok.proved && !rep_ok.disproved && rep_ok.wrong_acc == 0, "MCTS failed: {rep_ok:?}");
+
+        // Adversarial false goal MUST be pruned/disproved by O1 (`proved == false`, `disproved == true`)!
+        let mcts_bad = Conjecture {
+            name: "wave35_mcts_false".into(),
+            domain: "mcts_search".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("exp(x) - x >= 2").unwrap(),
+            description: "Adversarial false convex bound".into(),
+        };
+        let rep_bad = prove_conjecture_mcts(&mut sess, &mcts_bad, &MctsConfig::default());
+        assert!(!rep_bad.proved && rep_bad.disproved && rep_bad.wrong_acc == 0);
     }
 }

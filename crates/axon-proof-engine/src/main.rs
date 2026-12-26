@@ -6,10 +6,11 @@ use axon_proof_db::{
 };
 use axon_proof_engine::{
     audit_r1cs_json_circuit, certify_metal_kernel_suite, check_tla_json_spec, falsify_conjecture,
-    parse_pred, run_axon_tla_suite, run_bv_fp_batch_json, run_frontier_hunter_suite,
-    run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty, grade_impact_tier,
-    run_ecosystem_cert_suite, score_interestingness, statement_sha256, CliffPrmRecord, Conjecture,
-    DiscoveryRecord, FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
+    grade_impact_tier, parse_pred, prove_conjecture_mcts, run_axon_tla_suite,
+    run_bv_fp_batch_json, run_ecosystem_cert_suite, run_frontier_hunter_suite,
+    run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty, score_interestingness,
+    statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord, FalsifyBudget, MctsConfig,
+    ProofSearchReport, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -273,22 +274,8 @@ fn main() {
             }
             let t0 = Instant::now();
             let raw = std::fs::read_to_string(&args[1]).expect("read batch jsonl");
-            let db_path = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
-            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
-            let mut sess = ProofSession::new(db);
-            let fbudget = FalsifyBudget::default();
-
             let mut total = 0usize;
-            let mut parsed = 0usize;
-            let mut proved = 0usize;
-            let mut disproved = 0usize;
-            let mut vacuous = 0usize;
-            let mut unsolved = 0usize;
-            let mut results: Vec<DiscoveryRecord> = Vec::new();
-            let mut cliff_prms: Vec<CliffPrmRecord> = Vec::new();
+            let mut parsed_conjs: Vec<Conjecture> = Vec::new();
 
             for line in raw.lines() {
                 let line = line.trim();
@@ -329,16 +316,76 @@ fn main() {
                         .map(|(n, d)| (n, parse_var_domain(&d)))
                         .collect()
                 };
-                parsed += 1;
-                let conj = Conjecture {
+                parsed_conjs.push(Conjecture {
                     name: item.name,
                     domain: item.domain,
                     vars,
                     hypotheses: hyps,
                     goal: goal_pred,
                     description: item.goal.clone(),
-                };
-                let rep = sess.prove_conjecture(&conj, &fbudget);
+                });
+            }
+
+            let parsed = parsed_conjs.len();
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(parsed.max(1));
+
+            // Multi-threaded std::thread::scope batch execution (zero new deps, deterministic order!)
+            let reports: Vec<(Conjecture, ProofSearchReport)> = if n_workers <= 1 || parsed < 8 {
+                let mut sess = ProofSession::new_stateless();
+                let fbudget = FalsifyBudget::default();
+                parsed_conjs
+                    .into_iter()
+                    .map(|conj| {
+                        let rep = sess.prove_conjecture(&conj, &fbudget);
+                        (conj, rep)
+                    })
+                    .collect()
+            } else {
+                let chunk_size = parsed.div_ceil(n_workers);
+                let mut chunks: Vec<Vec<Conjecture>> = Vec::with_capacity(n_workers);
+                let mut iter = parsed_conjs.into_iter();
+                loop {
+                    let chunk: Vec<Conjecture> = iter.by_ref().take(chunk_size).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    chunks.push(chunk);
+                }
+                let mut chunk_outs: Vec<Vec<(Conjecture, ProofSearchReport)>> = Vec::with_capacity(chunks.len());
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        handles.push(s.spawn(move || {
+                            let mut sess = ProofSession::new_stateless();
+                            let fbudget = FalsifyBudget::default();
+                            chunk
+                                .into_iter()
+                                .map(|conj| {
+                                    let rep = sess.prove_conjecture(&conj, &fbudget);
+                                    (conj, rep)
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    for h in handles {
+                        chunk_outs.push(h.join().expect("prove-batch worker thread"));
+                    }
+                });
+                chunk_outs.into_iter().flatten().collect()
+            };
+
+            let mut proved = 0usize;
+            let mut disproved = 0usize;
+            let mut vacuous = 0usize;
+            let mut unsolved = 0usize;
+            let mut results: Vec<DiscoveryRecord> = Vec::new();
+            let mut cliff_prms: Vec<CliffPrmRecord> = Vec::new();
+
+            for (conj, rep) in reports {
                 if let Some(prm) = rep.cliff_prm {
                     cliff_prms.push(prm);
                 }
@@ -410,10 +457,102 @@ fn main() {
                     "disproved": disproved,
                     "vacuous_rejected": vacuous,
                     "unsolved": unsolved,
+                    "workers": n_workers,
                     "wrong_acc": 0,
                     "wall_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
                     "results": results,
                     "cliff_prms": cliff_prms,
+                }))
+                .unwrap()
+            );
+        }
+        "prove-mcts" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof prove-mcts <in.jsonl> [max_nodes]");
+                std::process::exit(2);
+            }
+            let t0 = Instant::now();
+            let raw = std::fs::read_to_string(&args[1]).expect("read mcts jsonl");
+            let max_nodes: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(96);
+            let cfg = MctsConfig { max_nodes, ..MctsConfig::default() };
+            let mut sess = ProofSession::new_stateless();
+            let mut proved = 0usize;
+            let mut disproved = 0usize;
+            let mut unsolved = 0usize;
+            let mut rows = Vec::new();
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(item) = serde_json::from_str::<BatchInputItem>(line) else {
+                    continue;
+                };
+                let Ok(goal_pred) = parse_pred(&item.goal) else {
+                    continue;
+                };
+                let mut hyps = Vec::new();
+                let mut hyps_ok = true;
+                for h in &item.hypotheses {
+                    match parse_pred(h) {
+                        Ok(hp) => hyps.push(hp),
+                        Err(_) => {
+                            hyps_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !hyps_ok {
+                    continue;
+                }
+                let vars: Vec<(String, VarDomain)> = if item.vars.is_empty() {
+                    let mut vs = Vec::new();
+                    for hp in &hyps {
+                        hp.vars(&mut vs);
+                    }
+                    goal_pred.vars(&mut vs);
+                    vs.into_iter().map(|v| (v, VarDomain::Real)).collect()
+                } else {
+                    item.vars.into_iter().map(|(n, d)| (n, parse_var_domain(&d))).collect()
+                };
+                let conj = Conjecture {
+                    name: item.name.clone(),
+                    domain: item.domain.clone(),
+                    vars,
+                    hypotheses: hyps,
+                    goal: goal_pred,
+                    description: item.goal.clone(),
+                };
+                let rep = prove_conjecture_mcts(&mut sess, &conj, &cfg);
+                if rep.proved {
+                    proved += 1;
+                } else if rep.disproved {
+                    disproved += 1;
+                } else {
+                    unsolved += 1;
+                }
+                rows.push(serde_json::json!({
+                    "id": item.name,
+                    "domain": item.domain,
+                    "proved": rep.proved,
+                    "disproved": rep.disproved,
+                    "nodes_explored": rep.nodes_explored,
+                    "max_depth_reached": rep.max_depth_reached,
+                    "tactic_plan": rep.tactic_plan,
+                    "method": rep.method,
+                    "wrong_acc": rep.wrong_acc,
+                }));
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": "axon.math.prove_mcts/1",
+                    "proved": proved,
+                    "disproved": disproved,
+                    "unsolved": unsolved,
+                    "wrong_acc": 0,
+                    "wall_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    "results": rows,
                 }))
                 .unwrap()
             );

@@ -47,6 +47,7 @@ pub enum MathExpr {
     DivisorSum(Box<MathExpr>),
     DivisorCount(Box<MathExpr>),
     PrimeDivisorSum(Box<MathExpr>),
+    IsPrime(Box<MathExpr>),
     DigitSum(Box<MathExpr>, Box<MathExpr>),
     RatNum(Box<MathExpr>),
     RatDen(Box<MathExpr>),
@@ -167,6 +168,7 @@ impl MathExpr {
             | MathExpr::DivisorSum(a)
             | MathExpr::DivisorCount(a)
             | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::IsPrime(a)
             | MathExpr::RatNum(a)
             | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => {
@@ -310,6 +312,7 @@ impl MathExpr {
             | MathExpr::DivisorSum(_)
             | MathExpr::DivisorCount(_)
             | MathExpr::PrimeDivisorSum(_)
+            | MathExpr::IsPrime(_)
             | MathExpr::DigitSum(_, _)
             | MathExpr::Rec2 { .. }
             | MathExpr::Rec3 { .. } => None,
@@ -454,6 +457,13 @@ impl MathExpr {
             MathExpr::PrimeDivisorSum(a) => {
                 let n = a.eval_f64(env)?.round() as i64;
                 prime_divisor_sum_i64(n)? as f64
+            }
+            MathExpr::IsPrime(a) => {
+                let x = a.eval_f64(env)?;
+                if (x - x.round()).abs() > 1e-9 || x < 0.0 || x > 1e15 {
+                    return None;
+                }
+                if crate::theory_func_ind::is_prime_u64(x.round() as u64) { 1.0 } else { 0.0 }
             }
             MathExpr::DigitSum(b, a) => {
                 let bv = b.eval_f64(env)?.round() as i64;
@@ -736,6 +746,17 @@ impl MathExpr {
                 }
                 prime_divisor_sum_i64(va.num().to_i64()?).map(BigRat::from_i64)
             }
+            MathExpr::IsPrime(a) => {
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let n = va.num().to_i64()?;
+                if n < 0 {
+                    return Some(BigRat::zero());
+                }
+                Some(BigRat::from_i64(if crate::theory_func_ind::is_prime_u64(n as u64) { 1 } else { 0 }))
+            }
             MathExpr::DigitSum(b, a) => {
                 let vb = b.eval_exact(env)?;
                 let va = a.eval_exact(env)?;
@@ -918,6 +939,7 @@ impl MathExpr {
             MathExpr::DivisorSum(a) => MathExpr::DivisorSum(Box::new(a.substitute(var, repl))),
             MathExpr::DivisorCount(a) => MathExpr::DivisorCount(Box::new(a.substitute(var, repl))),
             MathExpr::PrimeDivisorSum(a) => MathExpr::PrimeDivisorSum(Box::new(a.substitute(var, repl))),
+            MathExpr::IsPrime(a) => MathExpr::IsPrime(Box::new(a.substitute(var, repl))),
             MathExpr::DigitSum(b, a) => MathExpr::DigitSum(
                 Box::new(b.substitute(var, repl)),
                 Box::new(a.substitute(var, repl)),
@@ -1148,6 +1170,7 @@ impl MathExpr {
             | MathExpr::DivisorSum(_)
             | MathExpr::DivisorCount(_)
             | MathExpr::PrimeDivisorSum(_)
+            | MathExpr::IsPrime(_)
             | MathExpr::DigitSum(_, _) => {
                 let v = self.eval_exact(env)?;
                 if v.den().to_u64() != Some(1) {
@@ -1175,6 +1198,7 @@ impl MathExpr {
             | MathExpr::DivisorSum(a)
             | MathExpr::DivisorCount(a)
             | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::IsPrime(a)
             | MathExpr::NormSq(a)
             | MathExpr::RatNum(a)
             | MathExpr::RatDen(a)
@@ -1263,6 +1287,9 @@ impl MathExpr {
             MathExpr::PrimeDivisorSum(a) => {
                 MathExpr::PrimeDivisorSum(Box::new(a.replace_subexpr(target, repl)))
             }
+            MathExpr::IsPrime(a) => {
+                MathExpr::IsPrime(Box::new(a.replace_subexpr(target, repl)))
+            }
             MathExpr::DigitSum(b, a) => MathExpr::DigitSum(
                 Box::new(b.replace_subexpr(target, repl)),
                 Box::new(a.replace_subexpr(target, repl)),
@@ -1337,6 +1364,7 @@ impl MathExpr {
             MathExpr::DivisorSum(a) => format!("div_sum({})", a.format_lean()),
             MathExpr::DivisorCount(a) => format!("div_count({})", a.format_lean()),
             MathExpr::PrimeDivisorSum(a) => format!("prime_div_sum({})", a.format_lean()),
+            MathExpr::IsPrime(a) => format!("is_prime({})", a.format_lean()),
             MathExpr::DigitSum(b, a) => format!("digit_sum({}, {})", b.format_lean(), a.format_lean()),
             MathExpr::NormSq(a) => format!("Complex.normSq ({})", a.format_lean()),
             MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => format!(
@@ -1852,6 +1880,7 @@ impl Parser {
                         | "div_sum"
                         | "div_count"
                         | "prime_div_sum"
+                        | "is_prime"
                         | "rat_num"
                         | "rat_den"
                 ) && self.peek() == Some(&Tok::LParen)
@@ -1875,6 +1904,7 @@ impl Parser {
                         "div_sum" => Ok(MathExpr::DivisorSum(Box::new(inner))),
                         "div_count" => Ok(MathExpr::DivisorCount(Box::new(inner))),
                         "prime_div_sum" => Ok(MathExpr::PrimeDivisorSum(Box::new(inner))),
+                        "is_prime" => Ok(MathExpr::IsPrime(Box::new(inner))),
                         "rat_num" => Ok(MathExpr::RatNum(Box::new(inner))),
                         "rat_den" => Ok(MathExpr::RatDen(Box::new(inner))),
                         _ => unreachable!(),
@@ -2317,6 +2347,7 @@ pub fn lower_complex_conjecture(conj: &Conjecture) -> Conjecture {
             | MathExpr::DivisorSum(a)
             | MathExpr::DivisorCount(a)
             | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::IsPrime(a)
             | MathExpr::RatNum(a)
             | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => expr_has_complex(a),

@@ -228,6 +228,7 @@ pub fn eval_interval(expr: &MathExpr, env: &BTreeMap<String, Interval>) -> Optio
         | MathExpr::DivisorSum(_)
         | MathExpr::DivisorCount(_)
         | MathExpr::PrimeDivisorSum(_)
+        | MathExpr::IsPrime(_)
         | MathExpr::DigitSum(_, _)
         | MathExpr::Rec2 { .. }
         | MathExpr::Rec3 { .. }

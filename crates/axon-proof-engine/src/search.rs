@@ -114,14 +114,25 @@ pub struct ProofSearchReport {
 /// Persistent Proof Session supporting O(1) state forking for MCTS/BFS/MPS/RLVR search.
 pub struct ProofSession {
     pub db: MathDb,
-    pub retriever: PremiseIndex,
+    pub retriever: Option<PremiseIndex>,
+    pub skip_retrieval: bool,
     states: Vec<GoalState>,
 }
 
 impl ProofSession {
+    /// Standard session with lazy `PremiseIndex` (built on-demand ONLY when a goal is unsolved!).
     pub fn new(db: MathDb) -> Self {
-        let retriever = PremiseIndex::build(&db);
-        Self { db, retriever, states: Vec::new() }
+        Self { db, retriever: None, skip_retrieval: false, states: Vec::new() }
+    }
+
+    /// Zero-overhead fast session for `prove-batch` / parallel workers (skips AMDB trigram indexing).
+    pub fn new_fast(db: MathDb) -> Self {
+        Self { db, retriever: None, skip_retrieval: true, states: Vec::new() }
+    }
+
+    /// Lightweight stateless session for multi-threaded `prove-batch` workers (zero AMDB clone!).
+    pub fn new_stateless() -> Self {
+        Self { db: MathDb::new(), retriever: None, skip_retrieval: true, states: Vec::new() }
     }
 
     pub fn init_goal(&mut self, conj: Conjecture) -> GoalStateId {
@@ -313,8 +324,13 @@ impl ProofSession {
                 }
             }
             if !solved {
-                // Lazy premise retrieval: only pay TF-IDF query cost when fast symbolic search did not close!
-                let retrieved = self.retriever.query(&goal_text, Some(&conj.domain), 5);
+                // Lazy premise retrieval: skip completely in fast batch mode, otherwise build index on first miss!
+                let retrieved = if self.skip_retrieval {
+                    Vec::new()
+                } else {
+                    let idx = self.retriever.get_or_insert_with(|| PremiseIndex::build(&self.db));
+                    idx.query(&goal_text, Some(&conj.domain), 5)
+                };
                 let suggested: Vec<String> = retrieved.iter().map(|h| h.name.clone()).collect();
                 let hints = vec![ProofFixHint::NeedHypothesis { suggested_lemmas: suggested }];
                 let cliff = CliffPrmRecord {
