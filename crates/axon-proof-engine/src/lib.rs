@@ -17,6 +17,8 @@ pub mod oracle_sos;
 pub mod search;
 pub mod synthesizer;
 pub mod tactics;
+pub mod theory_poly;
+pub mod theory_sets;
 
 pub use ast_math::{
     lower_complex_conjecture, parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain,
@@ -90,6 +92,13 @@ pub use search::{
 pub use synthesizer::{calibrate_next_difficulty, synthesize_frontier_conjectures, SynthMetrics};
 pub use tactics::{
     check_hypotheses_vacuous, run_tactic, MiniEGraph, ProofFixHint, TacticKind, TacticOutcome,
+};
+pub use theory_poly::{
+    prove_univariate_nonneg_sturm, single_var_of_expr, try_prove_univariate_poly_ineq, UniPoly,
+};
+pub use theory_sets::{
+    extremum_bound_conjecture, verify_certified_extremum, verify_monic_quad_icc, ExactInterval,
+    SetExtremumResult,
 };
 
 #[cfg(test)]
@@ -2351,5 +2360,115 @@ mod tests {
         // 3. Level 16..=20 synthesizer generates 15 diverse conjectures cleanly
         let conjs = synthesize_frontier_conjectures(42, 18, 15);
         assert_eq!(conjs.len(), 15);
+    }
+
+    #[test]
+    fn wave33_native_theory_sets_and_theory_poly() {
+        use axon_proof_kernel::BigRat;
+        use std::collections::BTreeMap;
+
+        let db = build_core_mathdb();
+        let mut sess = ProofSession::new(db);
+        let fb = FalsifyBudget::default();
+
+        // Theory 1a: FilterProd exact Layer-0 evaluation (product of odd integers in [1, 7] = 1*3*5*7 = 105)
+        let fp_ok = Conjecture {
+            name: "wave33_filter_prod_odds".into(),
+            domain: "theory_sets".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_prod(k, 1, 7, k % 2 == 1, k) == 105").unwrap(),
+            description: "Wave 33 FilterProd exact".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&fp_ok, &fb).verdict, SearchVerdict::Proved);
+        let fp_bad = Conjecture {
+            name: "wave33_filter_prod_false".into(),
+            domain: "theory_sets".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("filter_prod(k, 1, 7, k % 2 == 1, k) == 106").unwrap(),
+            description: "adversarial FilterProd".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&fp_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // Theory 1b: ExactInterval algebra (subset, intersection, disjointness)
+        let i1 = ExactInterval::icc(BigRat::from_i64(-2), BigRat::from_i64(7));
+        let i2 = ExactInterval::ioo(BigRat::from_i64(0), BigRat::from_i64(5));
+        let i3 = ExactInterval::icc(BigRat::from_i64(8), BigRat::from_i64(10));
+        assert!(i2.is_subset_of(&i1));
+        assert!(!i1.is_subset_of(&i2));
+        assert!(i1.is_disjoint(&i3));
+        assert!(i1.contains(&BigRat::from_i64(-2)));
+        assert!(!i2.contains(&BigRat::from_i64(0)));
+
+        // Theory 1c: Certified extremum (`IsLeast {y | ∃ x, y = x^2 - 6*x + 13} 4`) + adversarial false bound `5`
+        let quad = parse_expr("x^2 - 6*x + 13").unwrap();
+        let mut wit = BTreeMap::new();
+        wit.insert("x".into(), BigRat::from_i64(3));
+        let r_ok = verify_certified_extremum(
+            &quad,
+            &[("x".into(), VarDomain::Real)],
+            &BigRat::from_i64(4),
+            &wit,
+            true,
+            &[],
+        );
+        assert!(r_ok.proved && r_ok.witness_verified);
+        let r_bad = verify_certified_extremum(
+            &quad,
+            &[("x".into(), VarDomain::Real)],
+            &BigRat::from_i64(5),
+            &wit,
+            true,
+            &[],
+        );
+        assert!(!r_bad.proved);
+
+        // Theory 1d: Monic quadratic Set.Icc `{x | x^2 - 5*x - 14 <= 0} = Set.Icc (-2) 7`
+        let q_icc = parse_expr("x^2 - 5*x - 14").unwrap();
+        assert!(verify_monic_quad_icc(&q_icc, "x", &BigRat::from_i64(-2), &BigRat::from_i64(7)));
+        assert!(!verify_monic_quad_icc(&q_icc, "x", &BigRat::from_i64(-2), &BigRat::from_i64(6)));
+
+        // Theory 2a: Exact UniPoly discriminant, Vieta, Rational Root Theorem, and Sturm root counting
+        // p(x) = (x - 1)(x - 2)(2x + 3) = 2x^3 - 3x^2 - 5x + 6
+        let p_expr = parse_expr("2*x^3 - 3*x^2 - 5*x + 6").unwrap();
+        let p = UniPoly::from_math_expr(&p_expr, "x").unwrap();
+        assert_eq!(p.degree(), 3);
+        let (v_sum, v_prod) = p.vieta_sum_prod().unwrap();
+        assert_eq!(v_sum, BigRat::from_frac(3, 2).unwrap());
+        assert_eq!(v_prod, BigRat::from_i64(-3));
+        assert!(p.discriminant().unwrap().is_pos()); // 3 distinct real roots => disc > 0
+        let roots = p.rational_roots();
+        assert_eq!(
+            roots,
+            vec![
+                BigRat::from_frac(-3, 2).unwrap(),
+                BigRat::from_i64(1),
+                BigRat::from_i64(2),
+            ]
+        );
+        assert_eq!(p.sturm_total_real_roots(), 3);
+        assert_eq!(p.sturm_real_root_count(&BigRat::from_i64(0), &BigRat::from_i64(3)), 2);
+
+        // Theory 2b: Exact Sturm univariate nonnegativity (strict & double-root non-strict & adversarial false!)
+        let p_pos = UniPoly::from_math_expr(&parse_expr("x^6 - x^5 + x^4 - x^3 + x^2 - x + 1").unwrap(), "x").unwrap();
+        assert!(prove_univariate_nonneg_sturm(&p_pos, true));
+        assert!(prove_univariate_nonneg_sturm(&p_pos, false));
+        let p_double = UniPoly::from_math_expr(&parse_expr("(x - 3)^2 * (x^2 + 1)").unwrap(), "x").unwrap();
+        assert!(prove_univariate_nonneg_sturm(&p_double, false));
+        assert!(!prove_univariate_nonneg_sturm(&p_double, true)); // vanishes at x = 3!
+        let p_indef = UniPoly::from_math_expr(&parse_expr("(x - 1)^3 * (x + 2)").unwrap(), "x").unwrap();
+        assert!(!prove_univariate_nonneg_sturm(&p_indef, false)); // negative at x = 0!
+
+        // End-to-end tactic integration via ProofSession (`WrongAcc == 0`)
+        let c_sturm = Conjecture {
+            name: "wave33_sturm_sextic".into(),
+            domain: "theory_poly".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("x^6 - x^5 + x^4 - x^3 + x^2 - x + 1 > 0").unwrap(),
+            description: "Wave 33 Sturm exact sextic positivity".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c_sturm, &fb).verdict, SearchVerdict::Proved);
     }
 }

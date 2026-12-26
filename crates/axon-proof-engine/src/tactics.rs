@@ -624,6 +624,30 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         fix_hints: vec![],
                     };
                 }
+                // Theory 2: Exact univariate polynomial real-algebraic Sturm + square-free nonnegativity!
+                let (sturm_diff, sturm_strict) = match &conj.goal {
+                    MathPred::Ge(a, b) => (Some(MathExpr::sub(a.clone(), b.clone())), false),
+                    MathPred::Gt(a, b) => (Some(MathExpr::sub(a.clone(), b.clone())), true),
+                    MathPred::Le(a, b) => (Some(MathExpr::sub(b.clone(), a.clone())), false),
+                    MathPred::Lt(a, b) => (Some(MathExpr::sub(b.clone(), a.clone())), true),
+                    _ => (None, false),
+                };
+                if let Some(diff) = sturm_diff {
+                    if let Some(vn) = crate::theory_poly::single_var_of_expr(&diff) {
+                        if let Some((true, msg)) =
+                            crate::theory_poly::try_prove_univariate_poly_ineq(&diff, &vn, sturm_strict)
+                        {
+                            return TacticOutcome {
+                                proved: true,
+                                tactic_used: TacticKind::Nlinarith,
+                                lean4_tactic_script: "by nlinarith -- Theory2 exact Sturm certificate".into(),
+                                cert_receipt: None,
+                                detail: format!("verified by {msg}"),
+                                fix_hints: vec![],
+                            };
+                        }
+                    }
+                }
             }
             TacticOutcome {
                 proved: false,

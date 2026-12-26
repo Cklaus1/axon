@@ -69,6 +69,13 @@ pub enum MathExpr {
         pred: Box<MathPred>,
         body: Box<MathExpr>,
     },
+    FilterProd {
+        var: String,
+        lo: i64,
+        hi: i64,
+        pred: Box<MathPred>,
+        body: Box<MathExpr>,
+    },
     Rec2 {
         target_n: i64,
         base_idx: i64,
@@ -174,7 +181,8 @@ impl MathExpr {
                     }
                 }
             }
-            MathExpr::FilterSum { var, pred, body, .. } => {
+            MathExpr::FilterSum { var, pred, body, .. }
+            | MathExpr::FilterProd { var, pred, body, .. } => {
                 let mut inner = Vec::new();
                 pred.vars(&mut inner);
                 body.vars(&mut inner);
@@ -283,7 +291,8 @@ impl MathExpr {
             | MathExpr::Floor(_)
             | MathExpr::RatNum(_)
             | MathExpr::RatDen(_)
-            | MathExpr::FilterSum { .. } => {
+            | MathExpr::FilterSum { .. }
+            | MathExpr::FilterProd { .. } => {
                 let empty = BTreeMap::new();
                 self.eval_exact(&empty).map(Poly::constant)
             }
@@ -536,6 +545,20 @@ impl MathExpr {
                     sub.insert(var.clone(), k as f64);
                     if pred.margin_f64(&sub)? >= -1e-9 {
                         acc += body.eval_f64(&sub)?;
+                    }
+                }
+                acc
+            }
+            MathExpr::FilterProd { var, lo, hi, pred, body } => {
+                if *hi < *lo || (hi - lo) > 8192 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 1.0f64;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), k as f64);
+                    if pred.margin_f64(&sub)? >= -1e-9 {
+                        acc *= body.eval_f64(&sub)?;
                     }
                 }
                 acc
@@ -837,6 +860,20 @@ impl MathExpr {
                 }
                 Some(acc)
             }
+            MathExpr::FilterProd { var, lo, hi, pred, body } => {
+                if *hi < *lo || (hi - lo) > 8192 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = BigRat::one();
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    if pred.eval_exact(&sub)? {
+                        acc = acc * body.eval_exact(&sub)?;
+                    }
+                }
+                Some(acc)
+            }
             MathExpr::Exp(_)
             | MathExpr::Ln(_)
             | MathExpr::Sin(_)
@@ -954,6 +991,19 @@ impl MathExpr {
                     }
                 }
             }
+            MathExpr::FilterProd { var: bvar, lo, hi, pred, body } => {
+                if bvar == var {
+                    self.clone()
+                } else {
+                    MathExpr::FilterProd {
+                        var: bvar.clone(),
+                        lo: *lo,
+                        hi: *hi,
+                        pred: Box::new(pred.substitute(var, repl)),
+                        body: Box::new(body.substitute(var, repl)),
+                    }
+                }
+            }
         }
     }
 
@@ -1009,6 +1059,20 @@ impl MathExpr {
                     sub.insert(var.clone(), BigRat::from_i64(k));
                     if pred.eval_exact(&sub)? {
                         acc = (acc + body.eval_exact_mod(&sub, m)?).rem_euclid(m);
+                    }
+                }
+                acc
+            }
+            MathExpr::FilterProd { var, lo, hi, pred, body } => {
+                if *hi < *lo || (hi - lo) > 8192 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 1i128 % m;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    if pred.eval_exact(&sub)? {
+                        acc = (acc * body.eval_exact_mod(&sub, m)?).rem_euclid(m);
                     }
                 }
                 acc
@@ -1126,7 +1190,8 @@ impl MathExpr {
             | MathExpr::Choose(a, b)
             | MathExpr::DigitSum(a, b) => a.find_first_abs().or_else(|| b.find_first_abs()),
             MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => body.find_first_abs(),
-            MathExpr::FilterSum { pred, body, .. } => {
+            MathExpr::FilterSum { pred, body, .. }
+            | MathExpr::FilterProd { pred, body, .. } => {
                 pred.find_first_abs().or_else(|| body.find_first_abs())
             }
             MathExpr::Rec2 { init0, init1, step, .. } => init0
@@ -1239,6 +1304,13 @@ impl MathExpr {
                 pred: Box::new(pred.replace_subexpr(target, repl)),
                 body: Box::new(body.replace_subexpr(target, repl)),
             },
+            MathExpr::FilterProd { var, lo, hi, pred, body } => MathExpr::FilterProd {
+                var: var.clone(),
+                lo: *lo,
+                hi: *hi,
+                pred: Box::new(pred.replace_subexpr(target, repl)),
+                body: Box::new(body.replace_subexpr(target, repl)),
+            },
         }
     }
 
@@ -1296,6 +1368,9 @@ impl MathExpr {
             }
             MathExpr::FilterSum { var, lo, hi, pred, body } => {
                 format!("(∑ {var} ∈ Finset.Icc {lo} {hi} with {}, {})", pred.format_lean(), body.format_lean())
+            }
+            MathExpr::FilterProd { var, lo, hi, pred, body } => {
+                format!("(∏ {var} ∈ Finset.Icc {lo} {hi} with {}, {})", pred.format_lean(), body.format_lean())
             }
         }
     }
@@ -1960,6 +2035,52 @@ impl Parser {
                         pred: Box::new(pred),
                         body: Box::new(body),
                     })
+                } else if name == "filter_prod" && self.peek() == Some(&Tok::LParen) {
+                    self.bump();
+                    let var = match self.bump() {
+                        Some(Tok::Ident(v)) => v,
+                        other => return Err(format!("filter_prod var expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after filter_prod var".into());
+                    }
+                    let lo = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        Some(Tok::Minus) => match self.bump() {
+                            Some(Tok::Int(n)) => -n,
+                            other => return Err(format!("filter_prod lo expected int, got {other:?}")),
+                        },
+                        other => return Err(format!("filter_prod lo expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after filter_prod lo".into());
+                    }
+                    let hi = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        Some(Tok::Minus) => match self.bump() {
+                            Some(Tok::Int(n)) => -n,
+                            other => return Err(format!("filter_prod hi expected int, got {other:?}")),
+                        },
+                        other => return Err(format!("filter_prod hi expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after filter_prod hi".into());
+                    }
+                    let pred = self.parse_pred()?;
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after filter_prod pred".into());
+                    }
+                    let body = self.parse_expr()?;
+                    if self.bump() != Some(Tok::RParen) {
+                        return Err("expected ')' after filter_prod body".into());
+                    }
+                    Ok(MathExpr::FilterProd {
+                        var,
+                        lo,
+                        hi,
+                        pred: Box::new(pred),
+                        body: Box::new(body),
+                    })
                 } else {
                     Ok(MathExpr::Var(name))
                 }
@@ -2210,7 +2331,8 @@ pub fn lower_complex_conjecture(conj: &Conjecture) -> Conjecture {
             | MathExpr::Choose(a, b)
             | MathExpr::DigitSum(a, b) => expr_has_complex(a) || expr_has_complex(b),
             MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => expr_has_complex(body),
-            MathExpr::FilterSum { pred, body, .. } => {
+            MathExpr::FilterSum { pred, body, .. }
+            | MathExpr::FilterProd { pred, body, .. } => {
                 pred_has_complex(pred) || expr_has_complex(body)
             }
             MathExpr::Rec2 { init0, init1, step, .. } => {
