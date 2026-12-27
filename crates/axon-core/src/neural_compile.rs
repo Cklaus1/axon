@@ -10,7 +10,7 @@
 //!   4. Pure-Rust ReLU forward evaluator + differential verification against `interp.rs`
 //!      (`WrongAcc == 0`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -153,6 +153,34 @@ fn as_signed_int_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
+fn len_call_param(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(fn_name) = callee.as_ref() {
+                if fn_name == "len" && args.len() == 1 {
+                    if let Expr::Ident(param) = &args[0] {
+                        return Some(param.as_str());
+                    }
+                }
+            }
+            None
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            if method == "len" && args.is_empty() {
+                if let Expr::Ident(param) = receiver.as_ref() {
+                    return Some(param.as_str());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn flip_cmp(op: &BinOp) -> Option<BinOp> {
     match op {
         BinOp::Lt => Some(BinOp::Gt),
@@ -238,6 +266,59 @@ fn collect_refinement_bounds(program: &Program) -> HashMap<String, (i64, i64)> {
     map
 }
 
+/// Detect `requires len(p) == K` (or `K == len(p)`) clauses and return exact fixed
+/// lengths for each parameter (only `1 <= K <= 64` is accepted; conflicting lengths fail closed).
+pub fn extract_requires_len_bounds(
+    fn_def: &FnDef,
+) -> Result<HashMap<String, usize>, NeuralCompileError> {
+    fn collect_len<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, i64)>) {
+        if let Expr::BinOp {
+            op: BinOp::And,
+            left,
+            right,
+        } = expr
+        {
+            collect_len(left, out);
+            collect_len(right, out);
+            return;
+        }
+        if let Expr::BinOp {
+            op: BinOp::Eq,
+            left,
+            right,
+        } = expr
+        {
+            if let (Some(p), Some(k)) = (len_call_param(left), as_signed_int_literal(right)) {
+                out.push((p, k));
+            } else if let (Some(k), Some(p)) = (as_signed_int_literal(left), len_call_param(right)) {
+                out.push((p, k));
+            }
+        }
+    }
+    let mut map: HashMap<String, usize> = HashMap::new();
+    for req in &fn_def.requires {
+        let mut pairs = Vec::new();
+        collect_len(&req.expr, &mut pairs);
+        for (p, k) in pairs {
+            if p.is_empty() || k == i64::MIN {
+                continue;
+            }
+            if (1..=64).contains(&k) {
+                let k_u = k as usize;
+                if let Some(&prev) = map.get(p) {
+                    if prev != k_u {
+                        return Err(NeuralCompileError::new(format!(
+                            "conflicting fixed length constraints for `{p}`: {prev} vs {k_u}"
+                        )));
+                    }
+                }
+                map.insert(p.to_string(), k_u);
+            }
+        }
+    }
+    Ok(map)
+}
+
 fn extract_requires_bounds(fn_def: &FnDef) -> HashMap<String, (i64, i64)> {
     let mut lo_map: HashMap<String, i64> = HashMap::new();
     let mut hi_map: HashMap<String, i64> = HashMap::new();
@@ -293,6 +374,7 @@ struct Lowerer {
     min_val: i64,
     max_val: i64,
     overflow_policy: String,
+    array_params: HashMap<String, usize>,
 }
 
 impl Lowerer {
@@ -303,6 +385,7 @@ impl Lowerer {
             min_val,
             max_val,
             overflow_policy,
+            array_params: HashMap::new(),
         }
     }
 
@@ -362,6 +445,27 @@ impl Lowerer {
         match expr {
             Expr::Literal(Literal::Bool(b)) => Ok(self.emit_const_bool(*b)),
             Expr::Literal(Literal::Int(i)) => self.emit_const_int(*i),
+            Expr::Index { receiver, index } => {
+                if let Expr::Ident(name) = receiver.as_ref() {
+                    if let Some(&k) = self.array_params.get(name) {
+                        let idx = as_signed_int_literal(index).ok_or_else(|| {
+                            NeuralCompileError::new(format!(
+                                "dynamic index on fixed-length array `{name}` is not supported in neural-compile"
+                            ))
+                        })?;
+                        if idx < 0 || idx >= k as i64 {
+                            return Err(NeuralCompileError::new(format!(
+                                "index {idx} out of bounds for fixed-length array `{name}` of length {k}"
+                            )));
+                        }
+                        return Ok(format!("{name}__{idx}"));
+                    }
+                }
+                return Err(NeuralCompileError::new(format!(
+                    "indexing `{:?}` is unsupported in neural-compile",
+                    receiver
+                )));
+            }
             Expr::Ident(name) => env
                 .get(name)
                 .cloned()
@@ -442,6 +546,80 @@ impl Lowerer {
     }
 }
 
+/// Allocate SSA register slots with lifetime-aware reuse (recycling dead temporaries).
+/// Returns the slot mapping and the total number of distinct slots required. `src` and `dst`
+/// never alias: a dead temporary is freed only *after* its successor `op.dst` is assigned.
+pub fn allocate_slots_colored(
+    inputs: &[InputDecl],
+    ops: &[IrOp],
+    output_name: &str,
+) -> (HashMap<String, usize>, usize) {
+    let mut slot_of: HashMap<String, usize> = HashMap::new();
+    let mut next_free: usize = 0;
+    for inp in inputs {
+        slot_of.insert(inp.name.clone(), next_free);
+        next_free += 1;
+    }
+    // Compute last-use index for every temp, with the output staying live through the end.
+    let mut last_use: HashMap<String, usize> = HashMap::new();
+    let total = ops.len();
+    for (i, op) in ops.iter().enumerate() {
+        for a in &op.args {
+            if let Some(v) = last_use.get_mut(a) {
+                *v = i;
+            }
+        }
+        last_use.insert(op.dst.clone(), i);
+    }
+    if !output_name.is_empty() {
+        last_use.insert(output_name.to_string(), total);
+    }
+    let mut free_slots: Vec<(usize, String)> = Vec::new();
+    let occupied: HashSet<String> = inputs
+        .iter()
+        .map(|i| i.name.clone())
+        .chain(std::iter::once(output_name.to_string()))
+        .collect();
+    let mut used_max = slot_of.len();
+    for (name, s) in &slot_of {
+        if occupied.contains(name) && s + 1 > used_max {
+            used_max = s + 1;
+        }
+    }
+    for (i, op) in ops.iter().enumerate() {
+        // 1. Assign dst: recycle a free slot if the same name was previously freed, else new slot
+        let dst_slot = if let Some(&s) = slot_of.get(&op.dst) {
+            s
+        } else if let Some((s, _)) = free_slots.pop() {
+            s
+        } else {
+            let s = next_free;
+            next_free += 1;
+            s
+        };
+        slot_of.insert(op.dst.clone(), dst_slot);
+        // 2. Free dead temps only after dst is assigned so src and dst never alias.
+        for a in &op.args {
+            if occupied.contains(a.as_str()) || a == &op.dst {
+                continue;
+            }
+            let last = match last_use.get(a) {
+                Some(&lu) => lu,
+                None => continue,
+            };
+            if last != i {
+                continue;
+            }
+            if let Some(&s) = slot_of.get(a) {
+                if s != dst_slot && !free_slots.iter().any(|(fs, _)| *fs == s) {
+                    free_slots.push((s, a.clone()));
+                }
+            }
+        }
+    }
+    (slot_of, next_free.max(used_max))
+}
+
 fn synthesize_layers(
     n_slots: usize,
     slot_of: &HashMap<String, usize>,
@@ -454,12 +632,17 @@ fn synthesize_layers(
     let hi = max_val as f64;
     let base_bound = min_val.unsigned_abs().max(max_val.unsigned_abs()) as f64;
     // Under `reject`, unclamped intermediate sums/diffs can exceed `[min_val, max_val]`
-    // before final output domain checking; compute exact per-register magnitude upper
-    // bounds so `select2`'s `big_m` strictly dominates every reachable intermediate.
-    let mut reg_abs_bound: Vec<f64> = vec![base_bound; n_slots];
+    // before final output domain checking; compute exact per-SSA-register magnitude upper
+    // bounds keyed by SSA name (safe under slot coloring!) so `select2`'s `big_m` strictly
+    // dominates every reachable intermediate.
+    let mut reg_abs_bound: HashMap<&str, f64> = HashMap::new();
     for node in ops {
-        let dst = slot_of[&node.dst];
-        let args: Vec<usize> = node.args.iter().map(|a| slot_of[a]).collect();
+        let arg_bound = |idx: usize| -> f64 {
+            reg_abs_bound
+                .get(node.args[idx].as_str())
+                .copied()
+                .unwrap_or(base_bound)
+        };
         let b = match node.op.as_str() {
             "const" => {
                 if node.const_bool.is_some() {
@@ -473,29 +656,45 @@ fn synthesize_layers(
                     }
                 }
             }
-            "copy" => reg_abs_bound[args[0]],
+            "copy" => arg_bound(0),
             "not" | "and" | "or" | "xor" | "eq" | "lt" | "le" | "gt" | "ge" => 1.0,
             "add" | "sub" => {
                 if overflow_policy == "clamp" {
                     base_bound
                 } else {
-                    reg_abs_bound[args[0]] + reg_abs_bound[args[1]]
+                    arg_bound(0) + arg_bound(1)
                 }
             }
-            "select" => reg_abs_bound[args[1]].max(reg_abs_bound[args[2]]),
+            "select" => arg_bound(1).max(arg_bound(2)),
             _ => base_bound,
         };
-        reg_abs_bound[dst] = b;
+        reg_abs_bound.insert(node.dst.as_str(), b);
     }
     let mut layers = Vec::with_capacity(ops.len());
+    let mut slot_dirty = vec![false; n_slots];
 
     for node in ops {
         let dst = slot_of[&node.dst];
         let args: Vec<usize> = node.args.iter().map(|a| slot_of[a]).collect();
 
         if node.op == "select" {
+            if slot_dirty[dst] {
+                // Clear recycled destination slot before additive Select2 residual.
+                let mut clear_w = vec![0.0_f64; n_slots * n_slots];
+                clear_w[dst * n_slots + dst] = -1.0;
+                layers.push(CompiledLayer::Step1(Step1Layer {
+                    w_lin: clear_w,
+                    b_lin: vec![0.0_f64; n_slots],
+                    w1: vec![0.0_f64; n_slots],
+                    b1: vec![0.0_f64; 1],
+                    w2: vec![0.0_f64; n_slots],
+                    h_dim: 1,
+                }));
+            }
             let (c_i, a_i, b_i) = (args[0], args[1], args[2]);
-            let big_m = reg_abs_bound[a_i].max(reg_abs_bound[b_i]).max(base_bound) + 1.0;
+            let a_bound = reg_abs_bound.get(node.args[1].as_str()).copied().unwrap_or(base_bound);
+            let b_bound = reg_abs_bound.get(node.args[2].as_str()).copied().unwrap_or(base_bound);
+            let big_m = a_bound.max(b_bound).max(base_bound) + 1.0;
             let mut s1 = vec![0.0_f64; 4 * n_slots];
             s1[0 * n_slots + a_i] = 1.0;
             s1[1 * n_slots + a_i] = -1.0;
@@ -526,6 +725,7 @@ fn synthesize_layers(
                 sb2,
                 s3,
             }));
+            slot_dirty[dst] = true;
             continue;
         }
 
@@ -535,6 +735,10 @@ fn synthesize_layers(
             _ => 1,
         };
         let mut w_lin = vec![0.0_f64; n_slots * n_slots];
+        if slot_dirty[dst] {
+            // Cancel prior value in recycled slot under additive residual update `x + W_lin x`.
+            w_lin[dst * n_slots + dst] = -1.0;
+        }
         let mut b_lin = vec![0.0_f64; n_slots];
         let mut w1 = vec![0.0_f64; h_dim * n_slots];
         let mut b1 = vec![0.0_f64; h_dim];
@@ -668,6 +872,7 @@ fn synthesize_layers(
             w2,
             h_dim,
         }));
+        slot_dirty[dst] = true;
     }
     layers
 }
@@ -677,6 +882,17 @@ pub fn compile_program_fn(
     program: &Program,
     fn_name: Option<&str>,
     overflow_policy: &str,
+) -> Result<CompiledNeuralArtifact, NeuralCompileError> {
+    compile_program_fn_with_options(program, fn_name, overflow_policy, false)
+}
+
+/// Like [`compile_program_fn`], but with optional SSA register-liveness slot reuse (`slot_coloring`),
+/// which strictly reduces the allocated slot count by recycling dead temporaries.
+pub fn compile_program_fn_with_options(
+    program: &Program,
+    fn_name: Option<&str>,
+    overflow_policy: &str,
+    slot_coloring: bool,
 ) -> Result<CompiledNeuralArtifact, NeuralCompileError> {
     if overflow_policy != "clamp" && overflow_policy != "reject" {
         return Err(NeuralCompileError::new(format!(
@@ -713,12 +929,81 @@ pub fn compile_program_fn(
     }
 
     let req_bounds = extract_requires_bounds(target_fn);
-    let mut inputs = Vec::with_capacity(target_fn.params.len());
+    let req_len_bounds = extract_requires_len_bounds(target_fn)?;
+    let mut inputs = Vec::new();
+    let mut array_params: HashMap<String, usize> = HashMap::new();
     let mut global_min: i64 = 0;
     let mut global_max: i64 = 1;
     let mut has_int = false;
 
     for param in &target_fn.params {
+        // Expand fixed-length `&[T]` / `&[T;]` array params into scalar `p__idx` inputs
+        if let Some(inner) = match &param.ty {
+            AxonType::Slice(inner) => Some(inner.as_ref()),
+            AxonType::Ref(b) if matches!(**b, AxonType::Slice(_)) => match &**b {
+                AxonType::Slice(inner) => Some(inner.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        } {
+            let domain = match inner {
+                AxonType::Named(tname) if tname == "bool" => ParamDomain::Bool,
+                AxonType::Named(tname) => {
+                    if let Some(&(lo, hi)) = refine_bounds.get(tname) {
+                        ParamDomain::BoundedInt {
+                            min_val: lo,
+                            max_val: hi,
+                        }
+                    } else if (tname == "int" || tname == "i64" || tname == "i32")
+                        && req_bounds.contains_key(&param.name)
+                    {
+                        let (lo, hi) = req_bounds[&param.name];
+                        ParamDomain::BoundedInt {
+                            min_val: lo,
+                            max_val: hi,
+                        }
+                    } else {
+                        return Err(NeuralCompileError::new(format!(
+                            "parameter `{}` (array of `{tname}`) lacks explicit finite bounds",
+                            param.name
+                        )));
+                    }
+                }
+                other => {
+                    return Err(NeuralCompileError::new(format!(
+                        "unsupported array element type `{other:?}` in neural-compile"
+                    )))
+                }
+            };
+            let k = match req_len_bounds.get(&param.name) {
+                Some(&k) if k >= 1 && k <= 64 => k,
+                _ => {
+                    return Err(NeuralCompileError::new(format!(
+                        "array parameter `{}` requires an explicit `len({}) == K` (1 <= K <= 64) to compile",
+                        param.name, param.name
+                    )))
+                }
+            };
+            if let ParamDomain::BoundedInt { min_val, max_val } = domain.clone() {
+                if !has_int {
+                    global_min = min_val;
+                    global_max = max_val;
+                    has_int = true;
+                } else {
+                    global_min = global_min.min(min_val);
+                    global_max = global_max.max(max_val);
+                }
+            }
+            array_params.insert(param.name.clone(), k);
+            for idx in 0..k {
+                inputs.push(InputDecl {
+                    name: format!("{}__{}", param.name, idx),
+                    domain: domain.clone(),
+                });
+            }
+            continue;
+        }
+
         let domain = match &param.ty {
             AxonType::Named(tname) if tname == "bool" => ParamDomain::Bool,
             AxonType::Named(tname) => {
@@ -770,6 +1055,7 @@ pub fn compile_program_fn(
         env.insert(inp.name.clone(), inp.name.clone());
     }
     let mut lowerer = Lowerer::new(global_min, global_max, overflow_policy.to_string());
+    lowerer.array_params = array_params;
     let mut out_name = lowerer.lower_expr(&target_fn.body, &mut env)?;
     if lowerer.ops.is_empty() {
         // Ensure at least one SSA op (e.g. identity `fn id(x: SmallInt) -> int { x }`)
@@ -777,15 +1063,21 @@ pub fn compile_program_fn(
     }
 
     let mut slot_of: HashMap<String, usize> = HashMap::new();
-    for inp in &inputs {
-        let idx = slot_of.len();
-        slot_of.insert(inp.name.clone(), idx);
-    }
-    for op in &lowerer.ops {
-        let idx = slot_of.len();
-        slot_of.insert(op.dst.clone(), idx);
-    }
-    let n_slots = slot_of.len();
+    let n_slots = if slot_coloring {
+        let (mapped, count) = allocate_slots_colored(&inputs, &lowerer.ops, &out_name);
+        slot_of = mapped;
+        count
+    } else {
+        for inp in &inputs {
+            let idx = slot_of.len();
+            slot_of.insert(inp.name.clone(), idx);
+        }
+        for op in &lowerer.ops {
+            let idx = slot_of.len();
+            slot_of.insert(op.dst.clone(), idx);
+        }
+        slot_of.len()
+    };
     let layers = synthesize_layers(
         n_slots,
         &slot_of,
@@ -1070,6 +1362,23 @@ pub fn write_artifact(
     let source_sha256 = sha256_hex(canon_ir_str.as_bytes());
     let param_count = artifact.param_count();
 
+    // CX-36: domain-separated artifact digest over canonical manifest core fields.
+    let core_json = json!({
+        "schema_version": SCHEMA_MANIFEST,
+        "backend": BACKEND_RELU_TENSOR,
+        "source_sha256": source_sha256,
+        "weights_sha256": weights_sha256,
+        "domain_bounds": {"min_val": artifact.min_val, "max_val": artifact.max_val},
+        "max_steps": artifact.max_steps,
+    });
+    let core_canon = canonicalize_json(&core_json);
+    let core_bytes = serde_json::to_vec(&core_canon)
+        .map_err(|e| NeuralCompileError::new(format!("canonical manifest core serialize failed: {e}")))?;
+    let mut domain_input = Vec::with_capacity(11 + core_bytes.len());
+    domain_input.extend_from_slice(b"AXON-NP\0v1\0");
+    domain_input.extend_from_slice(&core_bytes);
+    let domain_digest = sha256_hex(&domain_input);
+
     let manifest = json!({
         "schema_version": SCHEMA_MANIFEST,
         "backend": BACKEND_RELU_TENSOR,
@@ -1079,6 +1388,8 @@ pub fn write_artifact(
         "domain_bounds": {"min_val": artifact.min_val, "max_val": artifact.max_val},
         "max_steps": artifact.max_steps,
         "param_count": param_count,
+        "artifact_digest": domain_digest,
+        "n_slots": artifact.n_slots,
         "precision": "float64",
         "supported_devices": ["cpu"],
         "host_ops": ["input_domain_validation", "int_rounding_decode"],
@@ -1261,6 +1572,106 @@ fn pick(a: bool, x: Small, y: Small) -> int {
             serde_json::from_slice(&st_bytes[8..8 + header_len]).unwrap();
         assert!(header_json.get("scalar_circuit.sel_s1.0").is_some());
         assert!(header_json.get("scalar_circuit.step_w_lin.0").is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fixed_len_slice_inputs_compile_and_eval()
+    {
+        let src = r#"
+type Feat = int where _ >= 0 && _ <= 3
+fn route_vec(xs: &[Feat]) -> bool requires { len(xs) == 3 } {
+    (xs[0] == 0) && (xs[1] != 0)
+}
+"#;
+        let prog = parse_ax(src);
+        let art = compile_program_fn(&prog, Some("route_vec"), "clamp").unwrap();
+        let cases = vec![
+            (vec![(0, 0, 1)], false),
+            (vec![(0, 1, 3)], true),
+            (vec![(1, 2, 0)], false),
+            (vec![(0, 3, 0)], true),
+        ];
+        for (vals, expected) in cases {
+            let named: Vec<(String, i64)> = vals
+                .into_iter()
+                .flat_map(|(a, b, c)| {
+                    vec![
+                        ("xs__0".to_string(), a),
+                        ("xs__1".to_string(), b),
+                        ("xs__2".to_string(), c),
+                    ]
+                })
+                .collect();
+            let got = eval_compiled(&art, &named).unwrap();
+            assert_eq!(got as u8 == 1, expected);
+        }
+        // Out-of-bounds index fails closed at compile time
+        let bad = "type Feat = int where _ >= 0 && _ <= 63
+fn oob(xs: &[Feat]) -> bool requires { len(xs) == 2 } {
+    xs[2] >= 0
+}
+";
+        assert!(compile_program_fn(&parse_ax(bad), Some("oob"), "clamp").is_err());
+    }
+
+    #[test]
+    fn slot_coloring_reduces_slots_and_matches_eval()
+    {
+        let src = r#"
+type N = int where _ >= 0 && _ <= 7
+fn multi(a: N, b: N, c: N) -> int {
+    let s = a + b
+    let t = s + c
+    let u = if s > t { s } else { t }
+    let d = u - a
+    let e = d + b
+    e
+}
+"#;
+        let prog = parse_ax(src);
+        let art0 = compile_program_fn_with_options(&prog, Some("multi"), "clamp", false).unwrap();
+        let art1 =
+            compile_program_fn_with_options(&prog, Some("multi"), "clamp", true).unwrap();
+        assert!(art1.n_slots < art0.n_slots);
+        assert!(art1.param_count() <= art0.param_count());
+        let cases = [(0i64, 0, 0), (3, 1, 3), (0, 0, 0), (1, 2, 2)];
+        for &(a, b, c) in &cases {
+            let vals = vec![("a".to_string(), a), ("b".to_string(), b), ("c".to_string(), c)];
+            let got = eval_compiled(&art1, &vals).unwrap();
+            assert_eq!(got, eval_compiled(&art0, &vals).unwrap());
+        }
+    }
+
+    #[test]
+    fn write_artifact_emits_domain_separated_digest()
+    {
+        let src = r#"
+type Small = int where _ >= -3 && _ <= 3
+fn pick(a: bool, x: Small, y: Small) -> int {
+    if a { x + y } else { x - y }
+}
+"#;
+        let art = compile_program_fn(&parse_ax(src), Some("pick"), "clamp").unwrap();
+        let tmp = std::env::temp_dir().join(format!("axon_nc_digest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let summary = write_artifact(&art, &tmp).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&summary.manifest_path).unwrap()).unwrap();
+        let digest = manifest["artifact_digest"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        let core = json!({
+            "schema_version": SCHEMA_MANIFEST,
+            "backend": BACKEND_RELU_TENSOR,
+            "source_sha256": summary.source_sha256,
+            "weights_sha256": summary.weights_sha256,
+            "domain_bounds": {"min_val": art.min_val, "max_val": art.max_val},
+            "max_steps": art.max_steps,
+        });
+        let canonical = canonicalize_json(&core);
+        let mut expected_input = Vec::new();
+        expected_input.extend_from_slice(b"AXON-NP\0v1\0");
+        expected_input.extend_from_slice(&serde_json::to_vec(&canonical).unwrap());
+        assert_eq!(sha256_hex(&expected_input), digest);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
