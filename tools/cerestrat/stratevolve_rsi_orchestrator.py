@@ -168,13 +168,15 @@ def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) ->
     c4_promoted = False
     ops_promoted = False
     if wrong_acc == 0 and cand_c4_elo > inc_c4_elo:
-        src_c4 = Path(str(best_c4.get("checkpoint", "")))
+        _ck = best_c4.get("checkpoint_path") or best_c4.get("checkpoint") or ""
+        src_c4 = Path(str(_ck)) if str(_ck) else Path("__none__")
         if src_c4.is_file():
             _atomic_copy_file(src_c4, Path(ckpt_dir) / "connect4" / "connect4_gen_001.safetensors")
             inc["c4_dual_elo"] = round(cand_c4_elo, 2)
             c4_promoted = True
     if wrong_acc == 0 and cand_ops_elo > inc_ops_elo and int(best_ops.get("sla_violations", 0)) == 0:
-        src_ops = Path(str(best_ops.get("checkpoint", "")))
+        _ck = best_ops.get("checkpoint_path") or best_ops.get("checkpoint") or ""
+        src_ops = Path(str(_ck)) if str(_ck) else Path("__none__")
         if src_ops.is_file():
             _atomic_copy_file(src_ops, Path(ckpt_dir) / "multiagent_ops" / "ops_belief_gen_001.safetensors")
             inc["ops_elo"] = round(cand_ops_elo, 2)

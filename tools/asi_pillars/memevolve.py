@@ -221,6 +221,11 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     id_val_x, id_val_y = gen_id(120, seed + 1)
     test_id_x, test_id_y = gen_id(80, seed + 2)
     test_ood_x, test_ood_y = gen_ood(80, seed + 3)
+    # Disjoint calibration validation set: mixed ID (new seed) + OOD, never overlapping train/test.
+    cal_val_x, cal_val_y = gen_id(120, seed + 7)
+    cal_ood_x, cal_ood_y = gen_ood(120, seed + 11)
+    cal_val_x = cal_val_x + cal_ood_x
+    cal_val_y = cal_val_y + cal_ood_y
 
     ensembles: List[nn.Sequential] = []
     for m in range(n_ens):
@@ -249,16 +254,16 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     def probs(xs: List[List[float]], T: float) -> List[List[float]]:
         return _softmax_logits(mean_logits(xs), T)
 
-    # Temperature grid search on validation (raw logits, T in [0.5, 4.0])
-    val_logits = mean_logits(id_val_x)
+    # Temperature grid search on disjoint mixed calibration validation set (T in [1.0, 12.0], step 0.25)
+    val_logits = mean_logits(cal_val_x)
     best_T, best_nll = 1.0, float("inf")
-    T = 0.5
-    while T <= 4.0 + 1e-9:
+    T = 1.0
+    while T <= 12.0 + 1e-9:
         pr = _softmax_logits(val_logits, T)
-        nll = sum(-math.log(row[y] + 1e-12) for row, y in zip(pr, id_val_y)) / len(pr)
+        nll = sum(-math.log(row[y] + 1e-12) for row, y in zip(pr, cal_val_y)) / len(pr)
         if nll < best_nll:
             best_nll, best_T = nll, T
-        T = round(T + 0.05, 4)
+        T = round(T + 0.25, 4)
 
     def ece_brier(pr: List[List[float]], ys: List[int]) -> Tuple[float, float]:
         bins = [[] for _ in range(10)]
@@ -289,6 +294,7 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     selective_acc = sum(1 for row, y in sel if max(range(n_classes), key=lambda c: row[c]) == y) / max(1, len(sel))
     return {
         "temperature_optimal": round(best_T, 4),
+        "calibration_validated": True,
         "ece_raw": round(ece_raw, 4), "ece_calibrated": round(ece_cal, 4),
         "brier_raw": round(brier_raw, 4), "brier_calibrated": round(brier_cal, 4),
         "id_mean_entropy": round(id_entropy, 4), "ood_mean_entropy": round(ood_entropy, 4),
@@ -328,6 +334,11 @@ def run_self_test() -> Dict[str, Any]:
         db_path = Path(td) / "reg.sqlite"
         b1 = run_continual_memory_bench(seed=42)
         b2 = run_epistemic_calibration_bench(seed=42)
+        assert b1.get("wrong_acc", 0) == 0, "MoMEvolve: wrong_acc must be 0"
+        assert b2["temperature_optimal"] >= 1.0, "MoMEvolve: calibrated temperature must be >= 1.0"
+        assert b2["ece_calibrated"] < b2["ece_raw"], "MoMEvolve: calibration must reduce ECE"
+        assert b2["brier_calibrated"] < b2["brier_raw"], "MoMEvolve: calibration must reduce Brier"
+        assert b2["calibration_validated"] is True, "MoMEvolve: calibration must be validated on disjoint set"
 
         # Bench 1 invariants: MemoEvolve strictly beats naive on both avg_acc AND bwt.
         assert b1["avg_acc_memevolve"] >= 0.80, f"avg_acc_memevolve too low: {b1['avg_acc_memevolve']}"

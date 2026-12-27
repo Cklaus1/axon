@@ -81,7 +81,7 @@ def probe_distribution_shifts(gw: CereStratGateway) -> dict[str, Any]:
 
     # 2. Chess pawn promotion endgame
     r_promo = gw.decide("chess", {"fen": "8/P5k1/8/8/8/8/5PPP/6K1 w - - 0 1"}, budget_ms=40.0)
-    ok_promo = bool(r_promo["ok"] and str(r_promo["action"]).startswith("a7a8") and r_promo["wrong_acc"] == 0)
+    ok_promo = bool(r_promo["ok"] and str(r_promo["action"]) == "a7a8q" and r_promo["wrong_acc"] == 0)
     probes.append({"probe": "chess_endgame_promotion", "ok": ok_promo, "action": r_promo["action"]})
     if not ok_promo:
         failures += 1
@@ -336,6 +336,7 @@ def register_evalevolve_module(registry_db: Path, summary: dict[str, Any]) -> di
     reg = ModuleRegistry(registry_db)
     try:
         created, sha = reg.register(manifest)
+        reg.promote(MODULE_ID, "1.0.0")
     finally:
         reg.close()
     return {"module_id": MODULE_ID, "registered_new": created, "content_sha256": sha}

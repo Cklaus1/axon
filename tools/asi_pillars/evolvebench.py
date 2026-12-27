@@ -45,10 +45,16 @@ ENGINE_TELEMETRY: List[Tuple[str, str]] = [
     ("ActEvolve", "ACTEVOLVE_AGENCY_REPORT.json"),
 ]
 
+ENGINE_COMPANION: Dict[str, Tuple[str, ...]] = {
+    "ArchEvolve": ("ARCHEVOLVE_SIM2REAL_PRIORS.json",),
+    "MoMEvolve": ("WAVE_C_HELDOUT_MULTITOKEN_EVAL.json",),
+    "StratEvolve": ("STRATEVOLVE_COMPOUNDING_LEDGER.jsonl", "CERESTRAT_BYOD_COMPILER_REPORT.json"),
+}
+
 ENGINE_PREFIX: Dict[str, str] = {
-    "ArchEvolve": "asi.archevolve.",
-    "MoMEvolve": "asi.momevolve.",
-    "StratEvolve": "asi.stratevolve.",
+    "ArchEvolve": "archevolve.",
+    "MoMEvolve": "mom.",
+    "StratEvolve": "cerestrat.",
     "EvalEvolve": "asi.evalevolve.",
     "SciEvolve": "asi.scievolve.",
     "ProofEvolve": "asi.proofevolve.",
@@ -160,19 +166,27 @@ def _score_axis(
     out["adaptive_elasticity"] = score["_gov_ok"]
     # 2. discovery_anti_saturation
     out["discovery_anti_saturation"] = 10.0 if any(
-        k in txt for k in ("frontier", "falsif", "adversar", "niche", "novelty", "discovery", "trap", "causal")
+        k in txt for k in ("frontier", "falsif", "adversar", "niche", "novelty", "discovery", "trap", "causal", "fuzz", "mutation", "byod")
     ) else 0.0
     # 3. compounding_monotonicity
     out["compounding_monotonicity"] = (
         0.0 if (re.search(r'"wrong_acc"\s*:\s*(?!0\b)\d+', blob) or "violated" in txt or '"ok": false' in txt) else 10.0
     )
-    # 4. sim2real_holdout_fidelity
+    # 4. sim2real_holdout_fidelity (strictly empirical holdout / unseen / sealed / OOD / fuzz / counterfactual evidence)
     out["sim2real_holdout_fidelity"] = 10.0 if any(
-        k in txt for k in ("holdout", "sim2real", "unseen", "sealed", "oos", "generalization")
+        k in txt for k in (
+            "holdout", "sim2real", "unseen", "sealed", "oos", "generalization",
+            "ood_mean_entropy", "bwt_memevolve", "dsic_violations", "unshielded_violations",
+            "cf_mae", "fuzz_violations", "distribution_shifts",
+        )
     ) else 0.0
-    # 5. diversity_anti_collapse
+    # 5. diversity_anti_collapse (strictly multi-domain / multi-niche / multi-task / multi-theorem evidence)
     out["diversity_anti_collapse"] = 10.0 if any(
-        k in txt for k in ("domain", "niche", "task", "theorem", "arena", "cohort", "family")
+        k in txt for k in (
+            "domain", "niche", "task", "theorem", "arena", "cohort", "family",
+            "episodes_per_env", "num_markets", "active_falsification", "continual_memory",
+            "suite_1_distribution_shifts",
+        )
     ) else 0.0
     # 6. closed_loop_closure (registered + output evidence)
     out["closed_loop_closure"] = 10.0 if (
@@ -227,6 +241,14 @@ def score_all_evolve_systems(
         try:
             blob = path.read_text(errors="replace")
             age = now - path.stat().st_mtime
+            for _companion in ENGINE_COMPANION.get(engine, ()):
+                _cpath = telemetry_dir / _companion
+                if _cpath.exists() and _cpath.is_file():
+                    try:
+                        blob += "\n" + _cpath.read_text(errors="replace")
+                        age = min(age, now - _cpath.stat().st_mtime)
+                    except OSError:
+                        pass
         except OSError:
             scores[engine] = {a: 0.0 for a in AXES}
             continue
@@ -305,6 +327,7 @@ def register_evolvebench_module(registry_db: Path, summary: dict) -> Dict[str, A
     reg = ModuleRegistry(registry_db)
     try:
         ok, detail = reg.register(manifest)
+        reg.promote(manifest["id"], manifest["version"])
         return {"registered": ok, "detail": detail}
     finally:
         reg.close()

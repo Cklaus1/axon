@@ -291,7 +291,7 @@ class CereStratGateway:
                 score += float(_piece_val(captured) or 100)
                 label = "tactical_capture"
             if mv.promotion is not None:
-                score += 800.0
+                score += float(_piece_val(chess.Piece(mv.promotion, board.turn)))
                 label = "pawn_promotion"
             if board.gives_check(mv):
                 score += 60.0
@@ -733,6 +733,8 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
     bgf = _safe_json(td / "CERESTRAT_BIZ_GTM_FIN_REPORT.json")
     gen = _safe_json(td / "CERESTRAT_GENERALIST_REPORT.json")
     byod = _safe_json(td / "CERESTRAT_BYOD_COMPILER_REPORT.json")
+    eb = _safe_json(td / "EVOLVEBENCH_REPORT.json")
+    gov = _safe_json(td / "EVOLVE_GOVERNOR_STATE.json")
 
     return {
         "schema": "axon.cerestrat.operator_status/1",
@@ -781,6 +783,23 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
             "guards_compiled": len(((byod.get("transfer") or {}).get("compiled_guards") or [])) if byod else 0,
             "guard_eliminates_violations": bool((byod.get("transfer") or {}).get("guard_eliminates_violations")) if byod else False,
         },
+        "evolvebench": (
+            {
+                "total_score": eb.get("total_score"),
+                "engines": eb.get("engines"),
+                "zombie_receipts": eb.get("zombie_receipts"),
+            }
+            if eb
+            else {}
+        ),
+        "evolve_governor": (
+            {
+                "engines": len(gov.get("engines") or {}),
+                "modes": {k: v.get("mode") for k, v in (gov.get("engines") or {}).items()},
+            }
+            if gov
+            else {}
+        ),
         "shadow_copilot": {"events": shd_n, "latest": shd_last},
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
