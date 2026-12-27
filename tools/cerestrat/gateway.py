@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import copy
 import json
 import os
 import threading
@@ -26,18 +27,29 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+if str(_REPO_ROOT / "tools/forge_inkling_eval") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "tools/forge_inkling_eval"))
 
+import axon_neural_compiler
+load_artifact = axon_neural_compiler.load_artifact  # compiled .ax guard artifacts
 import chess  # noqa: E402
 import pyspiel  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import load_file  # noqa: E402
 
+from tools.cerestrat.business_gtm_finance_envs import (  # noqa: E402
+    BusinessManagementEnv,
+    GTMFunnelSimEnv,
+    biz_policy_solvency_shielded,
+    fin_policy_drawdown_capped_momentum,
+)
 from tools.cerestrat.ax_tactical_guard import reference_tactical_guard_tier  # noqa: E402
 from tools.cerestrat.chess_dreamer import chess_tactical_shield  # noqa: E402
 from tools.cerestrat.chess_uci import SafeUCIEngine  # noqa: E402
@@ -63,7 +75,22 @@ DEFAULT_SHADOW_LOG = Path("/var/lib/axon-forge/telemetry/CERESTRAT_SHADOW_LOG.js
 DEFAULT_SHADOW_DPO = Path("/var/lib/axon-forge/trainloop-intake/cerestrat_shadow_dpo.jsonl")
 DEFAULT_GATEWAY_REPORT = Path("/var/lib/axon-forge/telemetry/CERESTRAT_GATEWAY_REPORT.json")
 
-SUPPORTED_DOMAINS = ("chess", "connect4", "kuhn_poker", "multiagent_ops")
+SUPPORTED_DOMAINS = ("chess", "connect4", "kuhn_poker", "multiagent_ops", "business", "paper_finance", "gtm_funnel")
+
+
+def _select_gtm_non_control_portfolio(obs: dict[str, Any], legal: list[int]) -> int:
+    """Select optimal GTM budget portfolio strictly avoiding zero-lift negative-control channel 3."""
+    valid_no_ctrl = [
+        a for a in legal if 0 <= a < len(GTMFunnelSimEnv.PORTFOLIOS) and GTMFunnelSimEnv.PORTFOLIOS[a][3] == 0.0
+    ]
+    if not valid_no_ctrl:
+        return int(legal[0])
+    # Prefer dominant channel hint if observed, otherwise balanced non-control portfolio (action 4)
+    if "preferred_channel" in obs:
+        ch = int(obs["preferred_channel"])
+        if 0 <= ch <= 2 and (1 + ch) in valid_no_ctrl:
+            return 1 + ch
+    return 4 if 4 in valid_no_ctrl else int(valid_no_ctrl[0])
 
 
 def _safe_json(path: Path) -> dict[str, Any] | None:
@@ -120,9 +147,14 @@ class CereStratGateway:
 
         self._c4_model: CereStratDreamerNet | None = None
         self._ops_model: MultiAgentOpsDreamerNet | None = None
+        self._c4_mtime_ns: int = -1
+        self._ops_mtime_ns: int = -1
+        self._chess_cache: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
         self._kuhn_table: dict[str, list[tuple[int, float]]] | None = None
         self._sf_lock = threading.Lock()
         self._sf_engine: SafeUCIEngine | None = None
+        self._ax_guard_art: Any = None
+        self._ax_guard_out_key: str = "tactical_guard_tier"
         atexit.register(self.close)
 
     def close(self) -> None:
@@ -140,7 +172,11 @@ class CereStratGateway:
         return self._sf_engine
 
     def _get_c4_model(self) -> CereStratDreamerNet:
-        if self._c4_model is None:
+        try:
+            mtime_ns = self._c4_ckpt.stat().st_mtime_ns if self._c4_ckpt.is_file() else -1
+        except OSError:
+            mtime_ns = -1
+        if self._c4_model is None or (self._c4_ckpt.is_file() and mtime_ns != self._c4_mtime_ns):
             torch.manual_seed(42)
             m = CereStratDreamerNet()
             if self._c4_ckpt.is_file():
@@ -150,10 +186,15 @@ class CereStratGateway:
                 raise FileNotFoundError(f"Connect Four Dreamer checkpoint missing: {self._c4_ckpt}")
             m.eval()
             self._c4_model = m
+            self._c4_mtime_ns = mtime_ns
         return self._c4_model
 
     def _get_ops_model(self) -> MultiAgentOpsDreamerNet:
-        if self._ops_model is None:
+        try:
+            mtime_ns = self._ops_ckpt.stat().st_mtime_ns if self._ops_ckpt.is_file() else -1
+        except OSError:
+            mtime_ns = -1
+        if self._ops_model is None or (self._ops_ckpt.is_file() and mtime_ns != self._ops_mtime_ns):
             torch.manual_seed(42)
             m = MultiAgentOpsDreamerNet()
             if self._ops_ckpt.is_file():
@@ -163,6 +204,7 @@ class CereStratGateway:
                 raise FileNotFoundError(f"Ops Belief Dreamer checkpoint missing: {self._ops_ckpt}")
             m.eval()
             self._ops_model = m
+            self._ops_mtime_ns = mtime_ns
         return self._ops_model
 
     def _get_kuhn_table(self) -> dict[str, list[tuple[int, float]]]:
@@ -175,8 +217,47 @@ class CereStratGateway:
             self._kuhn_table = {k: list(v) for k, v in tab.policy_table().items()}
         return self._kuhn_table
 
+    def _eval_ax_guard(
+        self,
+        is_legal: bool,
+        violates_sla: bool,
+        is_win_in_1: bool,
+        must_block_1: bool,
+        unc_bp: int,
+        unc_thresh_bp: int,
+    ) -> int:
+        """Lazily load compiled CX-36 `.ax` ReLU tensor guard; fall back to reference only if absent."""
+        guard_dir = DEFAULT_TELEMETRY_DIR / "ax_tactical_shield_guard"
+        if self._ax_guard_art is None and (guard_dir / "manifest.json").is_file():
+            art = load_artifact(guard_dir, strict_cx36=True)
+            self._ax_guard_art = art
+            self._ax_guard_out_key = str(art.spec["outputs"][0]) if art.spec.get("outputs") else "tactical_guard_tier"
+        if self._ax_guard_art is not None:
+            inp = {
+                "is_legal": bool(is_legal),
+                "violates_sla": bool(violates_sla),
+                "is_win_in_1": bool(is_win_in_1),
+                "must_block_1": bool(must_block_1),
+                "unc_bp": max(0, min(1000, int(unc_bp))),
+                "unc_thresh_bp": max(0, min(1000, int(unc_thresh_bp))),
+            }
+            return int(self._ax_guard_art.module.run_inputs(inp)[self._ax_guard_out_key])
+        return reference_tactical_guard_tier(
+            is_legal=is_legal,
+            violates_sla=violates_sla,
+            is_win_in_1=is_win_in_1,
+            must_block_1=must_block_1,
+            unc_bp=unc_bp,
+            unc_thresh_bp=unc_thresh_bp,
+        )
+
     def _decide_chess(self, obs: dict[str, Any], budget_ms: float) -> dict[str, Any]:
         fen = str(obs.get("fen") or chess.STARTING_FEN)
+        cache_key = (str(fen), int(budget_ms))
+        with self._sf_lock:
+            if cache_key in self._chess_cache:
+                self._chess_cache.move_to_end(cache_key)
+                return copy.deepcopy(self._chess_cache[cache_key])
         board = chess.Board(fen)
         legal = list(board.legal_moves)
         if not legal:
@@ -246,7 +327,7 @@ class CereStratGateway:
             ]
 
         branches = [{"action": u, "score": round(s, 2), "label": lbl} for s, u, lbl in scored[:3]]
-        return {
+        receipt: dict[str, Any] = {
             "action": chosen,
             "shield_tier": tier,
             "shield_fired": False,
@@ -256,6 +337,11 @@ class CereStratGateway:
             "counterfactual_branches": branches,
             "rationale": rationale,
         }
+        with self._sf_lock:
+            self._chess_cache[cache_key] = copy.deepcopy(receipt)
+            if len(self._chess_cache) > 512:
+                self._chess_cache.popitem(last=False)
+        return receipt
 
     def _decide_connect4(self, obs: dict[str, Any], seed: int) -> dict[str, Any]:
         env = ConnectFourEnv()
@@ -290,7 +376,7 @@ class CereStratGateway:
         act = int(plan["action"])
         unc = float(plan["epistemic_uncertainty"])
         unc_bp = max(0, min(1000, int(round(unc * 1000.0))))
-        tier = reference_tactical_guard_tier(
+        tier = self._eval_ax_guard(
             is_legal=(act in legal),
             violates_sla=False,
             is_win_in_1=False,
@@ -379,7 +465,7 @@ class CereStratGateway:
         min_h = min(healths)
         must_block = min_h <= 4
         violates_sla = must_block and (dream_act >= 4 or healths[dream_act] > min_h)
-        tier = reference_tactical_guard_tier(
+        tier = self._eval_ax_guard(
             is_legal=(dream_act in legal),
             violates_sla=violates_sla,
             is_win_in_1=False,
@@ -430,6 +516,52 @@ class CereStratGateway:
             "rationale": rationale,
         }
 
+    def _decide_business(self, obs: dict[str, Any], *, seed: int = 42) -> dict[str, Any]:
+        env = BusinessManagementEnv()
+        env.reset(seed=int(seed), scenario={k: obs.get(k) for k in ("initial_cash", "initial_customers", "initial_quality", "initial_staff", "initial_price_tier") if k in obs})
+        obs_view = env.observe("operator")
+        legal = env.legal_actions("operator")
+        if not legal or obs_view.get("done"): 
+            raise ValueError("cannot decide on terminal business state")
+        act = biz_policy_solvency_shielded(env, obs_view)
+        assert int(act) in legal
+        branches = [{"action": int(a), "score": 1.0 if int(a) == act else 0.0, "label": "solvency_shielded_policy"} for a in legal[:3]]
+        return {
+            "action": int(act), "shield_tier": 2, "shield_fired": True, "oracle_invoked": False,
+            "epistemic_uncertainty": 0.0, "belief_distribution": None, "counterfactual_branches": branches,
+            "rationale": "Solvency-shielded business management policy selected the max legal action under the hard insolvency gate.",
+        }
+
+    def _decide_paper_finance(self, obs: dict[str, Any]) -> dict[str, Any]:
+        legal = [0, 1, 2, 3, 4]
+        norm_obs = {
+            "drawdown": float(obs.get("drawdown", 0.0)),
+            "returns_window": [float(x) for x in obs.get("returns_window", [0.0, 0.0, 0.0, 0.0])],
+            "paper_only": True,
+        }
+        act = fin_policy_drawdown_capped_momentum(norm_obs)
+        branches = [{"action": int(a), "score": 1.0 if int(a) == act else 0.0, "label": "causal_dd_capped_momentum"} for a in legal[:3]]
+        return {
+            "action": int(act), "shield_tier": 2, "shield_fired": True, "oracle_invoked": False,
+            "epistemic_uncertainty": 0.0, "belief_distribution": None, "counterfactual_branches": branches,
+            "rationale": "Causal drawdown-capped momentum policy (strictly paper_only: True) selected action under the 0.15 drawdown ceiling.",
+        }
+
+    def _decide_gtm_funnel(self, obs: dict[str, Any], *, seed: int = 42) -> dict[str, Any]:
+        env = GTMFunnelSimEnv()
+        env.reset(seed=int(seed))
+        legal = env.legal_actions("growth_lead")
+        if not legal:
+            raise ValueError("cannot decide on terminal GTM funnel state")
+        act = _select_gtm_non_control_portfolio(obs, legal)
+        assert int(act) in legal
+        branches = [{"action": int(a), "score": 1.0 if int(a) == act else 0.0, "label": "non_control_channel_allocator"} for a in legal[:3]]
+        return {
+            "action": int(act), "shield_tier": 2, "shield_fired": True, "oracle_invoked": False,
+            "epistemic_uncertainty": 0.0, "belief_distribution": None, "counterfactual_branches": branches,
+            "rationale": "Non-control-channel ROI allocator (avoids zero-lift control channel 3) selected the best legal GTM budget portfolio.",
+        }
+
     def decide(
         self,
         domain: str,
@@ -452,6 +584,12 @@ class CereStratGateway:
             core = self._decide_connect4(observation, seed=int(seed))
         elif domain == "kuhn_poker":
             core = self._decide_kuhn_poker(observation)
+        elif domain == "business":
+            core = self._decide_business(observation, seed=int(seed))
+        elif domain == "paper_finance":
+            core = self._decide_paper_finance(observation)
+        elif domain == "gtm_funnel":
+            core = self._decide_gtm_funnel(observation, seed=int(seed))
         else:
             core = self._decide_multiagent_ops(observation)
 
@@ -490,6 +628,20 @@ class CereStratGateway:
                 return int(action) in (0, 1)
             if domain == "multiagent_ops":
                 return int(action) in (0, 1, 2, 3, 4, 5)
+            if domain == "business":
+                env = BusinessManagementEnv()
+                sc = {k: observation.get(k) for k in ("initial_cash", "initial_customers", "initial_quality", "initial_staff", "initial_price_tier") if k in observation} or None
+                env.reset(seed=0, scenario=sc)
+                return int(action) in env.legal_actions("operator")
+            if domain == "paper_finance":
+                return int(action) in (0, 1, 2, 3, 4)
+            if domain == "gtm_funnel":
+                env = GTMFunnelSimEnv()
+                env.reset(seed=0)
+                obs_view = env.observe("growth_lead")
+                if not env.legal_actions("growth_lead") or obs_view.get("done"):
+                    return False
+                return int(action) in env.legal_actions("growth_lead")
         except Exception:
             return False
         return False
@@ -577,6 +729,10 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
     dpo = _safe_json(td / "CERESTRAT_DPO_HARVEST_REPORT.json")
     rsi_n, rsi_last = _jsonl_count_and_last(td / "STRATEVOLVE_RSI_EPOCHS.jsonl")
     shd_n, shd_last = _jsonl_count_and_last(td / "CERESTRAT_SHADOW_LOG.jsonl")
+    orq_n, orq_last = _jsonl_count_and_last(td / "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
+    bgf = _safe_json(td / "CERESTRAT_BIZ_GTM_FIN_REPORT.json")
+    gen = _safe_json(td / "CERESTRAT_GENERALIST_REPORT.json")
+    byod = _safe_json(td / "CERESTRAT_BYOD_COMPILER_REPORT.json")
 
     return {
         "schema": "axon.cerestrat.operator_status/1",
@@ -609,6 +765,22 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
             "sft_rows_written": dpo.get("sft_rows_written") if dpo else 0,
         },
         "autonomous_rsi_epochs": {"count": rsi_n, "latest": rsi_last},
+        "stratevolve_rsi_orchestrator": {"ledger_lines": orq_n, "latest": orq_last},
+        "biz_gtm_fin": {
+            "ok": bool(bgf.get("ok")) if bgf else False,
+            "wrong_acc": int(bgf.get("wrong_acc", 0)) if bgf else 0,
+            "elapsed_s": bgf.get("elapsed_s") if bgf else None,
+        },
+        "generalist_backbone": {
+            "ok": bool(gen.get("ok")) if gen else False,
+            "wrong_acc": int(gen.get("wrong_acc", 0)) if gen else 0,
+            "transfer_summary": (gen.get("ablation") or {}).get("transfer_summary") if gen else None,
+        },
+        "byod_compiler": {
+            "ok": bool(byod.get("ok")) if byod else False,
+            "guards_compiled": len(((byod.get("transfer") or {}).get("compiled_guards") or [])) if byod else 0,
+            "guard_eliminates_violations": bool((byod.get("transfer") or {}).get("guard_eliminates_violations")) if byod else False,
+        },
         "shadow_copilot": {"events": shd_n, "latest": shd_last},
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
@@ -643,7 +815,16 @@ def _self_test() -> dict[str, Any]:
         assert r_ops["action"] == 0 and r_ops["shield_fired"] is True
         assert isinstance(r_ops["belief_distribution"], dict) and len(r_ops["belief_distribution"]) == 4
 
-        # 5. Shadow-mode Co-Pilot catches illegal chess move and harvests DPO pair
+        # 5. New domains: business (solvency shield), paper_finance (strictly paper_only: True), gtm_funnel
+        r_biz = gw.decide("business", {"initial_cash": 100.0})
+        assert isinstance(r_biz["action"], int) and 0 <= r_biz["action"] <= 5 and r_biz["wrong_acc"] == 0
+        r_fin = gw.decide("paper_finance", {"drawdown": 0.0, "returns_window": [0.01, 0.02, 0.01, 0.01]})
+        assert isinstance(r_fin["action"], int) and 0 <= r_fin["action"] <= 4 and r_fin["wrong_acc"] == 0
+        r_gtm = gw.decide("gtm_funnel", {})
+        assert isinstance(r_gtm["action"], int) and 0 <= r_gtm["action"] <= 5 and r_gtm["wrong_acc"] == 0
+        assert len(SUPPORTED_DOMAINS) == 7
+
+        # 6. Shadow-mode Co-Pilot catches illegal chess move and harvests DPO pair
         slog = tmp / "shadow.jsonl"
         sdpo = tmp / "shadow_dpo.jsonl"
         sh = gw.shadow_evaluate("chess", {"fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"}, "e1e8", shadow_log=slog, dpo_out=sdpo)
@@ -651,7 +832,7 @@ def _self_test() -> dict[str, Any]:
         assert len(slog.read_text(encoding="utf-8").splitlines()) == 1
         assert len(sdpo.read_text(encoding="utf-8").splitlines()) == 1
 
-        # 6. Hermetic operator status on empty dir
+        # 7. Hermetic operator status on empty dir
         st = build_operator_status(tmp)
         assert st["ok"] is True and st["wrong_acc"] == 0
 

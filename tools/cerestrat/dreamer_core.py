@@ -221,9 +221,11 @@ class _DreamNode:
     value_sum: float = 0.0
     children: dict[int, _DreamNode] = field(default_factory=dict)
     expanded: bool = False
+    cached_val: float | None = None  # Lazily cached predicted value (avoids recomputing model.predict)
+    cached_priors: list[float] | None = None  # Lazily cached softmax action priors
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def dream_mcts_plan(
     model: CereStratDreamerNet,
     obs: torch.Tensor,
@@ -248,15 +250,29 @@ def dream_mcts_plan(
     root_priors = torch.softmax(p0_logits.masked_fill(~legal_mask, float("-inf")), dim=-1)[0]
 
     root = _DreamNode(z=z0, depth=0)
+    root.cached_val = float(root_val_t[0].item())
+    root.cached_priors = root_priors.tolist()
     dream_nodes = 1
 
-    # Batched root expansion: ONE step_latent + ONE twohot_decode for all legal actions.
+    # Batched root expansion: ONE step_latent + ONE predict + ONE twohot_decode for all legal actions.
     _cands = torch.tensor(legal, dtype=torch.long)
     _z_next, _r_log, _d_log = model.step_latent(z0.expand(len(legal), -1), _cands)
-    _r_pred = twohot_decode(_r_log, model.bins)
-    _d_prob = torch.sigmoid(_d_log)
+    _r_list = twohot_decode(_r_log, model.bins).tolist()
+    _d_list = torch.sigmoid(_d_log).tolist()
+    _p1, _v1, _v2 = model.predict(_z_next)
+    _v_list = (0.5 * (twohot_decode(_v1, model.bins) + twohot_decode(_v2, model.bins))).tolist()
+    _pr_list = torch.softmax(_p1, dim=-1).tolist()
+    _root_pr = root.cached_priors
     for _i, a in enumerate(legal):
-        root.children[a] = _DreamNode(z=_z_next[_i].unsqueeze(0), depth=1, prior=float(root_priors[a].item()), reward=float(_r_pred[_i].item()), done_prob=float(_d_prob[_i].item()))
+        root.children[a] = _DreamNode(
+            z=_z_next[_i].unsqueeze(0),
+            depth=1,
+            prior=float(_root_pr[a]),
+            reward=float(_r_list[_i]),
+            done_prob=float(_d_list[_i]),
+            cached_val=float(_v_list[_i]),
+            cached_priors=_pr_list[_i],
+        )
         dream_nodes += 1
     root.expanded = True
 
@@ -278,20 +294,35 @@ def dream_mcts_plan(
             cur = cur.children[best_a]
             path.append(cur)
 
-        p_l, v1_l, v2_l = model.predict(cur.z)
-        leaf_val = float(
-            (0.5 * (twohot_decode(v1_l, model.bins) + twohot_decode(v2_l, model.bins)))[0].item()
-        )
+        if cur.cached_val is not None:
+            leaf_val = float(cur.cached_val)
+            priors: list[float] = cur.cached_priors if cur.cached_priors is not None else [0.0] * model.NUM_ACTIONS
+        else:
+            p_l, v1_l, v2_l = model.predict(cur.z)
+            leaf_val = float(
+                (0.5 * (twohot_decode(v1_l, model.bins) + twohot_decode(v2_l, model.bins)))[0].item()
+            )
+            priors = torch.softmax(p_l, dim=-1)[0].tolist()
         if not cur.expanded and cur.done_prob < 0.85 and cur.depth < 4:
-            priors = torch.softmax(p_l, dim=-1)[0]
-            # Expand top-3 latent branches to keep CPU dreaming ultra-fast
-            top_actions = torch.topk(priors, k=min(3, model.NUM_ACTIONS)).indices.tolist()
+            # Expand top-3 latent branches to keep CPU dreaming ultra-fast (in Python, no torch.topk)
+            top_actions = sorted(range(len(priors)), key=lambda i: priors[i], reverse=True)[:3]
             _cands = torch.tensor(top_actions, dtype=torch.long)
             _z_next, _r_log, _d_log = model.step_latent(cur.z.expand(len(top_actions), -1), _cands)
-            _r_pred = twohot_decode(_r_log, model.bins)
-            _d_prob = torch.sigmoid(_d_log)
+            _r_list = twohot_decode(_r_log, model.bins).tolist()
+            _d_list = torch.sigmoid(_d_log).tolist()
+            _p1, _v1, _v2 = model.predict(_z_next)
+            _v_list = (0.5 * (twohot_decode(_v1, model.bins) + twohot_decode(_v2, model.bins))).tolist()
+            _pr_list = torch.softmax(_p1, dim=-1).tolist()
             for _i, a in enumerate(top_actions):
-                cur.children[int(a)] = _DreamNode(z=_z_next[_i].unsqueeze(0), depth=cur.depth + 1, prior=float(priors[int(a)].item()), reward=float(_r_pred[_i].item()), done_prob=float(_d_prob[_i].item()))
+                cur.children[int(a)] = _DreamNode(
+                    z=_z_next[_i].unsqueeze(0),
+                    depth=cur.depth + 1,
+                    prior=float(priors[int(a)]),
+                    reward=float(_r_list[_i]),
+                    done_prob=float(_d_list[_i]),
+                    cached_val=float(_v_list[_i]),
+                    cached_priors=_pr_list[_i],
+                )
                 dream_nodes += 1
             cur.expanded = True
 

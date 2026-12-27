@@ -12,6 +12,8 @@ CANONICAL_ENVS = (
     "game.tictactoe.v1", "game.connect4.v1", "game.chess.uci.v1",
     "game.go.gtp.v1", "game.kuhn_poker.v1", "game.leduc_poker.v1",
     "ops.multiagent_cyber_routing.v1",
+    "biz.management_sim.v1", "fin.paper_market.v1", "gtm.funnel_sim.v1",
+    "byod.dsl.v1",
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -61,8 +63,9 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     from tools.cerestrat.gateway import CereStratGateway, SUPPORTED_DOMAINS, build_operator_status
 
     # 1) env list: canonical environment registry
-    assert len(CANONICAL_ENVS) == 7
+    assert len(CANONICAL_ENVS) == 11
     assert "game.chess.uci.v1" in CANONICAL_ENVS and "ops.multiagent_cyber_routing.v1" in CANONICAL_ENVS
+    assert "biz.management_sim.v1" in CANONICAL_ENVS and "byod.dsl.v1" in CANONICAL_ENVS
 
     # 2) hermetic decide
     with TemporaryDirectory() as td:
@@ -70,6 +73,9 @@ def cmd_self_test(args: argparse.Namespace) -> int:
         gw = CereStratGateway(use_external_engines=False, allow_untrained=True)
         r = gw.decide("chess", {"fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"}, budget_ms=100.0)
         assert r["action"] == "d1d8", r  # Qxh7# (formal engine: checkmate-in-1)
+        # business management sim (solvency-shielded policy)
+        r_biz = gw.decide("business", {"initial_cash": 12000.0, "initial_customers": 120})
+        assert r_biz["ok"] is True and isinstance(r_biz.get("action"), int) and r_biz["action"] in (0, 1, 2, 3, 4, 5), r_biz
 
         # 3) shadow: illegal prod action -> regret_flag True
         s = gw.shadow_evaluate(
