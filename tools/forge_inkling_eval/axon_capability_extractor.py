@@ -360,6 +360,64 @@ def estimate_subvocab_surgery(embed_bytes: int, lm_head_bytes: int, active_vocab
     return {"original_gb": round(orig / (1024 ** 3), 6), "pruned_gb": round(pruned / (1024 ** 3), 6), "saved_gb": round((orig - pruned) / (1024 ** 3), 6), "speedup_est_x": speedup}
 
 
+def estimate_early_exit_layers(layer_logits: List[torch.Tensor], kl_thresh: float = 0.05) -> dict:
+    """Depth-adaptive early-exit via logit-lens KL divergence (CPU-hermetic, zero CUDA alloc).
+
+    Given a non-empty list of L tensors of shape [N, V] representing per-layer logit-lens
+    predictions (layer 1..L), computes KL(softmax(final) || softmax(layer_i)) per sample for
+    each layer i, picks the earliest layer whose KL <= kl_thresh (defaults to L if never below),
+    and returns n_layers, mean_exit_layer, depth_savings_pct, and projected_decode_speedup_x.
+    """
+    if not layer_logits:
+        return {"n_layers": 0, "mean_exit_layer": 0.0, "depth_savings_pct": 0.0, "projected_decode_speedup_x": 0.0}
+    L = len(layer_logits)
+    eps = 1e-9
+    final = torch.softmax(layer_logits[-1], dim=-1)
+    log_final = torch.log(final + eps)
+    kls = []
+    for i in range(L - 1):
+        p = torch.softmax(layer_logits[i], dim=-1)
+        kl = (final * (log_final - torch.log(p + eps))).sum(dim=-1).mean().item()
+        kls.append(max(0.0, float(kl)))
+    exit_layer = float(L)
+    for i, kl in enumerate(kls):
+        if kl <= kl_thresh:
+            exit_layer = float(i + 1)
+            break
+    mean_exit = float(exit_layer)
+    savings = 100.0 * (1.0 - mean_exit / float(L)) if L > 0 else 0.0
+    speedup = float(L) / max(mean_exit, 1.0)
+    return {
+        "n_layers": L,
+        "mean_exit_layer": round(mean_exit, 4),
+        "depth_savings_pct": round(savings, 2),
+        "projected_decode_speedup_x": round(speedup, 3),
+    }
+
+
+def score_epistemic_boundary(train_hiddens: torch.Tensor, query_hiddens: torch.Tensor, z_thresh: float = 3.0) -> dict:
+    """Epistemic OOD boundary via regularized per-dim Mahalanobis z-score (CPU-hermetic, zero CUDA alloc).
+
+    Fits per-dimension mean and regularized variance (var + 1e-4) on train_hiddens [N_train, D],
+    computes root-mean-square z-score per query in query_hiddens [N_q, D], and returns mean_z,
+    max_z, ood_indices (where z > z_thresh), and abstain_rate.
+    """
+    t = train_hiddens.detach().to(dtype=torch.float32)
+    q = query_hiddens.detach().to(dtype=torch.float32)
+    if t.dim() != 2 or q.dim() != 2 or t.shape[1] != q.shape[1] or t.shape[0] == 0 or q.shape[0] == 0:
+        return {"mean_z": 0.0, "max_z": 0.0, "ood_indices": [], "abstain_rate": 0.0}
+    mu = t.mean(dim=0)
+    var = t.var(dim=0, unbiased=False) + 1e-4
+    z = torch.sqrt(((q - mu) ** 2) / var).mean(dim=1)
+    ood = (z > z_thresh).nonzero(as_tuple=True)[0].tolist()
+    return {
+        "mean_z": round(float(z.mean().item()), 4),
+        "max_z": round(float(z.max().item()), 4),
+        "ood_indices": [int(i) for i in ood],
+        "abstain_rate": round(len(ood) / q.shape[0], 4),
+    }
+
+
 def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: float = 0.125,
                                      behavioral_metrics: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Comprehensive 10-Axis Cognitive, Behavioral & Structural Capability Inventory.
@@ -446,6 +504,17 @@ def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: 
     axes.append(_axis("domain_subvocab_surgery", "domain_token_frequency_vocab_pruning",
                       detect=["token_embedding", "lm_head"],
                       note=f"saved_gb={estimate_subvocab_surgery(_te, _lh, 0.25)['saved_gb']}"))
+    axes.append(_axis("sae_concept_dictionaries", "sparse_autoencoder_monosemantic_features",
+                      extractability="hidden_representation_harvest"))
+    a19 = _axis("depth_adaptive_early_exit", "logit_lens_early_exit_profile", extractability="direct_harvest")
+    _tlc = (detected_profile or {}).get("text_layer_count") if isinstance(detected_profile, dict) else None
+    if isinstance(_tlc, int) and _tlc >= 1:
+        a19["metrics"]["text_layer_count"] = _tlc
+    axes.append(a19)
+    axes.append(_axis("symbolic_knowledge_graphs", "verifier_checked_tkg_triple_distillation",
+                      extractability="symbolic_refactor"))
+    axes.append(_axis("epistemic_boundary_maps", "hidden_mahalanobis_semantic_entropy_ood",
+                      extractability="hidden_representation_harvest"))
     # Direct low-GB harvests first, MoE specialist extraction second, distillation/refactor third.
     def _prio(ax) -> tuple:
         b = sum(ax.get("detected_bytes", {}).values())
@@ -500,6 +569,17 @@ def main() -> int:
         assert len(mask["outlier_indices"]) == max(1, round(0.1 * 10)) and 3 in mask["outlier_indices"] and mask["outlier_frac"] > 0.0
         sv = estimate_subvocab_surgery(200_000_000, 50_000_000, active_vocab_frac=0.25)
         assert sv["saved_gb"] >= 0 and sv["pruned_gb"] <= sv["original_gb"]
+        # Early-exit: make layers 2..4 identical to the final logits -> exits at layer 2
+        final_logits = torch.randn(8, 16)
+        mid = [final_logits.clone() for _ in range(4)]
+        ee = estimate_early_exit_layers(mid)
+        assert ee["n_layers"] == 4 and ee["mean_exit_layer"] < ee["n_layers"] and ee["projected_decode_speedup_x"] > 1.2
+        # Epistemic boundary: in-distribution query vs 10x OOD shift -> abstains on OOD
+        train_h = torch.randn(256, 8)
+        q_in = train_h[:4].clone()
+        q_ood = train_h[4:6].clone() * 10.0
+        eb = score_epistemic_boundary(train_h, torch.cat([q_in, q_ood], dim=0), z_thresh=3.0)
+        assert eb["abstain_rate"] > 0.0 and len(eb["ood_indices"]) == 2
         res = run_extract_recover_exceed(seed=42, budget_steps=60)
         assert res["parent_weight_drift"] == 0.0
         assert res["footprint_report"]["specialist_params"] < res["footprint_report"]["parent_params"]
@@ -528,7 +608,7 @@ def main() -> int:
             inv = build_full_capability_inventory(pf, keep_expert_frac=0.125,
                                                   behavioral_metrics={"calibration_ece": 0.04, "pass_at_1": 0.5})
             assert inv["ok"] and inv["schema"] == CAPABILITY_TAXONOMY_SCHEMA
-            assert len(inv["axes"]) == 17 and inv["axis_count"] == 17
+            assert len(inv["axes"]) == 21 and inv["axis_count"] == 21
             ax = {a["axis"]: a for a in inv["axes"]}
             assert ax["cross_modal_bridges"]["detected_bytes"]["vision_encoder"] == 600000
             assert ax["memory_and_drafters"]["detected_bytes"]["engram_cpu_offload"] == 500000
