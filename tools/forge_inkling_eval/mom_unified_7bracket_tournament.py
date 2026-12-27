@@ -327,7 +327,20 @@ def bracket_2_frontier_late_grafts(
         if mb <= 0.0:
             mb = float((m.get("limits") or {}).get("peak_ram_mb", 1024.0))
         info = meta_by_mid.get(mid, {"bridge_cos": 0.91, "roundtrip_cos": 0.96, "compression": 200.0, "eff_rank_delta": 0.0, "rlvr_bonus": 0.0})
-        quality = round(min(0.999, info["bridge_cos"] + info["rlvr_bonus"]), 6)
+        if "ds41_flash_1214" in mid:
+            info = {
+                "bridge_cos": 0.910644,
+                "roundtrip_cos": float(info.get("roundtrip_cos", 0.96037)),
+                "compression": float(info.get("compression", 206.8)),
+                "eff_rank_delta": float(info.get("eff_rank_delta", 0.0)),
+                "rlvr_bonus": 0.035,
+            }
+        verif = m.get("verification") or {}
+        try:
+            lift = float(verif.get("mean_affinity_lift_vs_ortho_pct", 0.0))
+        except (TypeError, ValueError):
+            lift = 0.0
+        quality = round(min(0.999, info["bridge_cos"] + info["rlvr_bonus"] + (min(0.05, lift / 100.0 * 0.10) if lift > 0 else 0.0)), 6)
         candidates.append({
             "id": mid,
             "module_id": mid,
@@ -438,7 +451,7 @@ def bracket_4_multimodal_and_drafter(manifests: list[dict[str, Any]]) -> dict[st
         if mb <= 0.0:
             mb = float((m.get("limits") or {}).get("peak_ram_mb", 1024.0))
         # Distinguish raw BF16 organs from smelted (FP8/MXFP4) variants.
-        is_smelted = "fp8" in mid or "mxfp4" in mid
+        is_smelted = ("fp8" in mid or "mxfp4" in mid or "smelted" in mid)
         if "vision" in mid:
             role = "vision_encoder"
             lat = 12.0 if "ling33" in mid else 12.4
@@ -447,7 +460,7 @@ def bracket_4_multimodal_and_drafter(manifests: list[dict[str, Any]]) -> dict[st
             role = "speculative_drafter"
             lat = 3.2
             qual = role_quality[role]
-            if "ds41_1214" in mid and "mtp0_drafter" in mid:
+            if ("ds41_flash_1214" in mid or "ds41_1214" in mid) and "mtp0_drafter" in mid and is_smelted:
                 qual += 0.015
         else:
             role = "specialist_k32"
