@@ -1,0 +1,28 @@
+type UncertaintyBp = int where _ >= 0 && _ <= 1000
+
+// CereStrat Dual-Process Tactical & Safety Guard:
+//   0 = HARD REJECT (illegal action or SLA/safety violation)
+//   1 = SYSTEM-1 LATENT DREAMER (safe, low epistemic uncertainty)
+//   2 = SHIELD OVERRIDE: BLOCK IMMEDIATE LOSS (1-ply threat)
+//   3 = SHIELD OVERRIDE: TAKE IMMEDIATE WIN (win-in-1 / mate-in-1)
+//   4 = ESCALATE TO SYSTEM-2 ORACLE (epistemic uncertainty > threshold)
+fn tactical_guard_tier(
+    is_legal: bool,
+    violates_sla: bool,
+    is_win_in_1: bool,
+    must_block_1: bool,
+    unc_bp: UncertaintyBp,
+    unc_thresh_bp: UncertaintyBp
+) -> int {
+    if !is_legal || violates_sla {
+        0
+    } else if is_win_in_1 {
+        3
+    } else if must_block_1 {
+        2
+    } else if unc_bp > unc_thresh_bp {
+        4
+    } else {
+        1
+    }
+}
