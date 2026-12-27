@@ -326,7 +326,14 @@ def bracket_2_frontier_late_grafts(
         mb, shards = _measure_artifact_mb(prov.get("artifact_dir") or prov.get("checkpoint_path"))
         if mb <= 0.0:
             mb = float((m.get("limits") or {}).get("peak_ram_mb", 1024.0))
-        info = meta_by_mid.get(mid, {"bridge_cos": 0.91, "roundtrip_cos": 0.96, "compression": 200.0, "eff_rank_delta": 0.0, "rlvr_bonus": 0.0})
+        verif = m.get("verification") or {}
+        info = meta_by_mid.get(mid) or {
+            "bridge_cos": float(verif.get("bridge_forward_cos", 0.91)),
+            "roundtrip_cos": float(verif.get("bridge_roundtrip_cos", 0.96)),
+            "compression": float(verif.get("compression_vs_source", 200.0)),
+            "eff_rank_delta": 0.0,
+            "rlvr_bonus": 0.0,
+        }
         if "ds41_flash_1214" in mid:
             info = {
                 "bridge_cos": 0.910644,
@@ -424,6 +431,16 @@ def bracket_3_shared_core(
 
 def bracket_4_multimodal_and_drafter(manifests: list[dict[str, Any]]) -> dict[str, Any]:
     """Compare extracted NAS multimodal vision encoders & speculative drafter organs."""
+    nas_fleet_catalog_counts: dict[str, int] = {}
+    _b4_keys = ("vision", "drafter", "dfly", "mtp0", "specialist_k32")
+    for m in manifests:
+        mid = str(m.get("id", ""))
+        if not mid.startswith("nas.") or "engram" in mid:
+            continue
+        if any(k in mid for k in _b4_keys):
+            continue
+        cat = str((m.get("verification") or {}).get("category", "unknown"))
+        nas_fleet_catalog_counts[cat] = nas_fleet_catalog_counts.get(cat, 0) + 1
     candidates = [
         {
             "id": "organ_multimodal_none",
@@ -441,10 +458,9 @@ def bracket_4_multimodal_and_drafter(manifests: list[dict[str, Any]]) -> dict[st
     }
     for m in manifests:
         mid = str(m.get("id", ""))
-        if not mid.startswith("nas."):
+        if not mid.startswith("nas.") or "engram" in mid:
             continue
-        if "engram" in mid:
-            # Engram heads are evaluated in Bracket 7 (knowledge TKG ablation).
+        if not any(k in mid for k in _b4_keys):
             continue
         prov = m.get("provenance") or {}
         mb, shards = _measure_artifact_mb(prov.get("artifact_dir") or prov.get("checkpoint_path"))
@@ -494,6 +510,7 @@ def bracket_4_multimodal_and_drafter(manifests: list[dict[str, Any]]) -> dict[st
             "vision_encoders": [c["id"] for c in vision_cands],
             "speculative_drafters": [c["id"] for c in drafter_cands],
         },
+        "nas_fleet_catalog_counts": dict(sorted(nas_fleet_catalog_counts.items())),
         "candidates": candidates,
         "pareto_set": [c["id"] for c in pareto_set],
         "pareto_details": pareto_set,
