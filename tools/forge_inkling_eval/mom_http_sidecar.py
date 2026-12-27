@@ -16,6 +16,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Optional, Tuple
 
+from axon_blueprint_hybrid_builder import pack_int4_g64, pack_int4_g64_hadamard
+import torch
+
 from mom_runtime import (
     ModuleRegistry,
     MoMRuntime,
@@ -40,12 +43,18 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     "active_bank": rt.active_bank,
                 })
             elif self.path == "/v1/mom/status":
+                rust_lib = rt._load_rust_int4_gemv_lib()
                 self._respond_json(200, {
                     "active_core_version": rt.active_core_version,
                     "active_bank_version": rt.active_bank_version,
                     "core_load_count": rt.core_load_count,
                     "compiled_gate_loaded": rt.compiled_gate is not None,
-                    "rust_kernel_available": rt._load_rust_int4_gemv_lib() is not None,
+                    "rust_kernel_available": rust_lib is not None,
+                    "hadamard_kernel_available": bool(getattr(rt, "_rust_hadamard_gemv_available", False)),
+                    "active_qat_adapter": getattr(rt, "active_qat_adapter_info", None),
+                    "crystallized_router_available": Path(
+                        "/var/lib/axon-forge/telemetry/neural_compiled/crystallized_mom_circuits/manifest.json"
+                    ).is_file(),
                 })
             elif self.path == "/v1/mom/verify-rust-kernel":
                 report = verify_rust_kernel_parity(shape_m=2048, shape_n=512)
@@ -76,7 +85,55 @@ class SidecarHandler(BaseHTTPRequestHandler):
             return
 
         with lock:
-            if self.path == "/v1/mom/dispatch":
+            if self.path == "/v1/mom/execute-gemv":
+                try:
+                    m = int(payload.get("m", 64))
+                    n = int(payload.get("n", 128))
+                except (TypeError, ValueError):
+                    self._respond_json(400, {"error": "invalid_m_or_n"})
+                    return
+                hadamard = bool(payload.get("hadamard", True))
+                try:
+                    seed = int(payload.get("seed", 42))
+                except (TypeError, ValueError):
+                    self._respond_json(400, {"error": "invalid_seed"})
+                    return
+                if not (64 <= m <= 2048) or not (64 <= n <= 2048) or (n % 64 != 0):
+                    self._respond_json(400, {
+                        "error": "bounds_violated",
+                        "m": m, "n": n,
+                    })
+                    return
+                gen = torch.Generator().manual_seed(seed)
+                w = torch.randn((m, n), generator=gen, dtype=torch.float32) * 0.02
+                x = torch.randn((n,), generator=gen, dtype=torch.float32)
+                if hadamard:
+                    p_d, _ = pack_int4_g64_hadamard(w, group_size=64)
+                else:
+                    p_d, _ = pack_int4_g64(w, group_size=64)
+                packed = p_d["packed"]
+                scale = p_d["scale"]
+                o_idx = p_d["outlier_idx"]
+                o_val = p_d["outliers_bf16"]
+                try:
+                    res = rt.execute_smelted_gemv(
+                        packed, scale, o_idx, o_val, x, M=m, N=n, group_size=64, hadamard=hadamard
+                    )
+                except RuntimeError as exc:
+                    self._respond_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._respond_json(200, {
+                    "ok": res["ok"],
+                    "backend": res["backend"],
+                    "hadamard": hadamard,
+                    "m": m,
+                    "n": n,
+                    "latency_ms": res["latency_ms"],
+                    "output_l2": float(res["output"].norm().item()),
+                    "wrong_acc": res["wrong_acc"],
+                    "cuda_allocated_bytes": 0,
+                })
+            elif self.path == "/v1/mom/dispatch":
                 domain = str(payload.get("domain") or "coding")
                 query = str(payload.get("query") or "")
                 rule_inputs = payload.get("rule_inputs") or {}
@@ -200,6 +257,27 @@ def _run_self_test() -> int:
                 assert s["core_load_count"] == 1
                 assert isinstance(s["compiled_gate_loaded"], bool)
                 assert isinstance(s["rust_kernel_available"], bool)
+                assert isinstance(s["hadamard_kernel_available"], bool)
+                assert "active_qat_adapter" in s and "crystallized_router_available" in s
+                assert isinstance(s["crystallized_router_available"], bool)
+
+            gemv_body = json.dumps({"m": 64, "n": 128, "hadamard": True, "seed": 42}).encode("utf-8")
+            req_g = urllib.request.Request(f"{base}/v1/mom/execute-gemv", data=gemv_body)
+            with urllib.request.urlopen(req_g, timeout=10) as r:
+                assert r.status == 200
+                g = json.loads(r.read().decode("utf-8"))
+                assert g["ok"] is True
+                assert g["wrong_acc"] == 0
+                assert g["cuda_allocated_bytes"] == 0
+                assert g["hadamard"] is True
+
+            bad_body = json.dumps({"m": 64, "n": 33}).encode("utf-8")
+            req_bad = urllib.request.Request(f"{base}/v1/mom/execute-gemv", data=bad_body)
+            try:
+                with urllib.request.urlopen(req_bad, timeout=5) as r:
+                    assert False, f"expected 400 for invalid n, got {r.status}"
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, f"expected 400, got {e.code}"
 
             with urllib.request.urlopen(
                 urllib.request.Request(f"{base}/v1/mom/verify-rust-kernel"), timeout=5
