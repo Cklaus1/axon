@@ -375,9 +375,12 @@ def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: 
     a3 = _axis("reasoning_frameworks", "verified_trajectory_distillation", extractability="behavioral_distillation")
     a4 = _axis("metacognition", "controller_and_hidden_calibration_heads", note="controller_and_hidden_head_not_weight_slice")
     for k, v in bm.items():
-        if k in {m for s in _BEHAVIORAL_OVERRIDABLE for m in s}:
+        if k in _BEHAVIORAL_OVERRIDABLE[0]:
             a4["metrics"][k] = v
     a5 = _axis("latent_verifiers_prm", "hidden_state_probe_head")
+    for k, v in bm.items():
+        if k in _BEHAVIORAL_OVERRIDABLE[1]:
+            a5["metrics"][k] = v
     a6 = _axis("memory_and_drafters", "direct_subsystem_harvest",
                detect=["engram_cpu_offload", "drafter"])
     a7 = _axis("cross_modal_bridges", "standalone_encoder_and_latent_adapter",
