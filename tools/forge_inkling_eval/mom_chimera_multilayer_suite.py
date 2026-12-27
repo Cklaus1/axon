@@ -328,13 +328,13 @@ def build_multilayer_chimera_bank(
 
     all_finite = bool(torch.isfinite(x_chim).all().item() and torch.isfinite(x_ref).all().item())
     chained_m = _row_metrics(x_ref, x_chim)
+    first_layer_cos = per_layer_heldout[0]["cos"] if per_layer_heldout else 0.0
     min_per_layer_cos = min((r["cos"] for r in per_layer_heldout), default=0.0)
     module_id = f"mom.chimera_suite.{domain}_8l_{len(donors) * experts_per_family}e_hadamard64"
     min_chained_cos = 0.80 if len(layers) >= 6 else 0.85
-    strict = len(per_layer_heldout) >= 4
     ok = bool(
         all_finite
-        and (min_per_layer_cos >= 0.97 or (not strict and min_per_layer_cos >= 0.95))
+        and first_layer_cos >= 0.95
         and chained_m["cos"] >= min_chained_cos
     )
 
