@@ -124,7 +124,19 @@ Every audited open-weight model is inventoried across 21 orthogonal extraction a
 - **Measured on all 40 real `Qwen4-35B-A3B` router gates** (`CEREWORLD_35B_DECOMPOSABILITY_CURVE.json`):
   - Overall single-domain routing overlap = **`0.7575`** (`overall_modularity_index = 0.2425`).
   - Depth gradient: early layers (`0–12`) are most modular (`0.2809`), mid layers (`13–25`) peak in mixing entropy (`0.7019`), and late layers (`26–39`) are most shared (`0.7849` overlap) with strongest cross-domain linear blend fidelity (**`0.7964` cosine**).
-- **Why this matters:** Standard MoE load-balancing losses deliberately entangle domains across experts; raw zero-shot slicing captures `~24%` natural modularity, while keeping the `2.43 GiB` shared core intact + applying per-bank disjoint router steering & verified recovery converts `MoE` into true plug-and-play **Mixture of Modules (`MoM`)**.
+- **Why this matters:** Standard MoE load-balancing losses deliberately entangle domains across experts; raw zero-shot slicing captures `~24%` natural modularity, while keeping the `5.18 GiB` shared core intact + applying per-bank disjoint router steering & verified recovery converts `MoE` into true plug-and-play **Mixture of Modules (`MoM`)**.
+
+### Lesson 9: Why Pretrained `MoE` Accumulates Massive Duplicate Weights (and How `MoM` Fixes It)
+- **Measured live across 4 frontier MoE models:**
+  - `CereWorld-35B` (`CEREWORLD_35B_MOM_OPTIMIZATION_AUDIT.json`): **`54` redundant router pairs (`|cos| > 0.85`)** across our 6 extracted `MoM` banks — concentrated overwhelmingly in high-traffic `hot_logic_code` (**`39` pairs, `max |cos| = 0.9849`**) and `human_edge` (`4` pairs, `0.9814`), vs. only `1` pair in niche `axon_blueprint` (`0.8623`).
+  - Frontier NAS teachers: `DS-V4.1-flash-1017` (`max |cos| = 0.9460`), `Hy4.1-flash` (`0.9215`), `Ling-3.3-flash` (`0.9051`).
+- **5 Root Causes of MoE Weight Duplication:**
+  1. **Load-Balancing Loss (`L_aux`) Forces Hardware Clones:** Penalizing uneven token routing forbids a single expert from taking 30–40% high-frequency syntax/logic traffic — so SGD clones the same high-frequency expert 5–15× across different expert IDs.
+  2. **Top-K Ensembling (`K = 6–8`) Rewards Twin Voting:** Summing `K` experts per token gives an easy variance-reduction win via 2–3 near-duplicate experts rather than `K` orthogonal specialists.
+  3. **Co-Activation Symmetry Collapse:** Co-activated experts receive nearly identical backpropagated gradients and drift into twins.
+  4. **Zero Orthogonality Penalty:** Standard MoE routers penalize uneven load, never collinear router hyperplanes (`cos(W_i, W_j) → 1.0`).
+  5. **Post-Training Distribution Collapse:** SFT/RL narrows the target distribution, pulling formerly distinct pretraining experts onto the same high-reward coding/chat manifold.
+- **How `MoM` Solves It Structurally:** Audit router cosine redundancy per bank, conservatively merge ultra-high twins (`|cos| >= 0.92`) with rollback preserved, offload high-frequency static lookups to `0`-VRAM **TKG** (`0.05–38 ms`) + CPU **Engram** (`0.31 ms` batch-64) and exact rules to **`.ax` `NC-06` compiled circuits**, and size each specialist bank elastically to actual domain complexity (compressing all 6 `CereWorld-35B` banks from `26.27 GiB` BF16 → `13.66 GiB` FP8 / `7.35 GiB` INT4).
 
 ---
 
