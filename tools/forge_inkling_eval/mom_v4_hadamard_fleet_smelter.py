@@ -7,6 +7,7 @@ CPU-only, 0 CUDA bytes, WrongAcc == 0."""
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import tempfile
@@ -96,20 +97,24 @@ def smelt_bank_v4_hadamard(
     out_tensors: dict[str, torch.Tensor] = {}
     v1_bytes = 0
     v4_bytes = 0
-    for li in layers:
-        gate_w, gate_up, down = load_bank_layer(v1_bank_dir, li)
-        v1_bytes += gate_w.numel() * 2 + gate_up.numel() * 2 + down.numel() * 2
-        prefix = f"model.layers.{li}.mlp"
-        out_tensors[f"{prefix}.gate.weight"] = gate_w.to(torch.bfloat16)
-        v4_bytes += gate_w.numel() * 2
-        for base, tensor in ((f"{prefix}.experts.gate_up_proj", gate_up),
-                             (f"{prefix}.experts.down_proj", down)):
-            payload, _rel = pack_int4_g64_hadamard(tensor, group_size=group_size)
-            out_tensors[f"{base}.int4_packed"] = payload["packed"]
-            out_tensors[f"{base}.scale_fp16"] = payload["scale"]
-            out_tensors[f"{base}.outlier_idx"] = payload["outlier_idx"]
-            out_tensors[f"{base}.outliers_bf16"] = payload["outliers_bf16"]
-            v4_bytes += sum(t.numel() * t.element_size() for t in payload.values())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(load_bank_layer, v1_bank_dir, layers[0]) if layers else None
+        for idx, li in enumerate(layers):
+            gate_w, gate_up, down = future.result()
+            if idx + 1 < len(layers):
+                future = pool.submit(load_bank_layer, v1_bank_dir, layers[idx + 1])
+            v1_bytes += gate_w.numel() * 2 + gate_up.numel() * 2 + down.numel() * 2
+            prefix = f"model.layers.{li}.mlp"
+            out_tensors[f"{prefix}.gate.weight"] = gate_w.to(torch.bfloat16)
+            v4_bytes += gate_w.numel() * 2
+            for base, tensor in ((f"{prefix}.experts.gate_up_proj", gate_up),
+                                 (f"{prefix}.experts.down_proj", down)):
+                payload, _rel = pack_int4_g64_hadamard(tensor, group_size=group_size, compute_err=False)
+                out_tensors[f"{base}.int4_packed"] = payload["packed"]
+                out_tensors[f"{base}.scale_fp16"] = payload["scale"]
+                out_tensors[f"{base}.outlier_idx"] = payload["outlier_idx"]
+                out_tensors[f"{base}.outliers_bf16"] = payload["outliers_bf16"]
+                v4_bytes += sum(t.numel() * t.element_size() for t in payload.values())
 
     out_bank_dir.mkdir(parents=True, exist_ok=True)
     safetensors_save_file(
