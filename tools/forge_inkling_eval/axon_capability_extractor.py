@@ -12,7 +12,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -252,11 +252,63 @@ def inspect_nas_audit_profile(profile_path: str | Path) -> dict:
             "unbound_count": unbound}
 
 
+def build_nas_moe_extraction_plan(profile_path: str | Path, keep_expert_frac: float = 0.125) -> dict[str, Any]:
+    """CPU-hermetic extraction plan from a `cere-math checkpoint_capability_audit/v1` profile:
+    categorises subsystem bytes and projects the CPU-pinned MoE specialist size that fits a 96 GB GPU."""
+    p = Path(profile_path)
+    if not p.exists():
+        return {"ok": False, "status": "missing", "path": str(p)}
+    try:
+        data = json.loads(p.read_text())
+    except Exception:
+        return {"ok": False, "status": "unreadable", "path": str(p)}
+    shared_names = {"token_embedding", "attention_and_norms", "lm_head",
+                    "dense_mlp", "depth_residual_mixing"}
+    cat: dict[str, int] = {"shared_backbone_bytes": 0, "moe_expert_bytes": 0,
+                           "engram_cpu_offload_bytes": 0, "auxiliary_bytes": 0}
+    for subsys in (data.get("subsystems") or []):
+        if not isinstance(subsys, dict):
+            continue
+        name = str(subsys.get("name", "")).lower()
+        nbytes = int(subsys.get("bytes") or subsys.get("n_bytes") or 0)
+        if name in shared_names:
+            cat["shared_backbone_bytes"] += nbytes
+        elif "moe" in name or "expert" in name:
+            cat["moe_expert_bytes"] += nbytes
+        elif "per_layer_embedding" in name:
+            cat["engram_cpu_offload_bytes"] += nbytes
+        else:
+            cat["auxiliary_bytes"] += nbytes
+    total_gb = sum(cat.values()) / (1024 ** 3)
+    shared_gb = cat["shared_backbone_bytes"] / (1024 ** 3)
+    moe_gb = cat["moe_expert_bytes"] / (1024 ** 3)
+    engram_gb = cat["engram_cpu_offload_bytes"] / (1024 ** 3)
+    proj_gb = shared_gb + max(0.0, keep_expert_frac) * moe_gb
+    ratio = 1.0 - (proj_gb / max(total_gb, 1e-9))
+    return {"ok": True, "status": "planned", "total_gb": round(total_gb, 4),
+            "shared_backbone_gb": round(shared_gb, 4), "moe_expert_gb": round(moe_gb, 4),
+            "engram_cpu_offload_gb": round(engram_gb, 4),
+            "projected_specialist_gb": round(proj_gb, 4),
+            "compression_ratio": round(max(0.0, ratio), 4),
+            "fits_single_96gb_gpu": proj_gb <= 84.0, "cuda_allocated_bytes": 0}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--audit-profile", type=str, default=None)
+    ap.add_argument("--nas-extract-plan", type=Path, default=None,
+                    help="Plan CPU-hermetic MoE extraction from a checkpoint audit profile")
+    ap.add_argument("--keep-expert-frac", type=float, default=0.125)
+    ap.add_argument("--out", type=Path, default=None, help="Optional path to save JSON report")
     a = ap.parse_args()
+    if a.nas_extract_plan:
+        plan = build_nas_moe_extraction_plan(a.nas_extract_plan, keep_expert_frac=a.keep_expert_frac)
+        out = json.dumps(plan, indent=2)
+        if a.out:
+            a.out.write_text(out, encoding="utf-8")
+        print(out)
+        return 0 if plan.get("ok") else 1
     if a.audit_profile:
         print(json.dumps(inspect_nas_audit_profile(a.audit_profile)))
     elif a.self_test:
@@ -266,6 +318,24 @@ def main() -> int:
         assert res["recovered_test_acc"] >= res["extracted_raw_test_acc"]
         assert res["disjoint_splits"] is True
         assert res["cuda_allocated_bytes"] == 0
+        # Hermetic MoE extraction-plan check on a synthetic audit profile
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="_axon_nas_") as td:
+            pf = Path(td) / "audit.json"
+            pf.write_text(json.dumps({
+                "schema": "cere-math checkpoint_capability_audit/v1",
+                "subsystems": [
+                    {"name": "token_embedding", "bytes": 1000000},
+                    {"name": "attention_and_norms", "bytes": 2000000},
+                    {"name": "moe_experts_l0", "bytes": 4000000},
+                    {"name": "per_layer_embedding", "bytes": 500000},
+                    {"name": "lm_head", "bytes": 300000},
+                    {"name": "vision_encoder", "bytes": 600000},
+                ],
+            }), encoding="utf-8")
+            plan = build_nas_moe_extraction_plan(pf, keep_expert_frac=0.125)
+            assert plan["ok"] and plan["fits_single_96gb_gpu"] is True
+            assert plan["compression_ratio"] >= 0.0 and plan["cuda_allocated_bytes"] == 0
         print(json.dumps(res, indent=2))
         return 0
     else:

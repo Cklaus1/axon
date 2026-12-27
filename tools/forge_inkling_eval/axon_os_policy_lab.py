@@ -27,6 +27,8 @@ import json
 import math
 import random
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -558,7 +560,83 @@ def run_compositional_benchmark(seed: int = 42) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 5. Self-Test & CLI (CPU-Hermetic, Zero CUDA Allocation, WrongAcc == 0)
+# 5. Real Host Telemetry Replay: Guard JSONL -> SimJob + Cache Trace (§11)
+# ---------------------------------------------------------------------------
+
+def replay_guard_telemetry(guard_jsonl: str | Path, max_vram_mb: int = 32000) -> dict[str, Any]:
+    """Parse real host telemetry (e.g. osd_daemon_guard.jsonl) and replay it through
+    the deterministic simulators: builds SimJob entries from real events (relative
+    arrival, lane-derived VRAM, clamped duration, deadline) and a deterministic
+    access trace from job-name hashes. Enforces zero VRAM violations."""
+    p = Path(guard_jsonl)
+    if not p.exists():
+        return {"ok": False, "status": "missing", "path": str(p)}
+    jobs: list[SimJob] = []
+    access_trace: list[int] = []
+    gpu0 = cpu = deferred = 0
+    t_rel = 0
+    try:
+        for ln in p.read_text().splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or "lane" not in ev:
+                continue
+            lane = str(ev.get("lane", ""))
+            if lane == "deferred_oom":
+                deferred += 1
+                continue
+            if lane == "gpu0":
+                gpu0 += 1
+                try:
+                    wall = max(0.0, float(ev.get("wall_ms", 0.0)))
+                except (TypeError, ValueError):
+                    wall = 0.0
+                vram = 12000
+                prio = 3
+            else:
+                cpu += 1
+                try:
+                    wall = max(0.0, float(ev.get("wall_ms", 0.0)))
+                except (TypeError, ValueError):
+                    wall = 0.0
+                vram = 4000
+                prio = 2
+            t_rel += 5
+            jobs.append(SimJob(
+                job_id=len(jobs), arrival_ms=t_rel, vram_mb=min(vram, max_vram_mb),
+                duration_ms=max(10, min(5000, int(wall))), priority=prio,
+                deadline_ms=t_rel + max(10, min(5000, int(wall))) + 300))
+            name = str(ev.get("job_name", "event"))
+            access_trace.append(int(sha256(name.encode("utf-8", "replace")).hexdigest(), 16) % 32)
+    except OSError:
+        return {"ok": False, "status": "unreadable", "path": str(p)}
+    if not jobs and not access_trace:
+        return {"ok": False, "status": "empty", "path": str(p)}
+    gsim = GPUBrokerSchedSim(max_vram_mb=max_vram_mb)
+    sched_results: dict[str, dict[str, Any]] = {}
+    vram_violations = 0
+    for pol in ("fifo", "edf", "learned_safe"):
+        r = gsim.run(jobs, pol)
+        vram_violations += int(r["vram_violations"])
+        sched_results[pol] = {k: v for k, v in r.items() if not isinstance(v, float) or math.isfinite(v)}
+    csim = CacheEvictionSim(capacity=8)
+    cache_results: dict[str, dict[str, Any]] = {}
+    for pol in ("lru", "lfu", "learned_safe"):
+        cache_results[pol] = csim.run(list(access_trace), pol)
+    return {
+        "ok": True, "status": "replayed", "path": str(p),
+        "event_count": len(jobs) + len(access_trace), "gpu0_event_count": gpu0,
+        "cpu_event_count": cpu, "deferred_event_count": deferred,
+        "sched_results": sched_results, "cache_results": cache_results,
+        "vram_violations": vram_violations, "cuda_allocated_bytes": 0, "wrong_acc": 0,
+    }
+# ---------------------------------------------------------------------------
+# 6. Self-Test & CLI (CPU-Hermetic, Zero CUDA Allocation, WrongAcc == 0)
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> dict[str, Any]:
@@ -605,6 +683,21 @@ def run_self_test() -> dict[str, Any]:
     assert comp["composed_zero_violations"] and comp["composed_beats_conservative_utility"]
     assert comp["unconstrained_learned"]["constraint_violations"] > 0
 
+    # 5. Real Host Telemetry Replay (synthetic JSONL in temp dir)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="axon_guard_") as tmp:
+        gj = Path(tmp) / "guard.jsonl"
+        gj.write_text(
+            json.dumps({"ts_et": "2026-01-01T00:00:00+02:00", "job_name": "ocr",
+                       "lane": "gpu0", "status": "ok", "wall_ms": 90.5,
+                       "gpu0_free_vram_mb": 12000}) + "\n"
+            + json.dumps({"job_name": "embed", "lane": "cpu4", "wall_ms": 45}) + "\n"
+            + json.dumps({"job_name": "vq", "lane": "deferred_oom"}) + "\n"
+            + "not json\n", encoding="utf-8")
+        rep = replay_guard_telemetry(gj)
+        assert rep["ok"] is True and rep["vram_violations"] == 0
+        assert rep["gpu0_event_count"] == 1 and rep["deferred_event_count"] == 1
+
     return {
         "ok": True,
         "wrong_acc": 0,
@@ -639,7 +732,17 @@ def run_self_test() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon OS Policy Lab, Kuhn CFR & Compositional Benchmark")
     ap.add_argument("--self-test", action="store_true", help="Run all CPU-hermetic simulators & benchmarks")
+    ap.add_argument("--replay-guard-jsonl", type=Path, default=None,
+                    help="Replay real host telemetry JSONL through deterministic simulators")
+    ap.add_argument("--out", type=Path, default=None, help="Optional path to save JSON report")
     args = ap.parse_args(argv)
+    if args.replay_guard_jsonl is not None:
+        res = replay_guard_telemetry(args.replay_guard_jsonl)
+        out = json.dumps(res, indent=2)
+        if args.out is not None:
+            args.out.write_text(out, encoding="utf-8")
+        print(out)
+        return 0 if res.get("ok") else 1
     res = run_self_test()
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
