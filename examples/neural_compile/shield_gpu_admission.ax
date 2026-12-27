@@ -1,0 +1,6 @@
+type VramGb = int where _ >= 0 && _ <= 96
+type Prio = int where _ >= 0 && _ <= 5
+
+fn admit_gpu_job(blocked: bool, vram_req: VramGb, free_vram: VramGb, prio: Prio) -> bool {
+    !blocked && vram_req <= free_vram && (prio >= 2 || vram_req <= 16)
+}

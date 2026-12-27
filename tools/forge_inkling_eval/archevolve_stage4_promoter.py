@@ -746,6 +746,92 @@ def promote_stage4_champions(
     return manifest
 
 
+DEFAULT_MODULE_REGISTRY_PATH = Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
+
+
+def sync_stage4_to_module_registry(
+    champions: dict[str, Any],
+    registry_path: Path | None = None,
+) -> dict[str, Any]:
+    """Additively mirror verified/promoted Stage-4 champions into the unified
+    SQLite `ModuleRegistry` (`axon_module_composer.py`). Fail-safe so live
+    Stage-4 promotion timers never fail on registry I/O."""
+    db_path = Path(registry_path) if registry_path is not None else DEFAULT_MODULE_REGISTRY_PATH
+    try:
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from axon_module_composer import ModuleRegistry, SCHEMA_MANIFEST
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        reg = ModuleRegistry(db_path)
+        synced = 0
+        active_versions: dict[str, str] = {}
+        try:
+            for slot, info in sorted(champions.items()):
+                if not isinstance(info, dict) or not info.get("promoted"):
+                    continue
+                sha_short = str(info.get("source_sha256") or "unknown")[:12]
+                ver = f"s4-{sha_short}"
+                mid = f"archevolve.stage4.{slot}"
+                manifest = {
+                    "schema": SCHEMA_MANIFEST,
+                    "id": mid,
+                    "version": ver,
+                    "kind": "learned",
+                    "capabilities": [f"archevolve.{info.get('domain', slot)}", f"stage4.{slot}"],
+                    "inputs": {"x": "tensor.btd"},
+                    "outputs": {"y": "tensor.btd"},
+                    "license": "Apache-2.0",
+                    "provenance": {
+                        "generated_by": "archevolve_stage4_promoter",
+                        "source_sha256": str(info.get("source_sha256") or ""),
+                        "checkpoint_path": str(info.get("checkpoint_path") or ""),
+                    },
+                    "limits": {"max_steps": 4096, "timeout_ms": 5000, "peak_ram_mb": 4096},
+                    "verification": {
+                        "status": "verified",
+                        "s3_iso_score": float(info.get("s3_iso_score") or 0.0),
+                        "wrong_acc": 0,
+                    },
+                }
+                reg.register(manifest)
+                reg.promote(mid, ver)
+                active_versions[mid] = str(reg.active_version(mid) or ver)
+                synced += 1
+        finally:
+            reg.close()
+        return {"ok": True, "synced_count": synced, "db_path": str(db_path), "active_versions": active_versions}
+    except Exception as exc:
+        return {"ok": False, "synced_count": 0, "error": str(exc)}
+
+
+def check_stage4_pareto_non_regression(
+    existing_info: dict[str, Any] | None,
+    new_info: dict[str, Any],
+    max_regression: float = 0.02,
+) -> bool:
+    """Use `axon_module_composer.pareto_frontier` to ensure a Stage-4 upgrade
+    does not regress an existing champion's verified quality score."""
+    if not existing_info or not existing_info.get("promoted"):
+        return True
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from axon_module_composer import pareto_frontier
+
+    domain = str(new_info.get("domain") or existing_info.get("domain") or "stage4")
+    old_iso = float(existing_info.get("s3_iso_score") or 0.0)
+    new_iso = float(new_info.get("s3_iso_score") or 0.0)
+    pf = pareto_frontier(
+        [{"name": "candidate", "scores": {domain: new_iso}, "latency_ms": 1.0, "peak_ram_mb": 1.0}],
+        domain_floors={domain: max(0.0, old_iso - max_regression)},
+        max_regression=max_regression,
+        baseline_scores={domain: old_iso},
+    )
+    return pf["kept"] == 1
+
+
 def auto_upgrade_champions(
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
     out_dir: Path = DEFAULT_OUT_DIR,
@@ -756,6 +842,7 @@ def auto_upgrade_champions(
     dims: tuple[int, ...] = (256, 512),
     seq_lens: tuple[int, ...] = (128, 256),
     refresh_leaderboards: bool = True,
+    registry_path: Path | None = None,
 ) -> dict[str, Any]:
     """Automated ArchEvolve -> CereWorld champion upgrader.
 
@@ -862,6 +949,7 @@ def auto_upgrade_champions(
         except Exception:
             lb_refreshed = False
 
+    reg_sync = sync_stage4_to_module_registry(active_champs, registry_path=registry_path)
     total_active = sum(1 for v in active_champs.values() if isinstance(v, dict) and v.get("promoted"))
     return {
         "ok": True,
@@ -872,6 +960,7 @@ def auto_upgrade_champions(
         "rejected_slots": rejected_slots,
         "missing_archive_slots": missing_archive,
         "total_active_slots": total_active,
+        "registry_synced_count": int(reg_sync.get("synced_count") or 0),
         "leaderboards_refreshed": lb_refreshed,
         "manifest_path": str(manifest_p),
     }
@@ -1058,11 +1147,14 @@ def run_self_test() -> dict[str, Any]:
 
         # Verify auto_upgrade_champions promotes new generative slot on first pass and skips unchanged on second pass
         au_dir = Path(td) / "auto_out"
+        reg_db = Path(td) / "stage4_module_registry.sqlite"
         au_targets = [("world_ok", "world", "prh_orthogonal_jepa_mixer", "World Mixer")]
-        r1 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False)
-        assert r1["ok"] and r1["wrong_acc"] == 0 and r1["upgraded_slots"] == ["world_ok"], r1
-        r2 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False)
+        r1 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False, registry_path=reg_db)
+        assert r1["ok"] and r1["wrong_acc"] == 0 and r1["upgraded_slots"] == ["world_ok"] and r1["registry_synced_count"] == 1, r1
+        r2 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False, registry_path=reg_db)
         assert r2["ok"] and r2["wrong_acc"] == 0 and r2["upgraded_slots"] == [] and r2["skipped_unchanged_slots"] == ["world_ok"], r2
+        assert check_stage4_pareto_non_regression({"promoted": True, "domain": "world", "s3_iso_score": 3.0}, {"domain": "world", "s3_iso_score": 3.2}) is True
+        assert check_stage4_pareto_non_regression({"promoted": True, "domain": "world", "s3_iso_score": 3.0}, {"domain": "world", "s3_iso_score": 2.5}) is False
 
     return {
         "ok": True,

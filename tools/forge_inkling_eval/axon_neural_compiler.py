@@ -903,6 +903,62 @@ class HybridCompiledResidual(nn.Module):
         return pred, gate
 
 
+class BatchCompiledTokenMixerSeed(nn.Module):
+    """NC-06 / Option 5: ArchEvolve-compatible `[B, T, D]` token mixer wrapping a
+    frozen compiled `.ax` / IR exact neural invariant around a learnable residual MLP.
+
+    - Strictly preserves `[B, T, D]` for arbitrary variable `B` and `T`.
+    - Compiled weights stay permanently frozen (`requires_grad=False`) with zero drift.
+    - Purely per-token causal (output at `t` depends only on `x[:, t, :]`).
+    """
+
+    def __init__(self, compiled: CompiledNeuralArtifact, d_model: int = 64, n_heads: int = 4) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.compiled = compiled.module
+        for p in self.compiled.parameters():
+            p.requires_grad_(False)
+        self.n_slots = self.compiled.scalar_circuit.n_slots
+        self.in_slots = [self.compiled.scalar_circuit.slot_of[n] for n in self.compiled.scalar_inputs]
+        self.out_slot = self.compiled.scalar_circuit.slot_of[compiled.spec["outputs"][0]]
+        self.in_bounds: list[tuple[float, float]] = []
+        for inp in compiled.spec["inputs"]:
+            if inp["name"] in self.compiled.scalar_inputs:
+                t = inp["type"]
+                if t["kind"] == "bool":
+                    self.in_bounds.append((0.0, 1.0))
+                elif t["kind"] == "bounded_int":
+                    self.in_bounds.append((float(t["min_val"]), float(t["max_val"])))
+                else:
+                    self.in_bounds.append((0.0, float(t.get("n_classes", 2) - 1)))
+        self.norm = nn.LayerNorm(self.d_model)
+        self.res_mlp = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model),
+            nn.SiLU(),
+            nn.Linear(self.d_model, self.d_model),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, dim = x.shape
+        if dim != self.d_model:
+            raise ValueError(f"BatchCompiledTokenMixerSeed expected d_model={self.d_model}, got {dim}")
+        flat_x = x.reshape(bsz * seq_len, dim)
+        state = torch.zeros(bsz * seq_len, self.n_slots, dtype=torch.float64, device=x.device)
+        for col, (slot, (lo, hi)) in enumerate(zip(self.in_slots, self.in_bounds)):
+            src_col = col % dim
+            raw = flat_x[:, src_col].detach().to(torch.float64)
+            if lo == 0.0 and hi == 1.0:
+                quant = (raw >= 0.0).to(torch.float64)
+            else:
+                quant = torch.round(raw.clamp(lo, hi))
+            state[:, slot] = quant
+        with torch.no_grad():
+            gate = self.compiled.scalar_circuit(state)[:, self.out_slot : self.out_slot + 1]
+            gate = gate.reshape(bsz, seq_len, 1).to(x.dtype)
+        return x + gate * self.res_mlp(self.norm(x))
+
+
 # ---------------------------------------------------------------------------
 # 6. Conventional Python Queue-BFS vs. Compiled Tensor-BFS Benchmark
 # ---------------------------------------------------------------------------
@@ -1221,6 +1277,32 @@ def run_self_test() -> dict[str, Any]:
         "gate_wrong_acc": gate_wrong,
         "forbidden_max_leak": forbidden_max_leak,
         "compiled_weight_drift": max_weight_drift,
+    }
+
+    # --- NC-06b: Batched [B, T, D] ArchEvolve TokenMixer Seed ---
+    seed_32 = BatchCompiledTokenMixerSeed(gate_art, d_model=32, n_heads=4)
+    seed_64 = BatchCompiledTokenMixerSeed(gate_art, d_model=64, n_heads=4)
+    x32 = torch.randn(2, 16, 32)
+    x64 = torch.randn(1, 23, 64)
+    snap_64 = {k: v.detach().clone() for k, v in seed_64.compiled.state_dict().items()}
+    opt_seed = torch.optim.Adam([p for p in seed_64.parameters() if p.requires_grad], lr=1e-2)
+    for _ in range(3):
+        opt_seed.zero_grad()
+        y64 = seed_64(x64)
+        F.mse_loss(y64, torch.zeros_like(y64)).backward()
+        opt_seed.step()
+    y32 = seed_32(x32)
+    y64_after = seed_64(x64)
+    seed_drift = max(
+        float((v - snap_64[k]).abs().max().item())
+        for k, v in seed_64.compiled.state_dict().items()
+    )
+    assert y32.shape == x32.shape and y64_after.shape == x64.shape
+    assert bool(torch.isfinite(y32).all()) and bool(torch.isfinite(y64_after).all())
+    assert seed_drift == 0.0
+    checks["nc06_batched_seed"] = {
+        "shapes_verified": [[2, 16, 32], [1, 23, 64]],
+        "compiled_weight_drift": seed_drift,
     }
 
     # --- Conventional Python BFS vs. Compiled Tensor BFS Benchmark ---
