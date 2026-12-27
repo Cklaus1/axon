@@ -18,8 +18,10 @@ Provides one canonical entrypoint across all live CereStrat domains (`chess`, `c
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
+import threading
 import sys
 import tempfile
 import time
@@ -119,6 +121,23 @@ class CereStratGateway:
         self._c4_model: CereStratDreamerNet | None = None
         self._ops_model: MultiAgentOpsDreamerNet | None = None
         self._kuhn_table: dict[str, list[tuple[int, float]]] | None = None
+        self._sf_lock = threading.Lock()
+        self._sf_engine: SafeUCIEngine | None = None
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        with self._sf_lock:
+            eng, self._sf_engine = self._sf_engine, None
+        if eng is not None:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+    def _get_sf_engine(self) -> SafeUCIEngine:
+        if self._sf_engine is None:
+            self._sf_engine = SafeUCIEngine(self._stockfish_bin, setoptions={"Threads": 2, "Hash": 64})
+        return self._sf_engine
 
     def _get_c4_model(self) -> CereStratDreamerNet:
         if self._c4_model is None:
@@ -206,8 +225,17 @@ class CereStratGateway:
         unc = 0.25 if scored[0][0] > 0 else 0.72
         rationale = f"Fast tactical dreamer selected {chosen} ({scored[0][2]}, score={scored[0][0]:.0f})."
         if self._use_external and budget_ms >= 50.0 and self._stockfish_bin.is_file():
-            with SafeUCIEngine(self._stockfish_bin, setoptions={"Threads": 2, "Hash": 64}) as sf:
-                res = sf.analyze(fen, nodes=1500, timeout_s=max(2.0, budget_ms / 100.0), new_game=True)
+            res = None
+            for _attempt in range(2):
+                try:
+                    with self._sf_lock:
+                        res = self._get_sf_engine().analyze(fen, nodes=1500, timeout_s=max(2.0, budget_ms / 100.0), new_game=True)
+                    break
+                except (RuntimeError, TimeoutError):
+                    self.close()
+                    if _attempt == 1:
+                        raise
+            assert res is not None
             chosen = str(res["bestmove"])
             oracle_invoked = True
             tier = 4

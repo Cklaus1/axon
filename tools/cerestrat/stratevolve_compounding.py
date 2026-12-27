@@ -32,7 +32,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU-only guard: must precede torch import
 import torch  # noqa: E402
+assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
 import torch.nn.functional as F  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
@@ -43,6 +45,7 @@ from tools.cerestrat.dreamer_core import (  # noqa: E402
     dream_mcts_plan,
     encode_connect4_obs,
     twohot_cross_entropy,
+    twohot_encode,
 )
 from tools.cerestrat.games import ConnectFourEnv  # noqa: E402
 from tools.cerestrat.multiagent_ops_env import (  # noqa: E402
@@ -187,12 +190,18 @@ def _train_c4_generation(
 
     n = obs_all.shape[0]
     batch_size = min(64, max(8, n))
+    n_epochs = max(1, int(epochs))
     opt = torch.optim.Adam(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_epochs, eta_min=3e-4)
+    ema_enc = copy.deepcopy(model.encoder)
+    for p_ema in ema_enc.parameters():
+        p_ema.requires_grad_(False)
+    ema_enc.eval()
     loss_start: float | None = None
     loss_end = 0.0
 
     model.train()
-    for ep_i in range(max(1, int(epochs))):
+    for ep_i in range(n_epochs):
         perm = torch.randperm(n, generator=torch.Generator().manual_seed(int(seed) + ep_i))
         ep_sum = 0.0
         nb = 0
@@ -202,13 +211,17 @@ def _train_c4_generation(
             p_log, v1_log, v2_log = model.predict(z0)
             z1_p, r_log, d_log = model.step_latent(z0, act_all[b])
             with torch.no_grad():
-                z1_t = model.encode(nxt_all[b])
+                z1_t = ema_enc(nxt_all[b].to(torch.float32))
 
             l_pol = -(pol_all[b] * F.log_softmax(p_log, dim=-1)).sum(dim=-1).mean()
-            l_val = 0.5 * (
-                twohot_cross_entropy(v1_log, val_all[b], model.bins)
-                + twohot_cross_entropy(v2_log, val_all[b], model.bins)
-            )
+            target_v = twohot_encode(val_all[b], model.bins)
+
+            def _masked_ce(logits: torch.Tensor) -> torch.Tensor:
+                per = -(target_v * F.log_softmax(logits, dim=-1)).sum(dim=-1)
+                mask = (torch.rand(per.shape[0], device=per.device) < 0.75).to(per.dtype)
+                return (per * mask).sum() / mask.sum() if mask.sum() > 0 else per.mean()
+
+            l_val = 0.5 * (_masked_ce(v1_log) + _masked_ce(v2_log))
             l_dyn = F.mse_loss(z1_p, z1_t) + (1.0 - F.cosine_similarity(z1_p, z1_t, dim=-1).mean())
             l_rew = twohot_cross_entropy(r_log, rew_all[b], model.bins)
             l_done = F.binary_cross_entropy_with_logits(d_log, done_all[b])
@@ -218,8 +231,12 @@ def _train_c4_generation(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
+            with torch.no_grad():
+                for p_ema, p_live in zip(ema_enc.parameters(), model.encoder.parameters()):
+                    p_ema.mul_(0.98).add_(p_live, alpha=0.02)
             ep_sum += float(loss.item())
             nb += 1
+        scheduler.step()
         avg = ep_sum / float(max(1, nb))
         if loss_start is None:
             loss_start = avg

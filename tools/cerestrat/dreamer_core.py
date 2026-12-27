@@ -153,6 +153,13 @@ class CereStratDreamerNet(nn.Module):
             nn.SiLU(),
             nn.Linear(d, self.NUM_BINS),
         )
+        # Frozen non-persistent randomized prior buffers (Osband et al.):
+        # keeps state_dict() 100% strict=True compatible with existing NAS checkpoints.
+        g1 = torch.Generator().manual_seed(1337)
+        g2 = torch.Generator().manual_seed(1338)
+        self.register_buffer("prior_v1_w", torch.randn(self.NUM_BINS, d, generator=g1) * 0.15, persistent=False)
+        self.register_buffer("prior_v2_w", torch.randn(self.NUM_BINS, d, generator=g2) * 0.15, persistent=False)
+        self.prior_scale = 0.15
 
     def param_size_mb(self) -> float:
         total_bytes = sum(p.numel() * p.element_size() for p in self.parameters())
@@ -172,7 +179,11 @@ class CereStratDreamerNet(nn.Module):
         return z_next, self.reward_head(z_next), self.done_head(z_next).squeeze(-1)
 
     def predict(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.policy_head(z), self.value_head_1(z), self.value_head_2(z)
+        return (
+            self.policy_head(z),
+            self.value_head_1(z) + self.prior_scale * F.linear(z, self.prior_v1_w),
+            self.value_head_2(z) + self.prior_scale * F.linear(z, self.prior_v2_w),
+        )
 
     def value_and_uncertainty(
         self,
@@ -239,18 +250,13 @@ def dream_mcts_plan(
     root = _DreamNode(z=z0, depth=0)
     dream_nodes = 1
 
-    # Expand root across strictly legal actions in latent space
-    for a in legal:
-        z_next, r_log, d_log = model.step_latent(z0, torch.tensor([a]))
-        r_pred = float(twohot_decode(r_log, model.bins)[0].item())
-        d_prob = float(torch.sigmoid(d_log[0]).item())
-        root.children[a] = _DreamNode(
-            z=z_next,
-            depth=1,
-            prior=float(root_priors[a].item()),
-            reward=r_pred,
-            done_prob=d_prob,
-        )
+    # Batched root expansion: ONE step_latent + ONE twohot_decode for all legal actions.
+    _cands = torch.tensor(legal, dtype=torch.long)
+    _z_next, _r_log, _d_log = model.step_latent(z0.expand(len(legal), -1), _cands)
+    _r_pred = twohot_decode(_r_log, model.bins)
+    _d_prob = torch.sigmoid(_d_log)
+    for _i, a in enumerate(legal):
+        root.children[a] = _DreamNode(z=_z_next[_i].unsqueeze(0), depth=1, prior=float(root_priors[a].item()), reward=float(_r_pred[_i].item()), done_prob=float(_d_prob[_i].item()))
         dream_nodes += 1
     root.expanded = True
 
@@ -280,15 +286,12 @@ def dream_mcts_plan(
             priors = torch.softmax(p_l, dim=-1)[0]
             # Expand top-3 latent branches to keep CPU dreaming ultra-fast
             top_actions = torch.topk(priors, k=min(3, model.NUM_ACTIONS)).indices.tolist()
-            for a in top_actions:
-                z_next, r_log, d_log = model.step_latent(cur.z, torch.tensor([int(a)]))
-                cur.children[int(a)] = _DreamNode(
-                    z=z_next,
-                    depth=cur.depth + 1,
-                    prior=float(priors[int(a)].item()),
-                    reward=float(twohot_decode(r_log, model.bins)[0].item()),
-                    done_prob=float(torch.sigmoid(d_log[0]).item()),
-                )
+            _cands = torch.tensor(top_actions, dtype=torch.long)
+            _z_next, _r_log, _d_log = model.step_latent(cur.z.expand(len(top_actions), -1), _cands)
+            _r_pred = twohot_decode(_r_log, model.bins)
+            _d_prob = torch.sigmoid(_d_log)
+            for _i, a in enumerate(top_actions):
+                cur.children[int(a)] = _DreamNode(z=_z_next[_i].unsqueeze(0), depth=cur.depth + 1, prior=float(priors[int(a)].item()), reward=float(_r_pred[_i].item()), done_prob=float(_d_prob[_i].item()))
                 dream_nodes += 1
             cur.expanded = True
 
@@ -531,9 +534,13 @@ def train_dreamer_from_oracle(
                 z1_tgt = model.encode(next_obs_all[b])
 
             loss_pol = -(pol_all[b] * F.log_softmax(p_log, dim=-1)).sum(dim=-1).mean()
-            # Slightly jittered bootstrap sub-weights across V1/V2 to preserve calibrated ensemble diversity
-            loss_v1 = twohot_cross_entropy(v1_log, val_all[b], model.bins)
-            loss_v2 = twohot_cross_entropy(v2_log, val_all[b], model.bins)
+            # Independent Bernoulli(0.75) bootstrap masks per critic; fallback to mean if mask-sum==0.
+            def _masked_ce(logits: torch.Tensor) -> torch.Tensor:
+                per = -(twohot_encode(val_all[b], model.bins) * F.log_softmax(logits, dim=-1)).sum(dim=-1)
+                mask = (torch.rand(per.shape[0], device=per.device) < 0.75).to(per.dtype)
+                return (per * mask).sum() / mask.sum() if mask.sum() > 0 else per.mean()
+            loss_v1 = _masked_ce(v1_log)
+            loss_v2 = _masked_ce(v2_log)
             loss_dyn = F.mse_loss(z1_pred, z1_tgt) + (1.0 - F.cosine_similarity(z1_pred, z1_tgt, dim=-1).mean())
             loss_rew = twohot_cross_entropy(r_log, rew_all[b], model.bins)
             loss_done = F.binary_cross_entropy_with_logits(d_log, done_all[b])
