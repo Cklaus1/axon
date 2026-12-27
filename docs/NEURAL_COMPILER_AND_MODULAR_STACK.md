@@ -1,0 +1,156 @@
+# Axon Neural Compiler & Modular Intelligence Stack — Architecture, Usage & Empirical Lessons
+
+**Date:** 2026-12-27 | **Scope:** Weight-Space Compilation (`axon neural-compile` / `NC-01–NC-06`), Unified Module Registry & Diversity Composer, 21-Axis Frontier Model Capability Extraction, Trace-Driven OS Policy Lab, and Split-Tier Engram+IHC Scaling Findings.
+
+---
+
+## 1. Architecture Overview
+
+Axon's Modular Intelligence Stack combines three complementary computational substrates under one versioned, verifiable, rollback-safe contract:
+
+1. **Exact deterministic code & compiled weight circuits** for hard rules, invariants, safety gates, and finite state machines (`axon-core`, `axon neural-compile`, `axon_neural_compiler.py`).
+2. **Learned neural specialists, grafts & hidden-state critics** for perception, statistical prediction, and judgment (`CereWorld-35B`, ArchEvolve Stage-4 champions, DFly speculative drafter, 6-head critics).
+3. **Search, optimization & verifier-gated offline dreaming** (`archevolve_code.py`, `archevolve_macro_genome.py`, `axon_os_policy_lab.py`, nightly verified dreamers).
+
+```mermaid
+flowchart TD
+    AX[".ax Refinement-Typed Pure Fn"] --> NC["axon neural-compile (Rust)"]
+    NC --> ST["weights.safetensors + SHA-256 manifest.json"]
+    ST --> PY["axon_neural_compiler.py (NC-01..NC-06)"]
+    PY --> HYB["HybridCompiledResidual / BatchCompiledTokenMixerSeed"]
+    HYB --> AE["ArchEvolve / CereWorld Candidates"]
+    NAS["Audited NAS Open-Weight Models (Ling-3.3 / Hy4.1)"] --> EXT["axon_capability_extractor.py (21-Axis Inventory)"]
+    EXT --> REG["axon_module_composer.py (SQLite Registry + TIES + Pareto Gate)"]
+    AE --> S4["archevolve_stage4_promoter.py"]
+    S4 --> REG
+    TEL["Live Host Telemetry (axon_rsi_guard_events.jsonl)"] --> LAB["axon_os_policy_lab.py (Zero-Mutation Simulators)"]
+```
+
+### Shipped Components
+
+| Component | File(s) | Key Commits |
+|---|---|---|
+| **Native `.ax` → Fixed-Weight Neural Compiler** | `crates/axon-core/src/neural_compile.rs`, `crates/axon-core/src/lib.rs`, `crates/axon-core/src/main.rs`, `examples/neural_compile/shield_gpu_admission.ax` | `16a79a6f2`, `67c639139`, `320d0095b` |
+| **Python Weight-Space Compiler & `NC-06` Hybrid Seeds** | `tools/forge_inkling_eval/axon_neural_compiler.py` | `74acec4d1`, `320d0095b` |
+| **Unified SQLite Module Registry, Workspace V0 & TIES/Pareto Composer** | `tools/forge_inkling_eval/axon_module_composer.py`, `tools/forge_inkling_eval/archevolve_stage4_promoter.py` | `5e1b6c0ca`, `320d0095b` |
+| **21-Axis Frontier Model Capability Inventory & MoE Extractor** | `tools/forge_inkling_eval/axon_capability_extractor.py` | `ffacc7d51`, `a282ce226`, `66a112b33`, `57fe57e36`, `7d4dc0332`, `7a9c14e39`, `229b7e2de`, `6a8d024fe` |
+| **Trace-Driven OS Policy Lab, Kuhn CFR & Compositional Benchmark** | `tools/forge_inkling_eval/axon_os_policy_lab.py` | `feddb7ffc`, `a282ce226`, `66a112b33` |
+| **ArchEvolve Reliability, Monotonic MAP-Elites & Macro Genome Timer** | `tools/forge_inkling_eval/archevolve_llm_topology_synth.py`, `tools/forge_inkling_eval/archevolve_code.py`, `tools/forge_inkling_eval/archevolve_macro_genome.py`, `/etc/systemd/system/axon-archevolve-macro-genome.{service,timer}` | `3f14a7d2b` |
+| **Split-Tier CPU-Table / GPU-Gate Engram+IHC** | `tools/cere_intelligence/engram_ihc_cpu_sidecar.py`, `tools/forge_inkling_eval/axon_train_smallmodel.py` | `98de557a6`, `d9c4a8d81`, `f1c6cab10` |
+
+---
+
+## 2. Quick CLI Usage
+
+### Compile a Pure Refinement-Typed `.ax` Function to Exact Neural Weights
+```bash
+# Build fast interpreter + neural-compile CLI (sub-second, zero LLVM / zero new deps)
+cargo build -p axon-core --no-default-features --bin axon
+
+# Compile pure bounded .ax policy -> standard HuggingFace weights.safetensors + manifest.json
+./target/debug/axon neural-compile examples/neural_compile/shield_gpu_admission.ax \
+  --fn admit_gpu_job \
+  --out /var/lib/axon-forge/telemetry/neural_compiled/shield_gpu_admission \
+  --json
+
+# Load & tamper-verify the Rust-emitted safetensors directly in PyTorch
+python3 tools/forge_inkling_eval/axon_neural_compiler.py \
+  --verify-artifact /var/lib/axon-forge/telemetry/neural_compiled/shield_gpu_admission
+```
+
+### Run All CPU-Hermetic Self-Tests & Live Analytics
+```bash
+# Weight-space compiler (NC-01..NC-04, NC-06 hybrid residual, batched [B,T,D] seed, BFS benchmark)
+python3 tools/forge_inkling_eval/axon_neural_compiler.py --self-test
+
+# Unified SQLite ModuleRegistry, SymbolicWorkspace V0, TIES-merge & strict Pareto gate
+python3 tools/forge_inkling_eval/axon_module_composer.py --self-test
+
+# 21-Axis capability inventory & micro-extractors + live NAS frontier audits
+python3 tools/forge_inkling_eval/axon_capability_extractor.py --self-test
+python3 tools/forge_inkling_eval/axon_capability_extractor.py \
+  --full-inventory /mnt/nas/Models/hf-research/profiles/ling-3.3-flash.audit.json \
+  --out /var/lib/axon-forge/telemetry/NAS_FULL_CAPABILITY_INVENTORY_LING33.json
+python3 tools/forge_inkling_eval/axon_capability_extractor.py \
+  --full-inventory /mnt/nas/Models/hf-research/profiles/tencent-hy4.1-flash.audit.json \
+  --out /var/lib/axon-forge/telemetry/NAS_FULL_CAPABILITY_INVENTORY_HY41.json
+
+# OS Policy Lab (cache/GPU broker simulators, Kuhn CFR exploitability, OOD compositional benchmark)
+python3 tools/forge_inkling_eval/axon_os_policy_lab.py --self-test
+python3 tools/forge_inkling_eval/axon_os_policy_lab.py \
+  --replay-guard-jsonl /var/lib/axon-forge/telemetry/axon_rsi_guard_events.jsonl \
+  --out /var/lib/axon-forge/telemetry/AXON_OS_POLICY_REAL_TRACE_REPORT.json
+```
+
+---
+
+## 3. Canonical 21-Axis Frontier Model Capability Inventory
+
+Every audited open-weight model is inventoried across 21 orthogonal extraction axes in `axon_capability_extractor.py` (`schema: axon.model_capability_inventory/1`):
+
+| # | Axis | Primary Extraction Method | Extractability Class |
+|---|---|---|---|
+| 1 | `structural_subsystems` | Causal ablation + structured pruning | Direct weight harvest |
+| 2 | `domain_skills` | Causal expert ablation + matched-budget RLVR recovery | Direct weight harvest |
+| 3 | `reasoning_frameworks` | Verified trajectory distillation (decompose/verify, search, counterfactuals) | Behavioral distillation |
+| 4 | `metacognition` | Controller + hidden-state calibration/abstention heads (NOT a weight slice) | Direct head harvest |
+| 5 | `latent_verifiers_prm` | Hidden-state step-PRM & failure-mode probe heads | Direct head harvest |
+| 6 | `memory_and_drafters` | Direct harvest of `per_layer_embedding` Engram tables & `speculative_drafter` | Direct weight harvest |
+| 7 | `cross_modal_bridges` | Standalone `vision_encoder` / `audio_encoder` + Workspace V1 latent adapters | Direct weight harvest |
+| 8 | `world_model_priors` | Counterfactual rollout & state-transition distillation | Behavioral distillation |
+| 9 | `steering_and_refusal` | Low-rank activation steering vectors (`~16 KB` each) | Behavioral / activation |
+| 10 | `symbolic_ax_circuits_and_curricula` | Causal circuit refactor → `.ax` → `axon neural-compile` + offline dreaming curricula | Symbolic refactor |
+| 11 | `retrieval_and_sink_heads` | Long-context needle head ablation → KV-cache compression map | Direct metadata harvest |
+| 12 | `moe_router_coactivation_graph` | Unsupervised MoE router-gate clustering across diverse corpora | Direct metadata harvest |
+| 13 | `function_vectors_icl` | Normalized diff-of-means ICL head vector (`~8 KB` per skill) | Activation vector (`extract_function_vector`) |
+| 14 | `outlier_channel_quant_map` | Per-channel kurtosis/max-abs AWQ mask (`1%` BF16 outliers, `99%` INT4/FP8) | Activation mask (`extract_outlier_channel_mask`) |
+| 15 | `latent_reasoning_states` | Pre-solution residual distillation for continuous latent reasoning (`coconut`) | Behavioral distillation |
+| 16 | `taste_and_reward_critics` | Log-prob ratio pairwise DPO critics (code cleanliness, UI/UX, security) | Behavioral distillation |
+| 17 | `domain_subvocab_surgery` | Active domain token pruning on `token_embedding` + `lm_head` | Direct weight surgery (`estimate_subvocab_surgery`) |
+| 18 | `sae_concept_dictionaries` | Sparse Autoencoder monosemantic feature dictionaries | Hidden-rep harvest |
+| 19 | `depth_adaptive_early_exit` | Per-layer logit-lens KL convergence thresholds (`1.4–2×` easy-token speedup) | Direct profile (`estimate_early_exit_layers`) |
+| 20 | `symbolic_knowledge_graphs` | Verifier-checked `(subject, relation, object)` distillation → `research_tkg.sqlite` | Symbolic refactor |
+| 21 | `epistemic_boundary_maps` | Regularized hidden-space Mahalanobis OOD & semantic-entropy boundary | Hidden-rep harvest (`score_epistemic_boundary`) |
+
+### Measured Live NAS Frontier Extraction Footprints (`12.5%` MoE Specialist Budget)
+- **`Ling-3.3-flash`** (`211,321` tensors, `100.0%` audit coverage): **`527.74 GiB` → `75.45 GiB`** (`85.7%` compression: `11.52 GiB` shared backbone + `12.5%` of `511.39 GiB` FP8 MoE experts; **fits 1× 96 GB GPU**) + `0.90 GB` standalone vision encoder.
+- **`Hy4.1-flash`** (`1,968` tensors, `100.0%` audit coverage): **`410.28 GiB` → `45.76 GiB` GPU** (`88.85%` VRAM compression: `10.92 GiB` shared backbone + `12.5%` of `278.67 GiB` MoE experts + `118.20 GiB` CPU-offloadable Engram tables) + `1.70 GB` DFly speculative drafter + `0.93 GB` standalone vision encoder.
+
+---
+
+## 4. Empirical Failures, Root Causes & Engineering Lessons ("Why")
+
+### Lesson 1: Short-Horizon Wins Can Reverse at Longer Horizons (150-Step vs. 500-Step GPU-0 A/B)
+- **What happened:** At `150` steps on `gpu-sweetspot-50m` (`T=1024`), `evolved_macro_2_split_tier` beat `incumbent_gdn_v3` by **`-0.0556 bpb`** (`2.2546` vs. `2.3102`). When scaled to `500` steps (`MACRO_EVOLVED_50M_SPLIT_TIER_500STEP_AB.json`), **`incumbent_gdn_v3` overtook it by `-0.0413 bpb`** (`2.1087` vs. `2.1500` bpb, `100.1K` vs. `70.7K tok/s`, `2,088` vs. `2,554 MiB` VRAM).
+- **Root cause:** Adding CPU Engram tables added `+19.4M` fast-memorizing lookup parameters (`93.4M` vs. `74.0M`), giving an immediate early-training shortcut that reduced backbone gradient signal and hurt 500-step generalization.
+- **Invariant / Rule:** **Never promote a macro architecture on a short-horizon (`<= 150` step) win alone.** Always run a multi-horizon scaling proof (`>= 500` steps) and test late attachment (`--engram-cpu-attach-frac 0.8`) or stronger Engram regularization before replacing an incumbent backbone.
+
+### Lesson 2: Split-Tier CPU-Table / GPU-Gate Hardware Placement (`+65.7%` Speedup)
+- **What happened:** Naive full-CPU Engram sidecar execution caused a `3.9×` training slowdown (`40K` vs `157K tok/s`). Splitting `EngramIHCCPUSidecar.to_split_tier(gate_device)` kept `tables_2gram`/`tables_3gram` strictly pinned to CPU RAM (`0` GPU VRAM for tables) while placing the compact 4-stream IHC gating projections on GPU 0.
+- **Why it worked:** Eliminated the per-step GPU→CPU→GPU `[B, T, 512]` activation copy AND automatically routed the 2D gate matrices into GPU Batched Polar Express NorMuon instead of plain CPU AdamW (`40K → 66.3K–70.7K tok/s`).
+- **Pitfall caught by Dual Code Review:** Never reassign an `nn.Parameter` with `self.gamma = self.gamma.to(dev)` (raises `TypeError: cannot assign FloatTensor as parameter`); always use `self.gamma.data = self.gamma.data.to(dev)`.
+
+### Lesson 3: Neural Compilation Is for Differentiable Hybrid Invariants (`NC-06`), Not Replacing Native Loops
+- **Measured trade-off:** On 25 random 16-node graphs, compiled tensor BFS matched conventional Python queue-BFS with `0/25` errors, but Python BFS took **`0.076–0.137 ms`** vs. eager PyTorch tensor BFS **`3.09–3.60 ms`** (`~26×` slower unbatched).
+- **Where neural compilation wins decisively:** Inside `HybridCompiledResidual` (`NC-06`) and `BatchCompiledTokenMixerSeed`, a frozen `.ax`-compiled exact circuit guarantees **`forbidden_max_leak == 0.0` and `WrongAcc == 0`** even under adversarial `+99.0` gradient targets while the trainable residual drops allowed-region MSE `7.235 → 0.110` (`0.0` compiled weight drift).
+- **Rust-to-PyTorch interop proof:** Standard HuggingFace `safetensors` (`u64 LE header_len + JSON header + raw LE f64`) takes ~50 lines of zero-dependency Rust and achieved **`242/242`** (`clamped_policy`) and **`192/192`** (`shield_gpu_admission.ax`) bit-exact cross-verification (`max_abs_err: 0.0`) when loaded in PyTorch with `strict=True` and SHA-256 tamper verification.
+
+### Lesson 4: Unclamped Intermediates Break Fixed-`M` ReLU `select` Under `--overflow reject`
+- **Root cause:** In `neural_compile.rs`, sizing `big_m = max(|lo|, |hi|) + 1` works when `add`/`sub` clamp intermediates to `[lo, hi]`, but fails silently under `--overflow reject` if an intermediate sum (e.g., `x + y = 10` when `max_val = 5`) enters an `if`/`select` before returning to bounds (`(x + y) - 5 = 5`).
+- **Fix:** Propagate exact per-register magnitude upper bounds `reg_abs_bound` across the SSA DAG and compute `big_m = max(reg_abs_bound[a], reg_abs_bound[b], base_bound) + 1` per `select` node, plus `saturating_add`/`saturating_sub` on `i64` refinement literals.
+
+### Lesson 5: Synthetic Self-Tests Mask Real-Host Schema Drift
+- **What happened:** Both `build_nas_moe_extraction_plan` (checked `name`/`bytes` instead of `cere-math`'s real `subsystem`/`total_bytes`) and `replay_guard_telemetry` (checked `lane == 'deferred_oom'` instead of `status == 'DEFERRED'`, double-counted `event_count`, and omitted `scorer=` on `learned_safe`) passed synthetic `--self-test` and immediately returned wrong/zero numbers on real host files.
+- **Invariant / Rule:** Every analytics/ingestion tool must be validated against **at least one real host artifact** in addition to its hermetic synthetic self-test.
+
+### Lesson 6: Non-Monotonic Archive Writes & Silent Regression Masking
+- **What happened:** `archevolve_code.py` overwrote `ARCHEVOLVE_MAP_ELITES.json` directly, allowing `tabular_synth_gen` to regress `5.52 → 2.56`. Separately, naive average-score promotion can hide single-domain regressions.
+- **Fixes:** Added strict monotonic `merge_elites_monotonic()` in `archevolve_code.py` (`new_iso > old_iso + 1e-9`) and independent per-domain regression gating + exact multi-objective dominance in `axon_module_composer.pareto_frontier()` (wired into `archevolve_stage4_promoter.py` + `axon_module_registry.sqlite`, syncing all `29/29` Stage-4 champions).
+
+### Lesson 7: Bugs Caught by Dual Code Review & `micode` Local-First Discipline
+- **High-signal catches before merge:**
+  1. Null-pointer UB on zero-length slice in `crates/axon-metal/src/ffi.rs` (`axon_metal_engram_ngram_gather_f32`).
+  2. Multi-shape `k_trim` shape bug and non-disjoint mean in `ties_merge_state_dicts` (fixed by per-tensor flattening + exact elementwise agreeing-sign mean).
+  3. Inverted Pareto dominance condition (`olat <= lat or oram <= ram`) that dropped equal clones and dominated faster trade-offs (fixed to `ge_scores and le_cost and strict_better`).
+  4. Broad `except Exception: pass` masking broken self-test assertions in `micode` drafts — always fail loudly in tests.
+  5. `max_tokens=4096` truncation and missing `super().__init__` / `Conv1d` `[B, D, T]` transpose contracts caused `48%` of post-dynamic-shape ArchEvolve LLM synth failures — fixed by bumping `max_tokens → 6144` and adding explicit contract guards.
