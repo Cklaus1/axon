@@ -40,6 +40,23 @@ _FAMILY_TO_BANK = {
     "review": "mom.chimera_suite.coding_8l_20e_hadamard64",
     "tools": "mom.chimera_suite.coding_8l_20e_hadamard64",
 }
+_STRATEGIC_DOMAIN_KEYWORDS = (
+    "chess",
+    "go_",
+    "poker",
+    "imperfect_info",
+    "strategic",
+    "multiagent",
+    "cerestrat",
+    "planning",
+)
+
+
+def _recommended_bank_for(domain: str, chosen_family: str) -> str:
+    dom_l = domain.lower()
+    if any(k in dom_l for k in _STRATEGIC_DOMAIN_KEYWORDS):
+        return "mom.cereworld.bank.strategic_planning_hadamard64"
+    return _FAMILY_TO_BANK.get(chosen_family, "mom.chimera_suite.coding_8l_20e_hadamard64")
 
 
 class SidecarHandler(BaseHTTPRequestHandler):
@@ -170,8 +187,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, {
                     "ok": True,
                     **sel,
-                    "recommended_bank": _FAMILY_TO_BANK.get(
-                        sel["chosen_family"], "mom.chimera_suite.coding_8l_20e_hadamard64"),
+                    "recommended_bank": _recommended_bank_for(domain, str(sel["chosen_family"])),
                     "cuda_allocated_bytes": 0,
                     "wrong_acc": 0,
                 })

@@ -409,10 +409,13 @@ def verify_sidecar_bandit(base_url: str = "http://127.0.0.1:18510") -> dict[str,
             "recommended_bank": sel.get("recommended_bank"),
         }
 
+    chosen_fam = str(selections["multiagent_cyber_routing"]["chosen_family"] or "")
+    if selections["multiagent_cyber_routing"]["recommended_bank"] != MODULE_ID:
+        raise RuntimeError(f"expected strategic bank {MODULE_ID}, got {selections['multiagent_cyber_routing']}")
     fb_req = urllib.request.Request(
         f"{base_url}/v1/mom/bandit/feedback",
         data=json.dumps(
-            {"domain": "multiagent_cyber_routing", "family": "planning", "reward": 0.95, "latency_ms": 1.2}
+            {"domain": "multiagent_cyber_routing", "family": chosen_fam, "reward": 0.95, "latency_ms": 1.2}
         ).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
