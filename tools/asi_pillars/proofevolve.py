@@ -256,8 +256,16 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
 def prove_and_compile_theorem(spec: dict[str, Any], out_dir: Path, seed: int) -> dict[str, Any]:
     """Compile pure `.ax` invariant to `v0` / `AXO-NN-C005` (CX-36) ReLU tensor artifact and
     exhaustively prove it (soundness & completeness + non-vacuous bug-catcher + 1k-v fuzz)."""
+    import shutil
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Clean legacy negative-control scratch files if left behind by older versions.
+    legacy_bug_ax = out_dir / "_buggy.ax"
+    if legacy_bug_ax.exists():
+        legacy_bug_ax.unlink()
+    legacy_bug_dir = out_dir / "_buggy_out"
+    if legacy_bug_dir.exists():
+        shutil.rmtree(legacy_bug_dir)
     ax_file = out_dir / f"{spec['name']}.ax"
     ax_file.write_text(spec["source_ax"])
 
@@ -271,9 +279,8 @@ def prove_and_compile_theorem(spec: dict[str, Any], out_dir: Path, seed: int) ->
         raise ValueError(f"CX-36 readiness verification failed for {out_dir}: {verify_artifact_readiness(out_dir)}")
 
     artifact = load_artifact(out_dir, strict_cx36=True)
-    # --- Non-Vacuous Bug-Catching Proof Check ---
+    # --- Non-Vacuous Bug-Catching Proof Check (isolated temp dir, never pollutes CX-36 out_dir) ---
     if spec["name"] == "solvency_gate":
-        buggy_file = out_dir / "_buggy.ax"
         buggy_ax = (
             "type CashK = int where _ >= 0 && _ <= 100\n"
             "fn solvency_gate(cash_k: CashK, outflow_k: CashK) -> int {\n"
@@ -284,26 +291,30 @@ def prove_and_compile_theorem(spec: dict[str, Any], out_dir: Path, seed: int) ->
             "    }\n"
             "}\n"
         )
-        buggy_file.write_text(buggy_ax)
-        try:
-            subprocess.run(
-                [find_axon_bin(), "neural-compile", str(buggy_file), "--fn", "solvency_gate", "--out", str(out_dir / "_buggy_out"), "--json"],
-                shell=False, check=True, capture_output=True, text=True,
-            )
-            bad_art = load_artifact(out_dir / "_buggy_out", strict_cx36=True)
-            bad_key = str(bad_art.spec["ops"][-1].get("dst", "out"))
-            caught_bug = False
-            for cash_k in range(0, 101):
-                for outflow_k in range(0, 101):
-                    pred = cash_k >= outflow_k + 15
-                    got = bad_art.module.run_inputs({"cash_k": cash_k, "outflow_k": outflow_k})
-                    if int(got.get(bad_key, 0)) != (1 if pred else 0):
-                        caught_bug = True
+        with tempfile.TemporaryDirectory(prefix="proofevolve_neg_") as neg_td:
+            neg_root = Path(neg_td)
+            buggy_file = neg_root / "_buggy.ax"
+            buggy_out = neg_root / "_buggy_out"
+            buggy_file.write_text(buggy_ax)
+            try:
+                subprocess.run(
+                    [find_axon_bin(), "neural-compile", str(buggy_file), "--fn", "solvency_gate", "--out", str(buggy_out), "--json"],
+                    shell=False, check=True, capture_output=True, text=True,
+                )
+                bad_art = load_artifact(buggy_out, strict_cx36=True)
+                bad_key = str(bad_art.spec["ops"][-1].get("dst", "out"))
+                caught_bug = False
+                for cash_k in range(0, 101):
+                    for outflow_k in range(0, 101):
+                        pred = cash_k >= min(outflow_k + 15, 100)
+                        got = bad_art.module.run_inputs({"cash_k": cash_k, "outflow_k": outflow_k})
+                        if int(got.get(bad_key, 0)) != (1 if pred else 0):
+                            caught_bug = True
+                            break
+                    if caught_bug:
                         break
-                if caught_bug:
-                    break
-        except subprocess.CalledProcessError:
-            caught_bug = True
+            except subprocess.CalledProcessError:
+                caught_bug = True
         if not caught_bug:
             raise RuntimeError("PROVER CHECK FAILED: Prover failed to detect injected bug (non-vacuous) for solvency_gate")
 
@@ -374,6 +385,11 @@ def run_self_test() -> dict[str, Any]:
                     "cuda_allocated_bytes": 0,
                 }
             results.append(result)
+        # Re-run solvency_gate into the exact same out_dir to prove repeated --run-live idempotency.
+        solv_spec = next(s for s in THEOREM_SPECS if s["name"] == "solvency_gate")
+        solv_repeat = prove_and_compile_theorem(solv_spec, out_dir / "solvency_gate", 2026)
+        if solv_repeat.get("status") != "verified_and_proved":
+            return {"ok": False, "fail_msg": "solvency_gate repeat compile failed", "cuda_allocated_bytes": 0}
 
         # Idempotent module registration check
         register_proofevolve_module(db_path, out_dir, {

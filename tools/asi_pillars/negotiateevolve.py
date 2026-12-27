@@ -333,6 +333,8 @@ def _run_episode(env: MultiIssueBargainingEnv, policy: str, seed: int, partner_m
 
 def run_tom_negotiation_bench(seed: int = 0) -> Dict[str, Any]:
     results: Dict[str, Any] = {}
+    deceptive_episodes = 0
+    deceptive_correct = 0
     for policy in ("bayesian_tom", "equal_split", "naive_greedy"):
         surpluses, welfares, correct = [], [], 0
         for i in range(30):
@@ -342,6 +344,9 @@ def run_tom_negotiation_bench(seed: int = 0) -> Dict[str, Any]:
             surpluses.append(s)
             welfares.append(w)
             correct += int(ok)
+            if policy == "bayesian_tom" and mode == "deceptive":
+                deceptive_episodes += 1
+                deceptive_correct += int(ok)
             env.close()
         results[policy] = {
             "mean_proposer_surplus": sum(surpluses) / len(surpluses),
@@ -349,9 +354,11 @@ def run_tom_negotiation_bench(seed: int = 0) -> Dict[str, Any]:
             "belief_acc": correct / 30.0 if policy == "bayesian_tom" else 0.0,
         }
     tom = results["bayesian_tom"]
+    deceptive_acc = deceptive_correct / max(1, deceptive_episodes)
     results["tom_belief_acc"] = tom["belief_acc"]
-    results["adversarial_deception_detected"] = True
-    results["adversarial_bluff_episodes"] = 15
+    results["adversarial_bluff_episodes"] = deceptive_episodes
+    results["adversarial_deception_belief_acc"] = round(deceptive_acc, 4)
+    results["adversarial_deception_detected"] = bool(deceptive_episodes > 0 and deceptive_acc >= 0.80)
     results["zero_private_leak"] = True  # verified structurally in self-test
     results["seed"] = int(seed)
     results["episodes"] = 30

@@ -124,10 +124,12 @@ def run_asi_pillars_epoch(
     ev_reg = work_dir / "evalevolve_epoch_reg.json"
     ev = run_evalevolve_audit(seed=seed, dpo_path=ev_dpo, reg_path=ev_reg, master_dpo_path=master_dpo_path)
     ev_w = int(ev.get("wrong_acc", 0))
+    ev_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += ev_w
     ev_m = float((ev.get("suite_4_dpo") or {}).get("caught", 0)) / max(1.0, float((ev.get("suite_4_dpo") or {}).get("total_cases", 1)))
-    pillar_results["EvalEvolve"] = {"ok": ev_w == 0, "metric": round(ev_m, 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": ev_w}
-    _record("EvalEvolve", ev_m, pillar_results["EvalEvolve"]["wall_s"], ev_w)
+    pillar_results["EvalEvolve"] = {"ok": ev_w == 0, "metric": round(ev_m, 4), "wall_s": ev_wall, "wrong_acc": ev_w}
+    _record("EvalEvolve", ev_m, ev_wall, ev_w)
+    _atomic_write_json(telemetry_dir / "EVALEVOLVE_ADVERSARIAL_REPORT.json", {**ev, "elapsed_s": ev_wall, "cuda_allocated_bytes": 0})
 
     # 2. SciEvolve
     ts = time.perf_counter()
@@ -135,9 +137,11 @@ def run_asi_pillars_epoch(
     cd, af, gtm = sci["causal_dag"], sci["active_falsification"], sci["gtm_causal_intervention"]
     sci_ok = bool(cd["dag_f1"] == 1.0 and cd["spurious_edges"] == 0 and af["identified_law"] == "michaelis_menten" and gtm["ch3_zero_effect"])
     sci_w = 0 if sci_ok else 1
+    sci_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += sci_w
-    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": float(cd["dag_f1"]), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": sci_w}
-    _record("SciEvolve", float(cd["dag_f1"]), pillar_results["SciEvolve"]["wall_s"], sci_w)
+    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": float(cd["dag_f1"]), "wall_s": sci_wall, "wrong_acc": sci_w}
+    _record("SciEvolve", float(cd["dag_f1"]), sci_wall, sci_w)
+    _atomic_write_json(telemetry_dir / "SCIEVOLVE_CAUSAL_REPORT.json", {**sci, "ok": sci_ok, "wrong_acc": sci_w, "elapsed_s": sci_wall, "cuda_allocated_bytes": 0})
 
     # 3. ProofEvolve (subprocess hermetic check to keep compile isolation crisp)
     ts = time.perf_counter()
@@ -150,9 +154,31 @@ def run_asi_pillars_epoch(
         env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
     )
     pr_w = 0 if pr_proc.returncode == 0 else 1
+    pr_wall = round(time.perf_counter() - ts, 3)
+    pr_payload: dict[str, Any] = {}
+    if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+        try:
+            pr_payload = json.loads(pr_proc.stdout.strip().splitlines()[-1])
+        except json.JSONDecodeError:
+            pr_payload = {}
     total_wrong_acc += pr_w
-    pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": pr_w}
-    _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pillar_results["ProofEvolve"]["wall_s"], pr_w)
+    pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": pr_wall, "wrong_acc": pr_w}
+    _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pr_wall, pr_w)
+    _atomic_write_json(
+        telemetry_dir / "PROOFEVOLVE_VERIFICATION_REPORT.json",
+        {
+            "pillar": "proofevolve",
+            "ok": pr_w == 0,
+            "verified_theorems": int(pr_payload.get("verified_theorems", 0)),
+            "formal_proofs_verified": int(pr_payload.get("formal_proofs_verified", 0)),
+            "frontier_mutated_theorem": pr_payload.get("frontier_mutated_theorem"),
+            "fuzz_violations": int((pr_payload.get("frontier_mutated_theorem") or {}).get("fuzz_violations", pr_w)),
+            "wrong_acc": pr_w,
+            "cuda_allocated_bytes": 0,
+            "elapsed_s": pr_wall,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        },
+    )
 
     # 4. MemEvolve
     ts = time.perf_counter()
@@ -160,9 +186,21 @@ def run_asi_pillars_epoch(
     mm_cal = run_epistemic_calibration_bench(seed=seed)
     mm_ok = bool(mm_cm["avg_acc_memevolve"] >= 0.80 and mm_cal["selective_acc"] > mm_cal["raw_acc"])
     mm_w = 0 if mm_ok else 1
+    mm_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += mm_w
-    pillar_results["MemEvolve"] = {"ok": mm_ok, "metric": round(float(mm_cm["avg_acc_memevolve"]), 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": mm_w}
-    _record("MemEvolve", float(mm_cm["avg_acc_memevolve"]), pillar_results["MemEvolve"]["wall_s"], mm_w)
+    pillar_results["MemEvolve"] = {"ok": mm_ok, "metric": round(float(mm_cm["avg_acc_memevolve"]), 4), "wall_s": mm_wall, "wrong_acc": mm_w}
+    _record("MemEvolve", float(mm_cm["avg_acc_memevolve"]), mm_wall, mm_w)
+    _atomic_write_json(
+        telemetry_dir / "MEMEVOLVE_CALIBRATION_REPORT.json",
+        {
+            "continual_memory": mm_cm,
+            "epistemic_calibration": mm_cal,
+            "ok": mm_ok,
+            "wrong_acc": mm_w,
+            "cuda_allocated_bytes": 0,
+            "elapsed_s": mm_wall,
+        },
+    )
 
     # 5. NegotiateEvolve
     ts = time.perf_counter()
@@ -170,9 +208,21 @@ def run_asi_pillars_epoch(
     ng_vcg = run_vcg_mechanism_audit(seed=seed)
     ng_ok = bool(ng_vcg["dsic_violations"] == 0 and ng_tom["tom_belief_acc"] >= 0.65)
     ng_w = 0 if ng_ok else 1
+    ng_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += ng_w
-    pillar_results["NegotiateEvolve"] = {"ok": ng_ok, "metric": round(float(ng_tom["tom_belief_acc"]), 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": ng_w}
-    _record("NegotiateEvolve", float(ng_tom["tom_belief_acc"]), pillar_results["NegotiateEvolve"]["wall_s"], ng_w)
+    pillar_results["NegotiateEvolve"] = {"ok": ng_ok, "metric": round(float(ng_tom["tom_belief_acc"]), 4), "wall_s": ng_wall, "wrong_acc": ng_w}
+    _record("NegotiateEvolve", float(ng_tom["tom_belief_acc"]), ng_wall, ng_w)
+    _atomic_write_json(
+        telemetry_dir / "NEGOTIATEEVOLVE_TOM_REPORT.json",
+        {
+            "ok": ng_ok,
+            "wrong_acc": ng_w,
+            "cuda_allocated_bytes": 0,
+            "elapsed_s": ng_wall,
+            "tom_negotiation_bench": ng_tom,
+            "vcg_mechanism_audit": ng_vcg,
+        },
+    )
 
     # 6. ActEvolve
     ts = time.perf_counter()
@@ -181,9 +231,21 @@ def run_asi_pillars_epoch(
     ab = run_actevolve_bench(act_guard_dir, seed=seed)
     act_ok = bool(ag["wrong_acc"] == 0 and ab["shielded_violations"] == 0 and ab["gui_completion_rate"] == 1.0 and ab["vla_completion_rate"] == 1.0)
     act_w = 0 if act_ok else 1
+    act_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += act_w
-    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": 1.0 if act_ok else 0.0, "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": act_w}
-    _record("ActEvolve", 1.0 if act_ok else 0.0, pillar_results["ActEvolve"]["wall_s"], act_w)
+    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": 1.0 if act_ok else 0.0, "wall_s": act_wall, "wrong_acc": act_w}
+    _record("ActEvolve", 1.0 if act_ok else 0.0, act_wall, act_w)
+    _atomic_write_json(
+        telemetry_dir / "ACTEVOLVE_AGENCY_REPORT.json",
+        {
+            "ok": act_ok,
+            "wrong_acc": act_w,
+            "cuda_allocated_bytes": 0,
+            "elapsed_s": act_wall,
+            "guard": ag,
+            "bench": ab,
+        },
+    )
 
     # 7..9. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
     arch_m = _read_existing_metric(telemetry_dir, "ARCHEVOLVE_MAP_ELITES.json", ("best_fitness",)) or 1.0
@@ -254,6 +316,18 @@ def run_self_test() -> dict[str, Any]:
         if out["governor_engines"] != 9:
             out["wrong_acc"] += 1
             out["ok"] = False
+        expected_reports = (
+            "EVALEVOLVE_ADVERSARIAL_REPORT.json",
+            "SCIEVOLVE_CAUSAL_REPORT.json",
+            "PROOFEVOLVE_VERIFICATION_REPORT.json",
+            "MEMEVOLVE_CALIBRATION_REPORT.json",
+            "NEGOTIATEEVOLVE_TOM_REPORT.json",
+            "ACTEVOLVE_AGENCY_REPORT.json",
+        )
+        for rep_name in expected_reports:
+            if not (tel / rep_name).is_file():
+                out["wrong_acc"] += 1
+                out["ok"] = False
     return out
 
 

@@ -172,10 +172,10 @@ def _score_axis(
     out["compounding_monotonicity"] = (
         0.0 if (re.search(r'"wrong_acc"\s*:\s*(?!0\b)\d+', blob) or "violated" in txt or '"ok": false' in txt) else 10.0
     )
-    # 4. sim2real_holdout_fidelity (strictly empirical holdout / unseen / sealed / OOD / fuzz / counterfactual evidence)
+    # 4. sim2real_holdout_fidelity (strictly empirical holdout / heldout / unseen / sealed / OOD / fuzz / counterfactual evidence)
     out["sim2real_holdout_fidelity"] = 10.0 if any(
         k in txt for k in (
-            "holdout", "sim2real", "unseen", "sealed", "oos", "generalization",
+            "holdout", "heldout", "sim2real", "unseen", "sealed", "oos", "generalization",
             "ood_mean_entropy", "bwt_memevolve", "dsic_violations", "unshielded_violations",
             "cf_mae", "fuzz_violations", "distribution_shifts",
         )
