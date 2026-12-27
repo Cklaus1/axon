@@ -587,7 +587,8 @@ def replay_guard_telemetry(guard_jsonl: str | Path, max_vram_mb: int = 32000) ->
             if not isinstance(ev, dict) or "lane" not in ev:
                 continue
             lane = str(ev.get("lane", ""))
-            if lane == "deferred_oom":
+            status = str(ev.get("status", "")).upper()
+            if status.startswith("DEFERRED") or lane == "deferred_oom":
                 deferred += 1
                 continue
             if lane == "gpu0":
@@ -620,17 +621,25 @@ def replay_guard_telemetry(guard_jsonl: str | Path, max_vram_mb: int = 32000) ->
     gsim = GPUBrokerSchedSim(max_vram_mb=max_vram_mb)
     sched_results: dict[str, dict[str, Any]] = {}
     vram_violations = 0
+
+    def _sched_scorer(j: SimJob, now_ms: int) -> float:
+        return float(j.deadline_ms - now_ms) + 0.35 * float(j.duration_ms) - 12.0 * float(j.priority)
+
     for pol in ("fifo", "edf", "learned_safe"):
-        r = gsim.run(jobs, pol)
+        r = gsim.run(jobs, pol, scorer=_sched_scorer)
         vram_violations += int(r["vram_violations"])
         sched_results[pol] = {k: v for k, v in r.items() if not isinstance(v, float) or math.isfinite(v)}
     csim = CacheEvictionSim(capacity=8)
     cache_results: dict[str, dict[str, Any]] = {}
+
+    def _cache_scorer(_k: int, f: dict[str, float]) -> float:
+        return 1.5 * float(f["log_freq"]) - 0.08 * float(f["age"])
+
     for pol in ("lru", "lfu", "learned_safe"):
-        cache_results[pol] = csim.run(list(access_trace), pol)
+        cache_results[pol] = csim.run(list(access_trace), pol, scorer=_cache_scorer)
     return {
         "ok": True, "status": "replayed", "path": str(p),
-        "event_count": len(jobs) + len(access_trace), "gpu0_event_count": gpu0,
+        "event_count": len(jobs), "gpu0_event_count": gpu0,
         "cpu_event_count": cpu, "deferred_event_count": deferred,
         "sched_results": sched_results, "cache_results": cache_results,
         "vram_violations": vram_violations, "cuda_allocated_bytes": 0, "wrong_acc": 0,

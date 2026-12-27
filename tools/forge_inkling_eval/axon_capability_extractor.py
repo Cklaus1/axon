@@ -269,8 +269,8 @@ def build_nas_moe_extraction_plan(profile_path: str | Path, keep_expert_frac: fl
     for subsys in (data.get("subsystems") or []):
         if not isinstance(subsys, dict):
             continue
-        name = str(subsys.get("name", "")).lower()
-        nbytes = int(subsys.get("bytes") or subsys.get("n_bytes") or 0)
+        name = str(subsys.get("subsystem") or subsys.get("name") or "").lower()
+        nbytes = int(subsys.get("total_bytes") or subsys.get("bytes") or subsys.get("n_bytes") or 0)
         if name in shared_names:
             cat["shared_backbone_bytes"] += nbytes
         elif "moe" in name or "expert" in name:
@@ -325,16 +325,17 @@ def main() -> int:
             pf.write_text(json.dumps({
                 "schema": "cere-math checkpoint_capability_audit/v1",
                 "subsystems": [
-                    {"name": "token_embedding", "bytes": 1000000},
-                    {"name": "attention_and_norms", "bytes": 2000000},
-                    {"name": "moe_experts_l0", "bytes": 4000000},
-                    {"name": "per_layer_embedding", "bytes": 500000},
-                    {"name": "lm_head", "bytes": 300000},
-                    {"name": "vision_encoder", "bytes": 600000},
+                    {"subsystem": "token_embedding", "total_bytes": 1000000},
+                    {"subsystem": "attention_and_norms", "total_bytes": 2000000},
+                    {"subsystem": "moe_experts_l0", "total_bytes": 4000000},
+                    {"subsystem": "per_layer_embedding", "total_bytes": 500000},
+                    {"subsystem": "lm_head", "bytes": 300000},
+                    {"subsystem": "vision_encoder", "bytes": 600000},
                 ],
             }), encoding="utf-8")
             plan = build_nas_moe_extraction_plan(pf, keep_expert_frac=0.125)
             assert plan["ok"] and plan["fits_single_96gb_gpu"] is True
+            assert plan["total_gb"] > 0
             assert plan["compression_ratio"] >= 0.0 and plan["cuda_allocated_bytes"] == 0
         print(json.dumps(res, indent=2))
         return 0
