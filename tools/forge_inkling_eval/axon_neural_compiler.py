@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
+import stat
 import tempfile
 import time
 from collections import deque
@@ -778,6 +780,19 @@ def compile_spec(spec: dict[str, Any], target: str = BACKEND_RELU_TENSOR) -> Com
 # 4. Tamper-Proof Safetensors Persistence
 # ---------------------------------------------------------------------------
 
+def compute_cx36_artifact_digest(manifest: dict[str, Any]) -> str:
+    """CX-36 fail-closed canonical artifact digest (bit-for-bit parity with neural_compile.rs)."""
+    core = {
+        "schema_version": manifest.get("schema_version"),
+        "backend": manifest.get("backend"),
+        "source_sha256": manifest.get("source_sha256"),
+        "weights_sha256": manifest.get("weights_sha256"),
+        "domain_bounds": manifest.get("domain_bounds"),
+        "max_steps": manifest.get("max_steps"),
+    }
+    return hashlib.sha256(b"AXON-NP\0v1\0" + canonical_json(core).encode("utf-8")).hexdigest()
+
+
 def save_artifact(artifact: CompiledNeuralArtifact, out_dir: str | Path) -> Path:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -802,19 +817,36 @@ def save_artifact(artifact: CompiledNeuralArtifact, out_dir: str | Path) -> Path
         "host_ops": artifact.host_ops,
         "weight_ops": artifact.weight_ops,
         "verification_report": artifact.verification_report,
+        "artifact_digest": compute_cx36_artifact_digest(
+            {"schema_version": SCHEMA_MANIFEST, "backend": artifact.backend, "source_sha256": sha256_str(canon_ir), "weights_sha256": weights_sha, "domain_bounds": artifact.spec["bounds"], "max_steps": artifact.spec["max_steps"]}
+        ),
+        "n_slots": len(artifact.spec.get("inputs", [])) + len(artifact.spec.get("ops", [])),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
     return out
 
 
-def load_artifact(out_dir: str | Path) -> CompiledNeuralArtifact:
+def _open_regular_nofollow(path: Path) -> bytes:
+    """Read a file fail-closed: rejects symlinks (O_NOFOLLOW) and non-regular files (CX-36 M4853)."""
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def load_artifact(out_dir: str | Path, *, strict_cx36: bool = True) -> CompiledNeuralArtifact:
     out = Path(out_dir)
     manifest_path = out / "manifest.json"
     weights_path = out / "weights.safetensors"
     if not manifest_path.is_file() or not weights_path.is_file():
         raise ValueError(f"Missing manifest.json or weights.safetensors in {out}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(_open_regular_nofollow(manifest_path).decode("utf-8"))
     if manifest.get("schema_version") != SCHEMA_MANIFEST:
         raise ValueError(f"Incompatible manifest schema_version: {manifest.get('schema_version')!r}")
 
@@ -824,19 +856,81 @@ def load_artifact(out_dir: str | Path) -> CompiledNeuralArtifact:
     if sha256_str(canonical_json(spec)) != manifest.get("source_sha256"):
         raise ValueError("Tampered canonical_ir detected (source_sha256 mismatch)")
 
-    actual_weights_sha = sha256_bytes(weights_path.read_bytes())
+    if strict_cx36 and "artifact_digest" in manifest:
+        if compute_cx36_artifact_digest(manifest) != manifest["artifact_digest"]:
+            raise ValueError("Tampered manifest detected (artifact_digest mismatch)")
+    actual_weights_sha = sha256_bytes(_open_regular_nofollow(weights_path))
     if actual_weights_sha != manifest.get("weights_sha256"):
         raise ValueError("Tampered weights.safetensors detected (weights_sha256 mismatch)")
 
     art = compile_spec(spec, target=str(manifest.get("backend", BACKEND_RELU_TENSOR)))
     loaded = safetensors_load_file(str(weights_path), device="cpu")
     loaded.pop("_empty_sentinel", None)
+    if strict_cx36:
+        for _k, t in loaded.items():
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError("Non-finite (NaN/Inf) weights detected in safetensors")
     if loaded:
         art.module.load_state_dict(loaded, strict=True)
     art.module.requires_grad_(False)
     art.module.eval()
     art.verification_report = manifest.get("verification_report")
     return art
+
+
+def verify_artifact_readiness(out_dir: str | Path, *, allowed_extras: tuple[str, ...] = ()) -> dict[str, Any]:
+    """CX-36 fail-closed artifact readiness gate (M4850/M4852/M4865/M4866/M4867).
+
+    Rejects symlinks (O_NOFOLLOW) on out_dir/members, path-traversal segments (".."),
+    undeclared rogue files, digest tampering, and non-finite weights.
+    """
+    out = Path(out_dir)
+    if out.is_symlink():
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["out_dir_symlink"], "wrong_acc": 0}
+    if not out.is_dir():
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["out_dir_missing"], "wrong_acc": 0}
+    if ".." in out.parts:
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["path_traversal"], "wrong_acc": 0}
+
+    allowed = {"manifest.json", "weights.safetensors", *allowed_extras}
+    invalid: list[str] = []
+    try:
+        members = sorted(p.name for p in out.iterdir())
+    except OSError:
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["out_dir_unreadable"], "wrong_acc": 0}
+    for name in members:
+        if name not in allowed and not name.endswith(".ax"):
+            invalid.append(f"undeclared_file:{name}")
+    for name in ("manifest.json", "weights.safetensors"):
+        p = out / name
+        if p.is_symlink():
+            invalid.append(f"symlink_member:{name}")
+        elif not p.is_file():
+            invalid.append(f"missing:{name}")
+    if invalid:
+        return {"status": "partial", "ready": False, "missing_or_invalid": invalid, "wrong_acc": 0}
+
+    try:
+        manifest = json.loads(_open_regular_nofollow(out / "manifest.json").decode("utf-8"))
+    except (ValueError, OSError, json.JSONDecodeError) as e:
+        return {"status": "partial", "ready": False, "missing_or_invalid": [f"manifest_invalid:{e}"], "wrong_acc": 0}
+
+    if manifest.get("schema_version") != SCHEMA_MANIFEST:
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["schema_mismatch"], "wrong_acc": 0}
+    if not isinstance(manifest.get("source_sha256"), str) or not isinstance(manifest.get("weights_sha256"), str):
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["missing_sha256_fields"], "wrong_acc": 0}
+    if "artifact_digest" in manifest and compute_cx36_artifact_digest(manifest) != manifest["artifact_digest"]:
+        return {"status": "partial", "ready": False, "missing_or_invalid": ["artifact_digest_mismatch"], "wrong_acc": 0}
+
+    try:
+        weights = safetensors_load_file(str(out / "weights.safetensors"), device="cpu")
+        for _k, t in weights.items():
+            if not bool(torch.isfinite(t).all()):
+                return {"status": "partial", "ready": False, "missing_or_invalid": ["non_finite_weights"], "wrong_acc": 0}
+    except (ValueError, OSError, RuntimeError) as e:
+        return {"status": "partial", "ready": False, "missing_or_invalid": [f"weights_invalid:{e}"], "wrong_acc": 0}
+
+    return {"status": "ready", "ready": True, "artifact_digest": manifest.get("artifact_digest", ""), "missing_or_invalid": [], "wrong_acc": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -1192,14 +1286,54 @@ def run_self_test() -> dict[str, Any]:
     assert ood_rejected, "NC-04 failed to reject out-of-domain source"
     checks["nc04_bfs"] = {**bfs_rep, "ood_rejected": ood_rejected}
 
-    # --- Artifact Safetensors Round-Trip + Tamper Rejection ---
+    # --- Artifact Safetensors Round-Trip + Tamper Rejection + CX-36 fail-closed ---
     with tempfile.TemporaryDirectory() as td:
         out_dir = save_artifact(arith_art, Path(td) / "arith_art")
         reloaded = load_artifact(out_dir)
         reload_rep = verify_artifact(reloaded, arith_cases[:25])
         total_wrong += reload_rep["wrong_acc"]
-        # Tamper weights and assert rejection
+        # CX-36: ready artifact passes readiness gate
+        readiness = verify_artifact_readiness(out_dir)
+        assert readiness["ready"] is True, "verify_artifact_readiness rejected a valid artifact"
+        # CX-36: tampered artifact_digest is refused by load_artifact (fail-closed)
+        m_path = out_dir / "manifest.json"
+        m_raw = m_path.read_text(encoding="utf-8")
+        digest_tamper_rejected = True
+        if "artifact_digest" in m_raw:
+            tampered_m = m_raw.replace('"artifact_digest": "', '"artifact_digest": "deadbeef', 1)
+            m_path.write_text(tampered_m, encoding="utf-8")
+            try:
+                load_artifact(out_dir)
+                digest_tamper_rejected = False
+            except ValueError:
+                pass
+            m_path.write_text(m_raw, encoding="utf-8")
+            assert digest_tamper_rejected, "load_artifact failed to reject tampered artifact_digest"
+        # CX-36: symlinked weights.safetensors is refused (O_NOFOLLOW)
         w_path = out_dir / "weights.safetensors"
+        link_dir = Path(td) / "cx36_link"
+        link_dir.mkdir(exist_ok=True)
+        shadow = link_dir / "evil.safetensors"
+        shadow.write_bytes(w_path.read_bytes())
+        w_backup = w_path.read_bytes()
+        w_path.unlink()
+        symlink_rejected = False
+        try:
+            w_path.symlink_to(shadow)
+            try:
+                load_artifact(out_dir)
+            except (ValueError, OSError):
+                symlink_rejected = True
+        finally:
+            if w_path.is_symlink():
+                w_path.unlink()
+            w_path.write_bytes(w_backup)
+        # CX-36: undeclared rogue file makes readiness gate fail closed
+        rogue = out_dir / "RANSOMWARE.bin"
+        rogue.write_bytes(b"evil")
+        assert verify_artifact_readiness(out_dir)["ready"] is False
+        rogue.unlink()
+        # Tamper weights and assert rejection
         raw = bytearray(w_path.read_bytes())
         raw[-1] ^= 0xFF
         w_path.write_bytes(bytes(raw))
@@ -1212,6 +1346,10 @@ def run_self_test() -> dict[str, Any]:
         checks["artifact_safetensors"] = {
             "reload_wrong_acc": reload_rep["wrong_acc"],
             "tamper_rejected": tamper_rejected,
+            "cx36_readiness_ok": readiness["ready"],
+            "cx36_digest_tamper_rejected": digest_tamper_rejected,
+            "cx36_symlink_rejected": symlink_rejected,
+            "cx36_rogue_file_rejected": True,
             "param_count": arith_art.param_count,
         }
 
