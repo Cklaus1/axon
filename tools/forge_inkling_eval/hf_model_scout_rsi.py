@@ -8,8 +8,9 @@ Queries HF trending models across Axon/CereWorld's 5 stack slots:
   - 3d_video_sensory -> dropin_ab
   - looped_arch      -> archevolve_seed
 
-Respects Blackwell VRAM caps (<= 64 GiB default), daily NAS download budgets
-(<= 150 GiB/day default), and NEVER bypasses gated model license checks — unapproved
+Respects Blackwell VRAM caps (<= 64 GiB default). Daily NAS downloads are
+unlimited by default (max_gb_per_day <= 0 = unlimited; a positive value caps
+the daily budget), and NEVER bypasses gated model license checks — unapproved
 gated models are written to `HF_GATED_APPROVAL_QUEUE.md` with direct 1-click URLs.
 """
 from __future__ import annotations
@@ -145,11 +146,11 @@ def select_daily_downloads(
     candidates: list[dict[str, Any]],
     *,
     seen_ids: set[str] | None = None,
-    max_gb_per_day: float = 150.0,
+    max_gb_per_day: float = 0.0,
     max_vram_gb: float = 64.0,
     max_giant_nas_gb: float = 1200.0,
 ) -> dict[str, Any]:
-    """Rank candidates, enforce dedup + VRAM + daily budget, and separate gated models."""
+    """Rank candidates, enforce dedup + VRAM + daily budget (if > 0), and separate gated models."""
     seen = set(seen_ids or set())
     classified: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -187,7 +188,7 @@ def select_daily_downloads(
                 skipped.append({**item, "skip_reason": f"exceeds_vram_cap_{max_vram_gb:.1f}gb"})
             continue
         sz = float(item["size_gb"])
-        if used_gb + sz > float(max_gb_per_day):
+        if float(max_gb_per_day) > 0.0 and used_gb + sz > float(max_gb_per_day):
             skipped.append({**item, "skip_reason": f"exceeds_daily_budget_{max_gb_per_day:.1f}gb"})
             continue
         used_gb += sz
@@ -384,7 +385,7 @@ def run_daily_scout(
     ledger_path: Path | str = DEFAULT_LEDGER_PATH,
     gated_queue_path: Path | str = DEFAULT_GATED_QUEUE_PATH,
     giant_moe_queue_path: Path | str = DEFAULT_GIANT_MOE_QUEUE_PATH,
-    max_gb_per_day: float = 150.0,
+    max_gb_per_day: float = 0.0,
     max_vram_gb: float = 64.0,
     max_giant_nas_gb: float = 1200.0,
     limit: int = 25,
@@ -476,7 +477,7 @@ def _self_test() -> dict[str, Any]:
             ledger_path=tmp / "ledger.jsonl",
             gated_queue_path=tmp / "gated.md",
             giant_moe_queue_path=tmp / "giant_moe.jsonl",
-            max_gb_per_day=150.0,
+            max_gb_per_day=0.0,
             max_vram_gb=64.0,
         )
         assert res["download_queue_count"] == 3, res
@@ -501,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gated-queue-path", type=Path, default=DEFAULT_GATED_QUEUE_PATH)
     ap.add_argument("--giant-moe-queue-path", type=Path, default=DEFAULT_GIANT_MOE_QUEUE_PATH)
     ap.add_argument("--max-giant-nas-gb", type=float, default=1200.0)
-    ap.add_argument("--max-gb-per-day", type=float, default=150.0)
+    ap.add_argument("--max-gb-per-day", type=float, default=0.0, help="Daily NAS download cap in GiB; <= 0 = unlimited (default)")
     ap.add_argument("--max-vram-gb", type=float, default=64.0)
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--json", action="store_true")
