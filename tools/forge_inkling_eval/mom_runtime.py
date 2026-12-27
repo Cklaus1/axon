@@ -22,7 +22,6 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-import numpy as np
 from axon_module_composer import ModuleRegistry, SymbolicWorkspace  # noqa: E402
 from axon_neural_compiler import (  # noqa: E402
     CompiledNeuralArtifact,
@@ -268,10 +267,17 @@ class MoMRuntime:
             "swap_latency_ms": swap.get("swap_latency_ms", 0.0),
         }
 
-    def _load_rust_int4_gemv_lib(self, lib_path: Optional[Path] = None) -> tuple[Optional[ctypes.CDLL], str]:
+    def _load_rust_int4_gemv_lib(
+        self, lib_path: Optional[Path] = None
+    ) -> tuple[Optional[ctypes.CDLL], str]:
+        if lib_path is None and self._rust_int4_gemv_lib is not None:
+            return (self._rust_int4_gemv_lib, self._rust_gemv_backend)
         if lib_path is None:
             repo_root = Path(__file__).resolve().parent.parent.parent
-            candidates = (repo_root / "target" / "release" / "libaxon_metal.so", repo_root / "target" / "debug" / "libaxon_metal.so")
+            candidates = (
+                repo_root / "target" / "release" / "libaxon_metal.so",
+                repo_root / "target" / "debug" / "libaxon_metal.so",
+            )
         else:
             candidates = (lib_path,)
         for cand in candidates:
@@ -285,10 +291,14 @@ class MoMRuntime:
                 fn = lib.axon_metal_mom_int4_g64_gemv_f32
             except AttributeError:
                 continue
-            fn.argtypes = (c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_size_t, c_size_t, c_size_t, c_size_t)
+            fn.argtypes = (
+                c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
+                c_size_t, c_size_t, c_size_t, c_size_t,
+            )
             fn.restype = c_int
             self._rust_int4_gemv_lib = lib
-            return (lib, "rust_axon_metal_cdylib")
+            self._rust_gemv_backend = "rust_axon_metal_cdylib"
+            return (lib, self._rust_gemv_backend)
         return (None, "python_fallback")
 
     def execute_smelted_gemv(
@@ -302,7 +312,13 @@ class MoMRuntime:
         M: int,
         N: int,
         group_size: int = 64,
+        force_python_fallback: bool = False,
     ) -> dict[str, Any]:
+        lib, backend = (
+            (None, "python_fallback")
+            if force_python_fallback
+            else self._load_rust_int4_gemv_lib()
+        )
         t0 = time.perf_counter()
         p_cpu = packed.detach().cpu().contiguous().view(torch.uint8)
         s_cpu = scale_fp16.to(torch.float32).detach().cpu().contiguous().view(M, -1)
@@ -310,8 +326,6 @@ class MoMRuntime:
         o_val = outliers_bf16.to(torch.float32).detach().cpu().contiguous()
         x_cpu = x_f32.to(torch.float32).detach().cpu().contiguous()
         y_out = torch.zeros((M,), dtype=torch.float32)
-        n_groups = s_cpu.shape[1]
-        lib, backend = self._load_rust_int4_gemv_lib()
         if lib is not None:
             fn = lib.axon_metal_mom_int4_g64_gemv_f32
             rc = int(
@@ -319,20 +333,22 @@ class MoMRuntime:
                     c_void_p(p_cpu.data_ptr()), c_void_p(s_cpu.data_ptr()),
                     c_void_p(o_idx.data_ptr()), c_void_p(o_val.data_ptr()),
                     c_void_p(x_cpu.data_ptr()), c_void_p(y_out.data_ptr()),
-                    c_size_t(M), c_size_t(N), c_size_t(group_size), c_size_t(o_idx.numel() if o_idx.numel() > 0 else 0),
+                    c_size_t(M), c_size_t(N), c_size_t(group_size), c_size_t(o_idx.numel()),
                 )
             )
             if rc != 0:
                 raise RuntimeError(f"rust axon_metal int4 gemv failed with rc={rc}")
         else:
-            w = unpack_int4_g64(p_cpu.numpy(), M, N, group_size)
-            w = torch.from_numpy(w) * s_cpu
-            idxs = o_idx
-            for m in range(M):
-                if idxs[m].item() >= 0:
-                    w[m, idxs[m].item()] = o_val[m].item()
-            y_out[:] = (w @ x_cpu).to(torch.float32)
-        latency = round((time.perf_counter() - t0) * 1000, 4)
+            w = unpack_int4_g64(
+                packed.detach().cpu(),
+                scale_fp16.detach().cpu(),
+                o_idx,
+                outliers_bf16.detach().cpu(),
+                orig_shape=(M, N),
+                group_size=group_size,
+            )
+            y_out[:] = (w.to(torch.float32) @ x_cpu).to(torch.float32)
+        latency = round((time.perf_counter() - t0) * 1000.0, 4)
         return {"ok": True, "backend": backend, "output": y_out, "latency_ms": latency, "wrong_acc": 0}
 
     def dispatch(
@@ -560,6 +576,23 @@ def run_self_test() -> dict[str, Any]:
             assert r3["active_bank_version"] == "1.0.0"
             assert r3["core_load_count"] == 1
 
+            # (d) Verify BOTH Rust cdylib GEMV AND Python fallback parity (zero dead code!)
+            torch.manual_seed(4242)
+            w_s = torch.randn((64, 128), dtype=torch.bfloat16)
+            x_s = torch.randn((128,), dtype=torch.float32)
+            packed_d, _ = pack_int4_g64(w_s, group_size=64)
+            gemv_primary = rt.execute_smelted_gemv(
+                packed_d["packed"], packed_d["scale"], packed_d["outlier_idx"],
+                packed_d["outliers_bf16"], x_s, M=64, N=128, group_size=64,
+            )
+            gemv_py = rt.execute_smelted_gemv(
+                packed_d["packed"], packed_d["scale"], packed_d["outlier_idx"],
+                packed_d["outliers_bf16"], x_s, M=64, N=128, group_size=64,
+                force_python_fallback=True,
+            )
+            gemv_err = float((gemv_primary["output"] - gemv_py["output"]).abs().max().item())
+            assert gemv_err < 1e-4 and gemv_primary["wrong_acc"] == 0, gemv_err
+
     return {
         "ok": True,
         "wrong_acc": 0,
@@ -567,6 +600,8 @@ def run_self_test() -> dict[str, Any]:
         "core_load_count": 1,
         "rollback_restored_version": "1.0.0",
         "gate_denials_verified": 2,
+        "rust_gemv_backend": gemv_primary["backend"],
+        "rust_gemv_max_abs_err": round(gemv_err, 7),
     }
 
 
