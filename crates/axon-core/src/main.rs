@@ -11431,7 +11431,17 @@ fn cmd_neural_compile(
         match axon_core::neural_compile::write_artifact(&artifact, out_dir) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("error: {e}");
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": e.message,
+                        })
+                    );
+                } else {
+                    eprintln!("error: {e}");
+                }
                 process::exit(1);
             }
         }

@@ -208,9 +208,9 @@ fn extract_int_bounds_for_ident(expr: &Expr, target_ident: &str) -> Option<(i64,
         }
         match op {
             BinOp::GtEq => lo = Some(lo.map_or(v, |cur| cur.max(v))),
-            BinOp::Gt => lo = Some(lo.map_or(v + 1, |cur| cur.max(v + 1))),
+            BinOp::Gt => lo = Some(lo.map_or(v.saturating_add(1), |cur| cur.max(v.saturating_add(1)))),
             BinOp::LtEq => hi = Some(hi.map_or(v, |cur| cur.min(v))),
-            BinOp::Lt => hi = Some(hi.map_or(v - 1, |cur| cur.min(v - 1))),
+            BinOp::Lt => hi = Some(hi.map_or(v.saturating_sub(1), |cur| cur.min(v.saturating_sub(1)))),
             BinOp::Eq => {
                 lo = Some(lo.map_or(v, |cur| cur.max(v)));
                 hi = Some(hi.map_or(v, |cur| cur.min(v)));
@@ -252,10 +252,11 @@ fn extract_requires_bounds(fn_def: &FnDef) -> HashMap<String, (i64, i64)> {
                             .or_insert(v);
                     }
                     BinOp::Gt => {
+                        let lo_v = v.saturating_add(1);
                         lo_map
                             .entry(ident)
-                            .and_modify(|cur| *cur = (*cur).max(v + 1))
-                            .or_insert(v + 1);
+                            .and_modify(|cur| *cur = (*cur).max(lo_v))
+                            .or_insert(lo_v);
                     }
                     BinOp::LtEq => {
                         hi_map
@@ -264,10 +265,11 @@ fn extract_requires_bounds(fn_def: &FnDef) -> HashMap<String, (i64, i64)> {
                             .or_insert(v);
                     }
                     BinOp::Lt => {
+                        let hi_v = v.saturating_sub(1);
                         hi_map
                             .entry(ident)
-                            .and_modify(|cur| *cur = (*cur).min(v - 1))
-                            .or_insert(v - 1);
+                            .and_modify(|cur| *cur = (*cur).min(hi_v))
+                            .or_insert(hi_v);
                     }
                     _ => {}
                 }
@@ -450,7 +452,41 @@ fn synthesize_layers(
 ) -> Vec<CompiledLayer> {
     let lo = min_val as f64;
     let hi = max_val as f64;
-    let big_m = (min_val.unsigned_abs().max(max_val.unsigned_abs()) + 1) as f64;
+    let base_bound = min_val.unsigned_abs().max(max_val.unsigned_abs()) as f64;
+    // Under `reject`, unclamped intermediate sums/diffs can exceed `[min_val, max_val]`
+    // before final output domain checking; compute exact per-register magnitude upper
+    // bounds so `select2`'s `big_m` strictly dominates every reachable intermediate.
+    let mut reg_abs_bound: Vec<f64> = vec![base_bound; n_slots];
+    for node in ops {
+        let dst = slot_of[&node.dst];
+        let args: Vec<usize> = node.args.iter().map(|a| slot_of[a]).collect();
+        let b = match node.op.as_str() {
+            "const" => {
+                if node.const_bool.is_some() {
+                    1.0
+                } else {
+                    let v = (node.const_int.unwrap_or(0) as f64).abs();
+                    if overflow_policy == "clamp" {
+                        v.min(base_bound)
+                    } else {
+                        v
+                    }
+                }
+            }
+            "copy" => reg_abs_bound[args[0]],
+            "not" | "and" | "or" | "xor" | "eq" | "lt" | "le" | "gt" | "ge" => 1.0,
+            "add" | "sub" => {
+                if overflow_policy == "clamp" {
+                    base_bound
+                } else {
+                    reg_abs_bound[args[0]] + reg_abs_bound[args[1]]
+                }
+            }
+            "select" => reg_abs_bound[args[1]].max(reg_abs_bound[args[2]]),
+            _ => base_bound,
+        };
+        reg_abs_bound[dst] = b;
+    }
     let mut layers = Vec::with_capacity(ops.len());
 
     for node in ops {
@@ -459,6 +495,7 @@ fn synthesize_layers(
 
         if node.op == "select" {
             let (c_i, a_i, b_i) = (args[0], args[1], args[2]);
+            let big_m = reg_abs_bound[a_i].max(reg_abs_bound[b_i]).max(base_bound) + 1.0;
             let mut s1 = vec![0.0_f64; 4 * n_slots];
             s1[0 * n_slots + a_i] = 1.0;
             s1[1 * n_slots + a_i] = -1.0;
@@ -1225,5 +1262,38 @@ fn pick(a: bool, x: Small, y: Small) -> int {
         assert!(header_json.get("scalar_circuit.sel_s1.0").is_some());
         assert!(header_json.get("scalar_circuit.step_w_lin.0").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reject_overflow_with_unclamped_intermediate_select_is_exact() {
+        // x + y can reach +10 (exceeding max_val=5), then (x + y) - 5 returns to [-5, 5].
+        // Verifies per-register `big_m` keeps `select` 100% exact under `--overflow reject`.
+        let src = r#"
+type Small = int where _ >= -5 && _ <= 5
+
+fn shifted_select(flag: bool, x: Small, y: Small) -> int {
+    let s = x + y
+    let picked = if flag { s } else { x }
+    if flag { picked - 5 } else { picked }
+}
+"#;
+        let art = compile_program_fn(&parse_ax(src), Some("shifted_select"), "reject").unwrap();
+        // When flag=1, x=5, y=5: s=10 (>5), picked=10, final=5 (in bounds -> exact!)
+        assert_eq!(
+            eval_compiled(&art, &[("flag".into(), 1), ("x".into(), 5), ("y".into(), 5)]).unwrap(),
+            5
+        );
+        assert_eq!(
+            eval_compiled(&art, &[("flag".into(), 1), ("x".into(), 3), ("y".into(), 4)]).unwrap(),
+            2
+        );
+        assert_eq!(
+            eval_compiled(&art, &[("flag".into(), 0), ("x".into(), -4), ("y".into(), 5)]).unwrap(),
+            -4
+        );
+        // When flag=1, x=-5, y=-5: final=-15 (out of [-5, 5] -> rejected fail-closed!)
+        assert!(
+            eval_compiled(&art, &[("flag".into(), 1), ("x".into(), -5), ("y".into(), -5)]).is_err()
+        );
     }
 }
