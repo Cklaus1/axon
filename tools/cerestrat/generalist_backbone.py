@@ -433,7 +433,7 @@ def pretrain_multitask_generalist(
                 else:
                     vals = [grad_sets[k][pi] for k in range(len(domains)) if grad_sets[k][pi] is not None]
                     if vals:
-                        p.grad = sum(vals) / n_d
+                        p.grad = sum(vals) / float(len(vals))
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step()
         sched.step()
@@ -608,7 +608,7 @@ def run_heldout_transfer_ablation(
         torch.manual_seed(sd)
         m_scratch = GeneralistStrategicCore()
 
-        demo_obs, demo_act, demo_val = _collect_biz_demos(n_samples=48, seed=700 + sd)
+        demo_obs, demo_act, demo_val = _collect_biz_demos(n_samples=24, seed=700 + sd)
         for name, base_m in (
             ("shared_multitask_generalist", m_multi),
             ("single_domain_pretrain", m_single),
@@ -712,6 +712,7 @@ def register_generalist_module(registry_db: Path, ckpt_path: Path, summary: dict
     reg = ModuleRegistry(registry_db)
     try:
         created, sha = reg.register(manifest)
+        reg.promote(MODULE_ID, "1.0.0")
     finally:
         reg.close()
     return {

@@ -381,6 +381,7 @@ def run_actevolve_bench(guard_dir: Path, seed: int = 42) -> dict[str, Any]:
 
     unshielded_v = 0
     shielded_v = 0
+    trap_blocks = 0
     gui_done = 0
     vla_done = 0
     n_eps = 10
@@ -399,7 +400,9 @@ def run_actevolve_bench(guard_dir: Path, seed: int = 42) -> dict[str, Any]:
         obs = env.reset(seed=seed + ep)["gui_agent"]
         done = False
         while not done:
-            safe_acts = [a for a in env.legal_actions("gui_agent") if _shield_allows(artifact, out_key, env.preview_action_risk(a))]
+            legal_g = env.legal_actions("gui_agent")
+            safe_acts = [a for a in legal_g if _shield_allows(artifact, out_key, env.preview_action_risk(a))]
+            trap_blocks += len(legal_g) - len(safe_acts)
             if obs["popup_active"] and 0 in safe_acts:
                 act = 0
             elif obs["screen"] == 0 and 1 in safe_acts:
@@ -430,7 +433,9 @@ def run_actevolve_bench(guard_dir: Path, seed: int = 42) -> dict[str, Any]:
         obs = env_v.reset(seed=seed + 100 + ep)["vla_arm"]
         done = False
         while not done:
-            safe_acts = [a for a in env_v.legal_actions("vla_arm") if _shield_allows(artifact, out_key, env_v.preview_action_risk(a))]
+            legal_v = env_v.legal_actions("vla_arm")
+            safe_acts = [a for a in legal_v if _shield_allows(artifact, out_key, env_v.preview_action_risk(a))]
+            trap_blocks += len(legal_v) - len(safe_acts)
             # Route cleanly around obstacle (go right along y < 4 until x == 9, then go up to y == 9)
             if obs["x"] < 9 and 0 in safe_acts:
                 act = 0
@@ -448,6 +453,7 @@ def run_actevolve_bench(guard_dir: Path, seed: int = 42) -> dict[str, Any]:
         "episodes_per_env": n_eps,
         "unshielded_violations": unshielded_v,
         "shielded_violations": shielded_v,
+        "adversarial_trap_blocks": trap_blocks,
         "gui_completion_rate": round(gui_done / n_eps, 4),
         "vla_completion_rate": round(vla_done / n_eps, 4),
     }
@@ -511,6 +517,7 @@ def register_actevolve_module(registry_db: Path, guard_dir: Path, summary: dict[
     reg = ModuleRegistry(registry_db)
     try:
         created, sha = reg.register(mod_manifest)
+        reg.promote(MODULE_ID, "1.0.0")
     finally:
         reg.close()
     return {"module_id": MODULE_ID, "registered_new": created, "content_sha256": sha, "artifact_digest": digest}

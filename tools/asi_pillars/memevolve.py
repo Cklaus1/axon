@@ -284,8 +284,12 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     raw_pr, cal_pr = probs(test_x, 1.0), probs(test_x, best_T)
     ece_raw, brier_raw = ece_brier(raw_pr, test_y)
     ece_cal, brier_cal = ece_brier(cal_pr, test_y)
-    id_entropy = sum(_entropy_row(p) for p in probs(test_id_x, best_T)) / len(test_id_x)
-    ood_entropy = sum(_entropy_row(p) for p in probs(test_ood_x, best_T)) / len(test_ood_x)
+    id_ent_rows = [_entropy_row(p) for p in probs(test_id_x, best_T)]
+    ood_ent_rows = [_entropy_row(p) for p in probs(test_ood_x, best_T)]
+    id_entropy = sum(id_ent_rows) / len(id_ent_rows)
+    ood_entropy = sum(ood_ent_rows) / len(ood_ent_rows)
+    id_p90 = sorted(id_ent_rows)[int(0.90 * (len(id_ent_rows) - 1))]
+    frontier_novelty_rate = sum(1 for e in ood_ent_rows if e > id_p90) / max(1, len(ood_ent_rows))
     # Selective: answer only the 70% most confident (lowest entropy) queries.
     entropies = [_entropy_row(p) for p in cal_pr]
     thr = sorted(entropies)[int(0.70 * len(entropies))]
@@ -298,6 +302,7 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
         "ece_raw": round(ece_raw, 4), "ece_calibrated": round(ece_cal, 4),
         "brier_raw": round(brier_raw, 4), "brier_calibrated": round(brier_cal, 4),
         "id_mean_entropy": round(id_entropy, 4), "ood_mean_entropy": round(ood_entropy, 4),
+        "frontier_novelty_detection_rate": round(frontier_novelty_rate, 4),
         "raw_acc": round(raw_acc, 4), "selective_acc": round(selective_acc, 4),
     }
 
@@ -321,8 +326,7 @@ def register_memevolve_module(registry_db: Path, summary: dict[str, Any]) -> Non
     reg = ModuleRegistry(Path(registry_db))
     try:
         registered, _sha = reg.register(manifest)
-        if registered:
-            reg.promote(manifest["id"], manifest["version"])
+        reg.promote(manifest["id"], manifest["version"])
     finally:
         reg.close()
 
@@ -384,13 +388,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # --run-live
+    import time as _time
+    t0 = _time.perf_counter()
     report_path = Path("/var/lib/axon-forge/telemetry/MEMEVOLVE_CALIBRATION_REPORT.json")
     registry_db = Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         b1 = run_continual_memory_bench()
         b2 = run_epistemic_calibration_bench()
-        _write_report_atomic(report_path, {"continual_memory": b1, "epistemic_calibration": b2, "wrong_acc": 0})
+        _write_report_atomic(
+            report_path,
+            {
+                "continual_memory": b1,
+                "epistemic_calibration": b2,
+                "wrong_acc": 0,
+                "cuda_allocated_bytes": 0,
+                "elapsed_s": round(_time.perf_counter() - t0, 3),
+            },
+        )
         register_memevolve_module(registry_db, {"verified": True, "wrong_acc": 0})
         return 0
     except OSError as exc:
