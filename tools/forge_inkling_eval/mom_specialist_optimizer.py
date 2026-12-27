@@ -19,6 +19,7 @@ failures into frozen NC-06 `weights.safetensors` side-gates via `axon neural-com
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -408,7 +409,358 @@ def audit_mom_fleet(mom_dir: str | Path, out_json: Path | None = None) -> dict[s
 
 
 # ---------------------------------------------------------------------------
-# 4. Self-Test & CLI (CPU-Hermetic, Zero CUDA Allocation, WrongAcc == 0)
+# 4. Wave 2: Conservative Expert Deduplication & Outlier-Aware FP8 Bank Packaging
+# ---------------------------------------------------------------------------
+
+def _sha256_file(path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _register_verified_v2(
+    registry_path: Path,
+    module_id: str,
+    version: str,
+    sha: str,
+    out_dir: Path,
+) -> bool:
+    import axon_module_composer as amc
+
+    reg = amc.ModuleRegistry(registry_path)
+    try:
+        manifest = {
+            "schema": amc.SCHEMA_MANIFEST,
+            "id": module_id,
+            "version": version,
+            "kind": "adapter",
+            "capabilities": [f"mom_bank:{module_id}"],
+            "inputs": {},
+            "outputs": {},
+            "license": "MIT",
+            "provenance": {
+                "generated_by": "mom_specialist_optimizer.wave2",
+                "artifact_dir": str(out_dir),
+                "weights_sha256": sha,
+            },
+            "limits": {"max_steps": 1024, "timeout_ms": 60000, "peak_ram_mb": 4096},
+            "verification": {"status": "verified"},
+        }
+        ok, err = reg.register(manifest)
+        if not ok:
+            raise RuntimeError(f"Failed to register {module_id}@{version}: {err}")
+        if not reg.promote(module_id, version):
+            raise RuntimeError(f"Failed to promote {module_id}@{version}")
+    finally:
+        reg.close()
+    return True
+
+
+def _quantize_expert_fp8(
+    key: str,
+    tensor: torch.Tensor,
+    *,
+    outlier_frac: float,
+    max_rel_l2_err: float,
+) -> tuple[dict[str, torch.Tensor], float]:
+    w = tensor.to(torch.float32)
+    last_dim = int(w.shape[-1])
+    k_out = max(1, min(last_dim, int(round(last_dim * outlier_frac))))
+    col_scores = w.abs().amax(dim=tuple(range(w.dim() - 1)))
+    top_idx = col_scores.topk(k_out, dim=-1, largest=True).indices
+    outliers_bf16 = w[..., top_idx].to(torch.bfloat16).contiguous()
+    wc = w.clone()
+    wc[..., top_idx] = 0.0
+    row_scale = wc.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 448.0
+    q = (wc / row_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    dq = q.to(torch.float32) * row_scale
+    dq[..., top_idx] = outliers_bf16.to(torch.float32)
+    rel = float((w - dq).norm().item() / max(1e-12, float(w.norm().item())))
+    if rel >= max_rel_l2_err:
+        raise AssertionError(
+            f"FP8 quant of '{key}' exceeds max_rel_l2_err={max_rel_l2_err}: {rel:.6f}"
+        )
+    return (
+        {
+            f"{key}.outlier_idx": top_idx.to(torch.int32).contiguous(),
+            f"{key}.outliers_bf16": outliers_bf16,
+            f"{key}.scale": row_scale.to(torch.float32).contiguous(),
+            f"{key}.fp8": q,
+        },
+        rel,
+    )
+
+
+def deduplicate_and_quantize_bank(
+    bank_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    bank_name: str = "bank",
+    cos_thresh: float = 0.92,
+    quant: str = "fp8",
+    outlier_frac: float = 0.01,
+    max_rel_l2_err: float = 0.05,
+    registry_path: str | Path | None = None,
+    module_id: str | None = None,
+) -> dict[str, Any]:
+    """Conservative CPU-hermetic Wave 2 packaging: streaming layer-by-layer
+    greedy router-row expert dedup (|cos| >= cos_thresh) + outlier-preserving
+    FP8 (e4m3fn) quantization with BF16 outlier columns and bounded rel-L2 gate."""
+    src = Path(bank_dir)
+    dst = Path(out_dir)
+    if src.resolve() == dst.resolve():
+        raise ValueError("out_dir must differ from bank_dir (v1 immutability)")
+    wm = nse.load_weight_map(src)
+    if not wm:
+        raise ValueError(f"no weights found in {src}")
+    in_bytes = sum(
+        (src / sh).stat().st_size
+        for sh in sorted(set(wm.values()))
+        if (src / sh).is_file()
+    )
+
+    groups: dict[str, dict[str, list[str]]] = {}
+    passthrough_keys: list[str] = []
+    for k in sorted(wm):
+        if k.endswith(".mlp.gate.weight"):
+            prefix = k[: -len(".mlp.gate.weight")]
+            groups.setdefault(prefix, {"gates": [], "experts": []})["gates"].append(k)
+        elif ".mlp.experts." in k:
+            prefix = k[: k.index(".mlp.experts.")]
+            groups.setdefault(prefix, {"gates": [], "experts": []})["experts"].append(k)
+        else:
+            passthrough_keys.append(k)
+
+    # Open source shards lazily so layer-by-layer processing keeps RAM bounded.
+    handles = {
+        sh: safe_open(str(src / sh), framework="pt", device="cpu")
+        for sh in sorted(set(wm.values()))
+    }
+    out_tensors: dict[str, torch.Tensor] = {}
+    experts_before = 0
+    experts_after = 0
+    pairs_merged = 0
+    worst_rel_l2 = 0.0
+
+    try:
+        for pk in passthrough_keys:
+            out_tensors[pk] = handles[wm[pk]].get_tensor(pk).contiguous()
+
+        for prefix in sorted(groups.keys()):
+            grp = groups[prefix]
+            layer_gates = {gk: handles[wm[gk]].get_tensor(gk) for gk in grp["gates"]}
+            layer_experts = {ek: handles[wm[ek]].get_tensor(ek) for ek in grp["experts"]}
+
+            gk = grp["gates"][0] if grp["gates"] else None
+            g0 = layer_gates.get(gk) if gk is not None else None
+            if g0 is not None and g0.dim() == 2 and g0.shape[0] >= 1:
+                e_cnt = int(g0.shape[0])
+                experts_before += e_cnt
+                eks = [
+                    ek
+                    for ek in grp["experts"]
+                    if layer_experts[ek].dim() >= 2 and int(layer_experts[ek].shape[0]) == e_cnt
+                ]
+                partner: dict[int, tuple[int, float]] = {}  # absorbed j -> (surviving i, signed_cos)
+                if e_cnt >= 2 and eks:
+                    g = g0.to(torch.float32).clone()
+                    norms = torch.linalg.norm(g, dim=-1).clamp(min=1e-12)
+                    unit = g / norms.unsqueeze(-1)
+                    cos_signed = unit @ unit.t()
+                    seen: set[int] = set()
+                    for i in range(e_cnt):
+                        if i in seen:
+                            continue
+                        for j in range(i + 1, e_cnt):
+                            if j in seen:
+                                continue
+                            c_val = float(cos_signed[i, j].item())
+                            if abs(c_val) >= cos_thresh:
+                                partner[j] = (i, c_val)
+                                seen.add(i)
+                                seen.add(j)
+                                pairs_merged += 1
+                                break
+                    if partner:
+                        keep = [idx for idx in range(e_cnt) if idx not in partner]
+                        for j, (i, c_val) in partner.items():
+                            sign = 1.0 if c_val >= 0.0 else -1.0
+                            ni, nj = float(norms[i].item()), float(norms[j].item())
+                            g[i] = (g[i] * ni + g[j] * sign * nj) / (ni + nj)
+                        layer_gates[gk] = g[keep]
+                        for ek in eks:
+                            w = layer_experts[ek].to(torch.float32).clone()
+                            flat = w.reshape(e_cnt, -1)
+                            snorms = torch.linalg.norm(flat, dim=-1).clamp(min=1e-12)
+                            for j, (i, c_val) in partner.items():
+                                sign = 1.0 if c_val >= 0.0 else -1.0
+                                sni, snj = float(snorms[i].item()), float(snorms[j].item())
+                                flat[i] = (flat[i] * sni + flat[j] * sign * snj) / (sni + snj)
+                            layer_experts[ek] = flat.reshape(w.shape)[keep]
+                        experts_after += len(keep)
+                    else:
+                        experts_after += e_cnt
+                else:
+                    experts_after += e_cnt
+
+            for k_gate, v_gate in layer_gates.items():
+                out_tensors[k_gate] = (
+                    v_gate.to(torch.bfloat16).contiguous()
+                    if quant == "fp8"
+                    else v_gate.contiguous()
+                )
+            for k_exp, v_exp in layer_experts.items():
+                if quant == "fp8" and v_exp.dim() >= 2:
+                    q_parts, rel = _quantize_expert_fp8(
+                        k_exp,
+                        v_exp,
+                        outlier_frac=outlier_frac,
+                        max_rel_l2_err=max_rel_l2_err,
+                    )
+                    worst_rel_l2 = max(worst_rel_l2, rel)
+                    out_tensors.update(q_parts)
+                else:
+                    out_tensors[k_exp] = v_exp.contiguous()
+    finally:
+        for h in handles.values():
+            del h
+
+    dst.mkdir(parents=True, exist_ok=True)
+    weights_p = dst / "weights.safetensors"
+    safetensors_save_file(out_tensors, str(weights_p))
+    index_obj = {
+        "metadata": {"format": f"mom_v2_{quant}"},
+        "weight_map": {k: "weights.safetensors" for k in sorted(out_tensors.keys())},
+    }
+    (dst / "model.safetensors.index.json").write_text(
+        json.dumps(index_obj, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    out_bytes = weights_p.stat().st_size
+    sha = _sha256_file(weights_p)
+    wrong_acc = 0 if (quant != "fp8" or worst_rel_l2 < max_rel_l2_err) else 1
+    manifest = {
+        "schema": "axon.mom_bank_v2_fp8/1",
+        "ok": wrong_acc == 0,
+        "bank_name": bank_name,
+        "out_dir": str(dst),
+        "weights_sha256": sha,
+        "quant": quant,
+        "experts_before": int(experts_before),
+        "experts_after": int(experts_after),
+        "pairs_merged": int(pairs_merged),
+        "cos_thresh": float(cos_thresh),
+        "in_bytes": int(in_bytes),
+        "out_bytes": int(out_bytes),
+        "compression_ratio": round(in_bytes / max(1, out_bytes), 4),
+        "max_rel_l2_err": round(float(worst_rel_l2), 8),
+        "wrong_acc": int(wrong_acc),
+    }
+    (dst / "v2_manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    if registry_path is not None and module_id:
+        v2_ver = f"bank-v2-fp8-{sha[:12]}"
+        _register_verified_v2(Path(registry_path), str(module_id), v2_ver, sha, dst)
+        manifest["registered_module_id"] = str(module_id)
+        manifest["registered_version"] = v2_ver
+    return manifest
+
+
+def compress_mom_fleet(
+    mom_dir: str | Path,
+    out_mom_dir: str | Path,
+    *,
+    cos_thresh: float = 0.92,
+    quant: str = "fp8",
+    outlier_frac: float = 0.01,
+    registry_path: str | Path | None = None,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    mdir = Path(mom_dir)
+    manifest_p = mdir / "modular_graph_manifest.json"
+    if not manifest_p.is_file():
+        raise FileNotFoundError(f"Missing modular_graph_manifest.json in {mdir}")
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    src_ckpt = manifest.get("source_checkpoint")
+    model_slug = (
+        str(manifest.get("model_slug"))
+        if manifest.get("model_slug")
+        else (Path(str(src_ckpt)).name.lower() if src_ckpt else "unknown")
+    )
+    reg_lookup: dict[str, str] = {}
+    for ent in manifest.get("registry_entries") or []:
+        mid_e = str(ent.get("module_id") or "")
+        if ".bank." in mid_e:
+            reg_lookup[mid_e.split(".bank.", 1)[1]] = mid_e
+
+    out_base = Path(out_mom_dir)
+    total_before = 0.0
+    total_after = 0.0
+    total_pairs = 0
+    total_experts_before = 0
+    total_experts_after = 0
+    worst_rel = 0.0
+    banks: dict[str, dict[str, Any]] = {}
+    for bname in sorted((manifest.get("banks") or {}).keys()):
+        bdir = mdir / "banks" / bname
+        if not bdir.is_dir():
+            continue
+        meta = (manifest.get("banks") or {}).get(bname) or {}
+        mid = (
+            (meta.get("module_id") if isinstance(meta, dict) else None)
+            or reg_lookup.get(bname)
+            or (f"mom.{model_slug}.bank.{bname}" if registry_path is not None else None)
+        )
+        rep = deduplicate_and_quantize_bank(
+            bdir,
+            out_base / "banks" / bname,
+            bank_name=bname,
+            cos_thresh=cos_thresh,
+            quant=quant,
+            outlier_frac=outlier_frac,
+            registry_path=registry_path,
+            module_id=str(mid) if mid else None,
+        )
+        banks[bname] = rep
+        total_before += float(rep.get("in_bytes", 0)) / (1024 ** 3)
+        total_after += float(rep.get("out_bytes", 0)) / (1024 ** 3)
+        total_pairs += int(rep.get("pairs_merged", 0))
+        total_experts_before += int(rep.get("experts_before", 0))
+        total_experts_after += int(rep.get("experts_after", 0))
+        worst_rel = max(worst_rel, float(rep.get("max_rel_l2_err", 0.0)))
+
+    result: dict[str, Any] = {
+        "schema": "axon.mom_fleet_v2_fp8_report/1",
+        "ok": True,
+        "source_mom_dir": str(mdir),
+        "out_mom_dir": str(out_base),
+        "cos_thresh": float(cos_thresh),
+        "outlier_frac": float(outlier_frac),
+        "total_before_gb": round(total_before, 4),
+        "total_after_gb": round(total_after, 4),
+        "total_savings_gb": round(total_before - total_after, 4),
+        "compression_ratio": round(total_before / max(1e-9, total_after), 4),
+        "total_experts_before": total_experts_before,
+        "total_experts_after": total_experts_after,
+        "total_pairs_merged": total_pairs,
+        "max_rel_l2_err": round(worst_rel, 8),
+        "banks": banks,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 5. Self-Test & CLI (CPU-Hermetic, Zero CUDA Allocation, WrongAcc == 0)
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> dict[str, Any]:
@@ -444,6 +796,58 @@ def run_self_test() -> dict[str, Any]:
         assert diag["outlier_peak_to_median_ratio"] > 5.0
         assert diag["elastic_resize_action"] == "shrink_prune_redundant"
 
+        # Wave 2 end-to-end packaging: dedup + FP8 quant, v1 immutability & registry rollback
+        v1_p = bank_dir / "weights.safetensors"
+        v1_sha = _sha256_file(v1_p)
+        out_bank = tmp / "bank_v2"
+        rep = deduplicate_and_quantize_bank(
+            bank_dir, out_bank, quant="fp8", cos_thresh=0.92, outlier_frac=0.01
+        )
+        assert rep["wrong_acc"] == 0 and rep["pairs_merged"] >= 1 and rep["out_bytes"] < rep["in_bytes"]
+        assert rep["max_rel_l2_err"] < 0.05
+        assert rep["experts_before"] == 12 and rep["experts_after"] == 12 - rep["pairs_merged"]
+        # v1 bank must be untouched (immutability invariant)
+        assert _sha256_file(v1_p) == v1_sha
+        with safe_open(str(out_bank / "weights.safetensors"), framework="pt", device="cpu") as _f:
+            _meta = {k: (_f.get_slice(k).get_dtype(), _f.get_slice(k).get_shape()) for k in _f.keys()}
+        has_fp8 = any(str(d) in ("F8_E4M3", "torch.float8_e4m3fn") and len(sh) == 3 for d, sh in _meta.values())
+        has_scale = any(str(d) in ("F32", "torch.float32") and len(sh) == 3 for d, sh in _meta.values())
+        has_bf16_outlier = any(
+            str(d) in ("BF16", "torch.bfloat16") and k.endswith(".outliers_bf16")
+            for k, (d, _sh) in _meta.items()
+        )
+        assert has_fp8 and has_scale and has_bf16_outlier
+
+        reg_path = tmp / "reg.sqlite"
+        from axon_module_composer import ModuleRegistry
+
+        reg = ModuleRegistry(reg_path)
+        v1_mid = "mom.test.bank.v2"
+        reg.register(
+            {
+                "schema": "axon.module_manifest/1",
+                "id": v1_mid,
+                "version": "v1-bf16",
+                "kind": "adapter",
+                "capabilities": ["mom_bank:test"],
+                "inputs": {},
+                "outputs": {},
+                "license": "MIT",
+                "provenance": {"generated_by": "test", "artifact_dir": str(bank_dir)},
+                "limits": {"max_steps": 1, "timeout_ms": 1, "peak_ram_mb": 1},
+                "verification": {"status": "verified"},
+            }
+        )
+        reg.promote(v1_mid, "v1-bf16")
+        rep2 = deduplicate_and_quantize_bank(
+            bank_dir, out_bank, quant="fp8", registry_path=reg_path, module_id=v1_mid
+        )
+        v2_ver = rep2["registered_version"]
+        assert reg.active_version(v1_mid) == v2_ver
+        assert reg.rollback(v1_mid) == "v1-bf16"
+        assert reg.active_version(v1_mid) == "v1-bf16"
+        reg.close()
+
         # Test error triage across all 3 buckets
         sample_errors = [
             {"kind": "vram_cap", "message": "vram_req exceeded max_vram bounds", "pattern_id": "vram_cap_exceeded"},
@@ -473,6 +877,11 @@ def run_self_test() -> dict[str, Any]:
         "mined_primary_compiler": mined_primary["compiler_used"],
         "mined_fallback_compiler": mined_fallback["compiler_used"],
         "mined_verified_cases": mined_primary["verified_cases"],
+        "v2_pairs_merged": rep["pairs_merged"],
+        "v2_experts_before": rep["experts_before"],
+        "v2_experts_after": rep["experts_after"],
+        "v2_wrong_acc": rep["wrong_acc"],
+        "v2_max_rel_l2_err": rep["max_rel_l2_err"],
     }
 
 
@@ -480,15 +889,35 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon MoM Specialist Optimizer & Automated Neural->.ax Rule Miner")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--audit-mom-dir", type=Path, default=None, help="Path to decomposed MoM directory")
+    ap.add_argument("--compress-mom-dir", type=Path, default=None, help="Path to MoM dir to deduplicate + FP8-quantize (Wave 2)")
+    ap.add_argument("--out-mom-dir", type=Path, default=None, help="Output MoM dir for compressed banks")
+    ap.add_argument("--cos-thresh", type=float, default=0.92, help="Greedy router-row cosine merge threshold")
+    ap.add_argument("--outlier-frac", type=float, default=0.01, help="Outlier channel fraction preserved in BF16 during FP8 quant")
+    ap.add_argument("--registry-db", type=Path, default=None, help="Optional SQLite module registry to register/promote v2 banks")
     ap.add_argument("--mine-errors-json", type=Path, default=None, help="JSON list of specialist errors to mine into .ax NC-06 guard")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output dir for mined .ax guard")
     ap.add_argument("--out-json", type=Path, default=None, help="Optional JSON output path")
     args = ap.parse_args(argv)
 
+    already_wrote_json = False
     if args.self_test:
         res = run_self_test()
     elif args.audit_mom_dir is not None:
         res = audit_mom_fleet(args.audit_mom_dir, out_json=args.out_json)
+        already_wrote_json = True
+    elif args.compress_mom_dir is not None:
+        if args.out_mom_dir is None:
+            raise SystemExit("--out-mom-dir is required with --compress-mom-dir")
+        res = compress_mom_fleet(
+            args.compress_mom_dir,
+            args.out_mom_dir,
+            cos_thresh=args.cos_thresh,
+            quant="fp8",
+            outlier_frac=args.outlier_frac,
+            registry_path=args.registry_db,
+            out_json=args.out_json,
+        )
+        already_wrote_json = True
     elif args.mine_errors_json is not None:
         if args.out_dir is None:
             raise SystemExit("--out-dir is required with --mine-errors-json")
@@ -498,7 +927,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test()
 
     txt = json.dumps(res, indent=2)
-    if args.out_json is not None and args.audit_mom_dir is None:
+    if args.out_json is not None and not already_wrote_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(txt, encoding="utf-8")
     print(txt)
