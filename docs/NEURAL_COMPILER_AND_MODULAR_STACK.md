@@ -1,12 +1,12 @@
-# Axon Neural Compiler & Modular Intelligence Stack — Architecture, Usage & Empirical Lessons
+# Axon Mixture of Modules (`MoM`) & Neural Compiler — Architecture, Usage & Empirical Lessons
 
-**Date:** 2026-12-27 | **Scope:** Weight-Space Compilation (`axon neural-compile` / `NC-01–NC-06`), Unified Module Registry & Diversity Composer, 21-Axis Frontier Model Capability Extraction, Trace-Driven OS Policy Lab, and Split-Tier Engram+IHC Scaling Findings.
+**Date:** 2026-12-27 | **Architecture Name:** **Mixture of Modules (`MoM`)** (`MoE → MoM`) | **Scope:** Weight-Space Compilation (`axon neural-compile` / `NC-01–NC-06`), Unified Module Registry & Diversity Composer, 21-Axis Frontier Model Capability Extraction, Shard-Streaming NAS Extraction & `CereWorld-35B` `MoM` Decomposition, Trace-Driven OS Policy Lab, and Split-Tier Engram+IHC Scaling Findings.
 
 ---
 
-## 1. Architecture Overview
+## 1. Architecture Overview: From `MoE` to **Mixture of Modules (`MoM`)**
 
-Axon's Modular Intelligence Stack combines three complementary computational substrates under one versioned, verifiable, rollback-safe contract:
+Classic Mixture-of-Experts (`MoE`) welds hundreds of anonymous, homogeneous SwiGLU FFN matrices permanently into one 100–500 GB monolith. **Axon Mixture of Modules (`MoM`)** generalizes `MoE` into a plug-and-play modular architecture: an intact, compact **Shared Generalist Core** (e.g., `Qwen4-35B`'s `2.43 GiB` attention/GDN spine) paired with sparse conditional routing over **hot-swappable, independently versioned, heterogeneous modules**:
 
 1. **Exact deterministic code & compiled weight circuits** for hard rules, invariants, safety gates, and finite state machines (`axon-core`, `axon neural-compile`, `axon_neural_compiler.py`).
 2. **Learned neural specialists, grafts & hidden-state critics** for perception, statistical prediction, and judgment (`CereWorld-35B`, ArchEvolve Stage-4 champions, DFly speculative drafter, 6-head critics).
@@ -37,6 +37,8 @@ flowchart TD
 | **Trace-Driven OS Policy Lab, Kuhn CFR & Compositional Benchmark** | `tools/forge_inkling_eval/axon_os_policy_lab.py` | `feddb7ffc`, `a282ce226`, `66a112b33` |
 | **ArchEvolve Reliability, Monotonic MAP-Elites & Macro Genome Timer** | `tools/forge_inkling_eval/archevolve_llm_topology_synth.py`, `tools/forge_inkling_eval/archevolve_code.py`, `tools/forge_inkling_eval/archevolve_macro_genome.py`, `/etc/systemd/system/axon-archevolve-macro-genome.{service,timer}` | `3f14a7d2b` |
 | **Split-Tier CPU-Table / GPU-Gate Engram+IHC** | `tools/cere_intelligence/engram_ihc_cpu_sidecar.py`, `tools/forge_inkling_eval/axon_train_smallmodel.py` | `98de557a6`, `d9c4a8d81`, `f1c6cab10` |
+| **Shard-Streaming NAS Extractor & `MoM` Slicer** | `tools/forge_inkling_eval/nas_safetensors_extractor.py`, `tools/forge_inkling_eval/cereworld_35b_modular_decomposer.py` | `1de80ff0b`, `12aa06cf1` |
+| **Permanent Seam & Schema Invariant Suite (Selective D)** | `tests/test_neural_stack_invariants.py` | `6fef6f1e7` |
 
 ---
 
@@ -113,8 +115,16 @@ Every audited open-weight model is inventoried across 21 orthogonal extraction a
 | 21 | `epistemic_boundary_maps` | Regularized hidden-space Mahalanobis OOD & semantic-entropy boundary | Hidden-rep harvest (`score_epistemic_boundary`) |
 
 ### Measured Live NAS Frontier Extraction Footprints (`12.5%` MoE Specialist Budget)
-- **`Ling-3.3-flash`** (`211,321` tensors, `100.0%` audit coverage): **`527.74 GiB` → `75.45 GiB`** (`85.7%` compression: `11.52 GiB` shared backbone + `12.5%` of `511.39 GiB` FP8 MoE experts; **fits 1× 96 GB GPU**) + `0.90 GB` standalone vision encoder.
-- **`Hy4.1-flash`** (`1,968` tensors, `100.0%` audit coverage): **`410.28 GiB` → `45.76 GiB` GPU** (`88.85%` VRAM compression: `10.92 GiB` shared backbone + `12.5%` of `278.67 GiB` MoE experts + `118.20 GiB` CPU-offloadable Engram tables) + `1.70 GB` DFly speculative drafter + `0.93 GB` standalone vision encoder.
+- **`Qwen4-35B-A3B` (`CereWorld-35B`) — LIVE BIT-EXACT SLICE COMPLETED:** `105.84 GiB` (`40` layers × `256` experts) → **`12.69 GiB`** 4-shard specialist (`k=32`, **`88.01%` compression**, `bit_exact_verified: true`, `WrongAcc == 0`, promoted in `axon_module_registry.sqlite` as `nas.qwen4_35b_a3b.specialist_k32`).
+- **`DS-V4.1-flash-1017`** (`475.24 GiB`, `40` layers × `384` experts, `max |cos| = 0.9460`): → **`41.07 GiB`** GPU specialist (`91.36%` compression: `7.26 GiB` shared backbone + `12.5%` of `270.41 GiB` MoE + `189.13 GiB` CPU Engram).
+- **`Hy4.1-flash`** (`410.28 GiB`, `41` layers × `512` experts, `max |cos| = 0.9215`): → **`45.76 GiB`** GPU specialist (`88.85%` compression) + **LIVE BIT-EXACT HARVESTS COMPLETED**: `1.59 GiB` DFly drafter (`nas.hy41_flash.dfly_drafter`) & `0.87 GiB` vision encoder (`nas.hy41_flash.vision_encoder`).
+- **`Ling-3.3-flash`** (`527.74 GiB`, `68` layers × `512` experts, `max |cos| = 0.9051`): → **`75.45 GiB`** specialist (`85.7%` compression) + **LIVE BIT-EXACT HARVEST COMPLETED**: `0.84 GiB` vision encoder (`nas.ling33_flash.vision_encoder`).
+
+### Lesson 8: Pretrained `MoE` Is Only `24.25%` Naturally Modular — `MoE → MoM` Needs Post-Slice Steering
+- **Measured on all 40 real `Qwen4-35B-A3B` router gates** (`CEREWORLD_35B_DECOMPOSABILITY_CURVE.json`):
+  - Overall single-domain routing overlap = **`0.7575`** (`overall_modularity_index = 0.2425`).
+  - Depth gradient: early layers (`0–12`) are most modular (`0.2809`), mid layers (`13–25`) peak in mixing entropy (`0.7019`), and late layers (`26–39`) are most shared (`0.7849` overlap) with strongest cross-domain linear blend fidelity (**`0.7964` cosine**).
+- **Why this matters:** Standard MoE load-balancing losses deliberately entangle domains across experts; raw zero-shot slicing captures `~24%` natural modularity, while keeping the `2.43 GiB` shared core intact + applying per-bank disjoint router steering & verified recovery converts `MoE` into true plug-and-play **Mixture of Modules (`MoM`)**.
 
 ---
 
