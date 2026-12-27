@@ -1611,6 +1611,275 @@ pub unsafe extern "C" fn axon_metal_mom_pack_int4_g64_f32(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn axon_metal_nc_step1_forward_f64(
+    x_in: *const f64,
+    x_out: *mut f64,
+    w_lin: *const f64,
+    b_lin: *const f64,
+    w1: *const f64,
+    b1: *const f64,
+    w2: *const f64,
+    n_slots: usize,
+    h_dim: usize,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if n_slots == 0 {
+            return 0;
+        }
+        if h_dim == 0
+            || x_in.is_null()
+            || x_out.is_null()
+            || w_lin.is_null()
+            || b_lin.is_null()
+            || w1.is_null()
+            || b1.is_null()
+            || w2.is_null()
+        {
+            return -1;
+        }
+        let f64_sz = std::mem::size_of::<f64>();
+        let max_elems = (isize::MAX as usize) / f64_sz;
+        let chk = |a: usize, b: usize| a.checked_mul(b).filter(|&c| c <= max_elems);
+        let (Some(cnt_wlin), Some(cnt_w1), Some(cnt_w2)) =
+            (chk(n_slots, n_slots), chk(h_dim, n_slots), chk(n_slots, h_dim))
+        else {
+            return -1;
+        };
+        if n_slots > max_elems || h_dim > max_elems {
+            return -1;
+        }
+        let (Some(x_bytes), Some(wlin_bytes), Some(w1_bytes), Some(b1_bytes), Some(w2_bytes)) = (
+            n_slots.checked_mul(f64_sz),
+            cnt_wlin.checked_mul(f64_sz),
+            cnt_w1.checked_mul(f64_sz),
+            h_dim.checked_mul(f64_sz),
+            cnt_w2.checked_mul(f64_sz),
+        ) else {
+            return -1;
+        };
+        let out_addr = x_out as usize;
+        // Exact in-place (x_in == x_out) is permitted via local copy; partial overlap or aliasing weights/biases is rejected.
+        if x_in as usize != out_addr && ranges_overlap(x_in as usize, x_bytes, out_addr, x_bytes) {
+            return -1;
+        }
+        for (ptr_addr, bytes) in [
+            (w_lin as usize, wlin_bytes),
+            (b_lin as usize, x_bytes),
+            (w1 as usize, w1_bytes),
+            (b1 as usize, b1_bytes),
+            (w2 as usize, w2_bytes),
+        ] {
+            if ranges_overlap(out_addr, x_bytes, ptr_addr, bytes) {
+                return -1;
+            }
+        }
+        let x_owned: Vec<f64> = if x_in as usize == out_addr {
+            std::slice::from_raw_parts(x_in, n_slots).to_vec()
+        } else {
+            Vec::new()
+        };
+        let x: &[f64] = if x_owned.is_empty() {
+            std::slice::from_raw_parts(x_in, n_slots)
+        } else {
+            &x_owned
+        };
+        let w_lin = std::slice::from_raw_parts(w_lin, cnt_wlin);
+        let b_lin = std::slice::from_raw_parts(b_lin, n_slots);
+        let w1 = std::slice::from_raw_parts(w1, cnt_w1);
+        let b1 = std::slice::from_raw_parts(b1, h_dim);
+        let w2 = std::slice::from_raw_parts(w2, cnt_w2);
+        let out = std::slice::from_raw_parts_mut(x_out, n_slots);
+
+        let mut hidden = vec![0.0_f64; h_dim];
+        for h in 0..h_dim {
+            let mut acc = b1[h];
+            let off = h * n_slots;
+            for j in 0..n_slots {
+                acc += w1[off + j] * x[j];
+            }
+            hidden[h] = acc.max(0.0);
+        }
+        for r in 0..n_slots {
+            let mut acc = x[r] + b_lin[r];
+            let l_off = r * n_slots;
+            for j in 0..n_slots {
+                acc += w_lin[l_off + j] * x[j];
+            }
+            let h_off = r * h_dim;
+            for h in 0..h_dim {
+                acc += w2[h_off + h] * hidden[h];
+            }
+            out[r] = acc;
+        }
+        0
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(
+    router_q8: *const i8,
+    router_scales: *const f32,
+    packed_experts: *const u8,
+    scales_experts: *const f32,
+    x_raw: *const f32,
+    y_out: *mut f32,
+    selected_experts_out: *mut i32,
+    selected_weights_out: *mut f32,
+    n_experts: usize,
+    top_k: usize,
+    m: usize,
+    n: usize,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if n_experts == 0 || top_k == 0 || top_k > n_experts || m == 0 || n == 0 || n % 64 != 0 {
+            return -1;
+        }
+        if router_q8.is_null()
+            || router_scales.is_null()
+            || packed_experts.is_null()
+            || scales_experts.is_null()
+            || x_raw.is_null()
+            || y_out.is_null()
+            || selected_experts_out.is_null()
+            || selected_weights_out.is_null()
+        {
+            return -1;
+        }
+        let max_bytes = isize::MAX as usize;
+        let chk_bytes = |elems: Option<usize>, sz: usize| -> Option<(usize, usize)> {
+            let e = elems?;
+            let b = e.checked_mul(sz)?;
+            if b <= max_bytes { Some((e, b)) } else { None }
+        };
+        let row_packed = match m.checked_mul(n / 2) { Some(v) => v, None => return -1 };
+        let row_scales = match m.checked_mul(n / 64) { Some(v) => v, None => return -1 };
+        let (
+            Some((cnt_router, router_bytes)),
+            Some((_, rscale_bytes)),
+            Some((cnt_packed, packed_bytes)),
+            Some((cnt_scales, scales_bytes)),
+            Some((_, x_bytes)),
+            Some((_, y_bytes)),
+            Some((_, sel_e_bytes)),
+            Some((_, sel_w_bytes)),
+        ) = (
+            chk_bytes(n_experts.checked_mul(n), 1),
+            chk_bytes(Some(n_experts), 4),
+            chk_bytes(n_experts.checked_mul(row_packed), 1),
+            chk_bytes(n_experts.checked_mul(row_scales), 4),
+            chk_bytes(Some(n), 4),
+            chk_bytes(Some(m), 4),
+            chk_bytes(Some(top_k), 4),
+            chk_bytes(Some(top_k), 4),
+        )
+        else {
+            return -1;
+        };
+        let inputs: [(usize, usize); 5] = [
+            (router_q8 as usize, router_bytes),
+            (router_scales as usize, rscale_bytes),
+            (packed_experts as usize, packed_bytes),
+            (scales_experts as usize, scales_bytes),
+            (x_raw as usize, x_bytes),
+        ];
+        let outputs: [(usize, usize); 3] = [
+            (y_out as usize, y_bytes),
+            (selected_experts_out as usize, sel_e_bytes),
+            (selected_weights_out as usize, sel_w_bytes),
+        ];
+        for (oa, ob) in outputs {
+            for (ia, ib) in inputs {
+                if ranges_overlap(oa, ob, ia, ib) {
+                    return -1;
+                }
+            }
+        }
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                if ranges_overlap(outputs[i].0, outputs[i].1, outputs[j].0, outputs[j].1) {
+                    return -1;
+                }
+            }
+        }
+        let router = std::slice::from_raw_parts(router_q8, cnt_router);
+        let r_scales = std::slice::from_raw_parts(router_scales, n_experts);
+        let x = std::slice::from_raw_parts(x_raw, n);
+        let packed_all = std::slice::from_raw_parts(packed_experts, cnt_packed);
+        let scales_all = std::slice::from_raw_parts(scales_experts, cnt_scales);
+
+        let mut logits = vec![0.0_f32; n_experts];
+        for e in 0..n_experts {
+            let mut acc = 0.0_f32;
+            let base = e * n;
+            for j in 0..n {
+                acc += (router[base + j] as f32) * x[j];
+            }
+            let v = r_scales[e] * acc;
+            if !v.is_finite() {
+                return -1;
+            }
+            logits[e] = v;
+        }
+        let mut order: Vec<usize> = (0..n_experts).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let selected = &order[..top_k];
+        let max_logit = selected.iter().map(|&e| logits[e]).fold(f32::NEG_INFINITY, f32::max);
+        let mut denom = 0.0_f32;
+        let mut weights = vec![0.0_f32; top_k];
+        for (i, &e) in selected.iter().enumerate() {
+            weights[i] = (logits[e] - max_logit).exp();
+            denom += weights[i];
+        }
+        if !denom.is_finite() || denom <= 0.0 {
+            return -1;
+        }
+        for w in weights.iter_mut() {
+            *w /= denom;
+        }
+        let sel_e = std::slice::from_raw_parts_mut(selected_experts_out, top_k);
+        let sel_w = std::slice::from_raw_parts_mut(selected_weights_out, top_k);
+        for (i, &e) in selected.iter().enumerate() {
+            sel_e[i] = e as i32;
+            sel_w[i] = weights[i];
+        }
+
+        let mut x_rot = x.to_vec();
+        for chunk in x_rot.chunks_mut(64) {
+            fwht_block64_f32(chunk);
+        }
+        let y = std::slice::from_raw_parts_mut(y_out, m);
+        for v in y.iter_mut() {
+            *v = 0.0;
+        }
+        let mut tmp = vec![0.0_f32; m];
+        for (i, &e) in selected.iter().enumerate() {
+            if mom_int4_g64_gemv_f32_safe(
+                &packed_all[e * row_packed..(e + 1) * row_packed],
+                &scales_all[e * row_scales..(e + 1) * row_scales],
+                &[],
+                &[],
+                &x_rot,
+                &mut tmp,
+                m,
+                n,
+                64,
+            )
+            .is_err()
+            {
+                return -1;
+            }
+            let wk = weights[i];
+            for r in 0..m {
+                y[r] += wk * tmp[r];
+            }
+        }
+        0
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn axon_metal_mom_int4_g64_gemv_f32(
     packed: *const u8,
     scales: *const f32,
@@ -2014,5 +2283,235 @@ mod tests_mom_int4_g64_gemv {
         assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(w_rot.as_ptr(), packed.as_mut_ptr(), scales.as_mut_ptr(), m, n + 1, 0) }, -1);
         assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(std::ptr::null(), packed.as_mut_ptr(), scales.as_mut_ptr(), m, n, 1) }, -1);
         assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 64, 0) }, 0);
+    }
+
+    #[test]
+    fn test_nc_step1_forward_f64_exact_and_inplace() {
+        // Exercise n_slots != h_dim (n_slots=3, h_dim=2) + adjacent buffers + in-place + overlap rejection.
+        let n_slots = 3usize;
+        let h_dim = 2usize;
+        let mut arena = vec![1.0, 2.0, -0.5, 0.0, 0.0, 0.0];
+        let w_lin = vec![
+            0.5, 0.0, 0.0,
+            0.0, -1.0, 0.25,
+            0.0, 0.0, 0.0,
+        ];
+        let b_lin = vec![0.25, 0.5, -0.5];
+        // w1: [h_dim=2, n_slots=3]
+        let w1 = vec![
+            1.0, 1.0, 0.0,
+            -1.0, 0.5, 1.0,
+        ];
+        let b1 = vec![-1.0, 0.0];
+        // w2: [n_slots=3, h_dim=2]
+        let w2 = vec![
+            1.0, 0.5,
+            -0.5, 2.0,
+            0.25, 1.0,
+        ];
+        // Adjacent non-overlapping slices from same arena must succeed:
+        assert_eq!(
+            unsafe {
+                axon_metal_nc_step1_forward_f64(
+                    arena.as_ptr(),
+                    arena.as_mut_ptr().add(n_slots),
+                    w_lin.as_ptr(),
+                    b_lin.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    w2.as_ptr(),
+                    n_slots,
+                    h_dim,
+                )
+            },
+            0
+        );
+        // Manual reference:
+        // h0 = relu(-1 + 1 + 2) = 2.0; h1 = relu(0 - 1 + 1 - 0.5) = 0.0
+        // out[0] = 1 + 0.25 + 0.5 + 1*2 = 3.75
+        // out[1] = 2 + 0.5 + (-2 - 0.125) + (-0.5*2) = -0.625
+        // out[2] = -0.5 - 0.5 + 0 + 0.25*2 = -0.5
+        let expected = [3.75, -0.625, -0.5];
+        for r in 0..n_slots {
+            assert!((arena[n_slots + r] - expected[r]).abs() < 1e-12, "{:?}", &arena[n_slots..]);
+        }
+        // In-place x_in == x_out matches exactly
+        let mut x_inp = vec![1.0, 2.0, -0.5];
+        assert_eq!(
+            unsafe {
+                axon_metal_nc_step1_forward_f64(
+                    x_inp.as_ptr(),
+                    x_inp.as_mut_ptr(),
+                    w_lin.as_ptr(),
+                    b_lin.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    w2.as_ptr(),
+                    n_slots,
+                    h_dim,
+                )
+            },
+            0
+        );
+        for r in 0..n_slots {
+            assert!((x_inp[r] - expected[r]).abs() < 1e-12, "{x_inp:?}");
+        }
+        // Partial overlap & null/bad dims fail closed
+        assert_eq!(
+            unsafe {
+                axon_metal_nc_step1_forward_f64(
+                    arena.as_ptr(),
+                    arena.as_mut_ptr().add(1),
+                    w_lin.as_ptr(),
+                    b_lin.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    w2.as_ptr(),
+                    n_slots,
+                    h_dim,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                axon_metal_nc_step1_forward_f64(
+                    arena.as_ptr(),
+                    arena.as_mut_ptr().add(n_slots),
+                    w_lin.as_ptr(),
+                    b_lin.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    w2.as_ptr(),
+                    0,
+                    h_dim,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                axon_metal_nc_step1_forward_f64(
+                    std::ptr::null(),
+                    arena.as_mut_ptr().add(n_slots),
+                    w_lin.as_ptr(),
+                    b_lin.as_ptr(),
+                    w1.as_ptr(),
+                    b1.as_ptr(),
+                    w2.as_ptr(),
+                    n_slots,
+                    h_dim,
+                )
+            },
+            -1
+        );
+    }
+
+    #[test]
+    fn test_fused_int8_route_and_hadamard_gemv_parity() {
+        let (m, n, n_experts, top_k) = (32usize, 128usize, 4usize, 2usize);
+        let mut rng = 88881u64;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
+        };
+        let x: Vec<f32> = (0..n).map(|_| rand()).collect();
+        let router_f32: Vec<f32> = (0..n_experts * n).map(|_| rand()).collect();
+        let mut router_q8 = vec![0i8; n_experts * n];
+        let mut router_scales = vec![0.0f32; n_experts];
+        for e in 0..n_experts {
+            let row = &router_f32[e * n..(e + 1) * n];
+            let am = row.iter().fold(0.0f32, |a, &v| a.max(v.abs())).max(1e-8);
+            let sc = am / 127.0;
+            router_scales[e] = sc;
+            for j in 0..n {
+                router_q8[e * n + j] = (row[j] / sc).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        let experts_raw: Vec<Vec<f32>> = (0..n_experts)
+            .map(|_| (0..m * n).map(|_| rand() * 0.25).collect())
+            .collect();
+        let row_p = m * (n / 2);
+        let row_s = m * (n / 64);
+        let mut packed = vec![0u8; n_experts * row_p];
+        let mut scales = vec![0.0f32; n_experts * row_s];
+        for e in 0..n_experts {
+            let mut w_rot = vec![0.0f32; m * n];
+            assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(experts_raw[e].as_ptr(), w_rot.as_mut_ptr(), m, n) }, 0);
+            assert_eq!(
+                unsafe {
+                    axon_metal_mom_pack_int4_g64_f32(
+                        w_rot.as_ptr(),
+                        packed[e * row_p..(e + 1) * row_p].as_mut_ptr(),
+                        scales[e * row_s..(e + 1) * row_s].as_mut_ptr(),
+                        m,
+                        n,
+                        1,
+                    )
+                },
+                0
+            );
+        }
+
+        let mut y_fused = vec![0.0f32; m];
+        let mut sel_e = vec![-1i32; top_k];
+        let mut sel_w = vec![0.0f32; top_k];
+        assert_eq!(
+            unsafe {
+                axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(
+                    router_q8.as_ptr(),
+                    router_scales.as_ptr(),
+                    packed.as_ptr(),
+                    scales.as_ptr(),
+                    x.as_ptr(),
+                    y_fused.as_mut_ptr(),
+                    sel_e.as_mut_ptr(),
+                    sel_w.as_mut_ptr(),
+                    n_experts,
+                    top_k,
+                    m,
+                    n,
+                )
+            },
+            0
+        );
+        // Compute FP32 reference Top-2 MoE output
+        let mut ref_logits: Vec<(f32, usize)> = (0..n_experts)
+            .map(|e| {
+                let s: f32 = (0..n).map(|j| router_f32[e * n + j] * x[j]).sum();
+                (s, e)
+            })
+            .collect();
+        ref_logits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        assert_eq!(sel_e[0] as usize, ref_logits[0].1);
+        assert_eq!(sel_e[1] as usize, ref_logits[1].1);
+        assert!(((sel_w[0] + sel_w[1]) - 1.0).abs() < 1e-5);
+
+        let mx = ref_logits[0].0.max(ref_logits[1].0);
+        let ew0 = (ref_logits[0].0 - mx).exp();
+        let ew1 = (ref_logits[1].0 - mx).exp();
+        let w0 = ew0 / (ew0 + ew1);
+        let w1 = ew1 / (ew0 + ew1);
+        let mut y_ref = vec![0.0f32; m];
+        for r in 0..m {
+            let e0 = ref_logits[0].1;
+            let e1 = ref_logits[1].1;
+            let d0: f32 = (0..n).map(|j| experts_raw[e0][r * n + j] * x[j]).sum();
+            let d1: f32 = (0..n).map(|j| experts_raw[e1][r * n + j] * x[j]).sum();
+            y_ref[r] = w0 * d0 + w1 * d1;
+        }
+        let dot: f32 = y_fused.iter().zip(y_ref.iter()).map(|(a, b)| a * b).sum();
+        let nf: f32 = y_fused.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let nr: f32 = y_ref.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let cos = dot / (nf * nr).max(1e-12);
+        assert!(cos > 0.99, "fused INT8 router + Hadamard GEMV cos too low: {cos}");
+
+        // Negative checks: bad top_k, bad n, null ptr, NaN input
+        assert_eq!(unsafe { axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(router_q8.as_ptr(), router_scales.as_ptr(), packed.as_ptr(), scales.as_ptr(), x.as_ptr(), y_fused.as_mut_ptr(), sel_e.as_mut_ptr(), sel_w.as_mut_ptr(), n_experts, 0, m, n) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(router_q8.as_ptr(), router_scales.as_ptr(), packed.as_ptr(), scales.as_ptr(), x.as_ptr(), y_fused.as_mut_ptr(), sel_e.as_mut_ptr(), sel_w.as_mut_ptr(), n_experts, top_k, m, n + 1) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(std::ptr::null(), router_scales.as_ptr(), packed.as_ptr(), scales.as_ptr(), x.as_ptr(), y_fused.as_mut_ptr(), sel_e.as_mut_ptr(), sel_w.as_mut_ptr(), n_experts, top_k, m, n) }, -1);
+        let mut x_nan = x.clone();
+        x_nan[0] = f32::NAN;
+        assert_eq!(unsafe { axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32(router_q8.as_ptr(), router_scales.as_ptr(), packed.as_ptr(), scales.as_ptr(), x_nan.as_ptr(), y_fused.as_mut_ptr(), sel_e.as_mut_ptr(), sel_w.as_mut_ptr(), n_experts, top_k, m, n) }, -1);
     }
 }
