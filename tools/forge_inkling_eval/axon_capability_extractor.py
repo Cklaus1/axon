@@ -318,6 +318,48 @@ def _direct_bytes(subsystems: dict[str, int], key: str) -> Optional[int]:
     return total if found else None
 
 
+def extract_function_vector(task_hiddens: torch.Tensor, base_hiddens: torch.Tensor) -> dict:
+    """Normalized Function Vector (compressed ICL task vector), shape [D], CPU-safe."""
+    task = torch.mean(task_hiddens, dim=0) if task_hiddens.dim() > 0 else torch.zeros(1)
+    base = torch.mean(base_hiddens, dim=0) if base_hiddens.dim() > 0 else torch.zeros(1)
+    fv = task - base
+    norm = float(torch.linalg.norm(fv).item())
+    if norm <= 1e-12:
+        fv = torch.zeros_like(fv); norm = 0.0
+    else:
+        fv = fv / norm
+    t_mean = torch.mean(task_hiddens.float(), dim=0) if task_hiddens.dim() > 0 else torch.zeros(1)
+    b_mean = torch.mean(base_hiddens.float(), dim=0) if base_hiddens.dim() > 0 else torch.zeros(1)
+    t_n = torch.linalg.norm(t_mean); b_n = torch.linalg.norm(b_mean)
+    cos = float(torch.dot(t_mean, b_mean) / (t_n * b_n)) if (float(t_n) > 0 and float(b_n) > 0) else 0.0
+    return {"vector_dim": int(fv.shape[0]), "bytes_fp32": int(fv.numel() * 4), "norm": round(norm, 6), "cosine_separation": round(cos, 6)}
+
+
+def extract_outlier_channel_mask(activations: torch.Tensor, top_frac: float = 0.05) -> dict:
+    """Per-channel max-abs & kurtosis over [N, D]; returns top-frac outlier channel mask for BF16 retention."""
+    top_frac = float(min(max(top_frac, 0.0), 1.0))
+    a = activations if activations.dim() == 2 else activations.reshape(activations.shape[0], -1)
+    if a.shape[0] == 0 or a.shape[1] == 0:
+        return {"outlier_indices": [], "outlier_frac": 0.0, "peak_to_median_ratio": 0.0}
+    max_abs = a.abs().amax(dim=0)
+    mu = a.mean(dim=0); var = ((a - mu) ** 2).mean(dim=0).clamp_min(1e-12)
+    kurt = (((a - mu) ** 4) / (var ** 2)).mean(dim=0)
+    score = max_abs + 0.1 * kurt
+    n = score.shape[0]; k = max(1, int(round(top_frac * n)))
+    _vals, idx = torch.topk(score, k, largest=True, sorted=True)
+    peak = float(max_abs.max().item()); med = float(max_abs.median().item())
+    return {"outlier_indices": [int(i) for i in idx.tolist()], "outlier_frac": round(len(idx.tolist()) / n, 6), "peak_to_median_ratio": round(peak / max(med, 1e-12), 6)}
+
+
+def estimate_subvocab_surgery(embed_bytes: int, lm_head_bytes: int, active_vocab_frac: float = 0.25) -> dict:
+    """Domain sub-vocabulary pruning byte/speed math."""
+    af = float(min(max(active_vocab_frac, 1e-6), 1.0))
+    orig = float(embed_bytes + lm_head_bytes)
+    pruned = float(embed_bytes * af + lm_head_bytes)
+    speedup = round((1.0 + af) / (af + (lm_head_bytes / max(orig, 1.0))) if orig > 0 else 1.0, 6)
+    return {"original_gb": round(orig / (1024 ** 3), 6), "pruned_gb": round(pruned / (1024 ** 3), 6), "saved_gb": round((orig - pruned) / (1024 ** 3), 6), "speedup_est_x": speedup}
+
+
 def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: float = 0.125,
                                      behavioral_metrics: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Comprehensive 10-Axis Cognitive, Behavioral & Structural Capability Inventory.
@@ -328,7 +370,7 @@ def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: 
     plan = build_nas_moe_extraction_plan(profile_path, keep_expert_frac=keep_expert_frac)
     if not plan.get("ok"):
         return {"schema": CAPABILITY_TAXONOMY_SCHEMA, "ok": False, "status": plan.get("status", "missing"),
-                "axes": [], "extraction_priority_queue": []}
+                "axes": [], "axis_count": 0, "extraction_priority_queue": []}
     data: dict[str, Any] = {}
     try:
         data = json.loads(Path(profile_path).read_text(encoding="utf-8"))
@@ -393,6 +435,17 @@ def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: 
     a10 = _axis("symbolic_ax_circuits_and_curricula", "causal_circuit_refactor_to_axon_neural_compile",
                 extractability="behavioral_distillation")
     axes = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10]
+    axes.append(_axis("moe_router_coactivation_graph", "unsupervised_router_gate_clustering", ["moe_router_gate", "moe_routing"]))
+    axes.append(_axis("retrieval_and_sink_heads", "long_context_head_ablation_kv_map",
+                      ["learnable_attention_sink", "qsa_compressed_gated_indexer", "deepseek_mla_attention"]))
+    axes.append(_axis("function_vectors_icl", "causal_icl_head_mean_vector"))
+    axes.append(_axis("outlier_channel_quant_map", "activation_kurtosis_awq_channel_mask"))
+    axes.append(_axis("latent_reasoning_states", "coconut_pre_solution_residual_distillation"))
+    axes.append(_axis("taste_and_reward_critics", "logprob_ratio_pairwise_dpo_critic"))
+    _te = int(subsystems.get("token_embedding", 0)); _lh = int(subsystems.get("lm_head", 0))
+    axes.append(_axis("domain_subvocab_surgery", "domain_token_frequency_vocab_pruning",
+                      detect=["token_embedding", "lm_head"],
+                      note=f"saved_gb={estimate_subvocab_surgery(_te, _lh, 0.25)['saved_gb']}"))
     # Direct low-GB harvests first, MoE specialist extraction second, distillation/refactor third.
     def _prio(ax) -> tuple:
         b = sum(ax.get("detected_bytes", {}).values())
@@ -405,7 +458,8 @@ def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: 
         return (1, 0)
     queue = [a["axis"] for a in sorted(axes, key=_prio) if a.get("metrics") or a.get("detected_bytes")]
     return {"schema": CAPABILITY_TAXONOMY_SCHEMA, "ok": True, "status": "complete",
-            "detected_profile": detected_profile, "axes": axes, "extraction_priority_queue": queue}
+            "detected_profile": detected_profile, "axes": axes, "axis_count": len(axes),
+            "extraction_priority_queue": queue}
 
 
 def main() -> int:
@@ -436,6 +490,16 @@ def main() -> int:
     if a.audit_profile:
         print(json.dumps(inspect_nas_audit_profile(a.audit_profile)))
     elif a.self_test:
+        # CPU-hermetic micro-extractor smoke tests (zero CUDA allocation)
+        torch.manual_seed(7)
+        th = torch.randn(32, 8); bh = torch.randn(32, 8)
+        fv = extract_function_vector(th, bh)
+        assert fv["vector_dim"] == 8 and fv["bytes_fp32"] == 32 and -1.0 <= fv["cosine_separation"] <= 1.0
+        act = torch.randn(64, 10); act[:, 3] *= 50.0  # plant 50x outlier channels
+        mask = extract_outlier_channel_mask(act, top_frac=0.1)
+        assert len(mask["outlier_indices"]) == max(1, round(0.1 * 10)) and 3 in mask["outlier_indices"] and mask["outlier_frac"] > 0.0
+        sv = estimate_subvocab_surgery(200_000_000, 50_000_000, active_vocab_frac=0.25)
+        assert sv["saved_gb"] >= 0 and sv["pruned_gb"] <= sv["original_gb"]
         res = run_extract_recover_exceed(seed=42, budget_steps=60)
         assert res["parent_weight_drift"] == 0.0
         assert res["footprint_report"]["specialist_params"] < res["footprint_report"]["parent_params"]
@@ -464,7 +528,7 @@ def main() -> int:
             inv = build_full_capability_inventory(pf, keep_expert_frac=0.125,
                                                   behavioral_metrics={"calibration_ece": 0.04, "pass_at_1": 0.5})
             assert inv["ok"] and inv["schema"] == CAPABILITY_TAXONOMY_SCHEMA
-            assert len(inv["axes"]) == 10
+            assert len(inv["axes"]) == 17 and inv["axis_count"] == 17
             ax = {a["axis"]: a for a in inv["axes"]}
             assert ax["cross_modal_bridges"]["detected_bytes"]["vision_encoder"] == 600000
             assert ax["memory_and_drafters"]["detected_bytes"]["engram_cpu_offload"] == 500000
