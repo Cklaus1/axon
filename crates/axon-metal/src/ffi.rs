@@ -1094,31 +1094,227 @@ pub fn mom_int4_g64_gemv_f32_safe(
         }
     }
 
-    for r in 0..m {
+    // Pre-gather sparse outliers once so each row's outlier accumulation is a
+    // contiguous dot product with zero indirect indexing per row.
+    let x_out: Vec<f32> = outlier_idx.iter().map(|&i| x[i as usize]).collect();
+
+    // Pre-deinterleave x into contiguous even / odd halves so the group loop reads
+    // sequential lanes (enables a clean AVX-512 / scalar 4-way vector dot).
+    let half_n = n / 2;
+    let mut x_even = vec![0.0f32; half_n];
+    let mut x_odd = vec![0.0f32; half_n];
+    for j in 0..half_n {
+        x_even[j] = x[2 * j];
+        x_odd[j] = x[2 * j + 1];
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let simd_ok = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd_ok = false;
+
+    if m >= 256 {
+        let nthreads = std::cmp::min(8, std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(8)).max(1);
+        let chunk = m.div_ceil(nthreads);
+        std::thread::scope(|s| {
+            let x_even_ref: &[f32] = &x_even;
+            let x_odd_ref: &[f32] = &x_odd;
+            let x_out_ref: &[f32] = &x_out;
+            let mut handles = Vec::new();
+            let mut r0 = 0usize;
+            for y_chunk in y.chunks_mut(chunk) {
+                let r_start = r0;
+                r0 += y_chunk.len();
+                handles.push(s.spawn(move || {
+                    compute_row_range(packed, scales, outliers_f32, x_even_ref, x_odd_ref, x_out_ref, simd_ok, row_packed, n_groups, half_g, k_out, r_start, y_chunk);
+                }));
+            }
+            for h in handles { let _ = h.join(); }
+        });
+    } else {
+        compute_row_range(packed, scales, outliers_f32, &x_even, &x_odd, &x_out, simd_ok, row_packed, n_groups, half_g, k_out, 0, y);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_row_range(
+    packed: &[u8], scales: &[f32], outliers_f32: &[f32],
+    x_even: &[f32], x_odd: &[f32], x_out: &[f32],
+    simd_ok: bool, row_packed: usize, n_groups: usize, half_g: usize, k_out: usize,
+    r0: usize, y_chunk: &mut [f32],
+) {
+    for local in 0..y_chunk.len() {
+        let r = r0 + local;
         let mut acc = 0.0f32;
         let p_off = r * row_packed;
         let s_off = r * n_groups;
         let o_off = r * k_out;
         for g in 0..n_groups {
             let sc = scales[s_off + g];
-            let mut g_sum = 0.0f32;
             let p_base = p_off + g * half_g;
-            let g_base = g * group_size;
-            for j in 0..half_g {
-                let b = packed[p_base + j];
-                let q_hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
-                let q_lo = ((b & 0x0F) as i32 - 8) as f32;
-                g_sum += q_hi * x[g_base + 2 * j] + q_lo * x[g_base + 2 * j + 1];
-            }
+            let g_base = g * half_g;
+            let g_sum = unsafe {
+                dot_int4_group_packed(&packed[p_base..p_base + half_g], &x_even[g_base..g_base + half_g], &x_odd[g_base..g_base + half_g], simd_ok)
+            };
             acc += g_sum * sc;
         }
         for k in 0..k_out {
-            let idx = outlier_idx[k] as usize;
-            acc += outliers_f32[o_off + k] * x[idx];
+            acc += outliers_f32[o_off + k] * x_out[k];
         }
-        y[r] = acc;
+        y_chunk[local] = acc;
     }
-    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "fma")]
+unsafe fn dot_int4_group_avx512(p: &[u8], ev: &[f32], od: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = p.len();
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let v = _mm_loadu_si128(p.as_ptr().add(i) as *const __m128i);
+        let q: __m512i = _mm512_cvtepu8_epi32(v);
+        let hi = _mm512_sub_epi32(_mm512_and_si512(_mm512_srli_epi32(q, 4), _mm512_set1_epi32(0x0F)), _mm512_set1_epi32(8));
+        let lo = _mm512_sub_epi32(_mm512_and_si512(q, _mm512_set1_epi32(0x0F)), _mm512_set1_epi32(8));
+        let hi_f = _mm512_cvtepi32_ps(hi);
+        let lo_f = _mm512_cvtepi32_ps(lo);
+        let ev_vec = _mm512_loadu_ps(ev.as_ptr().add(i));
+        let od_vec = _mm512_loadu_ps(od.as_ptr().add(i));
+        acc = _mm512_fmadd_ps(hi_f, ev_vec, acc);
+        acc = _mm512_fmadd_ps(lo_f, od_vec, acc);
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < len {
+        let b = p[i] as i32;
+        sum += (((b >> 4) & 0x0F) - 8) as f32 * ev[i] + ((b & 0x0F) - 8) as f32 * od[i];
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+unsafe fn dot_int4_group_packed(p: &[u8], ev: &[f32], od: &[f32], simd_ok: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if simd_ok && p.len() >= 16 {
+        return dot_int4_group_avx512(p, ev, od);
+    }
+    let _ = simd_ok;
+    let len = p.len();
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= len && i + 3 < ev.len() && i + 3 < od.len() {
+        let q: [i32; 8] = [
+            (((p[i] >> 4) & 0x0F) as i32 - 8),
+            (((p[i] & 0x0F) as i32 - 8)),
+            (((p[i + 1] >> 4) & 0x0F) as i32 - 8),
+            (((p[i + 1] & 0x0F) as i32 - 8)),
+            (((p[i + 2] >> 4) & 0x0F) as i32 - 8),
+            (((p[i + 2] & 0x0F) as i32 - 8)),
+            (((p[i + 3] >> 4) & 0x0F) as i32 - 8),
+            (((p[i + 3] & 0x0F) as i32 - 8)),
+        ];
+        sum += q[0] as f32 * ev[i] + q[1] as f32 * od[i] + q[2] as f32 * ev[i + 1] + q[3] as f32 * od[i + 1]
+             + q[4] as f32 * ev[i + 2] + q[5] as f32 * od[i + 2] + q[6] as f32 * ev[i + 3] + q[7] as f32 * od[i + 3];
+        i += 4;
+    }
+    while i < len && i < ev.len() && i < od.len() {
+        let b = p[i] as i32;
+        sum += (((b >> 4) & 0x0F) - 8) as f32 * ev[i] + ((b & 0x0F) - 8) as f32 * od[i];
+        i += 1;
+    }
+    sum
+}
+
+/// Orthonormal block-64 Fast Walsh-Hadamard transform (H_64^T H_64 = I exactly).
+fn fwht_block64_f32(dst: &mut [f32]) {
+    if dst.len() != 64 {
+        return;
+    }
+    let mut h = 1usize;
+    while h < 64 {
+        let step = h * 2;
+        let mut i = 0usize;
+        while i < 64 {
+            for j in i..(i + h) {
+                let a = dst[j];
+                let b = dst[j + h];
+                dst[j] = a + b;
+                dst[j + h] = a - b;
+            }
+            i += step;
+        }
+        h = step;
+    }
+    for v in dst.iter_mut() {
+        *v *= 0.125;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_mom_int4_g64_hadamard_gemv_f32(
+    packed: *const u8,
+    scales: *const f32,
+    outlier_idx: *const i32,
+    outliers_f32: *const f32,
+    x: *const f32,
+    y: *mut f32,
+    m: usize,
+    n: usize,
+    group_size: usize,
+    k_out: usize,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if m == 0 {
+            return 0;
+        }
+        if n == 0 || n % 64 != 0 || group_size < 2 || group_size % 2 != 0 || n % group_size != 0 {
+            return -1;
+        }
+        if x.is_null() || y.is_null() || scales.is_null() || packed.is_null() {
+            return -1;
+        }
+        if k_out > 0 && (outlier_idx.is_null() || outliers_f32.is_null()) {
+            return -1;
+        }
+        let max_elems = |sz: usize| -> Option<usize> {
+            if sz == 0 { return None; }
+            Some((isize::MAX as usize) / sz)
+        };
+        let n_groups = n / group_size;
+        let half_g = group_size / 2;
+        let row_packed = match n_groups.checked_mul(half_g) { Some(v) => v, None => return -1 };
+        let packed_len = match m.checked_mul(row_packed) { Some(v) => v, None => return -1 };
+        let scales_len = match m.checked_mul(n_groups) { Some(v) => v, None => return -1 };
+        let ovals_len = match m.checked_mul(k_out) { Some(v) => v, None => return -1 };
+        if packed_len > max_elems(std::mem::size_of::<u8>()).unwrap_or(0)
+            || scales_len > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || ovals_len > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || n > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || m > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || k_out > max_elems(std::mem::size_of::<i32>()).unwrap_or(0)
+        {
+            return -1;
+        }
+        let packed_slice = std::slice::from_raw_parts(packed, packed_len);
+        let scales_slice = std::slice::from_raw_parts(scales, scales_len);
+        let oidx_slice = if k_out > 0 { std::slice::from_raw_parts(outlier_idx, k_out) } else { &[] };
+        let ovals_slice = if k_out > 0 { std::slice::from_raw_parts(outliers_f32, ovals_len) } else { &[] };
+        let mut x_rot = std::slice::from_raw_parts(x, n).to_vec();
+        for chunk in x_rot.chunks_mut(64) {
+            fwht_block64_f32(chunk);
+        }
+        let y_slice = std::slice::from_raw_parts_mut(y, m);
+        match mom_int4_g64_gemv_f32_safe(packed_slice, scales_slice, oidx_slice, ovals_slice, &x_rot, y_slice, m, n, group_size) {
+            Ok(_) => 0,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -1307,6 +1503,139 @@ mod tests_mom_int4_g64_gemv {
         let bad_idx_ffi = vec![n as i32 + 1];
         assert_eq!(unsafe {
             axon_metal_mom_int4_g64_gemv_f32(packed.as_ptr(), scales.as_ptr(), bad_idx_ffi.as_ptr(), outliers_f32.as_ptr(), x.as_ptr(), y_ffi.as_mut_ptr(), m, n, gs, 1)
+        }, -1);
+    }
+
+    #[test]
+    fn test_mom_int4_gemv_multithreaded_avx512_parity() {
+        // Large enough to take the multi-threaded + AVX-512 path.
+        let m = 512;
+        let n = 1024;
+        let gs = 64;
+        let k_out = 4;
+        let n_groups = n / gs;
+        let half_g = gs / 2;
+        let row_packed = n_groups * half_g;
+        let mut rng = 777u64;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
+        };
+        let packed = vec![((rand() * 7.0 + 8.0).min(15.0) as u8) | (((rand() * 7.0 + 8.0).min(15.0) as u8) << 4); m * row_packed];
+        let scales: Vec<f32> = (0..m * n_groups).map(|_| (rand().abs() + 0.01) * 0.1).collect();
+        let outlier_idx: Vec<i32> = vec![0, 100, 512, n as i32 - 1];
+        let outliers_f32: Vec<f32> = (0..m * k_out).map(|_| rand() * 0.5).collect();
+        let x: Vec<f32> = (0..n).map(|_| rand()).collect();
+        let mut y_safe = vec![0.0f32; m];
+        assert!(mom_int4_g64_gemv_f32_safe(&packed, &scales, &outlier_idx, &outliers_f32, &x, &mut y_safe, m, n, gs).is_ok());
+        let mut ref_y = vec![0.0f32; m];
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for g in 0..n_groups {
+                let sc = scales[r * n_groups + g];
+                let mut g_sum = 0.0f32;
+                for j in 0..half_g {
+                    let b = packed[r * row_packed + g * half_g + j];
+                    let q_hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    let q_lo = ((b & 0x0F) as i32 - 8) as f32;
+                    g_sum += q_hi * x[g * gs + 2 * j] + q_lo * x[g * gs + 2 * j + 1];
+                }
+                acc += g_sum * sc;
+            }
+            for k in 0..k_out {
+                acc += outliers_f32[r * k_out + k] * x[outlier_idx[k] as usize];
+            }
+            ref_y[r] = acc;
+        }
+        let max_err = y_safe.iter().zip(ref_y.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err <= 1e-4, "multithreaded parity failed: {max_err}");
+    }
+
+    #[test]
+    fn test_hadamard_gemv_orthogonality_and_parity() {
+        // FWHT is orthonormal: applying it twice returns the original vector.
+        let mut v: Vec<f32> = (0..64).map(|i| (i as f32) * 0.125 - 4.0).collect();
+        let orig = v.clone();
+        fwht_block64_f32(&mut v);
+        fwht_block64_f32(&mut v);
+        let diff = v.iter().zip(orig.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "FWHT orthogonality failed: {diff}");
+
+        // Exact GEMV parity when both x and the quantized rows are rotated by H_64.
+        let m = 8;
+        let n = 128;
+        let gs = 64;
+        let n_groups = n / gs;
+        let half_g = gs / 2;
+        let row_packed = n_groups * half_g;
+        let mut rng = 991u64;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
+        };
+        let mut packed = vec![0u8; m * row_packed];
+        for b in packed.iter_mut() {
+            *b = ((rand() * 7.0 + 8.0).min(15.0) as u8) | (((rand() * 7.0 + 8.0).min(15.0) as u8) << 4);
+        }
+        let mut scales = vec![0.0f32; m * n_groups];
+        for s in scales.iter_mut() { *s = (rand().abs() + 0.01) * 0.1; }
+        let outlier_idx: Vec<i32> = vec![5, n as i32 - 1];
+        let mut outliers = vec![0.0f32; m * 2];
+        for o in outliers.iter_mut() { *o = rand() * 0.5; }
+        let x_raw: Vec<f32> = (0..n).map(|_| rand()).collect();
+        let mut x_rot = x_raw.clone();
+        for chunk in x_rot.chunks_mut(64) {
+            fwht_block64_f32(chunk);
+        }
+        // Reference: W_rot @ (H_64 x_raw) equals (W_rot H_64) @ x_raw by H_64^T H_64 = I.
+        let mut y_ref = vec![0.0f32; m];
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for g in 0..n_groups {
+                let sc = scales[r * n_groups + g];
+                let p_base = r * row_packed + g * half_g;
+                let base = g * gs;
+                let mut block = [0.0f32; 64];
+                for j in 0..half_g {
+                    let b = packed[p_base + j];
+                    block[2 * j] = (((b >> 4) & 0x0F) as i32 - 8) as f32 * sc;
+                    block[2 * j + 1] = ((b & 0x0F) as i32 - 8) as f32 * sc;
+                }
+                for k in 0..2 {
+                    let oi = outlier_idx[k] as usize;
+                    if oi >= base && oi < base + 64 {
+                        block[oi - base] += outliers[r * 2 + k];
+                    }
+                }
+                fwht_block64_f32(&mut block);
+                for k in 0..64 {
+                    acc += block[k] * x_raw[base + k];
+                }
+            }
+            y_ref[r] = acc;
+        }
+
+        // FFI happy path: pass raw x_raw, kernel rotates x_raw via FWHT-64 and runs GEMV.
+        let mut y_had = vec![0.0f32; m];
+        let ret = unsafe {
+            axon_metal_mom_int4_g64_hadamard_gemv_f32(
+                packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers.as_ptr(),
+                x_raw.as_ptr(), y_had.as_mut_ptr(), m, n, gs, 2,
+            )
+        };
+        assert_eq!(ret, 0);
+        let max_err_ff = y_had.iter().zip(y_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err_ff <= 1e-4, "hadamard FFI parity failed: {max_err_ff}");
+
+        // Direct safe call with pre-rotated x_rot matches FFI exactly.
+        let mut y_safe = vec![0.0f32; m];
+        assert!(mom_int4_g64_gemv_f32_safe(&packed, &scales, &outlier_idx, &outliers, &x_rot, &mut y_safe, m, n, gs).is_ok());
+        let max_err_safe = y_had.iter().zip(y_safe.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err_safe <= 1e-5, "hadamard vs safe rotated parity failed: {max_err_safe}");
+
+        // FFI negative: n not divisible by 64 fails closed.
+        assert_eq!(unsafe {
+            axon_metal_mom_int4_g64_hadamard_gemv_f32(packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers.as_ptr(), x_raw.as_ptr(), y_had.as_mut_ptr(), m, n + 1, gs, 2)
         }, -1);
     }
 }
