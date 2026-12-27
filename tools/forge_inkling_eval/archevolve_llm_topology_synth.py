@@ -67,6 +67,7 @@ HARDWARE_LAWS_GUIDANCE = (
     "- Looped Elastic Latent Recurrence + Gated DeltaProduct (GDP): share block weights across 2-4 bounded recurrent latent passes with a learned residual exit gate to increase compute-per-token without adding parameter count.\n"
     "- Fermion-KV / low-rank causal state compression: compress recurrent state projections with orthogonal/normalized residual gates to cut KV bytes/token while preserving long-range recall.\n"
     "- Hy4.1/Ling-3.3 4x gated block compression + intra_group_ape sparse indexer; sandwich norms (post_proj_norm/post_fc2_norm); swiglu_limit=10 activation clamping.\n"
+    "- nn.Conv1d expects `[B, D, T]`: always `h.transpose(1, 2)` before Conv1d and `transpose(1, 2)` back; ensure every `self.<attr>` used in `forward()` is created in `__init__()` with `super().__init__(d_model, n_heads)` as the first line.\n"
     "- DYNAMIC-SHAPE INVARIANT: NEVER hardcode T=32, D=64, H=4, or hd=16! ALWAYS derive B, T, D = x.shape "
     "and hd = D // self.n_heads dynamically because Stage-0 verifies variable B, T, and D.\n"
 )
@@ -361,7 +362,7 @@ def _http_chat(
     prompt: str,
     *,
     temperature: float = 0.45,
-    max_tokens: int = 4096,
+    max_tokens: int = 6144,
     timeout_s: float = 120.0,
     fallback_model: str | None = None,
 ) -> str:
@@ -465,7 +466,9 @@ def synthesize_topology_for_domain(
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
         f"3. Set class attributes: `domain_mode = '{domain}'`, `operator_kind = 'llm_synth_topology'`, `is_causal = {causal_flag}`.\n"
-        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` (must call `super().__init__(d_model, n_heads)` and work for any `d_model` divisible by 8 and any `n_heads`), "
+        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` whose FIRST line is `super().__init__(d_model, n_heads)` before creating any submodule, "
+        "and every `self.<attr>` used in `forward()` MUST be created in `__init__()`. "
+        "`nn.Conv1d` expects `[B, D, T]`: ALWAYS `h.transpose(1, 2)` before the conv and `.transpose(1, 2)` back afterward. "
         "`kv_bytes_per_token(self) -> int` (target <= d_model*2 for tiny state), and `forward(self, x: torch.Tensor) -> torch.Tensor` preserving exact shape `[B, T, D]`.\n"
         + (
             "5. STRICT CAUSALITY (`is_causal = True`): output at time `t` MUST NOT depend on any `t' > t`! "
@@ -770,7 +773,8 @@ def synthesize_denovo_topology_for_domain(
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
         f"3. Set class attributes: `domain_mode = '{domain}'`, `operator_kind = 'denovo_llm_topology'`, `is_causal = {causal_flag}`.\n"
-        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` (call `super().__init__(d_model, n_heads)`, support any `d_model` divisible by 8), "
+        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` whose FIRST line is `super().__init__(d_model, n_heads)`, support any `d_model` divisible by 8; every `self.<attr>` used in `forward()` MUST be created in `__init__()`. "
+        "`nn.Conv1d` expects `[B, D, T]`: ALWAYS `h.transpose(1, 2)` before the conv and `.transpose(1, 2)` back afterward. "
         "`kv_bytes_per_token(self) -> int` (target <= d_model*2), and `forward(self, x: torch.Tensor) -> torch.Tensor` preserving `[B, T, D]`.\n"
         + (
             "5. STRICT CAUSALITY (`is_causal = True`): output at time `t` MUST NOT depend on any `t' > t`! "

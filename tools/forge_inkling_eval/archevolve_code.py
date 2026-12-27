@@ -3739,6 +3739,49 @@ class CandidateOperator(TokenMixerContract):
     }
 
 
+def merge_elites_monotonic(existing_path: Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Strictly-monotonic MAP-Elites merge: an existing niche elite is replaced only
+    when the new candidate strictly improves it (`new_iso > old_iso + 1e-9`), and
+    niches absent from the new report are preserved. Result is sorted by iso desc."""
+    merged: dict[str, dict[str, Any]] = {}
+
+    def _key(e: dict[str, Any]) -> str:
+        return str(e.get("niche_key") or e.get("niche") or (e.get("family"), e.get("kv_bucket"), e.get("speed_bucket"), e.get("capability_bucket")))
+
+    try:
+        if existing_path.is_file():
+            prev = json.loads(existing_path.read_text(encoding="utf-8"))
+            for e in (prev.get("map_elites") or {}).get("elites") or []:
+                if isinstance(e, dict) and "iso_score" in e:
+                    merged[_key(e)] = e
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        pass
+
+    new_elites = (report.get("map_elites") or {}).get("elites") or []
+    for e in new_elites:
+        if not isinstance(e, dict) or "iso_score" not in e:
+            continue
+        k = _key(e)
+        old = merged.get(k)
+        if old is None:
+            merged[k] = e
+        else:
+            try:
+                old_iso = float(old.get("iso_score", -float("inf")))
+                new_iso = float(e["iso_score"])
+            except (TypeError, ValueError):
+                old_iso = -float("inf")
+                new_iso = float(e.get("iso_score", 0.0))
+            if math.isfinite(new_iso) and new_iso > old_iso + 1e-9:
+                merged[k] = e
+
+    merged_list = sorted(merged.values(), key=lambda e: float(e.get("iso_score", 0.0)), reverse=True)
+    if "map_elites" in report and isinstance(report["map_elites"], dict):
+        report["map_elites"]["elites"] = merged_list
+        report["map_elites"]["occupied_niches"] = len(merged_list)
+    return report
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ArchEvolve-Code Open-Ended Architecture Synthesizer")
     ap.add_argument("--self-test", action="store_true")
@@ -3808,6 +3851,7 @@ def main() -> int:
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         tmp_json = out_dir / "ARCHEVOLVE_MAP_ELITES.json.tmp"
+        merge_elites_monotonic(out_dir / "ARCHEVOLVE_MAP_ELITES.json", report)
         tmp_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
         tmp_json.replace(out_dir / "ARCHEVOLVE_MAP_ELITES.json")
         tmp_md = out_dir / "ARCHEVOLVE_LEADERBOARD.md.tmp"

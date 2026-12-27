@@ -194,6 +194,20 @@ def frontier_baseline_genomes() -> list[MacroArchGenome]:
             use_unet_skips=False,
         ),
         MacroArchGenome(
+            name="evolved_macro_2_split_tier",
+            use_gated_deltanet=True,
+            gdn_ratio=4,
+            use_swiglu=True,
+            swiglu_limit=10.0,
+            use_sandwich_norms=False,
+            use_compressed_sparse_indexer=False,
+            use_engram=False,
+            use_engram_cpu_sidecar=True,
+            use_unet_skips=False,
+            use_layernorm=True,
+            mtp_aux_weight=0.25,
+        ),
+        MacroArchGenome(
             name="axon_frontier_hybrid_v1",
             use_gated_deltanet=False,
             use_swiglu=True,
@@ -400,7 +414,7 @@ def run_self_test() -> dict[str, Any]:
     import torch  # noqa: PLC0415
 
     baselines = frontier_baseline_genomes()
-    assert len(baselines) == 3
+    assert len(baselines) >= 3
     max_prefilter_ms = 0.0
     for g in baselines:
         pre = roofline_prefilter(g)
