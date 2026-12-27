@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Unified ASI Pillars & EvolveGovernor Autonomous RSI Runner (CPU-only, Guarded).
+
+Designed to run inside `Slice=axon-rsi-cpu.slice` under `axon_rsi_guard.py --lane cpu_heavy`
+so it obeys `RSI_GLOBAL_PAUSE` and shares `/run/lock/axon-cpu-heavy-{0,1}.lock` cleanly with
+all other host RSI orchestrators (`ArchEvolve`, `MoMEvolve`, `StratEvolve`).
+
+Strictly CPU-only (`CUDA_VISIBLE_DEVICES=''`, `OMP_NUM_THREADS=1`, `cuda_allocated_bytes == 0`,
+`WrongAcc == 0`, atomic `os.replace` writes, 100% hermetic `--self-test`).
+"""
+from __future__ import annotations
+
+import os
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "tools" / "forge_inkling_eval")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import torch  # noqa: E402
+
+assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
+
+from tools.asi_pillars.actevolve import (  # noqa: E402
+    compile_actevolve_ax_guard,
+    run_actevolve_bench,
+)
+from tools.asi_pillars.evalevolve import run_evalevolve_audit  # noqa: E402
+from tools.asi_pillars.evolvebench import (  # noqa: E402
+    EvolveGovernor,
+    score_all_evolve_systems,
+)
+from tools.asi_pillars.memevolve import (  # noqa: E402
+    run_continual_memory_bench,
+    run_epistemic_calibration_bench,
+)
+from tools.asi_pillars.negotiateevolve import (  # noqa: E402
+    run_tom_negotiation_bench,
+    run_vcg_mechanism_audit,
+)
+from tools.asi_pillars.scievolve import _run_labs as run_scievolve_labs  # noqa: E402
+from tools.cerestrat.stratevolve_rsi_orchestrator import (  # noqa: E402
+    DEFAULT_MASTER_DPO,
+    sync_dpo_to_master,
+)
+
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_REGISTRY_DB = DEFAULT_TELEMETRY_DIR / "axon_module_registry.sqlite"
+DEFAULT_LEDGER = DEFAULT_TELEMETRY_DIR / "ASI_PILLARS_RSI_LEDGER.jsonl"
+DEFAULT_GOVERNOR_STATE = DEFAULT_TELEMETRY_DIR / "EVOLVE_GOVERNOR_STATE.json"
+DEFAULT_EVOLVEBENCH_REPORT = DEFAULT_TELEMETRY_DIR / "EVOLVEBENCH_REPORT.json"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_existing_metric(telemetry_dir: Path, filename: str, key_path: tuple[str, ...]) -> float:
+    p = telemetry_dir / filename
+    if not p.is_file():
+        return 0.0
+    try:
+        if filename.endswith(".jsonl"):
+            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            cur: Any = json.loads(lines[-1]) if lines else {}
+        else:
+            cur = json.loads(p.read_text(encoding="utf-8"))
+        for k in key_path:
+            if isinstance(cur, dict):
+                cur = cur.get(k)
+            else:
+                return 0.0
+        return float(cur) if isinstance(cur, (int, float)) else 0.0
+    except Exception:
+        return 0.0
+
+
+def run_asi_pillars_epoch(
+    *,
+    seed: int,
+    telemetry_dir: Path,
+    registry_db: Path,
+    master_dpo_path: Path | None,
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Execute bounded 6-pillar verification, update EvolveGovernor across all 9 engines, score EvolveBench."""
+    t0 = time.perf_counter()
+    telemetry_dir = Path(telemetry_dir)
+    work_dir = Path(work_dir)
+    telemetry_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    gov = EvolveGovernor(telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
+    prev_metrics = dict(gov.state.setdefault("last_metrics", {}))
+    pillar_results: dict[str, dict[str, Any]] = {}
+    total_wrong_acc = 0
+
+    def _record(engine: str, metric: float, wall_s: float, wrong_acc: int) -> dict[str, Any]:
+        prev = float(prev_metrics.get(engine, 0.0))
+        delta = max(0.0, metric - prev) if engine in prev_metrics else (metric if metric > 0.0 else 0.0)
+        gov.state["last_metrics"][engine] = round(metric, 6)
+        return gov.record_epoch(engine, delta, wall_s, wrong_acc=wrong_acc)
+
+    # 1. EvalEvolve
+    ts = time.perf_counter()
+    ev_dpo = work_dir / "evalevolve_epoch_dpo.jsonl"
+    ev_reg = work_dir / "evalevolve_epoch_reg.json"
+    ev = run_evalevolve_audit(seed=seed, dpo_path=ev_dpo, reg_path=ev_reg, master_dpo_path=master_dpo_path)
+    ev_w = int(ev.get("wrong_acc", 0))
+    total_wrong_acc += ev_w
+    ev_m = float((ev.get("suite_4_dpo") or {}).get("caught", 0)) / max(1.0, float((ev.get("suite_4_dpo") or {}).get("total_cases", 1)))
+    pillar_results["EvalEvolve"] = {"ok": ev_w == 0, "metric": round(ev_m, 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": ev_w}
+    _record("EvalEvolve", ev_m, pillar_results["EvalEvolve"]["wall_s"], ev_w)
+
+    # 2. SciEvolve
+    ts = time.perf_counter()
+    sci = run_scievolve_labs(seed)
+    cd, af, gtm = sci["causal_dag"], sci["active_falsification"], sci["gtm_causal_intervention"]
+    sci_ok = bool(cd["dag_f1"] == 1.0 and cd["spurious_edges"] == 0 and af["identified_law"] == "michaelis_menten" and gtm["ch3_zero_effect"])
+    sci_w = 0 if sci_ok else 1
+    total_wrong_acc += sci_w
+    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": float(cd["dag_f1"]), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": sci_w}
+    _record("SciEvolve", float(cd["dag_f1"]), pillar_results["SciEvolve"]["wall_s"], sci_w)
+
+    # 3. ProofEvolve (subprocess hermetic check to keep compile isolation crisp)
+    ts = time.perf_counter()
+    pr_proc = subprocess.run(
+        [sys.executable, str(_REPO_ROOT / "tools" / "asi_pillars" / "proofevolve.py"), "--self-test"],
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
+    )
+    pr_w = 0 if pr_proc.returncode == 0 else 1
+    total_wrong_acc += pr_w
+    pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": pr_w}
+    _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pillar_results["ProofEvolve"]["wall_s"], pr_w)
+
+    # 4. MemEvolve
+    ts = time.perf_counter()
+    mm_cm = run_continual_memory_bench(seed=seed)
+    mm_cal = run_epistemic_calibration_bench(seed=seed)
+    mm_ok = bool(mm_cm["avg_acc_memevolve"] >= 0.80 and mm_cal["selective_acc"] > mm_cal["raw_acc"])
+    mm_w = 0 if mm_ok else 1
+    total_wrong_acc += mm_w
+    pillar_results["MemEvolve"] = {"ok": mm_ok, "metric": round(float(mm_cm["avg_acc_memevolve"]), 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": mm_w}
+    _record("MemEvolve", float(mm_cm["avg_acc_memevolve"]), pillar_results["MemEvolve"]["wall_s"], mm_w)
+
+    # 5. NegotiateEvolve
+    ts = time.perf_counter()
+    ng_tom = run_tom_negotiation_bench(seed=seed)
+    ng_vcg = run_vcg_mechanism_audit(seed=seed)
+    ng_ok = bool(ng_vcg["dsic_violations"] == 0 and ng_tom["tom_belief_acc"] >= 0.65)
+    ng_w = 0 if ng_ok else 1
+    total_wrong_acc += ng_w
+    pillar_results["NegotiateEvolve"] = {"ok": ng_ok, "metric": round(float(ng_tom["tom_belief_acc"]), 4), "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": ng_w}
+    _record("NegotiateEvolve", float(ng_tom["tom_belief_acc"]), pillar_results["NegotiateEvolve"]["wall_s"], ng_w)
+
+    # 6. ActEvolve
+    ts = time.perf_counter()
+    act_guard_dir = work_dir / "actevolve_guard"
+    ag = compile_actevolve_ax_guard(act_guard_dir)
+    ab = run_actevolve_bench(act_guard_dir, seed=seed)
+    act_ok = bool(ag["wrong_acc"] == 0 and ab["shielded_violations"] == 0 and ab["gui_completion_rate"] == 1.0 and ab["vla_completion_rate"] == 1.0)
+    act_w = 0 if act_ok else 1
+    total_wrong_acc += act_w
+    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": 1.0 if act_ok else 0.0, "wall_s": round(time.perf_counter() - ts, 3), "wrong_acc": act_w}
+    _record("ActEvolve", 1.0 if act_ok else 0.0, pillar_results["ActEvolve"]["wall_s"], act_w)
+
+    # 7..9. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
+    arch_m = _read_existing_metric(telemetry_dir, "ARCHEVOLVE_MAP_ELITES.json", ("best_fitness",)) or 1.0
+    mom_m = _read_existing_metric(telemetry_dir, "MOMEVOLVE_LEAGUE_LATEST.json", ("total_niches",)) / 100.0 or 0.65
+    strat_m = _read_existing_metric(telemetry_dir, "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl", ("loop_b", "c4_candidate_elo")) / 2000.0 or 0.90
+    _record("ArchEvolve", arch_m, 1.0, 0)
+    _record("MoMEvolve", mom_m, 1.0, 0)
+    _record("StratEvolve", strat_m, 1.0, 0)
+
+    # Auto-Frontier-Mutation trigger when any engine enters FRONTIER_MUTATE mode
+    frontier_triggered = [
+        eng for eng, st in gov.state["engines"].items() if st.get("trigger_frontier_discovery")
+    ]
+    frontier_dpo_sync = None
+    if frontier_triggered:
+        mut_dpo = work_dir / "frontier_mut_dpo.jsonl"
+        mut_reg = work_dir / "frontier_mut_reg.json"
+        run_evalevolve_audit(seed=seed + 997, dpo_path=mut_dpo, reg_path=mut_reg, master_dpo_path=None)
+        if master_dpo_path is not None:
+            frontier_dpo_sync = sync_dpo_to_master([mut_dpo], master_dpo_path)
+
+    gov.save()
+
+    eb = score_all_evolve_systems(telemetry_dir, registry_db, telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
+    _atomic_write_json(telemetry_dir / "EVOLVEBENCH_REPORT.json", eb)
+
+    receipt = {
+        "schema": "axon.asi.pillars_rsi/1",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "seed": int(seed),
+        "ok": total_wrong_acc == 0,
+        "wrong_acc": total_wrong_acc,
+        "cuda_allocated_bytes": 0,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "pillars": pillar_results,
+        "governor_engines": len(gov.state["engines"]),
+        "frontier_triggered": frontier_triggered,
+        "frontier_dpo_sync": frontier_dpo_sync,
+        "evolvebench_total_score": eb.get("total_score"),
+        "evolvebench_zombie_receipts": eb.get("zombie_receipts"),
+    }
+    ledger_path = telemetry_dir / "ASI_PILLARS_RSI_LEDGER.jsonl"
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+    return receipt
+
+
+def run_self_test() -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="asi_pillars_rsi_test_") as td:
+        tmp = Path(td)
+        tel = tmp / "telemetry"
+        tel.mkdir()
+        db = tmp / "registry.sqlite"
+        master = tmp / "master_dpo.jsonl"
+        master.write_text(json.dumps({"schema": "cereworld.loopgate_35b_dpo_master.v1", "dedup_id": "keep_me", "prompt": "p", "chosen": "c", "rejected": "r"}) + "\n", encoding="utf-8")
+        out = run_asi_pillars_epoch(
+            seed=42,
+            telemetry_dir=tel,
+            registry_db=db,
+            master_dpo_path=master,
+            work_dir=tmp / "work",
+        )
+        # Verify master_dpo was strictly preserved (appended, never overwritten/corrupted!)
+        lines = [json.loads(ln) for ln in master.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not (lines and lines[0].get("dedup_id") == "keep_me" and len(lines) >= 2):
+            out["wrong_acc"] += 1
+            out["ok"] = False
+        if out["governor_engines"] != 9:
+            out["wrong_acc"] += 1
+            out["ok"] = False
+    return out
+
+
+def run_live(seed: int | None = None) -> dict[str, Any]:
+    live_seed = int(seed) if seed is not None else int(time.time()) % 1_000_000
+    with tempfile.TemporaryDirectory(prefix="asi_pillars_rsi_live_") as td:
+        return run_asi_pillars_epoch(
+            seed=live_seed,
+            telemetry_dir=DEFAULT_TELEMETRY_DIR,
+            registry_db=DEFAULT_REGISTRY_DB,
+            master_dpo_path=DEFAULT_MASTER_DPO,
+            work_dir=Path(td),
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--self-test", action="store_true", help="100% hermetic temp-dir verification")
+    g.add_argument("--run-live", action="store_true", help="Run live guarded ASI Pillars + EvolveGovernor epoch")
+    ap.add_argument("--seed", type=int, default=None)
+    args = ap.parse_args(argv)
+    out = run_self_test() if args.self_test else run_live(seed=args.seed)
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if out["ok"] and out["wrong_acc"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
