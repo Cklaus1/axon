@@ -39,6 +39,11 @@ flowchart TD
 | **Split-Tier CPU-Table / GPU-Gate Engram+IHC** | `tools/cere_intelligence/engram_ihc_cpu_sidecar.py`, `tools/forge_inkling_eval/axon_train_smallmodel.py` | `98de557a6`, `d9c4a8d81`, `f1c6cab10` |
 | **Shard-Streaming NAS Extractor & `MoM` Slicer** | `tools/forge_inkling_eval/nas_safetensors_extractor.py`, `tools/forge_inkling_eval/cereworld_35b_modular_decomposer.py` | `1de80ff0b`, `12aa06cf1` |
 | **Permanent Seam & Schema Invariant Suite (Selective D)** | `tests/test_neural_stack_invariants.py` | `6fef6f1e7` |
+| **v4 Hadamard-64 Fleet Smelter + Rust AVX-512 FWHT-64 / INT4-g64 Packer & Fused INT8 Router GEMV** | `crates/axon-metal/src/ffi.rs`, `tools/forge_inkling_eval/axon_blueprint_hybrid_builder.py`, `tools/forge_inkling_eval/mom_v4_hadamard_fleet_smelter.py` | `ed9c00026`, `baef84db1`, `41bd8fae9`, `a69d6b93a` |
+| **5-Family Residual-Gated Multi-Layer Chimera Suite & Optimal-Depth Task Eval** | `tools/forge_inkling_eval/mom_chimera_multilayer_suite.py`, `tools/forge_inkling_eval/mom_real_prompt_eval.py`, `tools/forge_inkling_eval/mom_chimera_depth_and_task_eval.py` | `faf4a6e57`, `14633ecbb`, `42a0a35e9` |
+| **`MoMEvolve` Phylogenetic Niche League & Autonomous 6h CPU RSI Timer** | `tools/forge_inkling_eval/mom_niche_league_tournament.py`, `/etc/systemd/system/axon-momevolve.{service,timer}` | `3eba7a24c`, `0fcdf8e46` |
+| **Zero-GPU `MoM` HTTP Sidecar + Online Contextual Bandit + Thermal Mixed-Precision `MoM`** | `tools/forge_inkling_eval/mom_http_sidecar.py`, `tools/forge_inkling_eval/mom_forge_bandit_router.py`, `tools/forge_inkling_eval/mom_thermal_mixed_precision.py` | `9dde6de5d`, `f3c391826` |
+| **Fleet-Wide 40L `.ax` Circuit Crystallizer & `CX-36` Bidirectional Neural Compiler Hardening** | `tools/forge_inkling_eval/mom_circuit_crystallizer.py`, `crates/axon-core/src/neural_compile.rs`, `tools/forge_inkling_eval/axon_neural_compiler.py` | `8443ad4cc`, `95be64ae1` |
 
 ---
 
@@ -160,6 +165,25 @@ Every audited open-weight model is inventoried across 21 orthogonal extraction a
 - **Measured live** (`PHASE1E_CROSS_MODEL_BRIDGE_PILOT.json`, `PHASE3CE_HY41_LATE_GRAFT_SMELTED_REPORT.json`):
   - Grafting ONLY the top-8 late reasoning layers (`L34–41`) via low-rank Orthogonal Procrustes bridges (`20–28 MiB` BF16 for `2048D ↔ 3072D/4096D/5120D`, `0.0` `shared_core` drift, `eval_forward_cos = 0.911–0.943`, `roundtrip_cos = 0.960–0.961`) compressed **`410.3 GiB` `Hy4.1-flash`** into a **`0.6256 GiB` live hot-swappable Smelted Module** (`mom.hy41_flash.late_graft_l34_41_smelted`, **`655.8×` smaller**, `max_rel_l2 = 0.1086`, `1.23 ms` hot-swap onto `Qwen4-35B` `shared_core`).
   - **Key operational rule:** Never smelt entire `400–528 GiB` frontier checkpoints blindly; harvest & smelt **only** top-8 late reasoning layers + specialized subsystems (and leverage native MXFP4/FP8 expert weights on `DS-V4.1` and `Ling-3.3` for `0.0` extra quantization error), then promote exclusively via **swap-in / swap-out A/B tournaments** gated by `pareto_frontier` (`WrongAcc == 0`).
+
+### Lesson 13: Zero-Shot Orthonormal Hadamard-64 (`v4`) Beats 24-Token QAT (`13.4×` Lower Held-Out KL, `+31.9 pp` Top-1, Zero Overfitting)
+- **Wave C held-out catch** (`WAVE_C_HELDOUT_MULTITOKEN_EVAL.json`): 24-token QAT overfit (`0.8139 → 0.6359` held-out cosine) and was removed from `axon-mom-smelt-sharpen.service` `ExecStartPost` (replaced with 256-token held-out verification).
+- **Live 8-prompt (`248`-token) proof** (`OPTION_A_REAL_PROMPT_EVAL.json`): Re-smelting all 6 `CereWorld-35B` banks to `v4.0.0-hadamard64` (`28.20 GB → 7.57 GB`, `3.73×`) jumped Top-1 exact token match from `50.4% → 82.3%` (`100%` Top-5), cut logit KL `9.6×` (`0.0034`), and accelerated CPU decode **`+21.5%`** over `v1 BF16` (`14.17` vs `11.66` tok/s).
+- **Smelting pipeline optimization:** Moving Block-64 FWHT + 2-point `{0.92, 1.00}` clip-grid + INT4 nibble packing into multi-threaded Rust (`axon_metal_mom_fwht_block64_f32` + `axon_metal_mom_pack_int4_g64_f32`) + skipping unused `unpack` (`compute_err=False`) + 1-layer NAS SMB prefetch cut per-layer packing **`1,604.9 ms → 142.74 ms` (`11.24×`)** and full 40-layer bank smelting **`256.3 s → 47.93 s` (`5.35×`)**.
+
+### Lesson 14: 5-Family Residual-Gated Chimera (`L24..39`) & Self-Healing Thermal `MoM`
+- **5-Family Residual-Gated Chimera (`Nemotron-550B + GLM-5.4-FP8 + GLM-5.3 + Hy4.1 + DS-V4.1-1214`):** Achieved **`0.9006×` perplexity (`-9.9%` lower PPL than `v1 BF16`)** on real prompts (`OPTION_A_REAL_PROMPT_EVAL.json`). Our 5-depth sweep (`0L / 4L / 8L / 16L / 24L`, `STEP_D_CHIMERA_DEPTH_AND_TASK_EVAL.json`) confirmed **`0L` (`v4`)** and **`16L` (`L24..39`, `α_L ≈ 0.055`, highest 12-task executable discrimination `58.33%`)** form the Pareto frontier, while grafting earlier than `L24` saturates.
+- **Self-Healing Thermal `MoM` (`STEP_E_THERMAL_MIXED_PRECISION.json`):** Promoting only **`2/48` (`4.17%`)** hottest/highest-residual experts per layer to BF16 (`1.11×` v4 RAM, still `3.33×` smaller than `v1 BF16`) lifted **Top-5 match `96.2% → 100.0%`** and cut logit KL **`-5.44%`** (`-7.66%` at `4/48` hot experts).
+
+### Lesson 15: `MoMEvolve` Phylogenetic Niche League + 6-Hour Autonomous CPU RSI Loop
+- Replaced static 7/8-bracket tournaments with **`MoMEvolve`** (`mom_niche_league_tournament.py` + `axon-momevolve.timer`), scoring `100` candidates across `61` auto-splitting phylogenetic niches (`frontier_coding`, `specialist_bank`, `specialist_llm`, `world_3d`) with Pareto frontier selection and a 7-day failure cooldown ledger.
+- Autonomously smelted, verified (`WrongAcc == 0`), registered, and promoted **`nas.glm54_fp8.glm_loop_vision_24l_fp8`** (`1,251.1 → 627.3 MiB`, `1.994×`) in Epoch #1 and multi-shard **`nas.dit_video.pika_h3_turbo_lora_fp8`** (`19,247.0 → 9,710.3 MiB`, `1.982×`, `-9.54 GiB` saved) in Epoch #2, while preserving VAEs and audio vocoders untouched.
+- Live zero-GPU sidecar `axon-mom-http-sidecar.service` (`127.0.0.1:18510`) serves `/v1/mom/execute-gemv` plus online `/v1/mom/bandit/select` & `/v1/mom/bandit/feedback` bootstrapped across `919` real Forge domains.
+
+### Lesson 16: Full-Fleet `.ax` Router Crystallization (`99.62%` / `310×` Speedup), `379 µs` Fused Rust MoE, and `CX-36` Bidirectional Closure
+- **Step C Fleet Crystallization (`STEP_C_FLEET_CRYSTALLIZED_ROUTERS.json`):** Crystallized **`263 / 264` (`99.62%`)** router layers across all 6 40L `CereWorld-35B` banks (`240/240`) + 3 8L Chimera banks (`23/24`) in `35.7 s` at **`93.66%` avg held-out accuracy** (`hot_logic_code`: `95.26%` avg, `98.05%` peak, `457.6×` speedup), **`309.99×` avg routing speedup**, `0` differential errors.
+- **Fused `INT8` Router + Top-K Gate + Hadamard-64 GEMV (`axon_metal_mom_fused_int8_route_and_hadamard_gemv_f32`):** Executes an entire `16-expert × 2048×2048` (`top_k = 2`) MoE layer in **`0.379 ms` (`379 µs`, ~2,638 layers/sec on CPU)** in one panic-safe Rust C call, alongside native `axon_metal_nc_step1_forward_f64`.
+- **Bidirectional Compiler & `CX-36` Fail-Closed Parity:** Added fixed-length `&[T]` (`requires len(xs) == K`) slice inputs, SSA register-liveness slot coloring (with exact residual `slot_dirty` cancellation and per-SSA `reg_abs_bound`), and bit-exact Rust↔Python `SHA256("AXON-NP\0v1\0" || canonical_core)` digests + `O_NOFOLLOW` symlink/undeclared-file/non-finite rejection (`load_artifact(..., strict_cx36=True)`, `verify_artifact_readiness`).
 
 ---
 
