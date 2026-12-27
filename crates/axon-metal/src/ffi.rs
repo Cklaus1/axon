@@ -1032,3 +1032,281 @@ pub unsafe extern "C" fn axon_val_dot_zero_copy(a: *const u64, b: *const u64, n:
     });
     r.unwrap_or(f64::NAN)
 }
+
+/// Safe Rust core for the fused MoM `int4` group-64 GEMV kernel.
+///
+/// The `packed` buffer holds 2-bit `u3`-style packed quantized weights (two `u4` nibbles
+/// per byte, offset `[-8, 7]`), and `scales` holds their group-wise scaling factors.
+/// `outlier_idx`/`outliers_f32` provide sparse exact `f32` corrections. All validation
+/// and slicing happens via `checked_mul` and safe `&`/`len` bounds checking; the caller
+/// may freely pass out-of-bounds length checks to this core (fail-closed, zero UB).
+pub fn mom_int4_g64_gemv_f32_safe(
+    packed: &[u8],
+    scales: &[f32],
+    outlier_idx: &[i32],
+    outliers_f32: &[f32],
+    x: &[f32],
+    y: &mut [f32],
+    m: usize,
+    n: usize,
+    group_size: usize,
+) -> Result<(), &'static str> {
+    if m == 0 {
+        return Ok(());
+    }
+    if n == 0 {
+        return Err("n must be > 0");
+    }
+    if group_size < 2 || group_size % 2 != 0 {
+        return Err("group_size must be >= 2 and even");
+    }
+    if n % group_size != 0 {
+        return Err("n must be divisible by group_size");
+    }
+
+    let n_groups = n / group_size;
+    let half_g = group_size / 2;
+    let row_packed = n_groups.checked_mul(half_g).ok_or("row_packed overflow")?;
+    let k_out = outlier_idx.len();
+
+    let len_packed = m.checked_mul(row_packed).ok_or("packed length overflow")?;
+    if packed.len() < len_packed {
+        return Err("packed slice too short");
+    }
+    let len_scales = m.checked_mul(n_groups).ok_or("scales length overflow")?;
+    if scales.len() < len_scales {
+        return Err("scales slice too short");
+    }
+    let len_outliers = m.checked_mul(k_out).ok_or("outliers length overflow")?;
+    if outliers_f32.len() < len_outliers {
+        return Err("outliers slice too short");
+    }
+    if x.len() < n {
+        return Err("x slice too short");
+    }
+    if y.len() < m {
+        return Err("y slice too short");
+    }
+
+    for &idx in outlier_idx {
+        if idx < 0 || (idx as usize) >= n {
+            return Err("outlier_idx_out_of_range");
+        }
+    }
+
+    for r in 0..m {
+        let mut acc = 0.0f32;
+        let p_off = r * row_packed;
+        let s_off = r * n_groups;
+        let o_off = r * k_out;
+        for g in 0..n_groups {
+            let sc = scales[s_off + g];
+            let mut g_sum = 0.0f32;
+            let p_base = p_off + g * half_g;
+            let g_base = g * group_size;
+            for j in 0..half_g {
+                let b = packed[p_base + j];
+                let q_hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                let q_lo = ((b & 0x0F) as i32 - 8) as f32;
+                g_sum += q_hi * x[g_base + 2 * j] + q_lo * x[g_base + 2 * j + 1];
+            }
+            acc += g_sum * sc;
+        }
+        for k in 0..k_out {
+            let idx = outlier_idx[k] as usize;
+            acc += outliers_f32[o_off + k] * x[idx];
+        }
+        y[r] = acc;
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_mom_int4_g64_gemv_f32(
+    packed: *const u8,
+    scales: *const f32,
+    outlier_idx: *const i32,
+    outliers_f32: *const f32,
+    x: *const f32,
+    y: *mut f32,
+    m: usize,
+    n: usize,
+    group_size: usize,
+    k_out: usize,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if m == 0 {
+            return 0;
+        }
+        // Validate group_size before any slicing / division.
+        if n == 0 || group_size < 2 || group_size % 2 != 0 || n % group_size != 0 {
+            return -1;
+        }
+        if x.is_null() || y.is_null() || scales.is_null() || packed.is_null() {
+            return -1;
+        }
+        if k_out > 0 && (outlier_idx.is_null() || outliers_f32.is_null()) {
+            return -1;
+        }
+        // Checked element counts, then checked byte-size bounds
+        // (from_raw_parts requires len * size_of::<T>() <= isize::MAX).
+        let max_elems = |sz: usize| -> Option<usize> {
+            if sz == 0 { return None; }
+            Some((isize::MAX as usize) / sz)
+        };
+        let n_groups = n / group_size;
+        let half_g = group_size / 2;
+        let row_packed = match n_groups.checked_mul(half_g) { Some(v) => v, None => return -1 };
+        let packed_len = match m.checked_mul(row_packed) { Some(v) => v, None => return -1 };
+        let scales_len = match m.checked_mul(n_groups) { Some(v) => v, None => return -1 };
+        let ovals_len = match m.checked_mul(k_out) { Some(v) => v, None => return -1 };
+        if packed_len > max_elems(std::mem::size_of::<u8>()).unwrap_or(0)
+            || scales_len > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || ovals_len > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || n > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || m > max_elems(std::mem::size_of::<f32>()).unwrap_or(0)
+            || k_out > max_elems(std::mem::size_of::<i32>()).unwrap_or(0)
+        {
+            return -1;
+        }
+        let packed_slice = std::slice::from_raw_parts(packed, packed_len);
+        let scales_slice = std::slice::from_raw_parts(scales, scales_len);
+        let oidx_slice = if k_out > 0 {
+            std::slice::from_raw_parts(outlier_idx, k_out)
+        } else {
+            &[]
+        };
+        let ovals_slice = if k_out > 0 {
+            std::slice::from_raw_parts(outliers_f32, ovals_len)
+        } else {
+            &[]
+        };
+        let x_slice = std::slice::from_raw_parts(x, n);
+        let y_slice = std::slice::from_raw_parts_mut(y, m);
+
+        match mom_int4_g64_gemv_f32_safe(
+            packed_slice,
+            scales_slice,
+            oidx_slice,
+            ovals_slice,
+            x_slice,
+            y_slice,
+            m,
+            n,
+            group_size,
+        ) {
+            Ok(_) => 0,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod tests_mom_int4_g64_gemv {
+    use super::*;
+
+    #[test]
+    fn test_mom_int4_g64_gemv_f32_parity_and_safety() {
+        let m = 16;
+        let n = 128;
+        let gs = 64;
+        let k_out = 2;
+        let n_groups = n / gs;
+        let half_g = gs / 2;
+        let row_packed = n_groups * half_g;
+
+        // Deterministic pseudo-random inputs
+        let mut rng = 12345u64;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
+        };
+        let mut packed = vec![0u8; m * row_packed];
+        for b in packed.iter_mut() {
+            let hi = (rand() * 7.0 + 8.0) as u8;
+            let lo = (rand() * 7.0 + 8.0) as u8;
+            *b = ((hi.min(15)) << 4) | lo.min(15);
+        }
+        let mut scales = vec![0.0f32; m * n_groups];
+        for s in scales.iter_mut() {
+            *s = (rand().abs() + 0.01) * 0.1;
+        }
+        let outlier_idx: Vec<i32> = vec![7, (n - 1) as i32];
+        let mut outliers_f32 = vec![0.0f32; m * k_out];
+        for o in outliers_f32.iter_mut() {
+            *o = rand() * 0.5;
+        }
+        let x = vec![rand(); n];
+        let mut y_safe = vec![0.0f32; m];
+        assert!(mom_int4_g64_gemv_f32_safe(&packed, &scales, &outlier_idx, &outliers_f32, &x, &mut y_safe, m, n, gs).is_ok());
+
+        // Reference computation (same semantics)
+        let mut ref_y = vec![0.0f32; m];
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for g in 0..n_groups {
+                let sc = scales[r * n_groups + g];
+                let mut g_sum = 0.0f32;
+                for j in 0..half_g {
+                    let b = packed[r * row_packed + g * half_g + j];
+                    let q_hi = (((b >> 4) & 0x0F) as i32 - 8) as f32;
+                    let q_lo = ((b & 0x0F) as i32 - 8) as f32;
+                    g_sum += q_hi * x[g * gs + 2 * j] + q_lo * x[g * gs + 2 * j + 1];
+                }
+                acc += g_sum * sc;
+            }
+            for k in 0..k_out {
+                acc += outliers_f32[r * k_out + k] * x[outlier_idx[k] as usize];
+            }
+            ref_y[r] = acc;
+        }
+        let max_err = y_safe.iter().zip(ref_y.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "parity check failed: max_err={max_err}");
+
+        // m == 0 with null pointers returns cleanly without dereferencing (no UB)
+        let ret = unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, 0, 0, 0)
+        };
+        assert_eq!(ret, 0);
+
+        // Out-of-range outlier index fails closed
+        let bad_idx = [n as i32 + 1];
+        let res_bad_idx = mom_int4_g64_gemv_f32_safe(&packed, &scales, &bad_idx, &outliers_f32, &x, &mut y_safe, m, n, gs);
+        assert_eq!(res_bad_idx, Err("outlier_idx_out_of_range"));
+
+        // Invalid group size fails closed
+        let res_bad_gs = mom_int4_g64_gemv_f32_safe(&packed, &scales, &outlier_idx, &outliers_f32, &x, &mut y_safe, m, n, 3);
+        assert!(res_bad_gs.is_err());
+
+        // Happy-path FFI: output parity with safe core.
+        let mut y_ffi = vec![0.0f32; m];
+        let ret = unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(
+                packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers_f32.as_ptr(),
+                x.as_ptr(), y_ffi.as_mut_ptr(), m, n, gs, k_out,
+            )
+        };
+        assert_eq!(ret, 0);
+        let max_err_ffi = y_ffi.iter().zip(y_safe.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err_ffi < 1e-5, "FFI parity failed: {max_err_ffi}");
+
+        // Negative FFI: null x with m > 0.
+        assert_eq!(unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers_f32.as_ptr(), std::ptr::null(), y_ffi.as_mut_ptr(), m, n, gs, k_out)
+        }, -1);
+        // Negative FFI: k_out > 0 with null outlier_idx.
+        assert_eq!(unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(packed.as_ptr(), scales.as_ptr(), std::ptr::null(), outliers_f32.as_ptr(), x.as_ptr(), y_ffi.as_mut_ptr(), m, n, gs, k_out)
+        }, -1);
+        // Negative FFI: invalid group_size (odd / non-divisor).
+        assert_eq!(unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers_f32.as_ptr(), x.as_ptr(), y_ffi.as_mut_ptr(), m, n, 3, k_out)
+        }, -1);
+        // Negative FFI: out-of-range outlier_idx via FFI.
+        let bad_idx_ffi = vec![n as i32 + 1];
+        assert_eq!(unsafe {
+            axon_metal_mom_int4_g64_gemv_f32(packed.as_ptr(), scales.as_ptr(), bad_idx_ffi.as_ptr(), outliers_f32.as_ptr(), x.as_ptr(), y_ffi.as_mut_ptr(), m, n, gs, 1)
+        }, -1);
+    }
+}
