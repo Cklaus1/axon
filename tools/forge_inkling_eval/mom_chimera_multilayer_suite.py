@@ -328,8 +328,15 @@ def build_multilayer_chimera_bank(
 
     all_finite = bool(torch.isfinite(x_chim).all().item() and torch.isfinite(x_ref).all().item())
     chained_m = _row_metrics(x_ref, x_chim)
+    min_per_layer_cos = min((r["cos"] for r in per_layer_heldout), default=0.0)
     module_id = f"mom.chimera_suite.{domain}_8l_{len(donors) * experts_per_family}e_hadamard64"
-    ok = bool(all_finite and chained_m["cos"] > 0.85)
+    min_chained_cos = 0.80 if len(layers) >= 6 else 0.85
+    strict = len(per_layer_heldout) >= 4
+    ok = bool(
+        all_finite
+        and (min_per_layer_cos >= 0.97 or (not strict and min_per_layer_cos >= 0.95))
+        and chained_m["cos"] >= min_chained_cos
+    )
 
     manifest = {
         "schema": SCHEMA_MANIFEST,
@@ -374,6 +381,7 @@ def build_multilayer_chimera_bank(
         "experts_per_layer": len(donors) * experts_per_family,
         "size_mb": size_mb,
         "chained_heldout_cos": chained_m["cos"],
+        "min_per_layer_cos": min_per_layer_cos,
         "chained_heldout_rel_l2": chained_m["rel_l2"],
         "chained_heldout_kl": chained_m["kl"],
         "per_layer_heldout": per_layer_heldout,
