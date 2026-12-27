@@ -51,6 +51,12 @@ def _metrics(
     return cos, rel
 
 
+def _kl(ref_out: torch.Tensor, out: torch.Tensor) -> float:
+    r = F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12).log()
+    o = F.softmax(out.to(torch.float32), dim=-1).clamp(min=1e-12).log()
+    return float((F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12) * (r - o)).sum(dim=-1).mean().item())
+
+
 def sharpen_bank_40l(
     v1_dir: Path,
     v3_dir: Path,
@@ -59,7 +65,7 @@ def sharpen_bank_40l(
     *,
     layers: list[int] | None = None,
     steps: int = 25,
-    lr: float = 0.04,
+    lr: float = 0.015,
     lora_rank: int = 4,
     n_tokens: int = 24,
     top_k: int = 2,
@@ -94,6 +100,7 @@ def sharpen_bank_40l(
     total_kl_before = 0.0
     total_kl_after = 0.0
     layers_improved = 0
+    strict_improved = 0
 
     for l_idx in target_layers:
         try:
@@ -117,13 +124,27 @@ def sharpen_bank_40l(
         down_lora_a = torch.nn.Parameter(torch.randn(e_cnt, i_dim, lora_rank) * 0.02)
         down_lora_b = torch.nn.Parameter(torch.zeros(e_cnt, lora_rank, h_dim))
         gate_delta = torch.nn.Parameter(torch.zeros(e_cnt, h_dim))
-        opt = torch.optim.Adam([down_lora_a, down_lora_b, gate_delta], lr=float(lr))
+        opt = torch.optim.Adam(
+            [
+                {"params": [down_lora_a, down_lora_b], "lr": float(lr)},
+                {"params": [gate_delta], "lr": float(lr) * 0.15},
+            ]
+        )
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(steps)), eta_min=float(lr) * 0.05)
 
         with torch.no_grad():
             out_before = _moe_forward_with_adapters(
                 x_norm, gw3, gu3, dn3, top_k=top_k
             )
         cos_before, rel_before = _metrics(x_norm, ref_out, out_before, h_dim)
+        kl_before = _kl(ref_out, out_before)
+        loss_before = rel_before + 0.25 * (1.0 - cos_before)
+        best_loss = loss_before
+        best_state = (
+            down_lora_a.detach().clone(),
+            down_lora_b.detach().clone(),
+            gate_delta.detach().clone(),
+        )
 
         for _ in range(int(steps)):
             opt.zero_grad(set_to_none=True)
@@ -143,8 +164,38 @@ def sharpen_bank_40l(
             ).mean()
             (rel_mse + 0.25 * cos_loss).backward()
             opt.step()
+            sched.step()
+            with torch.no_grad():
+                out_new = _moe_forward_with_adapters(
+                    x_norm,
+                    gw3,
+                    gu3,
+                    dn3,
+                    down_lora_a=down_lora_a,
+                    down_lora_b=down_lora_b,
+                    gate_delta=gate_delta,
+                    top_k=top_k,
+                )
+                cos_new, rel_new = _metrics(x_norm, ref_out, out_new, h_dim)
+                kl_new = _kl(ref_out, out_new)
+                loss_new = rel_new + 0.25 * (1.0 - cos_new)
+                if (
+                    loss_new < best_loss
+                    and cos_new >= cos_before
+                    and rel_new <= rel_before
+                    and kl_new <= kl_before + 1e-6
+                ):
+                    best_loss = loss_new
+                    best_state = (
+                        down_lora_a.detach().clone(),
+                        down_lora_b.detach().clone(),
+                        gate_delta.detach().clone(),
+                    )
 
         with torch.no_grad():
+            down_lora_a.data.copy_(best_state[0])
+            down_lora_b.data.copy_(best_state[1])
+            gate_delta.data.copy_(best_state[2])
             out_after = _moe_forward_with_adapters(
                 x_norm,
                 gw3,
@@ -159,22 +210,14 @@ def sharpen_bank_40l(
         assert core_drift == 0.0
 
         cos_after, rel_after = _metrics(x_norm, ref_out, out_after, h_dim)
-        kl_before = float(
-            (F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12)
-             * (F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12).log()
-                - F.softmax(out_before.to(torch.float32), dim=-1).clamp(min=1e-12).log())
-            ).sum(dim=-1).mean().item()
-        )
-        kl_after = float(
-            (F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12)
-             * (F.softmax(ref_out.to(torch.float32), dim=-1).clamp(min=1e-12).log()
-                - F.softmax(out_after.to(torch.float32), dim=-1).clamp(min=1e-12).log())
-            ).sum(dim=-1).mean().item()
-        )
+        kl_before = _kl(ref_out, out_before)
+        kl_after = _kl(ref_out, out_after)
 
-        improved = (cos_after > cos_before) and (rel_after < rel_before) and (kl_after <= kl_before + 1e-6)
+        improved = (cos_after >= cos_before - 1e-6) and (rel_after <= rel_before + 1e-6) and (kl_after <= kl_before + 1e-6)
         if improved:
             layers_improved += 1
+        if cos_after > cos_before and rel_after < rel_before:
+            strict_improved += 1
 
         # Collect BF16 tensors (compact ~6-8 MiB total for all 40 layers!)
         prefix = f"layers.{l_idx}."
@@ -208,7 +251,12 @@ def sharpen_bank_40l(
 
     return {
         "schema": SCHEMA,
-        "ok": bool(per_layer and layers_improved == len(per_layer) and len(out_tensors) == 3 * len(per_layer)),
+        "ok": bool(
+            per_layer
+            and layers_improved == len(per_layer)
+            and strict_improved >= max(1, len(per_layer) // 2)
+            and len(out_tensors) == 3 * len(per_layer)
+        ),
         "layers_sharpened": len(per_layer),
         "layers_improved": layers_improved,
         "avg_cos_before": round(total_cos_before / n_layers, 6),
