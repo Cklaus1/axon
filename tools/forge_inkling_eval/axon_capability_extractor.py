@@ -293,6 +293,88 @@ def build_nas_moe_extraction_plan(profile_path: str | Path, keep_expert_frac: fl
             "fits_single_96gb_gpu": proj_gb <= 84.0, "cuda_allocated_bytes": 0}
 
 
+CAPABILITY_TAXONOMY_SCHEMA = "axon.model_capability_inventory/1"
+
+_BEHAVIORAL_OVERRIDABLE = (
+    {"calibration_ece", "selective_abstention_auc", "error_detection_recall", "self_correction_gain"},
+    {"hidden_state_step_prm", "failure_mode_detector"},
+    {"over_refusal_direction", "conciseness_direction", "safety_posture"},
+)
+
+
+def build_full_capability_inventory(profile_path: str | Path, keep_expert_frac: float = 0.125,
+                                     behavioral_metrics: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Comprehensive 10-Axis Cognitive, Behavioral & Structural Capability Inventory.
+
+    CPU-hermetic: zero CUDA allocation. Reuses the exact structural byte breakdown from
+    build_nas_moe_extraction_plan and merges any caller-provided behavioral metrics.
+    """
+    plan = build_nas_moe_extraction_plan(profile_path, keep_expert_frac=keep_expert_frac)
+    if not plan.get("ok"):
+        return {"schema": CAPABILITY_TAXONOMY_SCHEMA, "ok": False, "status": plan.get("status", "missing"),
+                "axes": [], "extraction_priority_queue": []}
+    data: dict[str, Any] = {}
+    try:
+        data = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    detected_profile = data.get("detected_profile") or data.get("arch_profile")
+    caps = data.get("capabilities_unlocked") or []
+    subsystems: dict[str, int] = {}
+    for s in (data.get("subsystems") or []):
+        if isinstance(s, dict):
+            name = str(s.get("subsystem") or s.get("name") or "").strip()
+            nb = int(s.get("total_bytes") or s.get("bytes") or s.get("n_bytes") or 0)
+            if name:
+                subsystems[name] = subsystems.get(name, 0) + nb
+    bm = dict(behavioral_metrics or {})
+
+    def _axis(name: str, method: str, detect: Optional[list[str]] = None, extractability: str = "direct_harvest", note: Optional[str] = None):
+        ax = {"axis": name, "extraction_method": method, "extractability": extractability, "metrics": {}}
+        if detect:
+            ax["detected_bytes"] = {k: subsystems[k] for k in detect if k in subsystems}
+        if note:
+            ax["note"] = note
+        return ax
+
+    a1 = _axis("structural_subsystems", "causal_ablation_and_pruning", note="moe_expert_pruned_by_keep_frac")
+    a1["metrics"] = {k: plan.get(k) for k in ("total_gb", "shared_backbone_gb", "moe_expert_gb",
+                   "engram_cpu_offload_gb", "projected_specialist_gb", "compression_ratio")}
+    a1["fits_single_96gb_gpu"] = bool(plan.get("fits_single_96gb_gpu"))
+    a2 = _axis("domain_skills", "causal_expert_ablation_plus_rlvr_recovery")
+    if isinstance(caps, list):
+        a2["detected_skills"] = [str(c) for c in caps][:64]
+    a3 = _axis("reasoning_frameworks", "verified_trajectory_distillation", extractability="behavioral_distillation")
+    a4 = _axis("metacognition", "controller_and_hidden_calibration_heads", note="controller_and_hidden_head_not_weight_slice")
+    for k, v in bm.items():
+        if k in {m for s in _BEHAVIORAL_OVERRIDABLE for m in s}:
+            a4["metrics"][k] = v
+    a5 = _axis("latent_verifiers_prm", "hidden_state_probe_head")
+    a6 = _axis("memory_and_drafters", "direct_subsystem_harvest", detect=["engram_cpu_offload", "drafter"])
+    a7 = _axis("cross_modal_bridges", "standalone_encoder_and_latent_adapter", detect=["vision_encoder", "audio_encoder"])
+    a8 = _axis("world_model_priors", "counterfactual_world_model_distillation", extractability="behavioral_distillation")
+    a9 = _axis("steering_and_refusal", "low_rank_activation_steering_vectors", extractability="behavioral_distillation")
+    for k, v in bm.items():
+        if k in {"over_refusal_direction", "conciseness_direction", "safety_posture"}:
+            a9["metrics"][k] = v
+    a10 = _axis("symbolic_ax_circuits_and_curricula", "causal_circuit_refactor_to_axon_neural_compile",
+                extractability="behavioral_distillation")
+    axes = [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10]
+    # Direct low-GB harvests first, MoE specialist extraction second, distillation/refactor third.
+    def _prio(ax) -> tuple:
+        b = sum(ax.get("detected_bytes", {}).values())
+        if ax["extraction_method"] == "direct_subsystem_harvest":
+            return (0, b)
+        if ax["axis"] == "structural_subsystems":
+            return (1, 0)
+        if ax["extractability"] == "behavioral_distillation":
+            return (2, 0)
+        return (1, 0)
+    queue = [a["axis"] for a in sorted(axes, key=_prio) if a.get("metrics") or a.get("detected_bytes")]
+    return {"schema": CAPABILITY_TAXONOMY_SCHEMA, "ok": True, "status": "complete",
+            "detected_profile": detected_profile, "axes": axes, "extraction_priority_queue": queue}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
@@ -301,7 +383,16 @@ def main() -> int:
                     help="Plan CPU-hermetic MoE extraction from a checkpoint audit profile")
     ap.add_argument("--keep-expert-frac", type=float, default=0.125)
     ap.add_argument("--out", type=Path, default=None, help="Optional path to save JSON report")
+    ap.add_argument("--full-inventory", type=Path, default=None,
+                    help="Build the 10-Axis Capability Inventory from a checkpoint audit profile")
     a = ap.parse_args()
+    if a.full_inventory:
+        inv = build_full_capability_inventory(a.full_inventory, keep_expert_frac=a.keep_expert_frac)
+        out = json.dumps(inv, indent=2)
+        if a.out:
+            a.out.write_text(out, encoding="utf-8")
+        print(out)
+        return 0 if inv.get("ok") else 1
     if a.nas_extract_plan:
         plan = build_nas_moe_extraction_plan(a.nas_extract_plan, keep_expert_frac=a.keep_expert_frac)
         out = json.dumps(plan, indent=2)
@@ -337,6 +428,20 @@ def main() -> int:
             assert plan["ok"] and plan["fits_single_96gb_gpu"] is True
             assert plan["total_gb"] > 0
             assert plan["compression_ratio"] >= 0.0 and plan["cuda_allocated_bytes"] == 0
+            inv = build_full_capability_inventory(pf, keep_expert_frac=0.125,
+                                                  behavioral_metrics={"calibration_ece": 0.04, "pass_at_1": 0.5})
+            assert inv["ok"] and inv["schema"] == CAPABILITY_TAXONOMY_SCHEMA
+            assert len(inv["axes"]) == 10
+            ax = {a["axis"]: a for a in inv["axes"]}
+            assert ax["cross_modal_bridges"]["detected_bytes"]["vision_encoder"] == 600000
+            assert ax["memory_and_drafters"]["detected_bytes"]["engram_cpu_offload"] == 500000
+            assert ax["metacognition"]["metrics"]["calibration_ece"] == 0.04
+            assert inv["extraction_priority_queue"]
+            assert inv["extraction_priority_queue"][0] in ("memory_and_drafters", "cross_modal_bridges")
+            assert inv["extraction_priority_queue"][-1] == "symbolic_ax_circuits_and_curricula"
+        # Missing profile: propagate failure, never fabricate bytes
+        inv_missing = build_full_capability_inventory(Path("/nonexistent/audit.json"))
+        assert inv_missing["ok"] is False and inv_missing["status"] == "missing" and inv_missing["extraction_priority_queue"] == []
         print(json.dumps(res, indent=2))
         return 0
     else:
