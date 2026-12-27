@@ -20,3 +20,10 @@
 
 4. **Hard Constraints & Reward Integrity:**
    - Objective hard constraints are evaluated lexicographically outside reward optimization; generated curricula are declarative manifests validated by independent scorers and never execute arbitrary generated code.
+
+## 5. Canonical Branding: `CereStrat` & `StratEvolve`
+
+- **`CereStrat`** is the canonical name for the strategic intelligence engine and specialist module suite (parallel to `CereWorld` and `CereBuild`), providing the unified multi-agent `Environment` contract, search primitives, `EnvironmentToGameCompiler`, and verified game-engine adapters (`SafeUCIEngine`, KataGo GTP, OpenSpiel CFR).
+- **`StratEvolve`** is the evolutionary self-play, Bradley-Terry/Elo opponent-league, and adaptive curriculum RSI loop built on top of `CereStrat` (parallel to `ArchEvolve` and `MoMEvolve`), feeding verified strategic specialists into `MoMEvolve`.
+- The canonical package lives at `tools/cerestrat/` (`tools.cerestrat.*`). The legacy `tools/usie/` directory is retained as a thin backwards-compatible re-export shim so existing `from tools.usie.*` callers and CLI invocations continue to work cleanly.
+
