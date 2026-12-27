@@ -11,11 +11,13 @@ and computes exact regularized Bradley-Terry MLE Elo ratings + 95% bootstrap CIs
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import math
 import os
 import random
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from itertools import combinations
@@ -398,6 +400,18 @@ def _self_test() -> dict[str, Any]:
     assert kp["wrong_acc"] == 0 and kp["illegal_moves"] == 0
     assert kp["nash_conv"]["cfr_plus_100"] < kp["nash_conv"]["uniform_random"] * 0.05, kp["nash_conv"]
 
+    # 5. Hermetic deterministic RSI epoch: runs leagues + appends exactly one JSONL receipt
+    with tempfile.TemporaryDirectory(prefix='stratevolve_rsi_epoch_') as tmp_dir:
+        tmp = Path(tmp_dir)
+        ep = run_rsi_epoch(
+            report_path=tmp / 'league.json', epochs_jsonl=tmp / 'epochs.jsonl', seed=7
+        )
+        assert ep['ok'] is True and ep['wrong_acc'] == 0 and ep['cuda_allocated_bytes'] == 0, ep
+        assert (tmp / 'league.json').exists(), 'rsi epoch did not write league report'
+        lines = [l for l in (tmp / 'epochs.jsonl').read_text().splitlines() if l.strip()]
+        assert len(lines) == 1, f'expected exactly 1 epoch receipt, got {len(lines)}'
+        json.loads(lines[0])
+
     return {
         "ok": True,
         "synthetic_elo": {k: v["elo"] for k, v in sr.items()},
@@ -409,11 +423,58 @@ def _self_test() -> dict[str, Any]:
     }
 
 
-def run_live(report_path: Path = DEFAULT_LEAGUE_REPORT) -> dict[str, Any]:
+def run_rsi_epoch(
+    *,
+    report_path: Path = DEFAULT_LEAGUE_REPORT,
+    epochs_jsonl: Path = Path('/var/lib/axon-forge/telemetry/STRATEVOLVE_RSI_EPOCHS.jsonl'),
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic, CPU-only RSI epoch: run_live leagues + compiled AX guard
+    parity + append JSONL receipt. Uses time-derived hourly seed by default."""
+    if seed is None:
+        seed = int(time.time()) // 3600
+    t0 = time.time()
+    rep = run_live(report_path=report_path, seed=seed)
+    guard_dir = Path('/var/lib/axon-forge/telemetry/ax_tactical_shield_guard')
+    if guard_dir.exists():
+        # Repo root is inserted at module top, but re-ensure it so direct
+        # script invocation without PYTHONPATH still imports the guard.
+        if str(_REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(_REPO_ROOT))
+        from tools.cerestrat.ax_tactical_guard import verify_compiled_guard_parity
+        gv = verify_compiled_guard_parity(guard_dir)
+        # verify_compiled_guard_parity returns no 'ok' key; derive it from
+        # mismatches/wrong_acc (its own parity criteria).
+        ax_guard_ok: bool | None = int(gv.get('mismatches', 0)) == 0 and int(gv.get('wrong_acc', 0)) == 0
+        ax_guard_wrong_acc = int(gv.get('wrong_acc', 0))
+    else:
+        ax_guard_ok = None
+        ax_guard_wrong_acc = 0
+    receipt: dict[str, Any] = {
+        'schema': 'axon.stratevolve.rsi_epoch/1',
+        'ts_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        'seed': seed,
+        'total_games_played': int(rep.get('total_games_played', 0)),
+        'ttt_minimax_elo': float(rep.get('leagues', {}).get('tictactoe', {}).get('ratings', {}).get('minimax_exact', {}).get('elo', 0.0)),
+        'c4_mcts48_elo': float(rep.get('leagues', {}).get('connect4', {}).get('ratings', {}).get('mcts_48', {}).get('elo', 0.0)),
+        'kuhn_cfr100_nash_conv': float(rep.get('leagues', {}).get('kuhn_poker', {}).get('nash_conv', {}).get('cfr_plus_100', 0.0)),
+        'ax_guard_ok': ax_guard_ok,
+        'elapsed_s': round(time.time() - t0, 3),
+        'wrong_acc': int(rep.get('wrong_acc', 0)) + ax_guard_wrong_acc,
+        'cuda_allocated_bytes': 0,
+    }
+    receipt['ok'] = bool(rep.get('ok', False)) and (ax_guard_ok is not False) and receipt['wrong_acc'] == 0
+    epochs_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    with open(epochs_jsonl, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(receipt, ensure_ascii=False) + '\n')
+    return receipt
+
+
+def run_live(report_path: Path = DEFAULT_LEAGUE_REPORT, *, seed: int = 42) -> dict[str, Any]:
     t0 = time.perf_counter()
-    tt = run_tictactoe_league(pairs_per_matchup=4, seed=42)
-    c4 = run_connect4_league(pairs_per_matchup=4, seed=42)
-    kp = run_kuhn_poker_league(eval_episodes=200, seed=42)
+    tt = run_tictactoe_league(pairs_per_matchup=4, seed=seed)
+    c4 = run_connect4_league(pairs_per_matchup=4, seed=seed)
+    kp = run_kuhn_poker_league(eval_episodes=200, seed=seed)
     wrong_acc = int(tt["wrong_acc"]) + int(c4["wrong_acc"]) + int(kp["wrong_acc"])
     payload: dict[str, Any] = {
         "schema": "axon.stratevolve.league_report/1",
@@ -441,8 +502,14 @@ def main(argv: list[str] | None = None) -> int:
     grp = ap.add_mutually_exclusive_group(required=True)
     grp.add_argument("--self-test", action="store_true")
     grp.add_argument("--run-live", action="store_true")
+    grp.add_argument("--run-rsi-epoch", action="store_true")
     args = ap.parse_args(argv)
-    out = _self_test() if args.self_test else run_live()
+    if args.self_test:
+        out = _self_test()
+    elif args.run_rsi_epoch:
+        out = run_rsi_epoch()
+    else:
+        out = run_live()
     print(json.dumps(out, indent=2))
     return 0 if (out["ok"] and out["wrong_acc"] == 0) else 1
 
