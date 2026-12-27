@@ -13,11 +13,21 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Optional, Tuple
 
+# Import the local (forge_inkling_eval) builder first: it defines
+# pack_int4_g64_hadamard, whereas the repo-root module of the same name does
+# not. The script directory is sys.path[0] at this point; inserting the repo
+# root at 0 below would shadow it.
 from axon_blueprint_hybrid_builder import pack_int4_g64, pack_int4_g64_hadamard
 import torch
+
+# Ensure repo root is on sys.path so `tools.cerestrat.*` imports always succeed.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from mom_forge_bandit_router import (
     ContextualFamilyBandit,
@@ -95,6 +105,12 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 report = verify_rust_kernel_parity(shape_m=2048, shape_n=512)
                 status = 200 if report.get("ok", False) else 500
                 self._respond_json(status, report)
+            elif self.path == "/v1/cerestrat/status":
+                from tools.cerestrat.gateway import build_operator_status
+                try:
+                    self._respond_json(200, build_operator_status())
+                except Exception as exc:
+                    self._respond_json(500, {"ok": False, "error": str(exc)})
             else:
                 self._respond_json(404, {"error": "not_found"})
 
@@ -117,6 +133,33 @@ class SidecarHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._respond_json(400, {"error": "payload_must_be_object"})
+            return
+
+        if self.path == "/v1/cerestrat/decide":
+            domain = str(payload.get("domain") or "").strip()
+            observation = payload.get("observation") or {}
+            budget_ms = float(payload.get("budget_ms", 100.0))
+            try:
+                res = self.server.cerestrat_decide(domain, observation, budget_ms=budget_ms)  # type: ignore[attr-defined]
+            except ValueError as exc:
+                self._respond_json(400, {"error": str(exc)})
+                return
+            self._respond_json(200, res)
+            return
+
+        if self.path == "/v1/cerestrat/shadow":
+            domain = str(payload.get("domain") or "").strip()
+            observation = payload.get("observation") or {}
+            prod_action: Any = payload.get("production_action")
+            budget_ms = float(payload.get("budget_ms", 100.0))
+            try:
+                res = self.server.cerestrat_shadow_eval(  # type: ignore[attr-defined]
+                    domain, observation, prod_action, budget_ms=budget_ms
+                )
+            except ValueError as exc:
+                self._respond_json(400, {"error": str(exc)})
+                return
+            self._respond_json(200, res)
             return
 
         with lock:
@@ -278,13 +321,39 @@ class MomSidecarServer(ThreadingHTTPServer):
         *,
         bandit: Optional[ContextualFamilyBandit] = None,
         feedback_log: Optional[Path] = None,
+        cerestrat_gateway: Optional[Any] = None,
+        cerestrat_shadow_log: Optional[Path] = None,
+        cerestrat_shadow_dpo: Optional[Path] = None,
     ) -> None:
         super().__init__(addr, SidecarHandler)
         self.rt = rt
         self.lock = threading.Lock()
         self.bandit = bandit if bandit is not None else ContextualFamilyBandit()
         self.feedback_log: Optional[Path] = feedback_log
+        self._cerestrat_gateway: Optional[Any] = cerestrat_gateway
+        self.cerestrat_shadow_log: Optional[Path] = cerestrat_shadow_log
+        self.cerestrat_shadow_dpo: Optional[Path] = cerestrat_shadow_dpo
         self.bandit_online_updates = 0
+
+    def _get_cerestrat_gateway(self) -> Any:
+        """Lazily initialize the CereStrat gateway (singleton per server)."""
+        if self._cerestrat_gateway is None:
+            from tools.cerestrat.gateway import CereStratGateway
+            self._cerestrat_gateway = CereStratGateway(use_external_engines=True, allow_untrained=True)
+        return self._cerestrat_gateway
+
+    def cerestrat_decide(self, domain: str, observation: dict, budget_ms: float = 100.0) -> dict:
+        gw = self._get_cerestrat_gateway()
+        return gw.decide(domain=domain, observation=observation, budget_ms=budget_ms)
+
+    def cerestrat_shadow_eval(
+        self, domain: str, observation: dict, production_action: Any, budget_ms: float = 100.0
+    ) -> dict:
+        gw = self._get_cerestrat_gateway()
+        return gw.shadow_evaluate(
+            domain, observation, production_action, budget_ms=budget_ms,
+            shadow_log=self.cerestrat_shadow_log, dpo_out=self.cerestrat_shadow_dpo,
+        )
 
 
 def _run_self_test() -> int:
@@ -327,7 +396,15 @@ def _run_self_test() -> int:
             reg.close()
 
         feedback_log = Path(tmp) / "bandit_feedback.jsonl"
-        server = MomSidecarServer(("127.0.0.1", 0), rt, feedback_log=feedback_log)
+        from tools.cerestrat.gateway import CereStratGateway
+        cerestrat_gw = CereStratGateway(use_external_engines=False, allow_untrained=True)
+        server = MomSidecarServer(
+            ("127.0.0.1", 0), rt,
+            feedback_log=feedback_log,
+            cerestrat_gateway=cerestrat_gw,
+            cerestrat_shadow_log=Path(tmp) / "shadow_log.jsonl",
+            cerestrat_shadow_dpo=Path(tmp) / "dpo_pairs.jsonl",
+        )
         port = server.server_address[1]
         th = threading.Thread(target=server.serve_forever, daemon=True)
         th.start()
@@ -430,6 +507,42 @@ def _run_self_test() -> int:
                     assert False, f"expected 400 for invalid family, got {r.status}"
             except urllib.error.HTTPError as e:
                 assert e.code == 400, f"expected 400, got {e.code}"
+
+            # CereStrat live endpoints (lazily initialized, hermetic: no external engines)
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/cerestrat/status"), timeout=5
+            ) as r:
+                assert r.status == 200
+                cs = json.loads(r.read().decode("utf-8"))
+                assert cs["ok"] is True
+
+            cs_decide = json.dumps({
+                "domain": "chess",
+                "observation": {"fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"},
+                "budget_ms": 100.0,
+            }).encode("utf-8")
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/cerestrat/decide", data=cs_decide), timeout=5
+            ) as r:
+                assert r.status == 200
+                cs_r = json.loads(r.read().decode("utf-8"))
+                assert cs_r["action"] == "d1d8"  # Qxh7# (formal chess engine: checkmate-in-1)
+
+            cs_shadow = json.dumps({
+                "domain": "chess",
+                "observation": {"fen": "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1"},
+                "production_action": "e1e8",
+                "budget_ms": 100.0,
+            }).encode("utf-8")
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/cerestrat/shadow", data=cs_shadow), timeout=5
+            ) as r:
+                assert r.status == 200
+                cs_s = json.loads(r.read().decode("utf-8"))
+                assert cs_s["regret_flag"] is True   # illegal move vs formal engine
+                assert cs_s["dpo_harvested"] is True  # DPO pair written to dpo_out
+            assert (Path(tmp) / "shadow_log.jsonl").is_file()
+            assert (Path(tmp) / "dpo_pairs.jsonl").is_file()
         finally:
             server.shutdown()
             server.server_close()
