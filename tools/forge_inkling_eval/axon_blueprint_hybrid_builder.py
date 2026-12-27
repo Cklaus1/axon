@@ -221,6 +221,118 @@ def unpack_int4_g64(
     return dq
 
 
+def _fwht_block64_torch(x: torch.Tensor) -> torch.Tensor:
+    """Orthonormal block-64 FWHT along the last dim; exact involution (H(H(x))==x)."""
+    orig_shape = tuple(x.shape)
+    last = int(orig_shape[-1])
+    padded = ((last + 63) // 64) * 64
+    y = x.to(torch.float32)
+    if padded != last:
+        y = F.pad(y, (0, padded - last))
+    y = y.reshape(*orig_shape[:-1], padded // 64, 64)
+    for stride in (1, 2, 4, 8, 16, 32):
+        y = y.reshape(*orig_shape[:-1], padded // 64, 64 // (2 * stride), 2, stride)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack([a + b, a - b], dim=-2)
+        y = y.reshape(*orig_shape[:-1], padded // 64, 64)
+    y = y.reshape(*orig_shape[:-1], padded) * 0.125
+    return y[..., :last].contiguous()
+
+
+def pack_int4_g64_hadamard(
+    weight: torch.Tensor,
+    *,
+    group_size: int = 64,
+    outlier_frac: float = 0.0025,
+    clip_grid: tuple[float, ...] = (0.85, 0.90, 0.95, 1.00),
+) -> tuple[dict[str, torch.Tensor], float]:
+    """FWHT-rotate along last dim, clip outliers, then group-64 MSE-optimal INT4 packing."""
+    orig_shape = tuple(weight.shape)
+    if not orig_shape:
+        raise ValueError("pack_int4_g64_hadamard requires at least 1D tensor")
+    orig_last = int(orig_shape[-1])
+    padded_last = (orig_last + 63) // 64 * 64
+    if padded_last != orig_last:
+        weight = F.pad(weight.to(torch.float32), (0, padded_last - orig_last))
+    wc = _fwht_block64_torch(weight.to(torch.float32))
+
+    k_out = max(1, min(padded_last, int(round(padded_last * outlier_frac))))
+    if wc.dim() == 1:
+        col_scores = wc.abs()
+    else:
+        col_scores = wc.abs().amax(dim=tuple(range(wc.dim() - 1)))
+    top_idx = torch.topk(col_scores, k_out, dim=-1, largest=True).indices.to(torch.int32)
+    outliers_bf16 = wc[..., top_idx].to(torch.bfloat16).contiguous()
+    wc = wc.clone()
+    wc[..., top_idx] = 0.0
+
+    eff_group = max(2, min(group_size, padded_last) if padded_last >= 2 else 2)
+    if eff_group % 2 != 0:
+        eff_group += 1
+    pad = (eff_group - (padded_last % eff_group)) % eff_group
+    if pad:
+        wc = F.pad(wc, (0, pad))
+    padded_final = padded_last + pad
+    n_groups = padded_final // eff_group
+    grouped = wc.reshape(*orig_shape[:-1], n_groups, eff_group)
+    absmax = grouped.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    alpha = torch.ones_like(absmax)
+    best_err = torch.full_like(absmax, float("inf"))
+    for a in clip_grid:
+        s = ((absmax * float(a)) / 7.0).clamp(min=1e-8)
+        q = torch.round(grouped / s).clamp(-7, 7)
+        err = (grouped - q * s).pow(2).sum(dim=-1, keepdim=True)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        alpha = torch.where(better, torch.full_like(alpha, float(a)), alpha)
+    scale = ((absmax * alpha) / 7.0).to(torch.float16)
+    scale_f32 = scale.to(torch.float32).clamp(min=1e-8)
+    q = torch.round(grouped / scale_f32).clamp(-7, 7).to(torch.int8)
+    u = (q + 8).to(torch.uint8)
+    packed = (((u[..., 0::2] & 0x0F) << 4) | (u[..., 1::2] & 0x0F)).contiguous()
+
+    payload = {
+        "packed": packed,
+        "scale": scale.contiguous(),
+        "outlier_idx": top_idx.contiguous(),
+        "outliers_bf16": outliers_bf16,
+    }
+    dq = unpack_int4_g64_hadamard(
+        packed,
+        payload["scale"],
+        top_idx,
+        outliers_bf16,
+        orig_shape=orig_shape,
+        group_size=eff_group,
+    )
+    orig = weight.detach().to(torch.float32)
+    if int(orig.shape[-1]) != int(orig_shape[-1]):
+        orig = orig[..., : int(orig_shape[-1])]
+    denom = max(1e-12, float(orig.norm().item()))
+    rel_l2_err = float((orig - dq).norm().item() / denom)
+    return payload, rel_l2_err
+
+
+def unpack_int4_g64_hadamard(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    outlier_idx: torch.Tensor | None,
+    outliers_bf16: torch.Tensor | None,
+    *,
+    orig_shape: tuple[int, ...],
+    group_size: int = 64,
+) -> torch.Tensor:
+    """Inverse of `pack_int4_g64_hadamard`: denormalize, invert FWHT, slice back to shape."""
+    padded_last = (int(orig_shape[-1]) + 63) // 64 * 64
+    padded_shape = tuple(orig_shape[:-1]) + (padded_last,)
+    dq = unpack_int4_g64(
+        packed, scale, outlier_idx, outliers_bf16, orig_shape=padded_shape, group_size=group_size
+    )
+    dq = _fwht_block64_torch(dq)
+    return dq[..., : int(orig_shape[-1])].contiguous()
+
+
 def _select_orthogonal_experts(gate_w: torch.Tensor, keep_experts: int) -> list[int]:
     """Greedy max-norm + min-max-cosine selection of `keep_experts` router rows."""
     g = gate_w.detach().to(torch.float32)
@@ -466,6 +578,16 @@ def run_self_test() -> dict[str, Any]:
     pack_b = sum(v.numel() * v.element_size() for v in payload.values())
     assert pack_b < 0.45 * raw_b
 
+    # 3.5) Hadamard involution + heavy-tailed outlier advantage
+    x_h = torch.randn(8, 64, dtype=torch.float32)
+    assert float((x_h - _fwht_block64_torch(_fwht_block64_torch(x_h))).abs().max().item()) < 1e-5
+    w_out = torch.randn(4, 64, 128, dtype=torch.bfloat16)
+    for c in (0, 17, 31, 63, 95, 127):
+        w_out[:, :, c] *= 12.0
+    _, rel_plain = pack_int4_g64(w_out, group_size=64, outlier_frac=0.0025)
+    _, rel_had = pack_int4_g64_hadamard(w_out, group_size=64, outlier_frac=0.0025)
+    assert rel_had < rel_plain, f"hadamard not better: {rel_had} >= {rel_plain}"
+
     # 4) Full end-to-end 3D bank build + keep_experts + v1 immutability + registry rollback
     with tempfile.TemporaryDirectory(prefix="axon_bp_hybrid_") as td:
         tmp = Path(td)
@@ -541,6 +663,8 @@ def run_self_test() -> dict[str, Any]:
         "tkg_templates_verified": len(AxonBlueprintHybridGate._TKG_TEMPLATES),
         "int4_std_rel_l2_err": round(rel_std, 5),
         "int4_odd_rel_l2_err": round(rel_odd, 5),
+        "hadamard_rel_l2_err": round(rel_had, 6),
+        "hadamard_error_reduction_pct": round(max(0.0, (1.0 - rel_had / max(1e-12, rel_plain))) * 100.0, 4),
         "e2e_compression_ratio": rep["compression_ratio"],
         "e2e_experts": f"{rep['experts_before']}->{rep['experts_after']}",
     }
