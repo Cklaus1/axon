@@ -254,24 +254,18 @@ def dream_mcts_plan(
     root.cached_priors = root_priors.tolist()
     dream_nodes = 1
 
-    # Batched root expansion: ONE step_latent + ONE predict + ONE twohot_decode for all legal actions.
+    # Batched latent dynamics step for all legal actions (no eager predict on children).
     _cands = torch.tensor(legal, dtype=torch.long)
     _z_next, _r_log, _d_log = model.step_latent(z0.expand(len(legal), -1), _cands)
     _r_list = twohot_decode(_r_log, model.bins).tolist()
     _d_list = torch.sigmoid(_d_log).tolist()
-    _p1, _v1, _v2 = model.predict(_z_next)
-    _v_list = (0.5 * (twohot_decode(_v1, model.bins) + twohot_decode(_v2, model.bins))).tolist()
-    _pr_list = torch.softmax(_p1, dim=-1).tolist()
-    _root_pr = root.cached_priors
     for _i, a in enumerate(legal):
         root.children[a] = _DreamNode(
             z=_z_next[_i].unsqueeze(0),
             depth=1,
-            prior=float(_root_pr[a]),
+            prior=float(root_priors[a]),
             reward=float(_r_list[_i]),
             done_prob=float(_d_list[_i]),
-            cached_val=float(_v_list[_i]),
-            cached_priors=_pr_list[_i],
         )
         dream_nodes += 1
     root.expanded = True
@@ -303,16 +297,15 @@ def dream_mcts_plan(
                 (0.5 * (twohot_decode(v1_l, model.bins) + twohot_decode(v2_l, model.bins)))[0].item()
             )
             priors = torch.softmax(p_l, dim=-1)[0].tolist()
+            cur.cached_val = leaf_val
+            cur.cached_priors = priors
         if not cur.expanded and cur.done_prob < 0.85 and cur.depth < 4:
-            # Expand top-3 latent branches to keep CPU dreaming ultra-fast (in Python, no torch.topk)
+            # Expand top-3 latent branches (no eager predict: lazily evaluated on visit)
             top_actions = sorted(range(len(priors)), key=lambda i: priors[i], reverse=True)[:3]
             _cands = torch.tensor(top_actions, dtype=torch.long)
             _z_next, _r_log, _d_log = model.step_latent(cur.z.expand(len(top_actions), -1), _cands)
             _r_list = twohot_decode(_r_log, model.bins).tolist()
             _d_list = torch.sigmoid(_d_log).tolist()
-            _p1, _v1, _v2 = model.predict(_z_next)
-            _v_list = (0.5 * (twohot_decode(_v1, model.bins) + twohot_decode(_v2, model.bins))).tolist()
-            _pr_list = torch.softmax(_p1, dim=-1).tolist()
             for _i, a in enumerate(top_actions):
                 cur.children[int(a)] = _DreamNode(
                     z=_z_next[_i].unsqueeze(0),
@@ -320,8 +313,6 @@ def dream_mcts_plan(
                     prior=float(priors[int(a)]),
                     reward=float(_r_list[_i]),
                     done_prob=float(_d_list[_i]),
-                    cached_val=float(_v_list[_i]),
-                    cached_priors=_pr_list[_i],
                 )
                 dream_nodes += 1
             cur.expanded = True

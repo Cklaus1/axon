@@ -364,11 +364,12 @@ def pretrain_multitask_generalist(
     gen = torch.Generator().manual_seed(int(seed) + 17)
     loss_start: dict[str, float] = {}
     loss_end: dict[str, float] = {}
+    pcgrad_conflicts_projected = 0
     model.train()
     for step_i in range(max(1, int(steps))):
         opt.zero_grad()
-        step_total = torch.tensor(0.0)
-        for d in domains:
+        dom_losses: list[torch.Tensor] = []
+        for i_d, d in enumerate(domains):
             ds = datasets[d]
             n = ds["obs"].shape[0]
             idx = torch.randint(0, n, (min(batch_size, n),), generator=gen)
@@ -379,12 +380,60 @@ def pretrain_multitask_generalist(
                 + _masked_twohot_ce(v2_log, ds["val"][idx], model.bins)
             )
             l_dom = l_pol + 0.5 * l_val
-            step_total = step_total + l_dom / float(len(domains))
             if step_i == 0:
                 loss_start[d] = round(float(l_dom.item()), 5)
             if step_i == max(1, int(steps)) - 1:
                 loss_end[d] = round(float(l_dom.item()), 5)
-        step_total.backward()
+            dom_losses.append(l_dom)
+
+        if len(domains) == 1:
+            dom_losses[0].backward()
+        else:
+            # PCGrad (Yu et al. 2020): project out pairwise conflicting gradients on shared params
+            shared_params = list(model.trunk.parameters()) + list(model.out_norm.parameters()) + \
+                list(model.v1.parameters()) + list(model.v2.parameters())
+            grad_sets: list[list[torch.Tensor | None]] = []
+            for i_d in range(len(domains)):
+                retain = i_d < len(domains) - 1
+                gs = torch.autograd.grad(dom_losses[i_d], model.parameters(), retain_graph=retain, allow_unused=True)
+                grad_sets.append(list(gs))
+            # PCGrad on shared params only: project each task's shared gradient
+            # against every other task's (flattened) shared gradient when conflicting.
+            n_d = float(len(domains))
+            shared_ids = {id(p) for p in shared_params}
+            all_params = list(model.parameters())
+            shared_idx = [pi for pi, p in enumerate(all_params) if id(p) in shared_ids]
+            proj_sets: list[list[torch.Tensor | None]] = [
+                [g.clone() if g is not None else None for g in gs] for gs in grad_sets
+            ]
+            def _flat(gs: list[torch.Tensor | None], idxs: list[int]) -> torch.Tensor:
+                parts = [gs[pi].reshape(-1) if gs[pi] is not None else torch.zeros(0) for pi in idxs]
+                return torch.cat(parts) if parts else torch.zeros(0)
+            for i_d in range(len(domains)):
+                for j_d in range(len(domains)):
+                    if j_d == i_d:
+                        continue
+                    gi_flat = _flat(proj_sets[i_d], shared_idx)
+                    gj_flat = _flat(grad_sets[j_d], shared_idx)
+                    if gi_flat.numel() == 0 or gj_flat.numel() == 0:
+                        continue
+                    dot = float((gi_flat * gj_flat).sum().item())
+                    if dot < 0.0:
+                        pcgrad_conflicts_projected += 1
+                        coeff = dot / (float((gj_flat * gj_flat).sum().item()) + 1e-12)
+                        for pi in shared_idx:
+                            if proj_sets[i_d][pi] is not None and grad_sets[j_d][pi] is not None:
+                                proj_sets[i_d][pi] = proj_sets[i_d][pi] - coeff * grad_sets[j_d][pi]
+            # Shared params: mean of projected gradients; private params: mean of raw grads
+            for pi, p in enumerate(all_params):
+                if id(p) in shared_ids:
+                    vals = [proj_sets[k][pi] for k in range(len(domains)) if proj_sets[k][pi] is not None]
+                    if vals:
+                        p.grad = sum(vals) / n_d
+                else:
+                    vals = [grad_sets[k][pi] for k in range(len(domains)) if grad_sets[k][pi] is not None]
+                    if vals:
+                        p.grad = sum(vals) / n_d
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         opt.step()
         sched.step()
@@ -397,6 +446,7 @@ def pretrain_multitask_generalist(
         "mean_loss_start": round(sum(loss_start.values()) / max(1, len(loss_start)), 5),
         "mean_loss_end": round(sum(loss_end.values()) / max(1, len(loss_end)), 5),
         "param_size_mb": model.param_size_mb(),
+        "pcgrad_conflicts_projected": int(pcgrad_conflicts_projected),
     }
 
 
@@ -441,28 +491,47 @@ def _adapt_and_eval_biz(
     model = copy.deepcopy(base_model)
     model.add_domain("business", int(demo_obs.shape[1]), 6)
 
-    # Higher LR for fresh adapter/head, gentle LR for shared trunk (standard transfer fine-tuning)
-    trunk_params = list(model.trunk.parameters()) + list(model.out_norm.parameters()) + list(model.v1.parameters()) + list(model.v2.parameters())
+    # 2-phase matched-budget adaptation: total steps == adapt_steps for every arm
+    trunk_params = list(model.trunk.parameters()) + list(model.out_norm.parameters()) + \
+        list(model.v1.parameters()) + list(model.v2.parameters())
     head_params = list(model.encoders["business"].parameters()) + list(model.policy_heads["business"].parameters())
-    opt = torch.optim.Adam(
-        [{"params": trunk_params, "lr": 1.5e-3}, {"params": head_params, "lr": 6e-3}],
-        weight_decay=1e-4,
-    )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(adapt_steps)), eta_min=3e-4)
-
+    total_steps = max(1, int(adapt_steps))
+    warmup_steps = min(10, total_steps // 3)
     model.train()
-    for _ in range(max(1, int(adapt_steps))):
-        _, pol_log, v1_log, v2_log = model.forward_domain("business", demo_obs)
-        loss = (
-            F.cross_entropy(pol_log, demo_act)
-            + 0.25 * twohot_cross_entropy(v1_log, demo_val, model.bins)
-            + 0.25 * twohot_cross_entropy(v2_log, demo_val, model.bins)
+    # Phase 1: freeze shared trunk, train only fresh domain head/encoder (prevents corruption of pretrained reps)
+    if warmup_steps > 0:
+        for p_t in trunk_params:
+            p_t.requires_grad_(False)
+        opt_p = torch.optim.Adam(head_params, lr=8e-3, weight_decay=1e-4)
+        for _ in range(warmup_steps):
+            _, pol_log, v1_log, v2_log = model.forward_domain("business", demo_obs)
+            loss = (F.cross_entropy(pol_log, demo_act)
+                    + 0.25 * twohot_cross_entropy(v1_log, demo_val, model.bins)
+                    + 0.25 * twohot_cross_entropy(v2_log, demo_val, model.bins))
+            opt_p.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(head_params, 5.0)
+            opt_p.step()
+    if total_steps - warmup_steps > 0:
+        for p_t in trunk_params:
+            p_t.requires_grad_(True)
+        opt = torch.optim.Adam(
+            [{"params": trunk_params, "lr": 1.5e-3}, {"params": head_params, "lr": 4e-3}],
+            weight_decay=1e-4,
         )
-        opt.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        opt.step()
-        sched.step()
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps - warmup_steps), eta_min=3e-4)
+        for _ in range(total_steps - warmup_steps):
+            _, pol_log, v1_log, v2_log = model.forward_domain("business", demo_obs)
+            loss = (
+                F.cross_entropy(pol_log, demo_act)
+                + 0.25 * twohot_cross_entropy(v1_log, demo_val, model.bins)
+                + 0.25 * twohot_cross_entropy(v2_log, demo_val, model.bins)
+            )
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            opt.step()
+            sched.step()
     model.eval()
 
     # Evaluate on strictly UNSEEN holdout BusinessManagementEnv episodes
