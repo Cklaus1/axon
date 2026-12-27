@@ -1,220 +1,554 @@
 #!/usr/bin/env python3
-"""Live Axon Mixture of Modules (MoM) Hot-Swap Runtime Controller (S22).
+"""Live Axon Mixture of Modules (MoM) Hot-Swap Runtime Controller.
 
 CPU-hermetic runtime controller: zero CUDA allocation, wrong_acc == 0.
-Loads shared MoM core exactly once, hot-swaps specialized domain banks,
-gated by R27 compiled gate + TKG grounding.
+Loads shared MoM core exactly once, hot-swaps verified specialist banks from
+ModuleRegistry with rollback support, enforces Rust/Python compiled `.ax`
+admission gates (NC-06 differential invariant), and grounds dispatches with
+read-only TKG triple lookups into SymbolicWorkspace V0.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sqlite3
+import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "axon"))
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
 from axon_module_composer import ModuleRegistry, SymbolicWorkspace  # noqa: E402
-
-try:
-    from axon_neural_compiler import check_compiled_gate, load_artifact  # noqa: E402
-    HAS_GATE = True
-except ImportError:
-    HAS_GATE = False
-
-CORE_ID = "mom.qwen--qwen4-35b-a3b.shared_core"
-BANK_HOT = "mom.qwen--qwen4-35b-a3b.bank.hot_logic_code"
-BANK_PROOF = "mom.qwen--qwen4-35b-a3b.bank.formal_proof"
-BANK_SSA = "mom.qwen--qwen4-35b-a3b.bank.ssa_metal"
-BANK_AXON = "mom.qwen--qwen4-35b-a3b.bank.axon_blueprint"
-BANK_PHYS = "mom.qwen--qwen4-35b-a3b.bank.six_primitive_world_sim"
-BANK_HUMAN = "mom.qwen--qwen4-35b-a3b.bank.human_edge_safety"
+from axon_neural_compiler import (  # noqa: E402
+    CompiledNeuralArtifact,
+    compile_spec,
+    interpret,
+    load_artifact,
+    save_artifact,
+)
 
 
 class MoMRuntime:
-    def __init__(self, registry_db: Path, compiled_gate_dir: Path | None = None,
-                 tkg_db: Path | None = None, core_module_id: str = CORE_ID) -> None:
-        self.registry = ModuleRegistry(registry_db)
-        self.tkg_db = tkg_db
+    CORE_MODULE_ID = "mom.qwen--qwen4-35b-a3b.shared_core"
+    BANK_HOT = "mom.qwen--qwen4-35b-a3b.bank.hot_logic_code"
+    BANK_PROOF = "mom.qwen--qwen4-35b-a3b.bank.formal_proof"
+    BANK_SSA = "mom.qwen--qwen4-35b-a3b.bank.ssa_metal"
+    BANK_AXON = "mom.qwen--qwen4-35b-a3b.bank.axon_blueprint"
+    BANK_PHYS = "mom.qwen--qwen4-35b-a3b.bank.six_primitive_world_sim"
+    BANK_HUMAN = "mom.qwen--qwen4-35b-a3b.bank.human_edge"
+
+    def __init__(
+        self,
+        registry_db: Path,
+        compiled_gate_dir: Optional[Path] = None,
+        tkg_db: Optional[Path] = None,
+        core_module_id: str = CORE_MODULE_ID,
+    ) -> None:
+        self.registry_db = Path(registry_db)
+        self.registry = ModuleRegistry(self.registry_db)
+        self.tkg_db = Path(tkg_db) if tkg_db else None
         self.core_module_id = core_module_id
-        self.compiled_gate = load_artifact(compiled_gate_dir) if (compiled_gate_dir and HAS_GATE) else None
-        self.core_loaded = False
-        self.active_bank: str = core_module_id
-        self.wrong_acc: int = 0
+        self.compiled_gate: Optional[CompiledNeuralArtifact] = (
+            load_artifact(Path(compiled_gate_dir)) if compiled_gate_dir else None
+        )
+        self.core_loaded: bool = False
         self.core_load_count: int = 0
+        self.active_core_version: Optional[str] = None
+        self.active_bank: Optional[str] = None
+        self.active_bank_version: Optional[str] = None
+        self.wrong_acc: int = 0
 
     def __enter__(self) -> "MoMRuntime":
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(self, *exc: Any) -> None:
         self.close()
 
     def close(self) -> None:
         self.registry.close()
 
-    def _load_core(self) -> str:
-        if not self.core_loaded:
-            self.core_loaded = True
-            self.core_load_count += 1
-        return self.core_module_id
+    def _verify_manifest_artifact(self, manifest: Optional[dict[str, Any]]) -> tuple[bool, str]:
+        if not manifest:
+            return False, "manifest not found in registry"
+        prov = manifest.get("provenance") or {}
+        art_dir = prov.get("artifact_dir")
+        if art_dir:
+            p = Path(str(art_dir))
+            if not p.exists():
+                return False, f"artifact_dir missing on disk: {p}"
+        return True, ""
 
-    def load_core(self) -> str:
-        return self._load_core()
+    def load_core(self) -> dict[str, Any]:
+        """Load shared_core metadata exactly once; subsequent calls are cached no-ops."""
+        if self.core_loaded:
+            return {
+                "ok": True,
+                "core_module_id": self.core_module_id,
+                "active_version": self.active_core_version,
+                "core_load_count": self.core_load_count,
+                "cached": True,
+            }
+        start = time.perf_counter()
+        active_ver = self.registry.active_version(self.core_module_id)
+        if active_ver is not None:
+            manifest = self.registry.get(self.core_module_id, active_ver)
+            ok, err = self._verify_manifest_artifact(manifest)
+            if not ok:
+                return {
+                    "ok": False,
+                    "error": err,
+                    "core_module_id": self.core_module_id,
+                    "core_load_count": self.core_load_count,
+                }
+        self.core_loaded = True
+        self.core_load_count += 1
+        self.active_core_version = active_ver
+        return {
+            "ok": True,
+            "core_module_id": self.core_module_id,
+            "active_version": self.active_core_version,
+            "core_load_count": self.core_load_count,
+            "cached": False,
+            "load_latency_ms": round((time.perf_counter() - start) * 1000.0, 4),
+        }
+
+    def check_compiled_gate(self, rule_inputs: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate the compiled neural gate with differential reference verification.
+
+        Fail-closed: returns allowed=True iff BOTH:
+          1) compiled neural module outputs exactly match the reference IR interpreter
+             (wrong_acc == 0 invariant), AND
+          2) the gate emits at least one output and every evaluated gate output is truthy.
+        """
+        if self.compiled_gate is None:
+            return {
+                "allowed": True,
+                "raw_outputs": {},
+                "differential_match": True,
+                "latency_ms": 0.0,
+            }
+        start = time.perf_counter()
+        inp = dict(rule_inputs)
+        try:
+            ref = interpret(self.compiled_gate.spec, inp)
+            out = self.compiled_gate.module.run_inputs(inp)
+        except Exception as exc:
+            return {
+                "allowed": False,
+                "raw_outputs": {},
+                "differential_match": False,
+                "error": str(exc),
+                "latency_ms": round((time.perf_counter() - start) * 1000.0, 4),
+            }
+        diff_match = ref == out
+        gate_passed = bool(out) and all(bool(v) for v in out.values())
+        allowed = diff_match and gate_passed
+        return {
+            "allowed": allowed,
+            "raw_outputs": out,
+            "reference_outputs": ref,
+            "differential_match": diff_match,
+            "latency_ms": round((time.perf_counter() - start) * 1000.0, 4),
+        }
 
     def query_tkg(self, terms: list[str], limit: int = 5) -> dict[str, Any]:
-        if not self.tkg_db or not Path(self.tkg_db).exists():
+        """Read-only SQLite lookup on triples(subject, relation, object, confidence, ts)."""
+        if not self.tkg_db or not self.tkg_db.exists() or not terms:
             return {"hits": [], "latency_ms": 0.0}
         start = time.perf_counter()
         hits: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        con: Optional[sqlite3.Connection] = None
         try:
-            con = sqlite3.connect(str(self.tkg_db))
+            con = sqlite3.connect(f"file:{self.tkg_db}?mode=ro", uri=True)
             cur = con.cursor()
-            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='triples'")
+            cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='triples'"
+            )
             if cur.fetchone():
-                for t in terms[:3]:
+                for term in terms[:5]:
+                    if len(hits) >= limit:
+                        break
+                    like = f"%{term}%"
                     cur.execute(
-                        "SELECT subject, relation, object, confidence FROM triples WHERE subject LIKE ? OR object LIKE ? LIMIT ?",
-                        (f"%{t}%", f"%{t}%", limit))
+                        "SELECT subject, relation, object, confidence FROM triples "
+                        "WHERE subject LIKE ? OR object LIKE ? OR relation LIKE ? "
+                        "ORDER BY confidence DESC LIMIT ?",
+                        (like, like, like, limit),
+                    )
                     for row in cur.fetchall():
-                        hits.append({"subject": row[0], "relation": row[1], "object": row[2], "confidence": float(row[3])})
-            con.close()
+                        key = (str(row[0]), str(row[1]), str(row[2]))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        hits.append(
+                            {
+                                "subject": key[0],
+                                "relation": key[1],
+                                "object": key[2],
+                                "confidence": float(row[3]),
+                            }
+                        )
+                        if len(hits) >= limit:
+                            break
         except sqlite3.Error:
             hits = []
-        return {"hits": hits, "latency_ms": round((time.perf_counter() - start) * 1000, 3)}
+        finally:
+            if con is not None:
+                con.close()
+        return {
+            "hits": hits,
+            "latency_ms": round((time.perf_counter() - start) * 1000.0, 4),
+        }
 
     def route_domain_to_bank(self, domain: str) -> str:
         d = domain.lower()
-        if any(k in d for k in ("code", "python", "rust", "c++")):
-            return BANK_HOT
+        if any(k in d for k in ("code", "coding", "python", "rust", "c++")):
+            return self.BANK_HOT
         if any(k in d for k in ("proof", "math", "theorem", "lean")):
-            return BANK_PROOF
+            return self.BANK_PROOF
         if any(k in d for k in ("metal", "simd", "ssa", "kernel")):
-            return BANK_SSA
+            return self.BANK_SSA
         if any(k in d for k in ("blueprint", "axon", "ir")):
-            return BANK_AXON
+            return self.BANK_AXON
         if any(k in d for k in ("physics", "world", "sim", "env")):
-            return BANK_PHYS
-        return BANK_HUMAN
+            return self.BANK_PHYS
+        return self.BANK_HUMAN
 
     def hotswap_bank(self, bank_module_id: str) -> dict[str, Any]:
-        rec = self.registry.find_active(bank_module_id)
-        if not rec:
-            return {"ok": False, "error": "bank not registered"}
-        manifest = Path(rec.get("manifest_path", ""))
-        if rec.get("artifact_path") and not Path(str(rec["artifact_path"])).exists() and not manifest.exists():
-            return {"ok": False, "error": "artifact missing"}
+        """Activate a verified specialist bank without reloading shared_core."""
         start = time.perf_counter()
-        # Hot-swap does NOT reload core
+        active_ver = self.registry.active_version(bank_module_id)
+        if active_ver is None:
+            return {"ok": False, "error": f"bank not active in registry: {bank_module_id}"}
+        manifest = self.registry.get(bank_module_id, active_ver)
+        ok, err = self._verify_manifest_artifact(manifest)
+        if not ok:
+            return {"ok": False, "error": err, "active_bank_id": bank_module_id}
+        # Hot-swap NEVER reloads shared_core.
         self.active_bank = bank_module_id
+        self.active_bank_version = active_ver
         return {
-            "ok": True, "active_bank_id": self.active_bank,
-            "active_version": int(rec.get("active_version", 1)),
-            "swap_latency_ms": round((time.perf_counter() - start) * 1000, 4),
+            "ok": True,
+            "active_bank_id": self.active_bank,
+            "active_version": self.active_bank_version,
+            "artifact_dir": (manifest or {}).get("provenance", {}).get("artifact_dir"),
+            "swap_latency_ms": round((time.perf_counter() - start) * 1000.0, 4),
         }
 
     def rollback_bank(self, bank_module_id: str) -> dict[str, Any]:
-        res = self.registry.rollback(bank_module_id)
-        rec = self.registry.find_active(bank_module_id)
-        if rec:
-            self.active_bank = bank_module_id
-        return {"ok": res.ok, "active_bank_id": self.active_bank, "previous_version": res.previous_version, "active_version": res.active_version}
+        """Roll back a bank to its previous verified active version and re-activate it."""
+        prev = self.registry.rollback(bank_module_id)
+        if prev is None:
+            return {
+                "ok": False,
+                "active_bank_id": self.active_bank,
+                "active_version": self.active_bank_version,
+                "error": f"no prior verified version for {bank_module_id}",
+            }
+        swap = self.hotswap_bank(bank_module_id)
+        return {
+            "ok": bool(swap.get("ok")),
+            "active_bank_id": self.active_bank,
+            "active_version": prev,
+            "swap_latency_ms": swap.get("swap_latency_ms", 0.0),
+        }
 
-    def dispatch(self, domain: str, query: str, rule_inputs: dict[str, Any] | None = None, bank_override: str | None = None) -> dict[str, Any]:
-        # STEP 1: Compiled Gate Guard
-        if self.compiled_gate and rule_inputs:
-            gate = check_compiled_gate(self.compiled_gate, rule_inputs)
-            if not gate.get("allowed", False):
+    def dispatch(
+        self,
+        domain: str,
+        query: str,
+        rule_inputs: Optional[dict[str, Any]] = None,
+        bank_override: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ws = SymbolicWorkspace(max_messages=64)
+
+        # STEP 1: Compiled `.ax` admission gate (NC-06 invariant)
+        if self.compiled_gate is not None and rule_inputs is not None:
+            gate = self.check_compiled_gate(rule_inputs)
+            if not gate["allowed"]:
+                ws.put(
+                    kind="constraint",
+                    payload={
+                        "decision": "DENIED_BY_COMPILED_GATE",
+                        "rule_inputs": dict(rule_inputs),
+                        "raw_outputs": gate.get("raw_outputs", {}),
+                        "differential_match": gate.get("differential_match", False),
+                    },
+                    provenance={"source": "compiled_gate", "module": self.compiled_gate.spec.get("name", "gate")},
+                    confidence=1.0,
+                )
                 return {
-                    "status": "DENIED_BY_COMPILED_GATE", "abstain": True, "wrong_acc": 0,
-                    "latency_ms": round(float(gate.get("latency_ms", 0.0)), 4),
+                    "status": "DENIED_BY_COMPILED_GATE",
+                    "abstain": True,
+                    "wrong_acc": 0,
+                    "core_load_count": self.core_load_count,
+                    "gate_result": gate,
+                    "workspace_messages": ws.messages(),
+                    "latency_ms": gate["latency_ms"],
                 }
 
-        core = self._load_core()
-        tkg = self.query_tkg([w.strip(" ?.,;:") for w in query.split() if len(w.strip()) > 3])
-        target = bank_override or self.route_domain_to_bank(domain)
-        swap = self.hotswap_bank(target)
-        if not swap.get("ok"):
-            return {"status": "BANK_SWAP_FAILED", "abstain": True, "wrong_acc": 0}
+        # STEP 2: Load shared_core ONCE and ground query via read-only TKG lookup
+        core_res = self.load_core()
+        if not core_res.get("ok"):
+            return {
+                "status": "CORE_LOAD_FAILED",
+                "abstain": True,
+                "wrong_acc": 0,
+                "error": core_res.get("error", "core load failed"),
+                "core_load_count": self.core_load_count,
+                "workspace_messages": ws.messages(),
+            }
 
+        terms = [w.strip(" ?.,;:()[]{}\"'") for w in query.split() if len(w.strip(" ?.,;:()[]{}\"'")) >= 3]
+        tkg = self.query_tkg(terms)
+        for hit in tkg["hits"]:
+            ws.put(
+                kind="evidence",
+                payload=hit,
+                provenance={"source": "tkg_sqlite", "db": str(self.tkg_db)},
+                confidence=float(hit.get("confidence", 0.0)),
+            )
+
+        # STEP 3: Route domain and hot-swap specialist bank without reloading core
+        target_bank = bank_override or self.route_domain_to_bank(domain)
+        swap = self.hotswap_bank(target_bank)
+        if not swap.get("ok"):
+            ws.put(
+                kind="constraint",
+                payload={"decision": "BANK_SWAP_FAILED", "target_bank": target_bank, "error": swap.get("error")},
+                provenance={"source": "mom_runtime", "stage": "hotswap_bank"},
+                confidence=1.0,
+            )
+            return {
+                "status": "BANK_SWAP_FAILED",
+                "abstain": True,
+                "wrong_acc": 0,
+                "active_core": self.core_module_id,
+                "active_core_version": self.active_core_version,
+                "active_bank": self.active_bank,
+                "active_bank_version": self.active_bank_version,
+                "core_load_count": self.core_load_count,
+                "swap_latency_ms": swap.get("swap_latency_ms", 0.0),
+                "tkg_hits": tkg["hits"],
+                "tkg_latency_ms": tkg["latency_ms"],
+                "workspace_messages": ws.messages(),
+                "error": swap.get("error"),
+            }
+
+        ws.put(
+            kind="relation",
+            payload={
+                "domain": domain,
+                "active_core": self.core_module_id,
+                "active_bank": self.active_bank,
+                "active_bank_version": self.active_bank_version,
+            },
+            provenance={"source": "mom_runtime", "stage": "dispatch"},
+            confidence=1.0,
+        )
         return {
-            "status": "OK", "active_core": core, "active_bank": self.active_bank,
-            "active_bank_version": swap.get("active_version", 1),
-            "core_load_count": self.core_load_count, "swap_latency_ms": swap.get("swap_latency_ms", 0.0),
-            "tkg_hits": len(tkg.get("hits", [])), "latency_ms": swap.get("swap_latency_ms", 0.0),
-            "wrong_acc": 0, "abstain": False,
+            "status": "OK",
+            "abstain": False,
+            "wrong_acc": 0,
+            "active_core": self.core_module_id,
+            "active_core_version": self.active_core_version,
+            "active_bank": self.active_bank,
+            "active_bank_version": self.active_bank_version,
+            "active_bank_artifact_dir": swap.get("artifact_dir"),
+            "core_load_count": self.core_load_count,
+            "swap_latency_ms": swap["swap_latency_ms"],
+            "tkg_hits": tkg["hits"],
+            "tkg_latency_ms": tkg["latency_ms"],
+            "workspace_messages": ws.messages(),
         }
 
 
 def run_self_test() -> dict[str, Any]:
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="mom_s22_") as tmp:
-        reg_db = Path(tmp) / "registry.sqlite"
-        tkg_db = Path(tmp) / "tkg.sqlite"
-        gate_dir = Path(tmp) / "gate"
-        gate_dir.mkdir(parents=True, exist_ok=True)
-        # Gate artifact: allow = not blocked && val <= cap
-        cap, blocked = 0.75, 0
-        (gate_dir / "rule.json").write_text(json.dumps({
-            "name": "s22_invariants", "asserted_rule": "allow=(!blocked && (0 <= val && val <= cap))",
-            "input_fields": ["blocked", "cap", "val"], "formal_rule": "blocked != 1 && val >= 0 && val <= cap",
-            "allowed_count": 100, "total_count": 100,
-        }))
-        import torch
-        state = {"val": torch.tensor(cap), "cap": torch.tensor(cap), "blocked": torch.tensor(0.0)}
-        from safetensors.torch import save_file
-        save_file(state, str(gate_dir / "s22_invariants.safetensors"), metadata={"rule": "s22_invariants"})
+    with tempfile.TemporaryDirectory(prefix="mom_runtime_test_") as tmp:
+        tmp_path = Path(tmp)
+        reg_db = tmp_path / "registry.sqlite"
+        tkg_db = tmp_path / "tkg.sqlite"
+        gate_dir = tmp_path / "gate"
+        core_dir = tmp_path / "shared_core"
+        bank_a_dir = tmp_path / "bank_a"
+        bank_b_dir = tmp_path / "bank_b"
+        for d in (gate_dir, core_dir, bank_a_dir, bank_b_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-        with sqlite3.connect(tkg_db) as t:
-            t.execute("CREATE TABLE triples (subject TEXT, relation TEXT, object TEXT, confidence REAL, ts INT)")
-            t.execute("INSERT INTO triples VALUES ('axon_core', 'supports', 's22_runtime', 0.99, 20260809)")
-            t.commit()
+        # Real compiled gate artifact encoding: allow = (!blocked) && (val <= cap)
+        spec = {
+            "schema": "axon.neural_ir/1",
+            "name": "mom_admission_gate",
+            "inputs": [
+                {"name": "blocked", "type": {"kind": "bool"}},
+                {"name": "val", "type": {"kind": "bounded_int", "min_val": 0, "max_val": 200}},
+                {"name": "cap", "type": {"kind": "bounded_int", "min_val": 0, "max_val": 200}},
+            ],
+            "ops": [
+                {"op": "not", "args": ["blocked"], "dst": "unblocked"},
+                {"op": "le", "args": ["val", "cap"], "dst": "within_cap"},
+                {"op": "and", "args": ["unblocked", "within_cap"], "dst": "allow"},
+            ],
+            "outputs": ["allow"],
+            "overflow_policy": "clamp",
+            "bounds": {"min_val": 0, "max_val": 200},
+            "max_steps": 3,
+        }
+        art = compile_spec(spec)
+        art.verification_report = {"ok": True, "wrong_acc": 0}
+        save_artifact(art, gate_dir)
 
-        with MoMRuntime(reg_db, compiled_gate_dir=gate_dir, tkg_db=tkg_db) as rt:
-            rt.registry.register_module(
-                name="s22_hot_logic_code", kind="adapter", architecture="qwen4_35b_a3b",
-                base_module="shared_core",
-                manifest_path=str(gate_dir / "rule.json"),
-                artifact_path=str(gate_dir / "s22_invariants.safetensors"), version=1)
-            rt.registry.register_module(
-                name="s22_formal_proof", kind="adapter", architecture="qwen4_35b_a3b",
-                base_module="shared_core",
-                manifest_path=str(gate_dir / "rule.json"),
-                artifact_path=str(gate_dir / "s22_invariants.safetensors"), version=1)
-            # Denied gate
-            denied = rt.dispatch("code", "verify", {"blocked": 1, "cap": 0.75, "val": 0.5})
-            assert denied["status"] == "DENIED_BY_COMPILED_GATE"
-            # Allowed swap
-            res = rt.dispatch("code", "verify", {"blocked": 0, "cap": 0.75, "val": 0.4})
-            assert res["status"] == "OK"
-            assert res["core_load_count"] == 1
-            res2 = rt.dispatch("math", "verify", {"blocked": 0, "cap": 0.75, "val": 0.4})
-            assert res2["core_load_count"] == 1
-            # Rollback
-            rb = rt.rollback_bank(BANK_HOT)
-            assert rb["ok"] is True
-            return {"ok": True, "wrong_acc": 0, "cuda_allocated_bytes": 0, "test": "MoM hot-swap + compiled gate"}
+        with sqlite3.connect(tkg_db) as tcon:
+            tcon.execute(
+                "CREATE TABLE triples (subject TEXT, relation TEXT, object TEXT, "
+                "confidence REAL, ts INT)"
+            )
+            tcon.execute(
+                "INSERT INTO triples VALUES ('axon_core', 'supports', 'mom_runtime', 0.99, 20261227)"
+            )
+            tcon.commit()
+
+        def _manifest(mod_id: str, version: str, kind: str, art_dir: Path) -> dict[str, Any]:
+            return {
+                "schema": "axon.module_manifest/1",
+                "id": mod_id,
+                "version": version,
+                "kind": kind,
+                "capabilities": [mod_id],
+                "inputs": {},
+                "outputs": {},
+                "license": "MIT",
+                "provenance": {
+                    "generated_by": "mom_runtime_selftest",
+                    "artifact_dir": str(art_dir),
+                },
+                "limits": {"max_steps": 8, "timeout_ms": 1000, "peak_ram_mb": 64},
+                "verification": {"status": "verified"},
+            }
+
+        with MoMRuntime(
+            reg_db,
+            compiled_gate_dir=gate_dir,
+            tkg_db=tkg_db,
+            core_module_id="test.shared_core",
+        ) as rt:
+            for mid, ver, kind, adir in (
+                ("test.shared_core", "1.0.0", "learned", core_dir),
+                ("test.bank.alpha", "1.0.0", "adapter", bank_a_dir),
+                ("test.bank.alpha", "2.0.0", "adapter", bank_a_dir),
+                ("test.bank.beta", "1.0.0", "adapter", bank_b_dir),
+            ):
+                ok, err = rt.registry.register(_manifest(mid, ver, kind, adir))
+                assert ok, f"register failed for {mid}@{ver}: {err}"
+                assert rt.registry.promote(mid, ver), f"promote failed for {mid}@{ver}"
+
+            # (a1) Denied via blocked=1
+            d1 = rt.dispatch("code", "axon_core verify", {"blocked": 1, "val": 40, "cap": 100}, bank_override="test.bank.alpha")
+            assert d1["status"] == "DENIED_BY_COMPILED_GATE", d1
+            assert d1["abstain"] is True
+            assert d1["core_load_count"] == 0
+
+            # (a2) Denied via val > cap with blocked=0 (verifies compiled gate output is checked!)
+            d2 = rt.dispatch("code", "axon_core verify", {"blocked": 0, "val": 150, "cap": 100}, bank_override="test.bank.alpha")
+            assert d2["status"] == "DENIED_BY_COMPILED_GATE", d2
+            assert d2["abstain"] is True
+            assert d2["core_load_count"] == 0
+
+            # (b) Allowed dispatch: loads core ONCE, grounds TKG into workspace, hot-swaps alpha -> beta
+            r1 = rt.dispatch("code", "axon_core verify", {"blocked": 0, "val": 40, "cap": 100}, bank_override="test.bank.alpha")
+            assert r1["status"] == "OK", r1
+            assert r1["core_load_count"] == 1
+            assert r1["active_bank"] == "test.bank.alpha"
+            assert r1["active_bank_version"] == "2.0.0"
+            assert len(r1["tkg_hits"]) == 1
+            assert any(m["kind"] == "evidence" for m in r1["workspace_messages"])
+            assert any(m["kind"] == "relation" for m in r1["workspace_messages"])
+
+            r2 = rt.dispatch("math", "prove theorem", {"blocked": 0, "val": 99, "cap": 100}, bank_override="test.bank.beta")
+            assert r2["status"] == "OK", r2
+            assert r2["core_load_count"] == 1
+            assert r2["active_bank"] == "test.bank.beta"
+
+            # (c) Rollback restores alpha v1.0.0 cleanly while keeping core_load_count == 1
+            rb = rt.rollback_bank("test.bank.alpha")
+            assert rb["ok"] is True, rb
+            assert rb["active_version"] == "1.0.0"
+            r3 = rt.dispatch("code", "axon_core verify", {"blocked": 0, "val": 10, "cap": 100}, bank_override="test.bank.alpha")
+            assert r3["status"] == "OK", r3
+            assert r3["active_bank_version"] == "1.0.0"
+            assert r3["core_load_count"] == 1
+
+    return {
+        "ok": True,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+        "core_load_count": 1,
+        "rollback_restored_version": "1.0.0",
+        "gate_denials_verified": 2,
+    }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Live Axon MoM Hot-Swap Runtime Controller (S22)")
+    ap = argparse.ArgumentParser(description="Live Axon MoM Hot-Swap Runtime Controller")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--registry-db", type=Path, default=None)
+    ap.add_argument("--inspect-live", action="store_true")
+    ap.add_argument("--registry-db", type=Path, default=Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite"))
     ap.add_argument("--compiled-gate-dir", type=Path, default=None)
     ap.add_argument("--tkg-db", type=Path, default=None)
-    ap.add_argument("--domain", type=str, default="code")
-    ap.add_argument("--query", type=str, default="")
+    ap.add_argument("--core-module-id", type=str, default=MoMRuntime.CORE_MODULE_ID)
+    ap.add_argument("--domain", type=str, default="coding")
+    ap.add_argument("--query", type=str, default="verify mom dispatch")
+    ap.add_argument("--rule-inputs-json", type=str, default=None)
     args = ap.parse_args()
 
     if args.self_test:
         print(json.dumps(run_self_test(), indent=2))
         return
-    if not args.registry_db:
-        print("ERROR: --registry-db required", file=sys.stderr)
-        sys.exit(1)
-    with MoMRuntime(args.registry_db, compiled_gate_dir=args.compiled_gate_dir, tkg_db=args.tkg_db) as rt:
-        print(json.dumps(rt.dispatch(args.domain, args.query), indent=2))
+
+    with MoMRuntime(
+        args.registry_db,
+        compiled_gate_dir=args.compiled_gate_dir,
+        tkg_db=args.tkg_db,
+        core_module_id=args.core_module_id,
+    ) as rt:
+        if args.inspect_live:
+            out: dict[str, Any] = {
+                "registry_db": str(args.registry_db),
+                "compiled_gate_loaded": rt.compiled_gate is not None,
+                "dispatches": [],
+            }
+            if rt.compiled_gate is not None:
+                out["denied_blocked"] = rt.dispatch(
+                    "coding", args.query, {"blocked": 1, "val": 16, "cap": 32}
+                )
+                out["denied_over_cap"] = rt.dispatch(
+                    "coding", args.query, {"blocked": 0, "val": 90, "cap": 32}
+                )
+            allow_inputs = {"blocked": 0, "val": 24, "cap": 32} if rt.compiled_gate is not None else None
+            for dom in ("proof", "coding", "metal", "blueprint", "physics", "chat"):
+                out["dispatches"].append(rt.dispatch(dom, f"{dom} {args.query}", allow_inputs))
+            out["final_core_load_count"] = rt.core_load_count
+            out["ok"] = (
+                rt.core_load_count == 1
+                and all(d["status"] == "OK" and d["wrong_acc"] == 0 for d in out["dispatches"])
+                and (
+                    rt.compiled_gate is None
+                    or (
+                        out["denied_blocked"]["status"] == "DENIED_BY_COMPILED_GATE"
+                        and out["denied_over_cap"]["status"] == "DENIED_BY_COMPILED_GATE"
+                    )
+                )
+            )
+            print(json.dumps(out, indent=2))
+            return
+
+        rule_inputs = json.loads(args.rule_inputs_json) if args.rule_inputs_json else None
+        print(json.dumps(rt.dispatch(args.domain, args.query, rule_inputs), indent=2))
 
 
 if __name__ == "__main__":
