@@ -36,7 +36,7 @@ DEFAULT_BANDIT_FEEDBACK_LOG = Path("/var/lib/axon-forge/telemetry/MOM_BANDIT_ONL
 _FAMILY_TO_BANK = {
     "coding": "mom.chimera_suite.coding_8l_20e_hadamard64",
     "general": "mom.chimera_suite.coding_8l_20e_hadamard64",
-    "planning": "mom.chimera_suite.coding_8l_20e_hadamard64",
+    "planning": "mom.cereworld.bank.strategic_planning_hadamard64",
     "review": "mom.chimera_suite.coding_8l_20e_hadamard64",
     "tools": "mom.chimera_suite.coding_8l_20e_hadamard64",
 }
