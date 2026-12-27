@@ -96,7 +96,72 @@ class EngramIHCCPUSidecar(nn.Module):
         self.unified_pre_gamma = nn.Parameter(torch.ones(d_model))
         self.unified_per_hc_scales = nn.Parameter(torch.zeros(hc_mult))
         self.predict_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.gate_device = torch.device("cpu")
         self.to("cpu")
+
+    def to_split_tier(self, gate_device) -> "EngramIHCCPUSidecar":
+        """Move only compact IHC gating/projection submodules to ``gate_device``.
+
+        ``tables_2gram`` / ``tables_3gram`` stay strictly pinned to CPU float32
+        (zero GPU VRAM for the huge n-gram tables); everything else runs on the
+        gate device (CPU in pure-CPU mode, GPU 0 in split-tier mode).
+        """
+        self.gate_device = torch.device(gate_device)
+        for mod in (
+            self.lookup_per_head_norms, self.norm_query, self.norm_key,
+            self.key_projs, self.value_proj, self.predict_head,
+        ):
+            mod.to(self.gate_device)
+        self.unified_pre_gamma.data = self.unified_pre_gamma.data.to(self.gate_device)
+        self.unified_per_hc_scales.data = self.unified_per_hc_scales.data.to(self.gate_device)
+        self.tables_2gram.to("cpu")
+        self.tables_3gram.to("cpu")
+        for emb in list(self.tables_2gram) + list(self.tables_3gram):
+            emb.weight.data = emb.weight.data.to("cpu", dtype=torch.float32)
+        return self
+
+    def _metal_raw(self, ids: torch.Tensor):
+        """Metal fast-path raw [B, T, n_heads, d_head] gather, or None."""
+        if self.training or torch.is_grad_enabled() or _metal_rsi_accel is None:
+            return None
+        if not all(t.weight.dtype == torch.float32 and t.weight.device.type == "cpu"
+                   for t in list(self.tables_2gram) + list(self.tables_3gram)):
+            return None
+        try:
+            accel = _metal_rsi_accel.get_metal_rsi_accel()
+            if not accel.available:
+                return None
+            ver = tuple(t.weight._version for t in self.tables_2gram) + tuple(
+                t.weight._version for t in self.tables_3gram)
+            cache = getattr(self, "_metal_table_cache", None)
+            if cache is None or cache[0] != ver:
+                t2 = np.ascontiguousarray(torch.cat([t.weight.detach() for t in self.tables_2gram], dim=0).numpy(), dtype=np.float32)
+                t3 = np.ascontiguousarray(torch.cat([t.weight.detach() for t in self.tables_3gram], dim=0).numpy(), dtype=np.float32)
+                offsets = np.cumsum([0, *self.primes[:-1]], dtype=np.uintp)
+                self._metal_table_cache = (ver, t2, t3, offsets, np.asarray(self.primes, dtype=np.int64))
+            _, t2, t3, offsets, primes_np = self._metal_table_cache
+            gathered = accel.engram_ngram_gather_f32_numpy(ids, int(ids.shape[1]), t2, t3, offsets, primes_np, self.n_heads, self.d_head)
+            return None if gathered is None else torch.from_numpy(gathered)
+        except Exception:
+            return None
+
+    def _lookup_raw_cpu(self, ids_cpu: torch.Tensor) -> torch.Tensor:
+        """Raw unnormalized head lookups [B, T, n_heads, d_head] on CPU."""
+        if ids_cpu.device.type != "cpu":
+            ids_cpu = ids_cpu.to("cpu")
+        ids_cpu = ids_cpu.long()
+        raw = self._metal_raw(ids_cpu)
+        if raw is not None:
+            return raw
+        seq_len = ids_cpu.shape[1]
+        prev1 = F.pad(ids_cpu[:, :-1], (1, 0), value=0) if seq_len > 1 else torch.zeros_like(ids_cpu)
+        prev2 = F.pad(ids_cpu[:, :-2], (2, 0), value=0) if seq_len > 2 else torch.zeros_like(ids_cpu)
+        heads = []
+        for h, prime in enumerate(self.primes):
+            v2 = self.tables_2gram[h](_hash2(prev1, ids_cpu, prime, h))
+            v3 = self.tables_3gram[h](_hash3(prev2, prev1, ids_cpu, prime, h))
+            heads.append(0.5 * (v2 + v3))
+        return torch.stack(heads, dim=2)
 
     def lookup_pytorch(self, ids: torch.Tensor) -> torch.Tensor:
         """Pure-PyTorch reference causal O(1) prime-hashed 2-gram + 3-gram lookup -> [B, T, d_model]."""
@@ -122,54 +187,22 @@ class EngramIHCCPUSidecar(nn.Module):
         return torch.cat(heads, dim=-1)
 
     def lookup(self, ids: torch.Tensor) -> torch.Tensor:
-        """Causal O(1) prime-hashed 2-gram + 3-gram CPU lookup -> [B, T, d_model].
+        """Causal O(1) prime-hashed 2-gram + 3-gram CPU-table lookup -> [B, T, d_model] on gate_device.
 
-        In inference (`not self.training and not torch.is_grad_enabled()`), dispatches the
-        8-head hash+gather pass through `libaxon_metal.so` (`axon_metal_engram_ngram_gather_f32`).
+        Huge n-gram tables stay strictly in CPU RAM (0 GPU VRAM). In split-tier GPU mode, only
+        the compact retrieved embedding is moved one-way to `gate_device` (`non_blocking=True`)
+        and normalized on `gate_device` with zero GPU->CPU hidden-state copy.
         """
-        if ids.device.type != "cpu":
-            raise ValueError("EngramIHCCPUSidecar is strictly CPU-only")
-        ids = ids.long()
-        if (
-            not self.training
-            and not torch.is_grad_enabled()
-            and _metal_rsi_accel is not None
-            and self.tables_2gram[0].weight.dtype == torch.float32
-        ):
-            try:
-                accel = _metal_rsi_accel.get_metal_rsi_accel()
-                if accel.available:
-                    # Cache flat contiguous tables keyed by parameter version counters for zero-copy speed
-                    ver = tuple(t.weight._version for t in self.tables_2gram) + tuple(
-                        t.weight._version for t in self.tables_3gram
-                    )
-                    cache = getattr(self, "_metal_table_cache", None)
-                    if cache is None or cache[0] != ver:
-                        t2 = np.ascontiguousarray(
-                            torch.cat([t.weight.detach() for t in self.tables_2gram], dim=0).numpy(),
-                            dtype=np.float32,
-                        )
-                        t3 = np.ascontiguousarray(
-                            torch.cat([t.weight.detach() for t in self.tables_3gram], dim=0).numpy(),
-                            dtype=np.float32,
-                        )
-                        offsets = np.cumsum([0, *self.primes[:-1]], dtype=np.uintp)
-                        primes_np = np.asarray(self.primes, dtype=np.int64)
-                        self._metal_table_cache = (ver, t2, t3, offsets, primes_np)
-                    _, t2, t3, offsets, primes_np = self._metal_table_cache
-                    gathered = accel.engram_ngram_gather_f32_numpy(
-                        ids, int(ids.shape[1]), t2, t3, offsets, primes_np, self.n_heads, self.d_head
-                    )
-                    if gathered is not None:
-                        h_t = torch.from_numpy(gathered)
-                        heads = [
-                            self.lookup_per_head_norms[h](h_t[:, :, h, :])
-                            for h in range(self.n_heads)
-                        ]
-                        return torch.cat(heads, dim=-1)
-            except Exception:
-                pass
-        return self.lookup_pytorch(ids)
+        target_dev = self.value_proj.weight.device
+        ids_cpu = ids.detach().to("cpu", dtype=torch.long) if ids.device.type != "cpu" else ids.long()
+        raw = self._lookup_raw_cpu(ids_cpu)  # [B, T, n_heads, d_head] on CPU
+        if target_dev.type != "cpu":
+            raw = raw.to(device=target_dev, non_blocking=True)
+        heads = [
+            self.lookup_per_head_norms[h](raw[:, :, h, :])
+            for h in range(self.n_heads)
+        ]
+        return torch.cat(heads, dim=-1)
 
     def forward(
         self,
@@ -177,17 +210,25 @@ class EngramIHCCPUSidecar(nn.Module):
         ids: torch.Tensor,
         return_streams: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Fuse CPU Engram lookup into 4-stream IHC hidden state.
+        """Fuse CPU-table Engram lookup into 4-stream IHC hidden state on `gate_device`.
 
         Accepts either `[B, T, hc_mult, d_model]` (native 4-stream IHC) or
         `[B, T, d_model]` (broadcast across streams and reduced back).
         Zero-initialized `unified_per_hc_scales` guarantees exact identity at init.
         """
-        if hidden.device.type != "cpu" or ids.device.type != "cpu":
-            raise ValueError("EngramIHCCPUSidecar is strictly CPU-only")
-        retrieved = self.lookup(ids)
+        target_dev = self.value_proj.weight.device
+        if self.tables_2gram[0].weight.device.type != "cpu" or self.tables_3gram[0].weight.device.type != "cpu":
+            raise ValueError("EngramIHCCPUSidecar n-gram tables must stay strictly pinned on CPU")
+        if hidden.device != target_dev:
+            raise ValueError(
+                f"hidden device ({hidden.device}) must match gate_device ({target_dev}); "
+                "call to_split_tier(hidden.device) first"
+            )
+        retrieved = self.lookup(ids).to(dtype=hidden.dtype)
         val = self.value_proj(retrieved)
         inv_sqrt_d = 1.0 / math.sqrt(float(self.d_head))
+        pre_gamma = self.unified_pre_gamma.to(dtype=hidden.dtype)
+        hc_scales = self.unified_per_hc_scales.to(dtype=hidden.dtype)
         deltas: list[torch.Tensor] = []
 
         if hidden.ndim == 4:
@@ -198,18 +239,18 @@ class EngramIHCCPUSidecar(nn.Module):
             out_streams: list[torch.Tensor] = []
             for s in range(self.hc_mult):
                 hs = hidden[:, :, s, :]
-                q = self.norm_query[s](self.unified_pre_gamma * hs)
+                q = self.norm_query[s](pre_gamma * hs)
                 k = self.norm_key[s](self.key_projs[s](retrieved))
                 alpha = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) * inv_sqrt_d)
                 delta = alpha * val
                 deltas.append(delta)
-                out_streams.append(hs + self.unified_per_hc_scales[s] * delta)
+                out_streams.append(hs + hc_scales[s] * delta)
             out = torch.stack(out_streams, dim=2)
             return (out, deltas) if return_streams else out
 
         if hidden.ndim != 3:
             raise ValueError(f"expected hidden of shape [B, T, D] or [B, T, H, D], got {tuple(hidden.shape)}")
-        h_scaled = self.unified_pre_gamma * hidden
+        h_scaled = pre_gamma * hidden
         acc = torch.zeros_like(hidden)
         for s in range(self.hc_mult):
             q = self.norm_query[s](h_scaled)
@@ -217,7 +258,7 @@ class EngramIHCCPUSidecar(nn.Module):
             alpha = torch.sigmoid((q * k).sum(dim=-1, keepdim=True) * inv_sqrt_d)
             delta = alpha * val
             deltas.append(delta)
-            acc = acc + self.unified_per_hc_scales[s] * delta
+            acc = acc + hc_scales[s] * delta
         out = hidden + acc
         return (out, deltas) if return_streams else out
 

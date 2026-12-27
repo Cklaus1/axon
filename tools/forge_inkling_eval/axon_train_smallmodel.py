@@ -984,7 +984,11 @@ def _get_axon_model_class():
         def to(self, *args: Any, **kwargs: Any):  # type: ignore[override]
             res = super().to(*args, **kwargs)
             if getattr(res, "engram_cpu_sidecar", None) is not None:
-                res.engram_cpu_sidecar.to("cpu")
+                try:
+                    gate_device = res.wte.weight.device
+                except Exception:
+                    gate_device = torch.device("cpu")
+                res.engram_cpu_sidecar.to_split_tier(gate_device)
             return res
 
         def _layer_uses_ve(self, idx: int) -> bool:
@@ -1021,10 +1025,10 @@ def _get_axon_model_class():
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _norm(self.wte(ids), self.cfg.use_layernorm)
             if getattr(self, "engram_cpu_sidecar", None) is not None and getattr(self, '_engram_cpu_sidecar_enabled', True):
-                _ids_cpu = ids.detach().to(torch.long).cpu()
-                _x_cpu = x.to(device="cpu", dtype=torch.float32)
-                _es_out = self.engram_cpu_sidecar(_x_cpu, _ids_cpu)
-                x = x + (_es_out - _x_cpu).to(device=x.device, dtype=x.dtype)
+                _x = self.engram_cpu_sidecar(x, ids)
+                if _x.device != x.device or _x.dtype != x.dtype:
+                    _x = _x.to(device=x.device, dtype=x.dtype)
+                x = _x
             if self.engram is not None:
                 x = self.engram(ids, x)
             if self.eagle_proj is not None and teacher_hidden is not None:
