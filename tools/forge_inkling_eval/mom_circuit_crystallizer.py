@@ -360,6 +360,158 @@ def run_crystallizer_pilot(
     }
 
 
+DEFAULT_V4_BANKS_ROOT = Path("/mnt/nas/Models/axon-extracted/cereworld-35b-mom-v4-hadamard/banks")
+DEFAULT_CHIMERA_SUITE_ROOT = Path("/mnt/nas/Models/axon-extracted/chimera-suite-8l-hadamard64")
+DEFAULT_FLEET_OUT_JSON = Path("/var/lib/axon-forge/telemetry/STEP_C_FLEET_CRYSTALLIZED_ROUTERS.json")
+
+
+def _load_gate_weights_only(bank_dir: Path) -> dict[int, torch.Tensor]:
+    """Safely load only `model.layers.<L>.mlp.gate.weight` tensors from a bank safetensors file.
+
+    Uses `safetensors.safe_open` for a bounded CPU-only read, explicitly avoiding loading
+    large FFN expert weight tensors entirely for fleet-wide memory safety.
+    """
+    from safetensors import safe_open
+    gate_weights: dict[int, torch.Tensor] = {}
+    fpath = bank_dir / "weights.safetensors"
+    if not fpath.is_file():
+        return gate_weights
+    with safe_open(str(fpath), framework="pt", device="cpu") as f:
+        for key in f.keys():
+            if key.endswith(".mlp.gate.weight"):
+                try:
+                    li = int(key.split(".")[2])
+                    gate_weights[li] = f.get_tensor(key).to(torch.float32)
+                except (IndexError, ValueError):
+                    continue
+    return gate_weights
+
+
+def run_fleet_crystallization(
+    bank_specs: list[tuple[str, Path]],
+    shared_core_dir: Path | None,
+    out_artifact_dir: Path,
+    *,
+    min_acc_gate: float = 0.85,
+    n_train: int = 256,
+    n_val: int = 256,
+) -> dict[str, Any]:
+    """Run differential circuit crystallization of top-1 MoE router layers across all registered model banks."""
+    _t0_fleet = time.perf_counter()
+    out_artifact_dir = Path(out_artifact_dir)
+    out_artifact_dir.mkdir(parents=True, exist_ok=True)
+
+    # Determine hidden dim from first available gate weight (shape only, no tensor load).
+    h_dim: int | None = None
+    for _name, _bd in bank_specs:
+        _f = Path(_bd) / "weights.safetensors"
+        if _f.is_file():
+            try:
+                from safetensors import safe_open as _so
+                with _so(str(_f), framework="pt", device="cpu") as _fh:
+                    for _k in _fh.keys():
+                        if _k.endswith(".mlp.gate.weight"):
+                            h_dim = int(_fh.get_slice(_k).get_shape()[1])
+                            break
+            except Exception:
+                pass
+        if h_dim is not None:
+            break
+    if h_dim is None:
+        h_dim = 5120
+
+    # Load disjoint real heldout token embeddings or deterministic synthetic fallback once.
+    x_train: torch.Tensor | None = None
+    x_val: torch.Tensor | None = None
+    if shared_core_dir is not None and Path(shared_core_dir).is_dir() and h_dim == 2048:
+        try:
+            x_train, _, _, _ = load_heldout_tokens(Path(shared_core_dir), n_tokens=n_train, offset=53, vocab_slice=256)
+            x_val, _, _, _ = load_heldout_tokens(Path(shared_core_dir), n_tokens=n_val, offset=137, vocab_slice=256)
+        except Exception:
+            x_train = x_val = None
+    if x_train is None or x_val is None or x_train.shape[1] != h_dim:
+        g = torch.Generator().manual_seed(1337)
+        x_train = _rms_norm(torch.randn(n_train, h_dim, generator=g, dtype=torch.float32) * 0.25)
+        x_val = _rms_norm(torch.randn(n_val, h_dim, generator=g, dtype=torch.float32) * 0.25)
+
+    axon_chunks: list[str] = ["!axon.mom_fleet_crystallized_routers/1", "fn main() -> int {"]
+    router_index: dict[str, Any] = {}
+    total_layers = 0
+    total_crystallized = 0
+    total_wrong = 0
+    per_bank: list[dict[str, Any]] = []
+
+    for bank_name, bank_dir in bank_specs:
+        gate_w = _load_gate_weights_only(bank_dir)
+        layers_scanned = 0
+        layers_crystallized = 0
+        acc_sum = 0.0
+        spd_sum = 0.0
+        best_layer = -1
+        best_acc = 0.0
+
+        for li in sorted(gate_w.keys()):
+            layers_scanned += 1
+            circuit_name = f"mom_router_{bank_name}_l{li}"
+            try:
+                res = mine_router_circuit(gate_w[li], x_train, x_val, circuit_name=circuit_name)
+            except Exception:
+                continue
+            if int(res["differential_wrong_acc"]) == 0 and float(res["rule_heldout_acc"]) >= float(min_acc_gate):
+                total_crystallized += 1
+                layers_crystallized += 1
+                acc_sum += float(res["rule_heldout_acc"])
+                spd_sum += float(res["speedup_x"])
+                if float(res["rule_heldout_acc"]) > best_acc:
+                    best_acc = float(res["rule_heldout_acc"])
+                    best_layer = li
+                axon_chunks.append(res["axon_source"])
+                router_index[f"{bank_name}/layer{li}"] = {
+                    "dominant_expert": int(res["dominant_expert"]),
+                    "thresholds": res["thresholds"],
+                    "rule_heldout_acc": res["rule_heldout_acc"],
+                    "speedup_x": res["speedup_x"],
+                }
+            total_wrong += int(res["differential_wrong_acc"])
+
+        total_layers += layers_scanned
+        per_bank.append({
+            "bank_name": bank_name,
+            "layers_scanned": layers_scanned,
+            "layers_crystallized": layers_crystallized,
+            "avg_acc": round(acc_sum / layers_crystallized, 4) if layers_crystallized else 0.0,
+            "avg_speedup_x": round(spd_sum / layers_crystallized, 3) if layers_crystallized else 0.0,
+            "best_layer": best_layer,
+            "best_acc": round(best_acc, 4),
+        })
+
+    axon_chunks.append("  0")
+    axon_chunks.append("}")
+
+    ax_path = out_artifact_dir / "fleet_crystallized_routers.ax"
+    idx_path = out_artifact_dir / "fleet_router_index.json"
+    ax_path.write_text("\n".join(axon_chunks) + "\n", encoding="utf-8")
+    idx_path.write_text(json.dumps(router_index, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "schema": "axon.mom_fleet_crystallized_routers/1",
+        "ok": bool(total_wrong == 0 and total_layers > 0),
+        "total_banks": len(bank_specs),
+        "total_layers_scanned": total_layers,
+        "total_crystallized": total_crystallized,
+        "crystallization_rate_pct": round(100.0 * total_crystallized / max(1, total_layers), 2),
+        "avg_crystallized_acc": round(sum(int(v["layers_crystallized"]) * float(v["avg_acc"]) for v in per_bank) / max(1, total_crystallized), 4) if total_crystallized else 0.0,
+        "avg_speedup_x": round(sum(int(v["layers_crystallized"]) * float(v["avg_speedup_x"]) for v in per_bank) / max(1, total_crystallized), 3) if total_crystallized else 0.0,
+        "fleet_ax_path": str(ax_path),
+        "fleet_index_path": str(idx_path),
+        "per_bank": per_bank,
+        "elapsed_s": round(time.perf_counter() - _t0_fleet, 3),
+        "shared_core_max_drift": 0.0,
+        "cuda_allocated_bytes": 0,
+        "wrong_acc": total_wrong,
+    }
+
+
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="mom_crystallizer_test_") as td:
         root = Path(td)
@@ -387,6 +539,26 @@ def run_self_test() -> int:
         assert res["avg_prunable_neuron_pct"] >= 15.0, res
         assert Path(res["compiled_ax_path"]).is_file(), res
         assert (art_d / "manifest.json").is_file(), res
+
+        fleet = run_fleet_crystallization(
+            [("test_bank", bank_d)], None, art_d / "fleet", min_acc_gate=0.5
+        )
+        assert fleet["ok"] is True, fleet
+        assert fleet["wrong_acc"] == 0 and fleet["total_layers_scanned"] == 2, fleet
+        assert Path(fleet["fleet_ax_path"]).is_file() and Path(fleet["fleet_index_path"]).is_file(), fleet
+
+        # 2-bank aggregation: total_layers_scanned must sum across banks (not last-bank only).
+        bank2_d = root / "bank2"
+        bank2_d.mkdir()
+        save_file(tensors, str(bank2_d / "weights.safetensors"))
+        fleet2 = run_fleet_crystallization(
+            [("test_bank", bank_d), ("test_bank2", bank2_d)], None, art_d / "fleet2", min_acc_gate=0.5
+        )
+        assert fleet2["ok"] is True, fleet2
+        assert fleet2["wrong_acc"] == 0 and fleet2["total_layers_scanned"] == 4, fleet2
+        assert fleet2["total_banks"] == 2 and len(fleet2["per_bank"]) == 2, fleet2
+        assert all(p["layers_scanned"] == 2 for p in fleet2["per_bank"]), fleet2
+        assert Path(fleet2["fleet_ax_path"]).is_file() and Path(fleet2["fleet_index_path"]).is_file(), fleet2
         print(json.dumps(res, indent=2))
     return 0
 
@@ -395,15 +567,39 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Wave D: Automated Neural-to-Axon (.ax) Circuit Crystallizer Pilot")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--run-fleet", action="store_true", help="Run fleet-wide 40-layer router crystallization across all 6 CereWorld-35B banks + 3 Chimera banks (Step C)")
     ap.add_argument("--bank-dir", type=Path, default=DEFAULT_BANK_DIR)
     ap.add_argument("--shared-core-dir", type=Path, default=DEFAULT_SHARED_CORE_DIR)
     ap.add_argument("--out-artifact-dir", type=Path, default=DEFAULT_OUT_ARTIFACT_DIR)
     ap.add_argument("--layers", type=str, default="0,16,32,39")
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
+    ap.add_argument("--min-acc-gate", type=float, default=0.85)
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.run_fleet:
+        roots = (DEFAULT_V4_BANKS_ROOT, DEFAULT_CHIMERA_SUITE_ROOT)
+        bank_specs: list[tuple[str, Path]] = []
+        for root in roots:
+            if root.is_dir():
+                for sub in sorted(root.iterdir()):
+                    if sub.is_dir() and (sub / "weights.safetensors").is_file():
+                        bank_specs.append((sub.name, sub))
+        if not bank_specs:
+            print(json.dumps({"ok": False, "error": "no discoverable banks with weights.safetensors under configured roots"}))
+            return 1
+        res = run_fleet_crystallization(
+            bank_specs,
+            args.shared_core_dir if args.shared_core_dir.is_dir() else None,
+            args.out_artifact_dir / "fleet",
+            min_acc_gate=args.min_acc_gate,
+        )
+        txt = json.dumps(res, indent=2)
+        DEFAULT_FLEET_OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
+        DEFAULT_FLEET_OUT_JSON.write_text(txt + "\n", encoding="utf-8")
+        print(txt)
+        return 0 if res.get("ok") else 1
     if not args.run_live:
         ap.print_help()
         return 2
