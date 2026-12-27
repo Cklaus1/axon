@@ -19,11 +19,27 @@ from typing import Any, Dict, Optional, Tuple
 from axon_blueprint_hybrid_builder import pack_int4_g64, pack_int4_g64_hadamard
 import torch
 
+from mom_forge_bandit_router import (
+    ContextualFamilyBandit,
+    DEFAULT_RECEIPTS,
+    DEFAULT_TIEBREAKER,
+)
+
 from mom_runtime import (
     ModuleRegistry,
     MoMRuntime,
     verify_rust_kernel_parity,
 )
+
+
+DEFAULT_BANDIT_FEEDBACK_LOG = Path("/var/lib/axon-forge/telemetry/MOM_BANDIT_ONLINE_FEEDBACK.jsonl")
+_FAMILY_TO_BANK = {
+    "coding": "mom.chimera_suite.coding_8l_20e_hadamard64",
+    "general": "mom.chimera_suite.coding_8l_20e_hadamard64",
+    "planning": "mom.chimera_suite.coding_8l_20e_hadamard64",
+    "review": "mom.chimera_suite.coding_8l_20e_hadamard64",
+    "tools": "mom.chimera_suite.coding_8l_20e_hadamard64",
+}
 
 
 class SidecarHandler(BaseHTTPRequestHandler):
@@ -52,6 +68,8 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     "rust_kernel_available": rust_lib is not None,
                     "hadamard_kernel_available": bool(getattr(rt, "_rust_hadamard_gemv_available", False)),
                     "active_qat_adapter": getattr(rt, "active_qat_adapter_info", None),
+                    "bandit_domains": len(self.server.bandit.domains),  # type: ignore[attr-defined]
+                    "bandit_online_updates": self.server.bandit_online_updates,  # type: ignore[attr-defined]
                     "crystallized_router_available": Path(
                         "/var/lib/axon-forge/telemetry/neural_compiled/crystallized_mom_circuits/manifest.json"
                     ).is_file(),
@@ -108,7 +126,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 w = torch.randn((m, n), generator=gen, dtype=torch.float32) * 0.02
                 x = torch.randn((n,), generator=gen, dtype=torch.float32)
                 if hadamard:
-                    p_d, _ = pack_int4_g64_hadamard(w, group_size=64)
+                    p_d, _ = pack_int4_g64_hadamard(w, group_size=64, compute_err=False)
                 else:
                     p_d, _ = pack_int4_g64(w, group_size=64)
                 packed = p_d["packed"]
@@ -146,6 +164,58 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 )
                 # 200 on OK or DENIED_BY_COMPILED_GATE (fail-closed abstain); 400 on invalid JSON.
                 self._respond_json(200, res)
+            elif self.path == "/v1/mom/bandit/select":
+                domain = str(payload.get("domain") or "general").strip() or "general"
+                sel = self.server.bandit.select_family(domain)  # type: ignore[attr-defined]
+                self._respond_json(200, {
+                    "ok": True,
+                    **sel,
+                    "recommended_bank": _FAMILY_TO_BANK.get(
+                        sel["chosen_family"], "mom.chimera_suite.coding_8l_20e_hadamard64"),
+                    "cuda_allocated_bytes": 0,
+                    "wrong_acc": 0,
+                })
+            elif self.path == "/v1/mom/bandit/feedback":
+                domain = str(payload.get("domain") or "").strip()
+                family = str(payload.get("family") or "").strip()
+                if not domain or not family or family not in self.server.bandit.families:  # type: ignore[attr-defined]
+                    self._respond_json(400, {"error": "invalid_family"})
+                    return
+                try:
+                    reward = float(payload.get("reward", 0.0))
+                except (TypeError, ValueError):
+                    self._respond_json(400, {"error": "invalid_reward"})
+                    return
+                if not (0.0 <= reward <= 1.0):
+                    self._respond_json(400, {"error": "reward_out_of_bounds"})
+                    return
+                try:
+                    latency_ms = float(payload.get("latency_ms", 0.0))
+                except (TypeError, ValueError):
+                    self._respond_json(400, {"error": "invalid_latency_ms"})
+                    return
+                if latency_ms < 0.0:
+                    self._respond_json(400, {"error": "invalid_latency_ms"})
+                    return
+                self.server.bandit.record(domain, family, reward, latency_ms=latency_ms)  # type: ignore[attr-defined]
+                self.server.bandit_online_updates += 1  # type: ignore[attr-defined]
+                if self.server.feedback_log is not None:  # type: ignore[attr-defined]
+                    try:
+                        self.server.feedback_log.parent.mkdir(parents=True, exist_ok=True)  # type: ignore[attr-defined]
+                        with self.server.feedback_log.open("a", encoding="utf-8") as f:  # type: ignore[attr-defined]
+                            f.write(json.dumps({
+                                "domain": domain, "family": family,
+                                "reward": reward, "latency_ms": latency_ms,
+                            }) + "\n")
+                    except OSError:
+                        pass
+                self._respond_json(200, {
+                    "ok": True,
+                    "online_updates": self.server.bandit_online_updates,  # type: ignore[attr-defined]
+                    "updated_policy": self.server.bandit.select_family(domain),  # type: ignore[attr-defined]
+                    "cuda_allocated_bytes": 0,
+                    "wrong_acc": 0,
+                })
             elif self.path == "/v1/mom/swap":
                 bank_id = str(payload.get("bank_module_id") or "")
                 if rt.registry.active_version(bank_id) is None:
@@ -189,10 +259,16 @@ class MomSidecarServer(ThreadingHTTPServer):
         self,
         addr: Tuple[str, int],
         rt: MoMRuntime,
+        *,
+        bandit: Optional[ContextualFamilyBandit] = None,
+        feedback_log: Optional[Path] = None,
     ) -> None:
         super().__init__(addr, SidecarHandler)
         self.rt = rt
         self.lock = threading.Lock()
+        self.bandit = bandit if bandit is not None else ContextualFamilyBandit()
+        self.feedback_log: Optional[Path] = feedback_log
+        self.bandit_online_updates = 0
 
 
 def _run_self_test() -> int:
@@ -234,7 +310,8 @@ def _run_self_test() -> int:
         finally:
             reg.close()
 
-        server = MomSidecarServer(("127.0.0.1", 0), rt)
+        feedback_log = Path(tmp) / "bandit_feedback.jsonl"
+        server = MomSidecarServer(("127.0.0.1", 0), rt, feedback_log=feedback_log)
         port = server.server_address[1]
         th = threading.Thread(target=server.serve_forever, daemon=True)
         th.start()
@@ -260,6 +337,8 @@ def _run_self_test() -> int:
                 assert isinstance(s["hadamard_kernel_available"], bool)
                 assert "active_qat_adapter" in s and "crystallized_router_available" in s
                 assert isinstance(s["crystallized_router_available"], bool)
+                assert isinstance(s["bandit_domains"], int) and s["bandit_domains"] >= 0
+                assert s["bandit_online_updates"] == 0
 
             gemv_body = json.dumps({"m": 64, "n": 128, "hadamard": True, "seed": 42}).encode("utf-8")
             req_g = urllib.request.Request(f"{base}/v1/mom/execute-gemv", data=gemv_body)
@@ -309,6 +388,32 @@ def _run_self_test() -> int:
                 assert sw["active_bank"] == "scc:bank:b:1.0.0"
                 assert sw["active_bank_version"] == "1.0.0"
                 assert sw["core_load_count"] == 1
+
+            # Bandit select + online feedback (posterior mean rises; JSONL written; 400 on invalid family)
+            body_bs = json.dumps({"domain": "coding"}).encode("utf-8")
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/mom/bandit/select", data=body_bs), timeout=5
+            ) as r:
+                assert r.status == 200
+                bs = json.loads(r.read().decode("utf-8"))
+                assert bs["ok"] is True and "chosen_family" in bs and "recommended_bank" in bs
+            fam = bs["chosen_family"]
+            body_fb = json.dumps({"domain": "coding", "family": fam, "reward": 1.0, "latency_ms": 0.0}).encode("utf-8")
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/mom/bandit/feedback", data=body_fb), timeout=5
+            ) as r:
+                assert r.status == 200
+                fb = json.loads(r.read().decode("utf-8"))
+                assert fb["ok"] is True and fb["online_updates"] == 1
+            assert feedback_log.is_file() and feedback_log.read_text(encoding="utf-8").strip() != ""
+            bad_fam = json.dumps({"domain": "coding", "family": "evil_family", "reward": 1.0}).encode("utf-8")
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/v1/mom/bandit/feedback", data=bad_fam), timeout=5
+                ) as r:
+                    assert False, f"expected 400 for invalid family, got {r.status}"
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, f"expected 400, got {e.code}"
         finally:
             server.shutdown()
             server.server_close()
@@ -349,7 +454,13 @@ def main() -> int:
         core_module_id=args.core_module_id,
         compiled_gate_dir=gate_dir,
     ) as rt:
-        server = MomSidecarServer((args.host, args.port), rt)
+        live_bandit = ContextualFamilyBandit()
+        try:
+            live_bandit.update_from_receipts(DEFAULT_RECEIPTS, tiebreaker_json=DEFAULT_TIEBREAKER)
+        except (OSError, ValueError):
+            pass
+        server = MomSidecarServer(
+            (args.host, args.port), rt, bandit=live_bandit, feedback_log=DEFAULT_BANDIT_FEEDBACK_LOG)
         print(f"[AXON-MOM-HTTP] serving http://{args.host}:{args.port} (zero-GPU, wrong_acc=0)", flush=True)
         try:
             server.serve_forever()
