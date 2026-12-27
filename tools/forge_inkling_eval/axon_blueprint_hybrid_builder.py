@@ -17,6 +17,7 @@ Combines:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import sys
@@ -221,6 +222,32 @@ def unpack_int4_g64(
     return dq
 
 
+_MOM_METAL_LIB_LOADED = False
+_MOM_METAL_LIB = None
+_H64_CACHE: dict[str, torch.Tensor] = {}
+
+
+def _load_mom_metal_lib():
+    global _MOM_METAL_LIB_LOADED, _MOM_METAL_LIB
+    if _MOM_METAL_LIB_LOADED:
+        return _MOM_METAL_LIB
+    _MOM_METAL_LIB_LOADED = True
+    lib_path = Path(__file__).resolve().parents[2] / "target" / "release" / "libaxon_metal.so"
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        lib.axon_metal_mom_fwht_block64_f32.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        lib.axon_metal_mom_fwht_block64_f32.restype = ctypes.c_int
+        lib.axon_metal_mom_pack_int4_g64_f32.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int]
+        lib.axon_metal_mom_pack_int4_g64_f32.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        _MOM_METAL_LIB = None
+        return None
+    _MOM_METAL_LIB = lib
+    return _MOM_METAL_LIB
+
+
 def _fwht_block64_torch(x: torch.Tensor) -> torch.Tensor:
     """Orthonormal block-64 FWHT along the last dim; exact involution (H(H(x))==x)."""
     orig_shape = tuple(x.shape)
@@ -229,15 +256,35 @@ def _fwht_block64_torch(x: torch.Tensor) -> torch.Tensor:
     y = x.to(torch.float32)
     if padded != last:
         y = F.pad(y, (0, padded - last))
-    y = y.reshape(*orig_shape[:-1], padded // 64, 64)
-    for stride in (1, 2, 4, 8, 16, 32):
-        y = y.reshape(*orig_shape[:-1], padded // 64, 64 // (2 * stride), 2, stride)
-        a = y[..., 0, :]
-        b = y[..., 1, :]
-        y = torch.stack([a + b, a - b], dim=-2)
-        y = y.reshape(*orig_shape[:-1], padded // 64, 64)
-    y = y.reshape(*orig_shape[:-1], padded) * 0.125
-    return y[..., :last].contiguous()
+    y = y.contiguous()
+    total_rows = int(y.numel() // padded)
+    if total_rows > 0 and y.is_cpu and _load_mom_metal_lib() is not None:
+        lib = _MOM_METAL_LIB
+        if hasattr(lib, "axon_metal_mom_fwht_block64_f32"):
+            out = torch.empty_like(y)
+            rc = lib.axon_metal_mom_fwht_block64_f32(
+                ctypes.c_void_p(y.data_ptr()),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_size_t(total_rows),
+                ctypes.c_size_t(padded),
+            )
+            if rc == 0:
+                return out[..., :last].contiguous()
+    return (y.reshape(-1, 64) @ _get_h64(y.device)).reshape(*orig_shape[:-1], padded)[..., :last].contiguous()
+
+
+def _get_h64(device) -> torch.Tensor:
+    k = str(device)
+    if k in _H64_CACHE:
+        return _H64_CACHE[k]
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    base = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float32)
+    for _ in range(6):
+        h = torch.kron(h, base)
+    h = h * 0.125
+    h = h.contiguous().to(device)
+    _H64_CACHE[k] = h
+    return h
 
 
 def pack_int4_g64_hadamard(
@@ -245,7 +292,8 @@ def pack_int4_g64_hadamard(
     *,
     group_size: int = 64,
     outlier_frac: float = 0.0025,
-    clip_grid: tuple[float, ...] = (0.85, 0.90, 0.95, 1.00),
+    clip_grid: tuple[float, ...] = (0.92, 1.00),
+    compute_err: bool = True,
 ) -> tuple[dict[str, torch.Tensor], float]:
     """FWHT-rotate along last dim, clip outliers, then group-64 MSE-optimal INT4 packing."""
     orig_shape = tuple(weight.shape)
@@ -275,43 +323,68 @@ def pack_int4_g64_hadamard(
         wc = F.pad(wc, (0, pad))
     padded_final = padded_last + pad
     n_groups = padded_final // eff_group
-    grouped = wc.reshape(*orig_shape[:-1], n_groups, eff_group)
-    absmax = grouped.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-    alpha = torch.ones_like(absmax)
-    best_err = torch.full_like(absmax, float("inf"))
-    for a in clip_grid:
-        s = ((absmax * float(a)) / 7.0).clamp(min=1e-8)
-        q = torch.round(grouped / s).clamp(-7, 7)
-        err = (grouped - q * s).pow(2).sum(dim=-1, keepdim=True)
-        better = err < best_err
-        best_err = torch.where(better, err, best_err)
-        alpha = torch.where(better, torch.full_like(alpha, float(a)), alpha)
-    scale = ((absmax * alpha) / 7.0).to(torch.float16)
-    scale_f32 = scale.to(torch.float32).clamp(min=1e-8)
-    q = torch.round(grouped / scale_f32).clamp(-7, 7).to(torch.int8)
-    u = (q + 8).to(torch.uint8)
-    packed = (((u[..., 0::2] & 0x0F) << 4) | (u[..., 1::2] & 0x0F)).contiguous()
 
-    payload = {
-        "packed": packed,
-        "scale": scale.contiguous(),
-        "outlier_idx": top_idx.contiguous(),
-        "outliers_bf16": outliers_bf16,
-    }
+    payload = None
+    if eff_group == 64 and padded_final % 64 == 0 and wc.is_cpu and clip_grid in ((0.92, 1.00), (1.00,)):
+        lib = _load_mom_metal_lib()
+        if lib is not None and hasattr(lib, "axon_metal_mom_pack_int4_g64_f32"):
+            wc_c = wc.contiguous()
+            total_rows = int(wc_c.numel() // padded_final)
+            packed = torch.empty((*orig_shape[:-1], n_groups, 32), dtype=torch.uint8, device="cpu")
+            scales_f32 = torch.empty((*orig_shape[:-1], n_groups, 1), dtype=torch.float32, device="cpu")
+            rc = lib.axon_metal_mom_pack_int4_g64_f32(
+                ctypes.c_void_p(wc_c.data_ptr()),
+                ctypes.c_void_p(packed.data_ptr()),
+                ctypes.c_void_p(scales_f32.data_ptr()),
+                ctypes.c_size_t(total_rows),
+                ctypes.c_size_t(padded_final),
+                ctypes.c_int(1 if len(clip_grid) > 1 else 0),
+            )
+            if rc == 0:
+                payload = {
+                    "packed": packed,
+                    "scale": scales_f32.to(torch.float16).contiguous(),
+                    "outlier_idx": top_idx.contiguous(),
+                    "outliers_bf16": outliers_bf16,
+                }
+    if payload is None:
+        grouped = wc.reshape(*orig_shape[:-1], n_groups, eff_group)
+        absmax = grouped.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        alpha = torch.ones_like(absmax)
+        best_err = torch.full_like(absmax, float("inf"))
+        for a in clip_grid:
+            s = ((absmax * float(a)) / 7.0).clamp(min=1e-8)
+            q = torch.round(grouped / s).clamp(-7, 7)
+            err = (grouped - q * s).pow(2).sum(dim=-1, keepdim=True)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            alpha = torch.where(better, torch.full_like(alpha, float(a)), alpha)
+        scale = ((absmax * alpha) / 7.0).to(torch.float16)
+        scale_f32 = scale.to(torch.float32).clamp(min=1e-8)
+        q = torch.round(grouped / scale_f32).clamp(-7, 7).to(torch.int8)
+        u = (q + 8).to(torch.uint8)
+        packed = (((u[..., 0::2] & 0x0F) << 4) | (u[..., 1::2] & 0x0F)).contiguous()
+        payload = {
+            "packed": packed,
+            "scale": scale.contiguous(),
+            "outlier_idx": top_idx.contiguous(),
+            "outliers_bf16": outliers_bf16,
+        }
+    if not compute_err:
+        return payload, 0.0
+    orig = weight.detach().to(torch.float32)
+    if int(orig.shape[-1]) != int(orig_shape[-1]):
+        orig = orig[..., : int(orig_shape[-1])]
     dq = unpack_int4_g64_hadamard(
-        packed,
+        payload["packed"],
         payload["scale"],
         top_idx,
         outliers_bf16,
         orig_shape=orig_shape,
         group_size=eff_group,
     )
-    orig = weight.detach().to(torch.float32)
-    if int(orig.shape[-1]) != int(orig_shape[-1]):
-        orig = orig[..., : int(orig_shape[-1])]
     denom = max(1e-12, float(orig.norm().item()))
-    rel_l2_err = float((orig - dq).norm().item() / denom)
-    return payload, rel_l2_err
+    return payload, float((orig - dq).norm().item() / denom)
 
 
 def unpack_int4_g64_hadamard(
@@ -584,6 +657,10 @@ def run_self_test() -> dict[str, Any]:
     w_out = torch.randn(4, 64, 128, dtype=torch.bfloat16)
     for c in (0, 17, 31, 63, 95, 127):
         w_out[:, :, c] *= 12.0
+    p_true, rel_true = pack_int4_g64_hadamard(w_out, group_size=64, outlier_frac=0.0025)
+    p_fast, rel_fast = pack_int4_g64_hadamard(w_out, group_size=64, outlier_frac=0.0025, compute_err=False)
+    assert rel_fast == 0.0
+    assert torch.equal(p_true["packed"], p_fast["packed"])
     _, rel_plain = pack_int4_g64(w_out, group_size=64, outlier_frac=0.0025)
     _, rel_had = pack_int4_g64_hadamard(w_out, group_size=64, outlier_frac=0.0025)
     assert rel_had < rel_plain, f"hadamard not better: {rel_had} >= {rel_plain}"
