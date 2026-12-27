@@ -236,7 +236,7 @@ def build_multilayer_chimera_bank(
         train_src, val_src = "synthetic_train", "synthetic_val"
 
     out_tensors: dict[str, torch.Tensor] = {}
-    layer_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    layer_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]] = {}
     donor_map: list[dict[str, Any]] = []
 
     # Per-layer extraction, Hadamard-64 smelting, and closed-form ridge Procrustes alignment
@@ -282,12 +282,16 @@ def build_multilayer_chimera_bank(
             y_src_n = _rms_norm(y_src_tr)
             y_ref_n = _rms_norm(y_ref_tr)
             out_a, out_b = fit_ridge_procrustes_bridge(y_src_n, y_ref_n, rank=bridge_rank, ridge=ridge)
+            # Closed-form optimal per-layer residual gating alpha_L (residual alignment scale)
+            y_pred = _rms_norm(y_src_n @ out_a @ out_b)
+            alpha_l = float(torch.clamp(((y_pred * y_ref_n).sum() / y_pred.pow(2).sum().clamp_min(1e-8)) * 0.15, 0.03, 0.15).item())
             # Propagate reference stream cleanly across train layers
             x_tr_cur = _rms_norm(x_tr_cur + 0.15 * y_ref_n)
 
         pfx = f"model.layers.{l_idx}.mlp"
         out_tensors[f"bridge.layers.{l_idx}.out_a"] = out_a.to(torch.bfloat16)
         out_tensors[f"bridge.layers.{l_idx}.out_b"] = out_b.to(torch.bfloat16)
+        out_tensors[f"bridge.layers.{l_idx}.alpha"] = torch.tensor([alpha_l], dtype=torch.float32)
         out_tensors[f"{pfx}.gate.weight"] = gate_w.to(torch.bfloat16)
         out_tensors[f"{pfx}.experts.gate_up_proj.int4_packed"] = gu_pkg["packed"]
         out_tensors[f"{pfx}.experts.gate_up_proj.scale_fp16"] = gu_pkg["scale"]
@@ -297,7 +301,7 @@ def build_multilayer_chimera_bank(
         out_tensors[f"{pfx}.experts.down_proj.scale_fp16"] = dn_pkg["scale"]
         out_tensors[f"{pfx}.experts.down_proj.outlier_idx"] = dn_pkg["outlier_idx"]
         out_tensors[f"{pfx}.experts.down_proj.outliers_bf16"] = dn_pkg["outliers_bf16"]
-        layer_cache[l_idx] = (gate_w, gu_dq, dn_dq, out_a.to(torch.bfloat16).to(torch.float32), out_b.to(torch.bfloat16).to(torch.float32))
+        layer_cache[l_idx] = (gate_w, gu_dq, dn_dq, out_a.to(torch.bfloat16).to(torch.float32), out_b.to(torch.bfloat16).to(torch.float32), alpha_l)
         donor_map.append({"layer": l_idx, "donors": slot_info})
 
     weights_path = out_dir / "weights.safetensors"
@@ -318,13 +322,13 @@ def build_multilayer_chimera_bank(
             y_ref_v = _rms_norm(moe_layer_forward(x_ref, gw_ref, gu_ref, dn_ref, top_k=2))
             x_ref = _rms_norm(x_ref + 0.15 * y_ref_v)
 
-            gate_w, gu_dq, dn_dq, oa, ob = layer_cache[l_idx]
+            gate_w, gu_dq, dn_dq, oa, ob, alpha_l = layer_cache[l_idx]
             y_chim_raw = _rms_norm(moe_layer_forward(x_chim, gate_w, gu_dq, dn_dq, top_k=2))
             y_chim_v = _rms_norm(y_chim_raw @ oa @ ob)
-            x_chim = _rms_norm(x_chim + 0.15 * y_chim_v)
+            x_chim = _rms_norm(x_chim + alpha_l * y_chim_v)
 
             ml = _row_metrics(x_ref, x_chim)
-            per_layer_heldout.append({"layer": l_idx, **ml})
+            per_layer_heldout.append({"layer": l_idx, "alpha": alpha_l, **ml})
 
     all_finite = bool(torch.isfinite(x_chim).all().item() and torch.isfinite(x_ref).all().item())
     chained_m = _row_metrics(x_ref, x_chim)
