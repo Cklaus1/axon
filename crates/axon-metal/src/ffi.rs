@@ -1317,6 +1317,299 @@ pub unsafe extern "C" fn axon_metal_mom_int4_g64_hadamard_gemv_f32(
     .unwrap_or(-1)
 }
 
+#[inline]
+fn ranges_overlap(a_start: usize, a_bytes: usize, b_start: usize, b_bytes: usize) -> bool {
+    if a_bytes == 0 || b_bytes == 0 {
+        return false;
+    }
+    let a_end = a_start.saturating_add(a_bytes);
+    let b_end = b_start.saturating_add(b_bytes);
+    a_start < b_end && b_start < a_end
+}
+
+pub fn mom_fwht_block64_inplace_f32_safe(x: &mut [f32], m: usize, n: usize) -> Result<(), &'static str> {
+    if m == 0 {
+        return Ok(());
+    }
+    let total = m.checked_mul(n).ok_or("overflow")?;
+    if n == 0 || n % 64 != 0 || x.len() < total {
+        return Err("bad dims");
+    }
+    let x = &mut x[..total];
+    let process = |row: &mut [f32]| {
+        for chunk in row.chunks_mut(64) {
+            fwht_block64_f32(chunk);
+        }
+    };
+    if m >= 64 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(m)
+            .max(1);
+        let chunk_rows = m.div_ceil(n_threads);
+        let chunk_elems = chunk_rows.checked_mul(n).ok_or("overflow")?;
+        std::thread::scope(|scope| {
+            for oc in x.chunks_mut(chunk_elems) {
+                let rows = oc.len() / n;
+                scope.spawn(move || {
+                    for r in 0..rows {
+                        process(&mut oc[r * n..(r + 1) * n]);
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..m {
+            process(&mut x[r * n..(r + 1) * n]);
+        }
+    }
+    Ok(())
+}
+
+pub fn mom_fwht_block64_rows_f32_safe(x_in: &[f32], x_out: &mut [f32], m: usize, n: usize) -> Result<(), &'static str> {
+    if m == 0 {
+        return Ok(());
+    }
+    let total = m.checked_mul(n).ok_or("overflow")?;
+    if n == 0 || n % 64 != 0 || x_in.len() < total || x_out.len() < total {
+        return Err("bad dims");
+    }
+    let x_in = &x_in[..total];
+    let x_out = &mut x_out[..total];
+    let process = |in_row: &[f32], out_row: &mut [f32]| {
+        for (i, chunk) in out_row.chunks_mut(64).enumerate() {
+            chunk.copy_from_slice(&in_row[i * 64..(i + 1) * 64]);
+            fwht_block64_f32(chunk);
+        }
+    };
+    if m >= 64 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(m)
+            .max(1);
+        let chunk_rows = m.div_ceil(n_threads);
+        let chunk_elems = chunk_rows.checked_mul(n).ok_or("overflow")?;
+        std::thread::scope(|scope| {
+            for (ic, oc) in x_in.chunks(chunk_elems).zip(x_out.chunks_mut(chunk_elems)) {
+                let rows = ic.len() / n;
+                scope.spawn(move || {
+                    for r in 0..rows {
+                        process(&ic[r * n..(r + 1) * n], &mut oc[r * n..(r + 1) * n]);
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..m {
+            process(&x_in[r * n..(r + 1) * n], &mut x_out[r * n..(r + 1) * n]);
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_mom_fwht_block64_f32(x_in: *const f32, x_out: *mut f32, m: usize, n: usize) -> i32 {
+    std::panic::catch_unwind(|| {
+        if m == 0 {
+            return 0;
+        }
+        if n == 0 || n % 64 != 0 || x_in.is_null() || x_out.is_null() {
+            return -1;
+        }
+        let f32_sz = std::mem::size_of::<f32>();
+        let cnt = match m.checked_mul(n) {
+            Some(c) if c <= (isize::MAX as usize) / f32_sz => c,
+            _ => return -1,
+        };
+        let bytes = match cnt.checked_mul(f32_sz) {
+            Some(b) => b,
+            None => return -1,
+        };
+        let in_addr = x_in as usize;
+        let out_addr = x_out as usize;
+        if in_addr == out_addr {
+            let outp = std::slice::from_raw_parts_mut(x_out, cnt);
+            return match mom_fwht_block64_inplace_f32_safe(outp, m, n) {
+                Ok(_) => 0,
+                Err(_) => -1,
+            };
+        }
+        if ranges_overlap(in_addr, bytes, out_addr, bytes) {
+            return -1;
+        }
+        let inp = std::slice::from_raw_parts(x_in, cnt);
+        let outp = std::slice::from_raw_parts_mut(x_out, cnt);
+        match mom_fwht_block64_rows_f32_safe(inp, outp, m, n) {
+            Ok(_) => 0,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+pub fn mom_pack_int4_g64_f32_safe(
+    w: &[f32],
+    out_packed: &mut [u8],
+    out_scales: &mut [f32],
+    m: usize,
+    n: usize,
+    use_clip_grid: bool,
+) -> Result<(), &'static str> {
+    if m == 0 {
+        return Ok(());
+    }
+    if n == 0 || n % 64 != 0 {
+        return Err("bad n");
+    }
+    let ng = n / 64;
+    let half_n = n / 2;
+    let total_w = m.checked_mul(n).ok_or("overflow")?;
+    let total_p = m.checked_mul(half_n).ok_or("overflow")?;
+    let total_s = m.checked_mul(ng).ok_or("overflow")?;
+    if w.len() < total_w || out_packed.len() < total_p || out_scales.len() < total_s {
+        return Err("bad len");
+    }
+    let w = &w[..total_w];
+    let out_packed = &mut out_packed[..total_p];
+    let out_scales = &mut out_scales[..total_s];
+    let pack_row = |w_row: &[f32], p_row: &mut [u8], s_row: &mut [f32]| {
+        for g in 0..ng {
+            let gs = &w_row[g * 64..(g + 1) * 64];
+            let absmax = gs.iter().fold(0.0f32, |a, &v| a.max(v.abs())).max(1e-8);
+            let mut best_scale = (absmax / 7.0).max(1e-8);
+            if use_clip_grid {
+                let mut best_err = f32::INFINITY;
+                for &a in &[0.92f32, 1.00f32] {
+                    let s = (absmax * a / 7.0).max(1e-8);
+                    let inv_s = 1.0f32 / s;
+                    let mut err = 0.0f32;
+                    for &v in gs {
+                        let q = (v * inv_s).round().clamp(-7.0, 7.0);
+                        let d = v - q * s;
+                        err += d * d;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_scale = s;
+                    }
+                }
+            }
+            s_row[g] = best_scale;
+            let inv_s = 1.0f32 / best_scale;
+            let p_base = g * 32;
+            for j in 0..32 {
+                let q0 = (gs[2 * j] * inv_s).round().clamp(-7.0, 7.0) as i32;
+                let q1 = (gs[2 * j + 1] * inv_s).round().clamp(-7.0, 7.0) as i32;
+                p_row[p_base + j] = ((((q0 + 8) & 0x0F) << 4) | ((q1 + 8) & 0x0F)) as u8;
+            }
+        }
+    };
+    if m >= 64 {
+        let n_threads = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(m)
+            .max(1);
+        let chunk_rows = m.div_ceil(n_threads);
+        let w_chunk_len = chunk_rows.checked_mul(n).ok_or("overflow")?;
+        let p_chunk_len = chunk_rows.checked_mul(half_n).ok_or("overflow")?;
+        let s_chunk_len = chunk_rows.checked_mul(ng).ok_or("overflow")?;
+        std::thread::scope(|scope| {
+            for ((wc, pc), sc) in w
+                .chunks(w_chunk_len)
+                .zip(out_packed.chunks_mut(p_chunk_len))
+                .zip(out_scales.chunks_mut(s_chunk_len))
+            {
+                let rows = wc.len() / n;
+                scope.spawn(move || {
+                    for r in 0..rows {
+                        pack_row(
+                            &wc[r * n..(r + 1) * n],
+                            &mut pc[r * half_n..(r + 1) * half_n],
+                            &mut sc[r * ng..(r + 1) * ng],
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..m {
+            pack_row(
+                &w[r * n..(r + 1) * n],
+                &mut out_packed[r * half_n..(r + 1) * half_n],
+                &mut out_scales[r * ng..(r + 1) * ng],
+            );
+        }
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn axon_metal_mom_pack_int4_g64_f32(
+    w_f32: *const f32,
+    out_packed: *mut u8,
+    out_scales: *mut f32,
+    m: usize,
+    n: usize,
+    use_clip_grid: i32,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        if m == 0 {
+            return 0;
+        }
+        if n == 0 || n % 64 != 0 || w_f32.is_null() || out_packed.is_null() || out_scales.is_null() {
+            return -1;
+        }
+        let f32_sz = std::mem::size_of::<f32>();
+        let u8_sz = std::mem::size_of::<u8>();
+        let max_f = (isize::MAX as usize) / f32_sz;
+        let max_b = (isize::MAX as usize) / u8_sz;
+        let cnt_w = match m.checked_mul(n) {
+            Some(c) if c <= max_f => c,
+            _ => return -1,
+        };
+        let cnt_p = match m.checked_mul(n / 2) {
+            Some(c) if c <= max_b => c,
+            _ => return -1,
+        };
+        let cnt_s = match m.checked_mul(n / 64) {
+            Some(c) if c <= max_f => c,
+            _ => return -1,
+        };
+        let w_bytes = match cnt_w.checked_mul(f32_sz) {
+            Some(b) => b,
+            None => return -1,
+        };
+        let p_bytes = cnt_p;
+        let s_bytes = match cnt_s.checked_mul(f32_sz) {
+            Some(b) => b,
+            None => return -1,
+        };
+        let w_addr = w_f32 as usize;
+        let p_addr = out_packed as usize;
+        let s_addr = out_scales as usize;
+        if ranges_overlap(w_addr, w_bytes, p_addr, p_bytes)
+            || ranges_overlap(w_addr, w_bytes, s_addr, s_bytes)
+            || ranges_overlap(p_addr, p_bytes, s_addr, s_bytes)
+        {
+            return -1;
+        }
+        let w_slice = std::slice::from_raw_parts(w_f32, cnt_w);
+        let p_slice = std::slice::from_raw_parts_mut(out_packed, cnt_p);
+        let s_slice = std::slice::from_raw_parts_mut(out_scales, cnt_s);
+        match mom_pack_int4_g64_f32_safe(w_slice, p_slice, s_slice, m, n, use_clip_grid != 0) {
+            Ok(_) => 0,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(-1)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn axon_metal_mom_int4_g64_gemv_f32(
     packed: *const u8,
@@ -1637,5 +1930,89 @@ mod tests_mom_int4_g64_gemv {
         assert_eq!(unsafe {
             axon_metal_mom_int4_g64_hadamard_gemv_f32(packed.as_ptr(), scales.as_ptr(), outlier_idx.as_ptr(), outliers.as_ptr(), x_raw.as_ptr(), y_had.as_mut_ptr(), m, n + 1, gs, 2)
         }, -1);
+    }
+
+    #[test]
+    fn test_mom_fwht_and_pack_int4_g64_roundtrip_parity() {
+        // Use non-divisible row count (m = 71) to exercise trailing chunk handling in parallel path.
+        let m = 71usize;
+        let n = 128usize;
+        let mut rng = 424242u64;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng >> 33) as f32 / 4294967296.0) * 2.0 - 1.0
+        };
+        let w: Vec<f32> = (0..m * n).map(|_| rand()).collect();
+        let x: Vec<f32> = (0..n).map(|_| rand()).collect();
+
+        // 1) FWHT involution (out-of-place + in-place) on non-divisible m=71
+        let mut w_rot = vec![0.0f32; m * n];
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(w.as_ptr(), w_rot.as_mut_ptr(), m, n) }, 0);
+        let mut w_back = vec![0.0f32; m * n];
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(w_rot.as_ptr(), w_back.as_mut_ptr(), m, n) }, 0);
+        let max_inv_err = w.iter().zip(w_back.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_inv_err < 1e-4, "out-of-place FWHT involution failed: {max_inv_err}");
+
+        let mut w_inplace = w.clone();
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(w_inplace.as_ptr(), w_inplace.as_mut_ptr(), m, n) }, 0);
+        let max_inp_diff = w_inplace.iter().zip(w_rot.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_inp_diff < 1e-6, "in-place FWHT mismatch: {max_inp_diff}");
+
+        // Partial overlap fails closed (-1)
+        let mut buf = vec![1.0f32; m * n + 16];
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(buf.as_ptr(), buf.as_mut_ptr().add(8), m, n) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(std::ptr::null(), w_back.as_mut_ptr(), m, n) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(w.as_ptr(), w_back.as_mut_ptr(), m, n + 1) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_fwht_block64_f32(std::ptr::null(), std::ptr::null_mut(), 0, 64) }, 0);
+
+        // 2) Pack rotated W with clip-grid=1 and verify end-to-end Hadamard GEMV matches W @ x
+        let mut packed = vec![0u8; m * (n / 2)];
+        let mut scales = vec![0.0f32; m * (n / 64)];
+        assert_eq!(
+            unsafe { axon_metal_mom_pack_int4_g64_f32(w_rot.as_ptr(), packed.as_mut_ptr(), scales.as_mut_ptr(), m, n, 1) },
+            0
+        );
+        // Verify trailing row (r = m - 1) was actually populated (non-zero scales).
+        assert!(scales.iter().all(|&s| s > 0.0), "some scales remained zero");
+
+        let mut y_had = vec![0.0f32; m];
+        assert_eq!(
+            unsafe {
+                axon_metal_mom_int4_g64_hadamard_gemv_f32(
+                    packed.as_ptr(),
+                    scales.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    x.as_ptr(),
+                    y_had.as_mut_ptr(),
+                    m,
+                    n,
+                    64,
+                    0,
+                )
+            },
+            0
+        );
+        let mut y_ref = vec![0.0f32; m];
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for c in 0..n {
+                acc += w[r * n + c] * x[c];
+            }
+            y_ref[r] = acc;
+        }
+        let dot: f32 = y_had.iter().zip(y_ref.iter()).map(|(a, b)| a * b).sum();
+        let n_had: f32 = y_had.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let n_ref: f32 = y_ref.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let cos = dot / (n_had * n_ref).max(1e-12);
+        let diff_norm: f32 = y_had.iter().zip(y_ref.iter()).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+        let rel_l2 = diff_norm / n_ref.max(1e-12);
+        assert!(cos > 0.99, "hadamard pack+gemv cos too low: {cos}");
+        assert!(rel_l2 < 0.12, "hadamard pack+gemv rel_l2 too high: {rel_l2}");
+
+        // Negative FFI checks for packer
+        assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(w_rot.as_ptr(), packed.as_mut_ptr(), scales.as_mut_ptr(), m, n + 1, 0) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(std::ptr::null(), packed.as_mut_ptr(), scales.as_mut_ptr(), m, n, 1) }, -1);
+        assert_eq!(unsafe { axon_metal_mom_pack_int4_g64_f32(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 64, 0) }, 0);
     }
 }
