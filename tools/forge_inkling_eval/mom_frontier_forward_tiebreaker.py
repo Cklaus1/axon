@@ -414,16 +414,18 @@ def evaluate_late_graft_forward(
                 k_eff = min(top_k, n_avail)
                 top_v, top_pos = torch.topk(F.softmax(x_t @ _match_dim(g_sub, d_t).T, dim=-1), k=k_eff, dim=-1)
                 top_v = top_v / top_v.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                gu_scale_key = f"{gu_base}.scale_fp16" if f"{gu_base}.scale_fp16" in keys else f"{gu_base}.scale"
+                dn_scale_key = f"{dn_base}.scale_fp16" if f"{dn_base}.scale_fp16" in keys else f"{dn_base}.scale"
                 for pos in sorted(set(top_pos.reshape(-1).tolist())):
                     gu_p = f.get_slice(gu_int4[0])[pos]
-                    gu_s = f.get_slice(f"{gu_base}.scale_fp16")[pos]
+                    gu_s = f.get_slice(gu_scale_key)[pos]
                     gu_oi = f.get_tensor(f"{gu_base}.outlier_idx")
                     gu_ov = f.get_slice(f"{gu_base}.outliers_bf16")[pos]
                     gu_shape = (int(gu_p.shape[0]), int(gu_p.shape[1]) * int(gu_p.shape[2]) * 2)
                     gu_w = unpack_int4_g64(gu_p, gu_s, gu_oi, gu_ov, orig_shape=gu_shape, group_size=64).to(torch.float32)
 
                     dn_p = f.get_slice(dn_int4[0])[pos]
-                    dn_s = f.get_slice(f"{dn_base}.scale_fp16")[pos]
+                    dn_s = f.get_slice(dn_scale_key)[pos]
                     dn_oi = f.get_tensor(f"{dn_base}.outlier_idx")
                     dn_ov = f.get_slice(f"{dn_base}.outliers_bf16")[pos]
                     dn_shape = (int(dn_p.shape[0]), int(dn_p.shape[1]) * int(dn_p.shape[2]) * 2)
