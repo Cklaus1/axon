@@ -136,7 +136,30 @@ Every audited open-weight model is inventoried across 21 orthogonal extraction a
   3. **Co-Activation Symmetry Collapse:** Co-activated experts receive nearly identical backpropagated gradients and drift into twins.
   4. **Zero Orthogonality Penalty:** Standard MoE routers penalize uneven load, never collinear router hyperplanes (`cos(W_i, W_j) → 1.0`).
   5. **Post-Training Distribution Collapse:** SFT/RL narrows the target distribution, pulling formerly distinct pretraining experts onto the same high-reward coding/chat manifold.
-- **How `MoM` Solves It Structurally:** Audit router cosine redundancy per bank, conservatively merge ultra-high twins (`|cos| >= 0.92`) with rollback preserved, offload high-frequency static lookups to `0`-VRAM **TKG** (`0.05–38 ms`) + CPU **Engram** (`0.31 ms` batch-64) and exact rules to **`.ax` `NC-06` compiled circuits**, and size each specialist bank elastically to actual domain complexity (compressing all 6 `CereWorld-35B` banks from `26.27 GiB` BF16 → `13.66 GiB` FP8 / `7.35 GiB` INT4).
+- **How `MoM` Solves It Structurally:** Audit router cosine redundancy per bank, conservatively merge ultra-high twins (`|cos| >= 0.92`) with rollback preserved, offload high-frequency static lookups to `0`-VRAM **TKG** (`0.05–38 ms`) + CPU **Engram** (`0.31 ms` batch-64) and exact rules to **`.ax` `NC-06` compiled circuits**, and size each specialist bank elastically to actual domain complexity (compressing all 6 `CereWorld-35B` banks from `26.27 GiB` BF16 → `13.43 GiB` FP8 / `4.92 GiB` Smelted INT4-g64).
+
+### Lesson 10: Frontier 384–512 Expert MoEs Suffer Spectral Rank Collapse (`8.6%–50%`), Not Just Pairwise Twins
+- **Measured live across 4 frontier MoE families** (`FRONTIER_MOE_UNIQUE_MODULE_CENSUS.json`, 12 sampled layers/model, CPU-only):
+  - `Qwen4-35B-A3B` (`256e`): SVD effective rank = **`22.0 / 256` (`8.6%`)** + heavy pairwise twins (`18,799` pairs `>= 0.70`).
+  - `Ling-3.3-flash` (`512e`, `527.7 GiB`): SVD effective rank = **`186.3 / 512` (`36.4%`)**, yet **`0` pairwise twins `>= 0.85`**.
+  - `DS-V4.1-flash-1017` (`384–512e`, `475.2 GiB`): SVD effective rank = **`212.6`** (`41.5%`), only `2` twins `>= 0.85`.
+  - `Hy4.1-flash` (`512e`, `410.3 GiB`): SVD effective rank = **`255.3 / 512` (`49.9%`)** + `564` twins `>= 0.85`.
+- **Decompilability scan across 84 real `CereWorld-35B` experts** (`MOM_DECOMPILE_SCAN_REPORT.json`): `84/84` pretrained experts are polysemantic `hybrid_split_candidate`s (`SVD eff-rank ratio = 0.572–0.575`, top-5% weight energy `= 0.306–0.310`) — confirming that deterministic rules and fuzzy semantics are superposed inside raw pretrained weights, so **Offload-First (FSM + verifier + TKG) → Prune/Shrink → Bank-Only RLVR** is mandatory.
+
+### Lesson 11: **Smelted Modules** — Why `INT4-g64 + 1% BF16 Outliers` Beats Naive SVD-FP8 (`4.8×` Lower Error) & When QAT Is Required
+- **Measured on real `axon_blueprint` & `formal_proof` banks with `shared_core`** (`PHASE1A_SMELTED_QUALITY_GATE_*.json`, `GENERAL_EXPERT_4WAY_BENCHMARK.json`):
+  - **Naive intra-expert SVD + FP8** (`~0.72 GiB`): **`rel_l2 = 0.547`** (flat Marchenko-Pastur singular tail destroys half the Frobenius energy).
+  - **Group-64 packed INT4 + top-1% BF16 outliers (`Smelted Module`)**: **`rel_l2 = 0.112–0.119`** (**`4.8×` lower error** at the same byte budget) and **`18.35×` faster** than eager Python unpack via our native AVX-512 / Rust `axon-metal` fused GEMV kernel (`axon_metal_mom_int4_g64_gemv_f32`, `max_abs_err = 1.07e-6`, `82.9 tok/s` projected CPU).
+  - **Zero-shot quality ladder (`axon_blueprint` + `shared_core`):**
+    1. **v2 FP8 (`12e`, `1.44 GiB`):** `cos = 0.951`, **`KL = 0.041`**, `90.6%` top-5 → **zero-shot production serving default**.
+    2. **v3 INT4-g64 (`12e`, no pruning, `0.78 GiB`):** `cos = 0.786`, `KL = 0.176`, `53.1%` top-5 (`g32` only improves KL by `0.02` → `g64` wins on SIMD alignment).
+    3. **v3 Smelted (`8e`, zero-shot pruned, `0.52 GiB`):** `cos = 0.513`, `KL = 0.405` → **requires guarded Wave-3 QAT/RLVR recovery** (`axon-mom-smelt-sharpen.timer`) before serving!
+  - **General-expert 4-way proof:** Keep `shared_expert` (`0.235 GiB`) untouched in BF16 (`0.0` drift); smelt `144 → 16` unallocated general experts into `general_fallback` v2 FP8 (`33.77 → 1.97 GiB`, `17.17×`, **`KL = 0.0355`**, `96.9%` top-5); `shared_core` FP8 (`attn` + `embed/lm_head`) is near-lossless (**`lm_head` KL = `0.00029`**!); and **`0` routed general experts (`shared_expert` + TKG only) is falsified for general fluency** (`KL = 1.163`, `0%` top-5 — routed experts carry ~88% of residual variance; use TKG for `0.05 ms` facts and `general_fallback` for fluency).
+
+### Lesson 12: Cross-Model "Late-Graft" Smelted `MoM` Assembly (`655.8×` Smaller Frontier Reasoning Modules)
+- **Measured live** (`PHASE1E_CROSS_MODEL_BRIDGE_PILOT.json`, `PHASE3CE_HY41_LATE_GRAFT_SMELTED_REPORT.json`):
+  - Grafting ONLY the top-8 late reasoning layers (`L34–41`) via low-rank Orthogonal Procrustes bridges (`20–28 MiB` BF16 for `2048D ↔ 3072D/4096D/5120D`, `0.0` `shared_core` drift, `eval_forward_cos = 0.911–0.943`, `roundtrip_cos = 0.960–0.961`) compressed **`410.3 GiB` `Hy4.1-flash`** into a **`0.6256 GiB` live hot-swappable Smelted Module** (`mom.hy41_flash.late_graft_l34_41_smelted`, **`655.8×` smaller**, `max_rel_l2 = 0.1086`, `1.23 ms` hot-swap onto `Qwen4-35B` `shared_core`).
+  - **Key operational rule:** Never smelt entire `400–528 GiB` frontier checkpoints blindly; harvest & smelt **only** top-8 late reasoning layers + specialized subsystems (and leverage native MXFP4/FP8 expert weights on `DS-V4.1` and `Ling-3.3` for `0.0` extra quantization error), then promote exclusively via **swap-in / swap-out A/B tournaments** gated by `pareto_frontier` (`WrongAcc == 0`).
 
 ---
 
