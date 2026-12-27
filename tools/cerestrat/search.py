@@ -107,7 +107,7 @@ def minimax_alpha_beta(
             env.step({agent_id: a})
             v = _ab(max_depth - 1, alpha, beta)
             env.restore(root_snap)
-            if v > best_val or (v == best_val and a < best_action):
+            if v > best_val:
                 best_val = v
                 best_action = a
             alpha = max(alpha, best_val)
