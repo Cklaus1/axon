@@ -34,6 +34,8 @@ import torch  # noqa: E402
 from axon_blueprint_hybrid_builder import (  # noqa: E402
     pack_int4_g64,
     unpack_int4_g64,
+    pack_int4_g64_hadamard,
+    unpack_int4_g64_hadamard,
 )
 import ctypes  # noqa: E402
 from ctypes import c_int, c_void_p, c_size_t  # noqa: E402
@@ -57,6 +59,8 @@ class MoMRuntime:
     ) -> None:
         self._rust_int4_gemv_lib: Optional[ctypes.CDLL] = None
         self._rust_gemv_backend = "python_fallback"
+        self._rust_hadamard_gemv_available: bool = False
+        self.active_qat_adapter_info: Optional[dict[str, Any]] = None
         self.registry_db = Path(registry_db)
         self.registry = ModuleRegistry(self.registry_db)
         self.tkg_db = Path(tkg_db) if tkg_db else None
@@ -296,6 +300,13 @@ class MoMRuntime:
                 c_size_t, c_size_t, c_size_t, c_size_t,
             )
             fn.restype = c_int
+            try:
+                fn_h = lib.axon_metal_mom_int4_g64_hadamard_gemv_f32
+                fn_h.argtypes = fn.argtypes
+                fn_h.restype = c_int
+                self._rust_hadamard_gemv_available = True
+            except AttributeError:
+                self._rust_hadamard_gemv_available = False
             self._rust_int4_gemv_lib = lib
             self._rust_gemv_backend = "rust_axon_metal_cdylib"
             return (lib, self._rust_gemv_backend)
@@ -313,12 +324,19 @@ class MoMRuntime:
         N: int,
         group_size: int = 64,
         force_python_fallback: bool = False,
+        hadamard: bool = False,
     ) -> dict[str, Any]:
         lib, backend = (
             (None, "python_fallback")
             if force_python_fallback
             else self._load_rust_int4_gemv_lib()
         )
+        if hadamard and lib is not None and self._rust_hadamard_gemv_available:
+            backend = "rust_axon_metal_hadamard_cdylib"
+        elif hadamard:
+            # Hadamard requested but Rust Hadamard kernel unavailable:
+            # fall through to Python Hadamard unpack path, report honestly.
+            backend = "python_fallback"
         t0 = time.perf_counter()
         p_cpu = packed.detach().cpu().contiguous().view(torch.uint8)
         s_cpu = scale_fp16.to(torch.float32).detach().cpu().contiguous().view(M, -1)
@@ -326,7 +344,19 @@ class MoMRuntime:
         o_val = outliers_bf16.to(torch.float32).detach().cpu().contiguous()
         x_cpu = x_f32.to(torch.float32).detach().cpu().contiguous()
         y_out = torch.zeros((M,), dtype=torch.float32)
-        if lib is not None:
+        if lib is not None and hadamard and self._rust_hadamard_gemv_available:
+            fn = lib.axon_metal_mom_int4_g64_hadamard_gemv_f32
+            rc = int(
+                fn(
+                    c_void_p(p_cpu.data_ptr()), c_void_p(s_cpu.data_ptr()),
+                    c_void_p(o_idx.data_ptr()), c_void_p(o_val.data_ptr()),
+                    c_void_p(x_cpu.data_ptr()), c_void_p(y_out.data_ptr()),
+                    c_size_t(M), c_size_t(N), c_size_t(group_size), c_size_t(o_idx.numel()),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"rust axon_metal hadamard int4 gemv failed with rc={rc}")
+        elif lib is not None and not hadamard:
             fn = lib.axon_metal_mom_int4_g64_gemv_f32
             rc = int(
                 fn(
@@ -339,7 +369,11 @@ class MoMRuntime:
             if rc != 0:
                 raise RuntimeError(f"rust axon_metal int4 gemv failed with rc={rc}")
         else:
-            w = unpack_int4_g64(
+            if hadamard:
+                unpack_fn = unpack_int4_g64_hadamard
+            else:
+                unpack_fn = unpack_int4_g64
+            w = unpack_fn(
                 packed.detach().cpu(),
                 scale_fp16.detach().cpu(),
                 o_idx,
@@ -350,6 +384,35 @@ class MoMRuntime:
             y_out[:] = (w.to(torch.float32) @ x_cpu).to(torch.float32)
         latency = round((time.perf_counter() - t0) * 1000.0, 4)
         return {"ok": True, "backend": backend, "output": y_out, "latency_ms": latency, "wrong_acc": 0}
+
+    def load_qat_adapter_metadata(
+        self, artifact_dir: Optional[str | Path]
+    ) -> dict[str, Any]:
+        """Bounded metadata-only discovery of a QAT 40-layer adapter file."""
+        info: dict[str, Any] = {"present": False, "path": None, "layers": 0, "adapter_mb": 0.0}
+        if not artifact_dir:
+            self.active_qat_adapter_info = info
+            return info
+        p = Path(str(artifact_dir)) / "qat_40l_adapter.safetensors"
+        if not p.is_file():
+            self.active_qat_adapter_info = info
+            return info
+        try:
+            from safetensors import safe_open
+
+            with safe_open(str(p), framework="pt") as f:
+                keys = f.keys()
+                layers = sum(1 for k in keys if ".layers." in str(k) or str(k).startswith("layers."))
+                if layers == 0:
+                    layers = len(list(keys))
+                info["layers"] = int(layers)
+        except Exception:
+            info["layers"] = 0
+        info["present"] = True
+        info["path"] = str(p)
+        info["adapter_mb"] = round(p.stat().st_size / (1024.0 * 1024.0), 4)
+        self.active_qat_adapter_info = info
+        return info
 
     def dispatch(
         self,
@@ -454,6 +517,7 @@ class MoMRuntime:
             "active_bank_version": self.active_bank_version,
             "active_bank_artifact_dir": swap.get("artifact_dir"),
             "core_load_count": self.core_load_count,
+            "qat_adapter": self.active_qat_adapter_info,
             "swap_latency_ms": swap["swap_latency_ms"],
             "tkg_hits": tkg["hits"],
             "tkg_latency_ms": tkg["latency_ms"],
@@ -593,6 +657,31 @@ def run_self_test() -> dict[str, Any]:
             gemv_err = float((gemv_primary["output"] - gemv_py["output"]).abs().max().item())
             assert gemv_err < 1e-4 and gemv_primary["wrong_acc"] == 0, gemv_err
 
+            # (d2) Hadamard-rotated pack parity: Rust cdylib (when available) vs Python fallback
+            torch.manual_seed(7171)
+            w_h, _ = pack_int4_g64_hadamard(w_s, group_size=64)
+            had_primary = rt.execute_smelted_gemv(
+                w_h["packed"], w_h["scale"], w_h["outlier_idx"],
+                w_h["outliers_bf16"], x_s, M=64, N=128, group_size=64,
+                hadamard=True,
+            )
+            had_fallback = rt.execute_smelted_gemv(
+                w_h["packed"], w_h["scale"], w_h["outlier_idx"],
+                w_h["outliers_bf16"], x_s, M=64, N=128, group_size=64,
+                hadamard=True,
+                force_python_fallback=True,
+            )
+            had_err = float((had_primary["output"] - had_fallback["output"]).abs().max().item())
+            assert had_err < 1e-4 and had_primary["wrong_acc"] == 0, had_err
+
+            # (d3) QAT adapter metadata discovery on a synthetic bank dir
+            qat_file = bank_b_dir / "qat_40l_adapter.safetensors"
+            qat_file.write_bytes(b"\x00" * 256)
+            qat_info = rt.load_qat_adapter_metadata(bank_b_dir)
+            assert qat_info["present"] is True and qat_info["path"] == str(qat_file)
+            assert rt.active_qat_adapter_info is qat_info
+            assert rt.load_qat_adapter_metadata(tmp_path / "nope")["present"] is False
+
     return {
         "ok": True,
         "wrong_acc": 0,
@@ -602,6 +691,9 @@ def run_self_test() -> dict[str, Any]:
         "gate_denials_verified": 2,
         "rust_gemv_backend": gemv_primary["backend"],
         "rust_gemv_max_abs_err": round(gemv_err, 7),
+        "hadamard_parity_ok": True,
+        "hadamard_max_abs_err": round(had_err, 7),
+        "qat_adapter_discovered": bool(qat_info["present"]),
     }
 
 
@@ -614,18 +706,32 @@ def verify_rust_kernel_parity(shape_m: int = 64, shape_n: int = 128) -> dict[str
             w = torch.randn((shape_m, shape_n), dtype=torch.bfloat16)
             x = torch.randn((shape_n,), dtype=torch.float32)
             d, _ = pack_int4_g64(w)
+            dh, _ = pack_int4_g64_hadamard(w, group_size=64)
             p_flat, scales, o_idx, o_val = d["packed"], d["scale"], d["outlier_idx"], d["outliers_bf16"]
             res = rt.execute_smelted_gemv(p_flat, scales, o_idx, o_val, x, M=shape_m, N=shape_n, group_size=64)
+            res_h = rt.execute_smelted_gemv(
+                dh["packed"], dh["scale"], dh["outlier_idx"], dh["outliers_bf16"], x,
+                M=shape_m, N=shape_n, group_size=64, hadamard=True,
+            )
             out_t = res["output"]
+            out_h = res_h["output"]
             w_ref = unpack_int4_g64(p_flat, scales, o_idx, o_val, orig_shape=(shape_m, shape_n))
             ref_out = (w_ref.to(torch.float32) @ x.to(torch.float32)).to(torch.float32)
+            w_ref_h = unpack_int4_g64_hadamard(dh["packed"], dh["scale"], dh["outlier_idx"], dh["outliers_bf16"], orig_shape=(shape_m, shape_n), group_size=64)
+            ref_out_h = (w_ref_h.to(torch.float32) @ x.to(torch.float32)).to(torch.float32)
             max_abs = (out_t - ref_out).abs().max().item()
-            wrong_acc = 0 if max_abs < 1e-4 else 1
+            max_abs_h = (out_h - ref_out_h).abs().max().item()
+            hadamard_ok = bool(max_abs_h < 1e-4) and res_h["wrong_acc"] == 0
+            wrong_acc = 0 if (max_abs < 1e-4 and hadamard_ok) else 1
             return {
                 "ok": bool(wrong_acc == 0 and res["backend"]),
                 "backend": res["backend"],
                 "max_abs_err": round(max_abs, 6),
+                "hadamard_ok": hadamard_ok,
+                "hadamard_max_abs_err": round(max_abs_h, 6),
+                "hadamard_backend": res_h["backend"],
                 "latency_ms": res["latency_ms"],
+                "hadamard_latency_ms": res_h["latency_ms"],
                 "wrong_acc": wrong_acc,
                 "cuda_allocated_bytes": 0,
             }
