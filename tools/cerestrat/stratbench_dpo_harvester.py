@@ -36,7 +36,11 @@ def _sha256_text(text: str) -> str:
 def verify_chosen_action(trace: dict[str, Any]) -> tuple[bool, str]:
     """Statically verify the chosen oracle-verified optimal response for the trace."""
     pillar = str(trace.get("pillar", ""))
-    oracle_move = str(trace.get("oracle_verified_move", "") or trace.get("oracle_answer", "")).strip()
+    oracle_move = str(
+        trace.get("oracle_move", "")
+        or trace.get("oracle_verified_move", "")
+        or trace.get("oracle_answer", "")
+    ).strip()
     raw_action = trace.get("oracle_action", trace.get("raw_action", trace.get("action")))
 
     if pillar == "chess":
@@ -69,7 +73,7 @@ def verify_chosen_action(trace: dict[str, Any]) -> tuple[bool, str]:
         if pillar == "multiagent_ops":
             if not (0 <= action_int <= 5):
                 raise ValueError(f"Multi-Agent action out of bounds [0..5]: {action_int}")
-            return True, _canonical_json({"action": action_int, "suspected_target": 0 if action_int == 5 else action_int})
+            return True, _canonical_json({"action": action_int, "suspected_target": action_int if action_int < 4 else 0})
 
     raise ValueError(f"Unsupported pillar for strict verification: {pillar}")
 
