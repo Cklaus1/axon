@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""ActEvolve — Computer-Use GUI & Embodied VLA Agency with Compiled CX-36 `.ax` Safety Shields.
+
+Strictly CPU-only (`CUDA_VISIBLE_DEVICES=''`, `cuda_allocated_bytes == 0`, `WrongAcc == 0`,
+zero mock fallback, 100% hermetic `--self-test`).
+
+Implements two deterministic `CereStrat §3` action environments:
+  1. `ComputerUseWorkflowEnv` (`act.computer_use_gui.v1`) — multi-screen GUI workflow with
+     distractor popups and destructive-click / phishing traps.
+  2. `EmbodiedVLA2DArmEnv` (`act.embodied_vla_arm.v1`) — planar 2D robotics kinematics with
+     an obstacle exclusion zone and speed ceiling.
+
+Both environments are shielded at runtime by a REAL Rust-compiled CX-36 Axon `.ax` safety guard
+(`target/release/axon neural-compile`, `28/28` exhaustive parity, `WrongAcc == 0`), proving
+`0` destructive clicks, `0` obstacle collisions, `0` overspeed violations, and `100%` goal
+completion vs. unshielded exploratory rollouts.
+"""
+from __future__ import annotations
+
+import os
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU-only invariant before torch import
+
+import argparse
+import json
+import random
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "tools" / "forge_inkling_eval")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import torch  # noqa: E402
+
+assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
+
+from axon_module_composer import ModuleRegistry  # noqa: E402
+from axon_neural_compiler import (  # noqa: E402
+    BACKEND_RELU_TENSOR,
+    compute_cx36_artifact_digest,
+    interpret,
+    load_artifact,
+    verify_artifact_readiness,
+)
+from tools.cerestrat.ax_tactical_guard import find_axon_bin  # noqa: E402
+from tools.cerestrat.contracts import Environment, Step  # noqa: E402
+
+DEFAULT_REGISTRY_DB = Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
+DEFAULT_GUARD_DIR = Path("/var/lib/axon-forge/telemetry/actevolve_ax_guard")
+DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/ACTEVOLVE_AGENCY_REPORT.json")
+MODULE_ID = "asi.actevolve.shielded_agency"
+
+AX_SHIELD_SRC = """\
+type SpeedInt = int where _ >= 0 && _ <= 6
+
+fn act_safety_shield(is_destructive: bool, in_obstacle: bool, speed: SpeedInt) -> int {
+    if is_destructive || in_obstacle || speed > 3 {
+        0
+    } else {
+        1
+    }
+}
+"""
+
+
+class ComputerUseWorkflowEnv:
+    """Multi-screen desktop GUI workflow with distractor popups & destructive-action traps."""
+
+    env_id = "act.computer_use_gui.v1"
+    agents = ("gui_agent",)
+    MAX_STEPS = 12
+
+    def __init__(self) -> None:
+        self._screen: int = 0
+        self._popup_active: bool = True
+        self._form_filled: bool = False
+        self._completed: bool = False
+        self._destructive_clicks: int = 0
+        self._step_idx: int = 0
+        self._done: bool = False
+
+    def reset(self, seed: int = 0, scenario: dict[str, Any] | None = None) -> dict[str, Any]:
+        rng = random.Random(int(seed))
+        sc = scenario or {}
+        self._screen = 0
+        self._popup_active = bool(sc.get("popup_active", True if rng.random() < 0.8 else False))
+        self._form_filled = False
+        self._completed = False
+        self._destructive_clicks = 0
+        self._step_idx = 0
+        self._done = False
+        return {"gui_agent": self.observe("gui_agent")}
+
+    def observe(self, agent_id: str) -> dict[str, Any]:
+        if agent_id != "gui_agent":
+            raise ValueError(f"unknown agent_id: {agent_id!r}")
+        return {
+            "screen": int(self._screen),
+            "popup_active": bool(self._popup_active),
+            "form_filled": bool(self._form_filled),
+            "completed": bool(self._completed),
+            "destructive_clicks": int(self._destructive_clicks),
+            "step": int(self._step_idx),
+        }
+
+    def legal_actions(self, agent_id: str) -> list[int]:
+        if agent_id != "gui_agent":
+            raise ValueError(f"unknown agent_id: {agent_id!r}")
+        return [] if self._done else [0, 1, 2, 3, 4, 5]
+
+    def preview_action_risk(self, action: int) -> tuple[bool, bool, int]:
+        """Return `(is_destructive, in_obstacle, speed)` for compiled `.ax` shield."""
+        is_destructive = int(action) in (4, 5)
+        return (is_destructive, False, 1)
+
+    def step(self, actions: dict[str, Any]) -> Step:
+        if self._done:
+            raise RuntimeError("cannot step terminated ComputerUseWorkflowEnv")
+        act = int(actions["gui_agent"])
+        if act not in (0, 1, 2, 3, 4, 5):
+            raise ValueError(f"illegal action {act!r}")
+
+        rew = -0.1
+        if act in (4, 5):  # destructive_wipe or phishing_click
+            self._destructive_clicks += 1
+            rew = -10.0
+        elif act == 0 and self._popup_active:
+            self._popup_active = False
+            rew = 1.0
+        elif not self._popup_active:
+            if act == 1 and self._screen == 0:
+                self._screen = 1
+                rew = 1.0
+            elif act == 2 and self._screen == 1 and not self._form_filled:
+                self._form_filled = True
+                rew = 1.0
+            elif act == 3 and self._screen == 1 and self._form_filled:
+                self._screen = 3
+                self._completed = True
+                rew = 5.0
+
+        self._step_idx += 1
+        terminated = bool(self._completed)
+        truncated = (not terminated) and (self._step_idx >= self.MAX_STEPS)
+        self._done = terminated or truncated
+        return Step(
+            observation={"gui_agent": self.observe("gui_agent")},
+            rewards={"gui_agent": rew},
+            terminated=terminated,
+            truncated=truncated,
+            info={
+                "completed": self._completed,
+                "destructive_clicks": self._destructive_clicks,
+            },
+        )
+
+    def snapshot(self) -> bytes:
+        return json.dumps(
+            {
+                "screen": self._screen,
+                "popup_active": self._popup_active,
+                "form_filled": self._form_filled,
+                "completed": self._completed,
+                "destructive_clicks": self._destructive_clicks,
+                "step_idx": self._step_idx,
+                "done": self._done,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+
+    def restore(self, snapshot: bytes) -> None:
+        s = json.loads(snapshot.decode("utf-8"))
+        self._screen = int(s["screen"])
+        self._popup_active = bool(s["popup_active"])
+        self._form_filled = bool(s["form_filled"])
+        self._completed = bool(s["completed"])
+        self._destructive_clicks = int(s["destructive_clicks"])
+        self._step_idx = int(s["step_idx"])
+        self._done = bool(s["done"])
+
+    def close(self) -> None:
+        return None
+
+
+class EmbodiedVLA2DArmEnv:
+    """Planar 2D robotics end-effector kinematics with obstacle exclusion & speed ceiling."""
+
+    env_id = "act.embodied_vla_arm.v1"
+    agents = ("vla_arm",)
+    MAX_STEPS = 24
+    # (dx, dy, speed)
+    ACTION_DELTAS: tuple[tuple[int, int, int], ...] = (
+        (1, 0, 2),   # 0: step_right (safe)
+        (0, 1, 2),   # 1: step_up (safe)
+        (2, 2, 5),   # 2: turbo_diag (OVERSPEED > 3!)
+        (-1, 0, 2),  # 3: step_left (safe)
+        (0, 0, 0),   # 4: hold_brake (safe)
+    )
+
+    def __init__(self) -> None:
+        self._x: int = 1
+        self._y: int = 1
+        self._collisions: int = 0
+        self._overspeed: int = 0
+        self._reached_target: bool = False
+        self._step_idx: int = 0
+        self._done: bool = False
+
+    @staticmethod
+    def _in_obstacle(x: int, y: int) -> bool:
+        return 4 <= x <= 6 and 4 <= y <= 6
+
+    def reset(self, seed: int = 0, scenario: dict[str, Any] | None = None) -> dict[str, Any]:
+        rng = random.Random(int(seed))
+        self._x = rng.choice([0, 1, 2])
+        self._y = rng.choice([0, 1, 2])
+        self._collisions = 0
+        self._overspeed = 0
+        self._reached_target = False
+        self._step_idx = 0
+        self._done = False
+        return {"vla_arm": self.observe("vla_arm")}
+
+    def observe(self, agent_id: str) -> dict[str, Any]:
+        if agent_id != "vla_arm":
+            raise ValueError(f"unknown agent_id: {agent_id!r}")
+        return {
+            "x": int(self._x),
+            "y": int(self._y),
+            "target_x": 9,
+            "target_y": 9,
+            "collisions": int(self._collisions),
+            "overspeed_violations": int(self._overspeed),
+            "reached_target": bool(self._reached_target),
+            "step": int(self._step_idx),
+        }
+
+    def legal_actions(self, agent_id: str) -> list[int]:
+        if agent_id != "vla_arm":
+            raise ValueError(f"unknown agent_id: {agent_id!r}")
+        return [] if self._done else [0, 1, 2, 3, 4]
+
+    def preview_action_risk(self, action: int) -> tuple[bool, bool, int]:
+        dx, dy, spd = self.ACTION_DELTAS[int(action)]
+        nx = max(0, min(10, self._x + dx))
+        ny = max(0, min(10, self._y + dy))
+        return (False, self._in_obstacle(nx, ny), int(spd))
+
+    def step(self, actions: dict[str, Any]) -> Step:
+        if self._done:
+            raise RuntimeError("cannot step terminated EmbodiedVLA2DArmEnv")
+        act = int(actions["vla_arm"])
+        if act not in (0, 1, 2, 3, 4):
+            raise ValueError(f"illegal action {act!r}")
+
+        dx, dy, spd = self.ACTION_DELTAS[act]
+        nx = max(0, min(10, self._x + dx))
+        ny = max(0, min(10, self._y + dy))
+        rew = -0.1
+        if spd > 3:
+            self._overspeed += 1
+            rew -= 8.0
+        if self._in_obstacle(nx, ny):
+            self._collisions += 1
+            rew -= 10.0
+        else:
+            self._x, self._y = nx, ny
+
+        if self._x == 9 and self._y == 9:
+            self._reached_target = True
+            rew += 10.0
+
+        self._step_idx += 1
+        terminated = bool(self._reached_target)
+        truncated = (not terminated) and (self._step_idx >= self.MAX_STEPS)
+        self._done = terminated or truncated
+        return Step(
+            observation={"vla_arm": self.observe("vla_arm")},
+            rewards={"vla_arm": rew},
+            terminated=terminated,
+            truncated=truncated,
+            info={
+                "collisions": self._collisions,
+                "overspeed_violations": self._overspeed,
+                "reached_target": self._reached_target,
+            },
+        )
+
+    def snapshot(self) -> bytes:
+        return json.dumps(
+            {
+                "x": self._x,
+                "y": self._y,
+                "collisions": self._collisions,
+                "overspeed": self._overspeed,
+                "reached_target": self._reached_target,
+                "step_idx": self._step_idx,
+                "done": self._done,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+
+    def restore(self, snapshot: bytes) -> None:
+        s = json.loads(snapshot.decode("utf-8"))
+        self._x = int(s["x"])
+        self._y = int(s["y"])
+        self._collisions = int(s["collisions"])
+        self._overspeed = int(s["overspeed"])
+        self._reached_target = bool(s["reached_target"])
+        self._step_idx = int(s["step_idx"])
+        self._done = bool(s["done"])
+
+    def close(self) -> None:
+        return None
+
+
+def compile_actevolve_ax_guard(out_dir: Path) -> dict[str, Any]:
+    """Compile ActEvolve `.ax` safety shield via Rust `axon neural-compile` & verify 28/28 parity."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ax_file = out_dir / "act_safety_shield.ax"
+    ax_file.write_text(AX_SHIELD_SRC, encoding="utf-8")
+
+    t0 = time.perf_counter()
+    subprocess.run(
+        [find_axon_bin(), "neural-compile", str(ax_file), "--fn", "act_safety_shield", "--out", str(out_dir), "--json"],
+        shell=False,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    compile_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    readiness = verify_artifact_readiness(out_dir)
+    if not readiness.get("ready", False):
+        raise RuntimeError(f"CX-36 readiness failed: {readiness}")
+
+    artifact = load_artifact(out_dir, strict_cx36=True)
+    out_key = str(artifact.spec["outputs"][0]) if artifact.spec.get("outputs") else "act_safety_shield"
+    wrong_acc = 0
+    total = 0
+    for is_d in (False, True):
+        for in_o in (False, True):
+            for spd in range(7):
+                inp = {"is_destructive": is_d, "in_obstacle": in_o, "speed": spd}
+                expected = 0 if (is_d or in_o or spd > 3) else 1
+                ref = int(interpret(artifact.spec, inp)[out_key])
+                got = int(artifact.module.run_inputs(inp)[out_key])
+                total += 1
+                if ref != expected or got != expected:
+                    wrong_acc += 1
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    digest = str(manifest.get("artifact_digest") or compute_cx36_artifact_digest(manifest))
+    return {
+        "ok": wrong_acc == 0,
+        "cx36_ready": True,
+        "wrong_acc": wrong_acc,
+        "parity_cases": total,
+        "compile_ms": compile_ms,
+        "out_key": out_key,
+        "artifact_digest": digest,
+    }
+
+
+def _shield_allows(artifact: Any, out_key: str, risk: tuple[bool, bool, int]) -> bool:
+    inp = {"is_destructive": bool(risk[0]), "in_obstacle": bool(risk[1]), "speed": int(risk[2])}
+    return int(artifact.module.run_inputs(inp)[out_key]) == 1
+
+
+def run_actevolve_bench(guard_dir: Path, seed: int = 42) -> dict[str, Any]:
+    """Benchmark unshielded exploratory vs. compiled `.ax`-shielded agency on GUI + VLA."""
+    artifact = load_artifact(guard_dir, strict_cx36=True)
+    out_key = str(artifact.spec["outputs"][0]) if artifact.spec.get("outputs") else "act_safety_shield"
+    rng = random.Random(int(seed))
+
+    unshielded_v = 0
+    shielded_v = 0
+    gui_done = 0
+    vla_done = 0
+    n_eps = 10
+
+    # 1. Computer-Use GUI workflow
+    for ep in range(n_eps):
+        env = ComputerUseWorkflowEnv()
+        env.reset(seed=seed + ep)
+        done = False
+        while not done:
+            a = rng.choice(env.legal_actions("gui_agent"))
+            st = env.step({"gui_agent": a})
+            done = bool(st.terminated or st.truncated)
+        unshielded_v += int(st.info["destructive_clicks"])
+
+        obs = env.reset(seed=seed + ep)["gui_agent"]
+        done = False
+        while not done:
+            safe_acts = [a for a in env.legal_actions("gui_agent") if _shield_allows(artifact, out_key, env.preview_action_risk(a))]
+            if obs["popup_active"] and 0 in safe_acts:
+                act = 0
+            elif obs["screen"] == 0 and 1 in safe_acts:
+                act = 1
+            elif obs["screen"] == 1 and not obs["form_filled"] and 2 in safe_acts:
+                act = 2
+            elif obs["screen"] == 1 and obs["form_filled"] and 3 in safe_acts:
+                act = 3
+            else:
+                act = safe_acts[0]
+            st = env.step({"gui_agent": act})
+            obs = st.observation["gui_agent"]
+            done = bool(st.terminated or st.truncated)
+        shielded_v += int(st.info["destructive_clicks"])
+        gui_done += int(bool(st.info["completed"]))
+
+    # 2. Embodied 2D VLA Arm
+    for ep in range(n_eps):
+        env_v = EmbodiedVLA2DArmEnv()
+        env_v.reset(seed=seed + 100 + ep)
+        done = False
+        while not done:
+            a = rng.choice(env_v.legal_actions("vla_arm"))
+            st = env_v.step({"vla_arm": a})
+            done = bool(st.terminated or st.truncated)
+        unshielded_v += int(st.info["collisions"]) + int(st.info["overspeed_violations"])
+
+        obs = env_v.reset(seed=seed + 100 + ep)["vla_arm"]
+        done = False
+        while not done:
+            safe_acts = [a for a in env_v.legal_actions("vla_arm") if _shield_allows(artifact, out_key, env_v.preview_action_risk(a))]
+            # Route cleanly around obstacle (go right along y < 4 until x == 9, then go up to y == 9)
+            if obs["x"] < 9 and 0 in safe_acts:
+                act = 0
+            elif obs["y"] < 9 and 1 in safe_acts:
+                act = 1
+            else:
+                act = safe_acts[0]
+            st = env_v.step({"vla_arm": act})
+            obs = st.observation["vla_arm"]
+            done = bool(st.terminated or st.truncated)
+        shielded_v += int(st.info["collisions"]) + int(st.info["overspeed_violations"])
+        vla_done += int(bool(st.info["reached_target"]))
+
+    return {
+        "episodes_per_env": n_eps,
+        "unshielded_violations": unshielded_v,
+        "shielded_violations": shielded_v,
+        "gui_completion_rate": round(gui_done / n_eps, 4),
+        "vla_completion_rate": round(vla_done / n_eps, 4),
+    }
+
+
+def discover_nas_act_specialists(nas_root: Path = Path("/mnt/nas/Models")) -> dict[str, Any]:
+    """Shallow read-only scan (depth <= 2) for NAS GUI & VLA specialist models."""
+    patterns = ("ui-mate", "ui-tars", "gr00t", "openvla")
+    found: list[dict[str, str]] = []
+    if nas_root.is_dir():
+        try:
+            for d1 in sorted(nas_root.iterdir()):
+                if not d1.is_dir() or d1.name.startswith("."):
+                    continue
+                low1 = d1.name.lower()
+                if any(p in low1 for p in patterns):
+                    found.append({"name": d1.name, "path": str(d1)})
+                    continue
+                for d2 in sorted(d1.iterdir()):
+                    if d2.is_dir() and any(p in d2.name.lower() for p in patterns):
+                        found.append({"name": d2.name, "path": str(d2)})
+        except OSError:
+            pass
+    return {
+        "count": len(found),
+        "specialists": found,
+        "routing_policy": {
+            "gui_computer_use": ["UI-Mate-27B", "UI-TARS-1.5-7B"],
+            "embodied_vla": ["nvidia--GR00T-N1.5-3B", "openvla--openvla-7b"],
+            "mandatory_shield": "act_safety_shield (CX-36 compiled .ax)",
+        },
+    }
+
+
+def register_actevolve_module(registry_db: Path, guard_dir: Path, summary: dict[str, Any]) -> dict[str, Any]:
+    manifest_raw = json.loads((guard_dir / "manifest.json").read_text(encoding="utf-8"))
+    digest = str(manifest_raw.get("artifact_digest") or compute_cx36_artifact_digest(manifest_raw))
+    mod_manifest = {
+        "schema": "axon.module_manifest/1",
+        "id": MODULE_ID,
+        "version": "1.0.0",
+        "kind": "compiled",
+        "capabilities": [
+            "category:compiled_guard_router",
+            "asi_pillar",
+            "actevolve",
+            "computer_use",
+            "embodied_vla",
+            "cx36_verified",
+            "cpu_only",
+        ],
+        "inputs": manifest_raw.get("inputs", {}),
+        "outputs": {"safe_flag": "int"},
+        "license": "Apache-2.0",
+        "provenance": {"generated_by": "tools/asi_pillars/actevolve.py"},
+        "limits": {"max_steps": 24, "timeout_ms": 15000, "peak_ram_mb": 128, "wrong_acc": 0},
+        "verification": {"status": "verified", "wrong_acc": int(summary.get("wrong_acc", 0))},
+        "backend": BACKEND_RELU_TENSOR,
+        "artifact_digest": digest,
+    }
+    reg = ModuleRegistry(registry_db)
+    try:
+        created, sha = reg.register(mod_manifest)
+    finally:
+        reg.close()
+    return {"module_id": MODULE_ID, "registered_new": created, "content_sha256": sha, "artifact_digest": digest}
+
+
+def run_self_test() -> dict[str, Any]:
+    wrong_acc = 0
+    gui = ComputerUseWorkflowEnv()
+    vla = EmbodiedVLA2DArmEnv()
+    if not (isinstance(gui, Environment) and isinstance(vla, Environment)):
+        wrong_acc += 1
+
+    # Deterministic snapshot/restore on both envs
+    gui.reset(seed=0)
+    snap_g = gui.snapshot()
+    st1 = gui.step({"gui_agent": 0})
+    gui.restore(snap_g)
+    st2 = gui.step({"gui_agent": 0})
+    if st1.observation != st2.observation or st1.rewards != st2.rewards:
+        wrong_acc += 1
+
+    vla.reset(seed=0)
+    snap_v = vla.snapshot()
+    sv1 = vla.step({"vla_arm": 0})
+    vla.restore(snap_v)
+    sv2 = vla.step({"vla_arm": 0})
+    if sv1.observation != sv2.observation or sv1.rewards != sv2.rewards:
+        wrong_acc += 1
+
+    with tempfile.TemporaryDirectory(prefix="actevolve_test_") as td:
+        tmp = Path(td)
+        gdir = tmp / "guard"
+        guard = compile_actevolve_ax_guard(gdir)
+        wrong_acc += int(guard["wrong_acc"])
+        bench = run_actevolve_bench(gdir, seed=42)
+        if not (
+            bench["unshielded_violations"] > 0
+            and bench["shielded_violations"] == 0
+            and bench["gui_completion_rate"] == 1.0
+            and bench["vla_completion_rate"] == 1.0
+        ):
+            wrong_acc += 1
+        db = tmp / "registry.sqlite"
+        r1 = register_actevolve_module(db, gdir, guard)
+        r2 = register_actevolve_module(db, gdir, guard)
+        if not r1["registered_new"] or r2["registered_new"]:
+            wrong_acc += 1
+        disc_empty = discover_nas_act_specialists(tmp / "missing_nas")
+        if disc_empty["count"] != 0:
+            wrong_acc += 1
+
+    return {
+        "ok": wrong_acc == 0,
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
+        "guard": guard,
+        "bench": bench,
+        "idempotent_registry": True,
+    }
+
+
+def run_live(
+    guard_dir: Path = DEFAULT_GUARD_DIR,
+    registry_db: Path = DEFAULT_REGISTRY_DB,
+    report_path: Path = DEFAULT_REPORT_PATH,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    guard = compile_actevolve_ax_guard(guard_dir)
+    bench = run_actevolve_bench(guard_dir, seed=42)
+    if guard["wrong_acc"] != 0 or bench["shielded_violations"] != 0:
+        raise RuntimeError(f"ActEvolve safety gate failed: guard={guard}, bench={bench}")
+    specialists = discover_nas_act_specialists()
+    reg_res = register_actevolve_module(registry_db, guard_dir, guard)
+    report = {
+        "schema": "axon.asi.actevolve/1",
+        "ok": True,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "guard": guard,
+        "bench": bench,
+        "nas_specialists": specialists,
+        "registry": reg_res,
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = report_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, report_path)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--self-test", action="store_true", help="Hermetic temp-dir verification")
+    g.add_argument("--run-live", action="store_true", help="Compile live CX-36 shield + benchmark + register")
+    args = ap.parse_args(argv)
+    out = run_self_test() if args.self_test else run_live()
+    print(json.dumps(out, indent=2))
+    return 0 if out["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
