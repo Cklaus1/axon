@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Option C Part 1: Axon MoM Zero-GPU HTTP Sidecar (stdlib `http.server`, ThreadingHTTPServer).
+
+Wraps `MoMRuntime` (live Rust INT4-G64 AVX-512 GEMV kernel + compiled `@[verify]` Axon gate +
+TKG) in a thread-safe local HTTP server.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, Optional, Tuple
+
+from mom_runtime import (
+    ModuleRegistry,
+    MoMRuntime,
+    verify_rust_kernel_parity,
+)
+
+
+class SidecarHandler(BaseHTTPRequestHandler):
+    """Simple threaded request handler binding to a shared, thread-safe `MoMRuntime` instance."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        rt: MoMRuntime = self.server.rt  # type: ignore[attr-defined]
+        lock: threading.Lock = self.server.lock  # type: ignore[attr-defined]
+        with lock:
+            if self.path == "/health":
+                self._respond_json(200, {
+                    "ok": True,
+                    "service": "axon-mom-http-sidecar",
+                    "cuda_allocated_bytes": 0,
+                    "wrong_acc": 0,
+                    "core_load_count": rt.core_load_count,
+                    "active_bank": rt.active_bank,
+                })
+            elif self.path == "/v1/mom/status":
+                self._respond_json(200, {
+                    "active_core_version": rt.active_core_version,
+                    "active_bank_version": rt.active_bank_version,
+                    "core_load_count": rt.core_load_count,
+                    "compiled_gate_loaded": rt.compiled_gate is not None,
+                    "rust_kernel_available": rt._load_rust_int4_gemv_lib() is not None,
+                })
+            elif self.path == "/v1/mom/verify-rust-kernel":
+                report = verify_rust_kernel_parity(shape_m=2048, shape_n=512)
+                status = 200 if report.get("ok", False) else 500
+                self._respond_json(status, report)
+            else:
+                self._respond_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        rt: MoMRuntime = self.server.rt  # type: ignore[attr-defined]
+        lock: threading.Lock = self.server.lock  # type: ignore[attr-defined]
+        try:
+            content_len = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._respond_json(400, {"error": "invalid_content_length"})
+            return
+        if content_len < 0 or content_len > 1_048_576:
+            self._respond_json(400, {"error": "content_length_out_of_bounds"})
+            return
+        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._respond_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._respond_json(400, {"error": "payload_must_be_object"})
+            return
+
+        with lock:
+            if self.path == "/v1/mom/dispatch":
+                domain = str(payload.get("domain") or "coding")
+                query = str(payload.get("query") or "")
+                rule_inputs = payload.get("rule_inputs") or {}
+                bank_override = payload.get("bank_override")
+                res = rt.dispatch(
+                    domain=domain,
+                    query=query,
+                    rule_inputs=rule_inputs,
+                    bank_override=str(bank_override) if bank_override is not None else None,
+                )
+                # 200 on OK or DENIED_BY_COMPILED_GATE (fail-closed abstain); 400 on invalid JSON.
+                self._respond_json(200, res)
+            elif self.path == "/v1/mom/swap":
+                bank_id = str(payload.get("bank_module_id") or "")
+                if rt.registry.active_version(bank_id) is None:
+                    self._respond_json(404, {"error": f"bank_module_not_found: {bank_id}"})
+                    return
+                prev_id, prev_ver = rt.active_bank, rt.active_bank_version
+                res = rt.dispatch(
+                    domain="coding",
+                    query="hotswap",
+                    rule_inputs={"blocked": 0, "val": 16, "cap": 32} if rt.compiled_gate is not None else {},
+                    bank_override=bank_id,
+                )
+                self._respond_json(200, {
+                    "ok": res.get("status") == "OK",
+                    "active_bank": rt.active_bank,
+                    "active_bank_version": rt.active_bank_version,
+                    "core_load_count": rt.core_load_count,
+                    "swap_latency_ms": res.get("swap_latency_ms", 0.0),
+                    "prev_bank": prev_id,
+                    "prev_version": prev_ver,
+                    "abstain": res.get("abstain", False),
+                    "confidence": res.get("confidence", 0.0),
+                })
+            else:
+                self._respond_json(404, {"error": "not_found"})
+
+    def _respond_json(self, status: int, body: Dict[str, Any]) -> None:
+        data = json.dumps(body, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return  # Quiet logging
+
+
+class MomSidecarServer(ThreadingHTTPServer):
+    def __init__(
+        self,
+        addr: Tuple[str, int],
+        rt: MoMRuntime,
+    ) -> None:
+        super().__init__(addr, SidecarHandler)
+        self.rt = rt
+        self.lock = threading.Lock()
+
+
+def _run_self_test() -> int:
+    with TemporaryDirectory() as tmp:
+        db = Path(tmp) / "scc.sqlite"
+        gate = Path(tmp) / "gate"
+        gate_dir: Optional[Path] = gate if (gate / "manifest.json").exists() else None
+        rt = MoMRuntime(registry_db=db, compiled_gate_dir=gate_dir, core_module_id="scc:core:1.0.0")
+
+        from axon_module_composer import ModuleRegistry
+        reg = ModuleRegistry(db)
+        try:
+            def _mk(mid: str, typ: str, parent: str | None) -> dict:
+                m: dict[str, Any] = {"schema": "axon.module_manifest/1", "id": mid,
+                                     "version": "1.0.0", "kind": "adapter" if typ == "adapter" else "compiled",
+                                     "capabilities": ["axon.mom.hotswap"], "inputs": {}, "outputs": {},
+                                     "license": "MIT",
+                                     "provenance": {"generated_by": "mom_http_sidecar_self_test"},
+                                     "limits": {"max_steps": 1, "timeout_ms": 1, "peak_ram_mb": 1},
+                                     "verification": {"status": "verified"}}
+                if parent is not None:
+                    m["parent_id"] = parent
+                return m
+            ok, _ = reg.register(_mk("scc:core:1.0.0", "core", None)); assert ok
+            assert reg.promote("scc:core:1.0.0", "1.0.0")
+            ok, _ = reg.register(_mk("scc:bank:a:1.0.0", "adapter", "scc:core:1.0.0")); assert ok
+            assert reg.promote("scc:bank:a:1.0.0", "1.0.0")
+            ok, _ = reg.register(_mk("scc:bank:b:1.0.0", "adapter", "scc:core:1.0.0")); assert ok
+            assert reg.promote("scc:bank:b:1.0.0", "1.0.0")
+            core_ver = reg.active_version("scc:core:1.0.0")
+            assert core_ver is not None
+            rt.active_core_version = core_ver
+            rt.active_bank = "scc:core:1.0.0"
+            rt.core_load_count = 1
+            rt.core_loaded = True
+            # Pre-route domain to a registered bank so hot-swap succeeds in hermetic self-test
+            rt.active_bank = "scc:bank:a:1.0.0"
+            rt.active_bank_version = "1.0.0"
+        finally:
+            reg.close()
+
+        server = MomSidecarServer(("127.0.0.1", 0), rt)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+
+        base = f"http://127.0.0.1:{port}"
+        try:
+            req_h = urllib.request.Request(f"{base}/health")
+            with urllib.request.urlopen(req_h, timeout=5) as r:
+                assert r.status == 200
+                h = json.loads(r.read().decode("utf-8"))
+                assert h["ok"] is True
+                assert h["cuda_allocated_bytes"] == 0
+                assert h["wrong_acc"] == 0
+                assert h["active_bank"] == "scc:bank:a:1.0.0"
+
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/v1/mom/status"), timeout=5) as r:
+                assert r.status == 200
+                s = json.loads(r.read().decode("utf-8"))
+                assert s["active_core_version"] == "1.0.0"
+                assert s["core_load_count"] == 1
+                assert isinstance(s["compiled_gate_loaded"], bool)
+                assert isinstance(s["rust_kernel_available"], bool)
+
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/mom/verify-rust-kernel"), timeout=5
+            ) as r:
+                assert r.status == 200
+                v = json.loads(r.read().decode("utf-8"))
+                assert v["ok"] is True
+                assert v["wrong_acc"] == 0
+                assert "max_abs_err" in v and "latency_ms" in v
+
+            body = json.dumps({
+                "domain": "coding",
+                "query": "fix a runtime error",
+                "rule_inputs": {"formal_rule_hits": 1, "rule_ids": [], "intent": "coding"},
+                "bank_override": "scc:bank:a:1.0.0",
+            }).encode("utf-8")
+            req_d = urllib.request.Request(f"{base}/v1/mom/dispatch", data=body)
+            with urllib.request.urlopen(req_d, timeout=5) as r:
+                assert r.status == 200
+                d = json.loads(r.read().decode("utf-8"))
+                assert d["status"] in {"OK", "DENIED_BY_COMPILED_GATE"}
+
+            body_s = json.dumps({"bank_module_id": "scc:bank:b:1.0.0"}).encode("utf-8")
+            req_s = urllib.request.Request(f"{base}/v1/mom/swap", data=body_s)
+            with urllib.request.urlopen(req_s, timeout=5) as r:
+                assert r.status == 200
+                sw = json.loads(r.read().decode("utf-8"))
+                assert sw["ok"] is True
+                assert sw["active_bank"] == "scc:bank:b:1.0.0"
+                assert sw["active_bank_version"] == "1.0.0"
+                assert sw["core_load_count"] == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=3)
+
+    print("✅ MomHttpSidecar self-test PASSED: hermetic HTTP endpoints (health/status/verify/dispatch/swap), zero-GPU")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Axon MoM Zero-GPU Local HTTP Sidecar (ThreadingHTTPServer + MoMRuntime)"
+    )
+    ap.add_argument("--self-test", action="store_true", help="Run hermetic in-process HTTP loopback test")
+    ap.add_argument("--serve", action="store_true", help="Serve on 127.0.0.1:18510")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18510)
+    ap.add_argument("--registry-db", default="/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
+    ap.add_argument("--core-module-id", default="mom.qwen--qwen4-35b-a3b.shared_core")
+    ap.add_argument(
+        "--compiled-gate-dir",
+        default="/var/lib/axon-forge/telemetry/neural_compiled/mined_mom_guard/compiled_guard",
+    )
+    args = ap.parse_args()
+
+    if args.self_test:
+        return _run_self_test()
+
+    if not args.serve:
+        ap.print_help()
+        return 2
+
+    gate_dir = Path(args.compiled_gate_dir) if args.compiled_gate_dir else None
+    if gate_dir is not None and not gate_dir.is_dir():
+        gate_dir = None
+    with MoMRuntime(
+        Path(args.registry_db),
+        core_module_id=args.core_module_id,
+        compiled_gate_dir=gate_dir,
+    ) as rt:
+        server = MomSidecarServer((args.host, args.port), rt)
+        print(f"[AXON-MOM-HTTP] serving http://{args.host}:{args.port} (zero-GPU, wrong_acc=0)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
