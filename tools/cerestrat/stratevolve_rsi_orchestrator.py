@@ -16,9 +16,11 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -130,17 +132,71 @@ def sync_dpo_to_master(src_paths: list[Path], master_path: Path) -> dict[str, An
     return {"scanned": scanned, "added": added, "skipped_dup": skipped_dup, "total_master": total, "wrong_acc": 0, "cuda_allocated_bytes": 0}
 
 
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_MASTER_DPO = DEFAULT_INTAKE_DIR / "cereworld_35b_loopgate_dpo_master.jsonl"
+DEFAULT_NAS_CKPT_DIR = Path("/mnt/nas/Models/cerestrat-dreamers")
+DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
 def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) -> dict[str, Any]:
-    """Loop B: Connect-4 compounding + ops co-evolution promotion gate."""
-    c4 = run_connect4_compounding(Path(ckpt_dir), generations=2, holdout_pairs=1, seed=int(seed))
-    ops = run_ops_coevolution(Path(work_dir) / "ops", holdout_eps=1, seed=int(seed))
+    """Loop B: Connect-4 compounding + ops co-evolution strict monotonic promotion gate."""
+    c4_work = Path(work_dir) / "c4_challenger"
+    ops_work = Path(work_dir) / "ops_challenger"
+    c4 = run_connect4_compounding(c4_work, generations=2, holdout_pairs=1, seed=int(seed))
+    ops = run_ops_coevolution(ops_work, holdout_eps=2, seed=int(seed))
     wrong_acc = int(c4.get("wrong_acc", 0)) + int(ops.get("wrong_acc", 0))
-    ops_promoted = bool(ops.get("generations", [{}])[-1].get("promoted", False)) if ops.get("generations") else False
-    c4_promoted = bool(c4.get("generations", [{}])[-1].get("promoted", True)) if c4.get("generations") else False
+
+    state_path = Path(ckpt_dir) / "champion_state.json"
+    inc = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    inc_c4_elo = float(inc.get("c4_dual_elo", 0.0))
+    inc_ops_elo = float(inc.get("ops_elo", 0.0))
+
+    c4_gens = c4.get("generations") or []
+    ops_gens = ops.get("generations") or []
+    best_c4 = max(c4_gens, key=lambda g: float(g.get("dual_elo", 0.0))) if c4_gens else {}
+    best_ops = max(ops_gens, key=lambda g: float(g.get("elo", 0.0))) if ops_gens else {}
+    cand_c4_elo = float(best_c4.get("dual_elo", 0.0))
+    cand_ops_elo = float(best_ops.get("elo", 0.0))
+
+    c4_promoted = False
+    ops_promoted = False
+    if wrong_acc == 0 and cand_c4_elo > inc_c4_elo:
+        src_c4 = Path(str(best_c4.get("checkpoint", "")))
+        if src_c4.is_file():
+            _atomic_copy_file(src_c4, Path(ckpt_dir) / "connect4" / "connect4_gen_001.safetensors")
+            inc["c4_dual_elo"] = round(cand_c4_elo, 2)
+            c4_promoted = True
+    if wrong_acc == 0 and cand_ops_elo > inc_ops_elo and int(best_ops.get("sla_violations", 0)) == 0:
+        src_ops = Path(str(best_ops.get("checkpoint", "")))
+        if src_ops.is_file():
+            _atomic_copy_file(src_ops, Path(ckpt_dir) / "multiagent_ops" / "ops_belief_gen_001.safetensors")
+            inc["ops_elo"] = round(cand_ops_elo, 2)
+            ops_promoted = True
+
+    if c4_promoted or ops_promoted:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_st = state_path.with_suffix(".json.tmp")
+        tmp_st.write_text(json.dumps(inc, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_st, state_path)
+
     return {
-        "loop": "B", "ok": wrong_acc == 0 and c4_promoted and ops_promoted,
-        "promoted": bool(c4_promoted and ops_promoted), "connect4": c4, "ops": ops,
-        "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0,
+        "loop": "B",
+        "ok": wrong_acc == 0,
+        "c4_promoted": c4_promoted,
+        "ops_promoted": ops_promoted,
+        "c4_candidate_elo": round(cand_c4_elo, 2),
+        "c4_incumbent_elo": round(float(inc.get("c4_dual_elo", inc_c4_elo)), 2),
+        "ops_candidate_elo": round(cand_ops_elo, 2),
+        "ops_incumbent_elo": round(float(inc.get("ops_elo", inc_ops_elo)), 2),
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
     }
 
 
@@ -204,23 +260,59 @@ def run_loop_d_byod_guard(work_dir: Path, seed: int = 42, spec: dict[str, Any] |
             "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0}
 
 
-def run_all_loops(work_dir: Path, seed: int = 42, src_paths: list[Path] | None = None,
-                  master_path: Path | None = None) -> dict[str, Any]:
+def run_all_loops(
+    work_dir: Path,
+    seed: int = 42,
+    src_paths: list[Path] | None = None,
+    master_path: Path | None = None,
+    ckpt_dir: Path | None = None,
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     src_paths = src_paths or [work_dir / n for n in DEFAULT_SRC_NAMES]
     master_path = master_path or (work_dir / "cerestrat_dpo_master.jsonl")
+    ckpt_dir = ckpt_dir or (work_dir / "ckpt")
     a = sync_dpo_to_master(src_paths, master_path)
-    b = run_loop_b_promotion_gate(work_dir / "ckpt", work_dir, seed)
+    b = run_loop_b_promotion_gate(ckpt_dir, work_dir, seed)
     c = run_loop_c_leagues(work_dir, seed)
-    try:
-        d = run_loop_d_byod_guard(work_dir, seed)
-    except Exception as exc:  # axon binary unavailable in hermetic envs
-        d = {"loop": "D", "ok": False, "skipped": True, "error": str(exc), "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    mut_spec = _default_guard_spec()
+    mut_spec["domain_id"] = f"byod.rsi_epoch_{int(seed) % 10000}"
+    mut_spec["hard_constraints"][0]["value"] = 12 + (int(seed) % 10)
+    mut_spec["hard_constraints"][1]["value"] = 72 + (int(seed) % 12)
+    d = run_loop_d_byod_guard(work_dir, seed, spec=mut_spec)
     wrong_acc = int(a["wrong_acc"]) + int(b["wrong_acc"]) + int(c["wrong_acc"]) + int(d["wrong_acc"])
-    return {"ok": wrong_acc == 0 and bool(b["ok"]) and bool(c["ok"]) and bool(d.get("ok")),
-            "loop_a": a, "loop_b": b, "loop_c": c, "loop_d": d,
-            "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0}
+    receipt = {
+        "schema": "axon.stratevolve.rsi_orchestrator/1",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "seed": int(seed),
+        "ok": wrong_acc == 0 and bool(b["ok"]) and bool(c["ok"]) and bool(d.get("ok")),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "loop_a": a,
+        "loop_b": b,
+        "loop_c": {
+            "ok": c["ok"],
+            "wrong_acc": c["wrong_acc"],
+            "kuhn_cfr100_nash_conv": (c["kuhn_poker"].get("nash_conv") or {}).get("cfr_plus_100"),
+        },
+        "loop_d": {
+            "ok": d["ok"],
+            "domain_id": mut_spec["domain_id"],
+            "cx36_ready": bool((d.get("guard") or {}).get("cx36_ready")),
+            "allowed": d["allowed"],
+            "blocked": d["blocked"],
+            "wrong_acc": d["wrong_acc"],
+        },
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
+    }
+    if ledger_path is not None:
+        lp = Path(ledger_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+    return receipt
 
 
 def _self_test() -> dict[str, Any]:
@@ -261,14 +353,24 @@ def _self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="StratEvolve unified 4-loop RSI orchestrator (CPU-only)")
-    ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--work-dir", type=Path, default=None)
-    ap.add_argument("--seed", type=int, default=42)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--self-test", action="store_true", help="Hermetic temp-dir test (never touches live paths)")
+    g.add_argument("--run-live", action="store_true", help="Live 4-loop epoch against intake, NAS champions & ledger")
+    ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args(argv)
     if args.self_test:
         out = _self_test()
     else:
-        out = run_all_loops(args.work_dir or Path(tempfile.mkdtemp(prefix="stratevolve_rsi_")), seed=args.seed)
+        live_seed = int(args.seed) if args.seed is not None else int(time.time()) % 1_000_000
+        with tempfile.TemporaryDirectory(prefix="stratevolve_rsi_live_") as td:
+            out = run_all_loops(
+                Path(td),
+                seed=live_seed,
+                src_paths=[DEFAULT_INTAKE_DIR / n for n in DEFAULT_SRC_NAMES],
+                master_path=DEFAULT_MASTER_DPO,
+                ckpt_dir=DEFAULT_NAS_CKPT_DIR,
+                ledger_path=DEFAULT_LEDGER_PATH,
+            )
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("ok") and out.get("wrong_acc") == 0 else 1
 
