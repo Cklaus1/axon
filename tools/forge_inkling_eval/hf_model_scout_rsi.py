@@ -30,6 +30,7 @@ DEFAULT_NAS_DIR = Path("/mnt/nas/Models/hf-scout")
 DEFAULT_HF_CACHE_DIR = Path("/mnt/nas/Models/.hf_cache")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/HF_MODEL_SCOUT_LEDGER.jsonl")
 DEFAULT_GATED_QUEUE_PATH = Path("/var/lib/axon-forge/telemetry/HF_GATED_APPROVAL_QUEUE.md")
+DEFAULT_GIANT_MOE_QUEUE_PATH = Path("/var/lib/axon-forge/telemetry/HF_GIANT_FRONTIER_MOE_QUEUE.jsonl")
 
 SLOT_UPGRADE_PATH: dict[str, str] = {
     "coding_moe": "teacher_distill",
@@ -146,11 +147,13 @@ def select_daily_downloads(
     seen_ids: set[str] | None = None,
     max_gb_per_day: float = 150.0,
     max_vram_gb: float = 64.0,
+    max_giant_nas_gb: float = 1200.0,
 ) -> dict[str, Any]:
     """Rank candidates, enforce dedup + VRAM + daily budget, and separate gated models."""
     seen = set(seen_ids or set())
     classified: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    giant_frontier_moe_queue: list[dict[str, Any]] = []
     batch_seen: set[str] = set()
 
     for meta in candidates:
@@ -178,7 +181,10 @@ def select_daily_downloads(
             gated_queue.append(item)
             continue
         if not item["vram_ok"]:
-            skipped.append({**item, "skip_reason": f"exceeds_vram_cap_{max_vram_gb:.1f}gb"})
+            if item["slot"] in ("coding_moe", "looped_arch") and float(item["size_gb"]) <= float(max_giant_nas_gb):
+                giant_frontier_moe_queue.append({**item, "upgrade_path": "nas_late_graft_harvest", "nas_lane": "giant_frontier_moe"})
+            else:
+                skipped.append({**item, "skip_reason": f"exceeds_vram_cap_{max_vram_gb:.1f}gb"})
             continue
         sz = float(item["size_gb"])
         if used_gb + sz > float(max_gb_per_day):
@@ -191,6 +197,7 @@ def select_daily_downloads(
         "schema": SCHEMA,
         "download_queue": download_queue,
         "gated_queue": gated_queue,
+        "giant_frontier_moe_queue": giant_frontier_moe_queue,
         "skipped": skipped,
         "planned_gb": round(used_gb, 2),
         "max_gb_per_day": float(max_gb_per_day),
@@ -221,6 +228,40 @@ def write_gated_approval_queue(gated_items: list[dict[str, Any]], out_path: Path
             path = item.get("upgrade_path", "skip")
             lines.append(f"- [ ] **{rid}** (`{sz:.1f} GiB`, slot=`{slot}`, track=`{path}`) — {url}")
     p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
+
+
+def write_giant_frontier_moe_queue(items: list[dict[str, Any]], out_path: Path | str = DEFAULT_GIANT_MOE_QUEUE_PATH, nas_dir: Path | str = DEFAULT_NAS_DIR) -> Path:
+    """Append giant frontier MoE models for NAS Late-Graft Harvesting."""
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    existing_repos: set[str] = set()
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    existing_repos.add(str(json.loads(line).get("repo_id", "")).strip())
+                except json.JSONDecodeError:
+                    pass
+    with p.open("a", encoding="utf-8") as fh:
+        for item in items:
+            rid = str(item.get("repo_id") or "").strip()
+            if not rid or rid in existing_repos:
+                continue
+            existing_repos.add(rid)
+            entry = {
+                "schema": SCHEMA,
+                "event": "giant_frontier_moe_queued",
+                "ts_utc": _utc_now_iso(),
+                "repo_id": rid,
+                "slot": item.get("slot"),
+                "size_gb": item.get("size_gb"),
+                "upgrade_path": item.get("upgrade_path", "nas_late_graft_harvest"),
+                "target_nas_dir": str(nas_dir),
+                "approval_url": item.get("approval_url", ""),
+            }
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
     return p
 
 
@@ -342,8 +383,10 @@ def run_daily_scout(
     nas_dir: Path | str = DEFAULT_NAS_DIR,
     ledger_path: Path | str = DEFAULT_LEDGER_PATH,
     gated_queue_path: Path | str = DEFAULT_GATED_QUEUE_PATH,
+    giant_moe_queue_path: Path | str = DEFAULT_GIANT_MOE_QUEUE_PATH,
     max_gb_per_day: float = 150.0,
     max_vram_gb: float = 64.0,
+    max_giant_nas_gb: float = 1200.0,
     limit: int = 25,
 ) -> dict[str, Any]:
     """Execute one daily HF scout pass: classify, gate-queue, optionally download to NAS, and log."""
@@ -354,13 +397,15 @@ def run_daily_scout(
         seen_ids=seen,
         max_gb_per_day=max_gb_per_day,
         max_vram_gb=max_vram_gb,
+        max_giant_nas_gb=max_giant_nas_gb,
     )
     write_gated_approval_queue(plan["gated_queue"], gated_queue_path)
+    write_giant_frontier_moe_queue(plan["giant_frontier_moe_queue"], giant_moe_queue_path, nas_dir=nas_dir)
 
     downloaded: list[dict[str, Any]] = []
     if download and plan["download_queue"]:
         os.environ["HF_HOME"] = str(DEFAULT_HF_CACHE_DIR)
-        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
         from huggingface_hub import snapshot_download  # type: ignore
 
         ndir = Path(nas_dir)
@@ -406,6 +451,7 @@ def run_daily_scout(
         "fetched_count": len(fetched),
         "download_queue_count": len(plan["download_queue"]),
         "gated_queue_count": len(plan["gated_queue"]),
+        "giant_frontier_moe_queue_count": len(plan["giant_frontier_moe_queue"]),
         "skipped_count": len(plan["skipped"]),
         "planned_gb": plan["planned_gb"],
         "downloaded": downloaded,
@@ -429,11 +475,15 @@ def _self_test() -> dict[str, Any]:
             nas_dir=tmp / "nas",
             ledger_path=tmp / "ledger.jsonl",
             gated_queue_path=tmp / "gated.md",
+            giant_moe_queue_path=tmp / "giant_moe.jsonl",
             max_gb_per_day=150.0,
             max_vram_gb=64.0,
         )
         assert res["download_queue_count"] == 3, res
         assert res["gated_queue_count"] == 1, res
+        assert res["giant_frontier_moe_queue_count"] == 1, res
+        qfile = (tmp / "giant_moe.jsonl").read_text(encoding="utf-8")
+        assert "huge/OverVram-700B" in qfile and "nas_late_graft_harvest" in qfile
         assert "https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy" in (tmp / "gated.md").read_text(encoding="utf-8")
         out1 = record_ab_outcome("apple/FLiTo", "flux2", "3d_video_sensory", {"lat_s": 0.2}, True, "5x faster 3D", ledger_path=tmp / "ledger.jsonl", lessons_md_path=tmp / "lessons.md")
         out2 = record_ab_outcome("apple/FLiTo", "flux2", "3d_video_sensory", {"lat_s": 0.2}, True, "duplicate", ledger_path=tmp / "ledger.jsonl", lessons_md_path=tmp / "lessons.md")
@@ -449,6 +499,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nas-dir", type=Path, default=DEFAULT_NAS_DIR)
     ap.add_argument("--ledger-path", type=Path, default=DEFAULT_LEDGER_PATH)
     ap.add_argument("--gated-queue-path", type=Path, default=DEFAULT_GATED_QUEUE_PATH)
+    ap.add_argument("--giant-moe-queue-path", type=Path, default=DEFAULT_GIANT_MOE_QUEUE_PATH)
+    ap.add_argument("--max-giant-nas-gb", type=float, default=1200.0)
     ap.add_argument("--max-gb-per-day", type=float, default=150.0)
     ap.add_argument("--max-vram-gb", type=float, default=64.0)
     ap.add_argument("--limit", type=int, default=25)
@@ -465,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
         nas_dir=args.nas_dir,
         ledger_path=args.ledger_path,
         gated_queue_path=args.gated_queue_path,
+        giant_moe_queue_path=args.giant_moe_queue_path,
+        max_giant_nas_gb=args.max_giant_nas_gb,
         max_gb_per_day=args.max_gb_per_day,
         max_vram_gb=args.max_vram_gb,
         limit=args.limit,
