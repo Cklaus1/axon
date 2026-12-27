@@ -2437,4 +2437,3 @@ mod test_wave8 {
         assert!(r_proxy_ok.passed, "fenced TMA load failed: {:?}", r_proxy_ok.diagnostics);
     }
 }
-

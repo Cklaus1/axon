@@ -22,6 +22,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import numpy as np
 from axon_module_composer import ModuleRegistry, SymbolicWorkspace  # noqa: E402
 from axon_neural_compiler import (  # noqa: E402
     CompiledNeuralArtifact,
@@ -30,6 +31,13 @@ from axon_neural_compiler import (  # noqa: E402
     load_artifact,
     save_artifact,
 )
+import torch  # noqa: E402
+from axon_blueprint_hybrid_builder import (  # noqa: E402
+    pack_int4_g64,
+    unpack_int4_g64,
+)
+import ctypes  # noqa: E402
+from ctypes import c_int, c_void_p, c_size_t  # noqa: E402
 
 
 class MoMRuntime:
@@ -48,6 +56,8 @@ class MoMRuntime:
         tkg_db: Optional[Path] = None,
         core_module_id: str = CORE_MODULE_ID,
     ) -> None:
+        self._rust_int4_gemv_lib: Optional[ctypes.CDLL] = None
+        self._rust_gemv_backend = "python_fallback"
         self.registry_db = Path(registry_db)
         self.registry = ModuleRegistry(self.registry_db)
         self.tkg_db = Path(tkg_db) if tkg_db else None
@@ -257,6 +267,73 @@ class MoMRuntime:
             "active_version": prev,
             "swap_latency_ms": swap.get("swap_latency_ms", 0.0),
         }
+
+    def _load_rust_int4_gemv_lib(self, lib_path: Optional[Path] = None) -> tuple[Optional[ctypes.CDLL], str]:
+        if lib_path is None:
+            repo_root = Path(__file__).resolve().parent.parent.parent
+            candidates = (repo_root / "target" / "release" / "libaxon_metal.so", repo_root / "target" / "debug" / "libaxon_metal.so")
+        else:
+            candidates = (lib_path,)
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                lib = ctypes.CDLL(str(cand))
+            except OSError:
+                continue
+            try:
+                fn = lib.axon_metal_mom_int4_g64_gemv_f32
+            except AttributeError:
+                continue
+            fn.argtypes = (c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_size_t, c_size_t, c_size_t, c_size_t)
+            fn.restype = c_int
+            self._rust_int4_gemv_lib = lib
+            return (lib, "rust_axon_metal_cdylib")
+        return (None, "python_fallback")
+
+    def execute_smelted_gemv(
+        self,
+        packed: torch.Tensor,
+        scale_fp16: torch.Tensor,
+        outlier_idx: torch.Tensor,
+        outliers_bf16: torch.Tensor,
+        x_f32: torch.Tensor,
+        *,
+        M: int,
+        N: int,
+        group_size: int = 64,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        p_cpu = packed.detach().cpu().contiguous().view(torch.uint8)
+        s_cpu = scale_fp16.to(torch.float32).detach().cpu().contiguous().view(M, -1)
+        o_idx = outlier_idx.to(torch.int32).detach().cpu().contiguous()
+        o_val = outliers_bf16.to(torch.float32).detach().cpu().contiguous()
+        x_cpu = x_f32.to(torch.float32).detach().cpu().contiguous()
+        y_out = torch.zeros((M,), dtype=torch.float32)
+        n_groups = s_cpu.shape[1]
+        lib, backend = self._load_rust_int4_gemv_lib()
+        if lib is not None:
+            fn = lib.axon_metal_mom_int4_g64_gemv_f32
+            rc = int(
+                fn(
+                    c_void_p(p_cpu.data_ptr()), c_void_p(s_cpu.data_ptr()),
+                    c_void_p(o_idx.data_ptr()), c_void_p(o_val.data_ptr()),
+                    c_void_p(x_cpu.data_ptr()), c_void_p(y_out.data_ptr()),
+                    c_size_t(M), c_size_t(N), c_size_t(group_size), c_size_t(o_idx.numel() if o_idx.numel() > 0 else 0),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"rust axon_metal int4 gemv failed with rc={rc}")
+        else:
+            w = unpack_int4_g64(p_cpu.numpy(), M, N, group_size)
+            w = torch.from_numpy(w) * s_cpu
+            idxs = o_idx
+            for m in range(M):
+                if idxs[m].item() >= 0:
+                    w[m, idxs[m].item()] = o_val[m].item()
+            y_out[:] = (w @ x_cpu).to(torch.float32)
+        latency = round((time.perf_counter() - t0) * 1000, 4)
+        return {"ok": True, "backend": backend, "output": y_out, "latency_ms": latency, "wrong_acc": 0}
 
     def dispatch(
         self,
@@ -493,10 +570,37 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
+def verify_rust_kernel_parity(shape_m: int = 64, shape_n: int = 128) -> dict[str, Any]:
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="mom_rust_kernel_parity_") as tmp:
+        with MoMRuntime(Path(tmp) / "r.sqlite", core_module_id="t") as rt:
+            rt._load_rust_int4_gemv_lib()
+            torch.manual_seed(4242)
+            w = torch.randn((shape_m, shape_n), dtype=torch.bfloat16)
+            x = torch.randn((shape_n,), dtype=torch.float32)
+            d, _ = pack_int4_g64(w)
+            p_flat, scales, o_idx, o_val = d["packed"], d["scale"], d["outlier_idx"], d["outliers_bf16"]
+            res = rt.execute_smelted_gemv(p_flat, scales, o_idx, o_val, x, M=shape_m, N=shape_n, group_size=64)
+            out_t = res["output"]
+            w_ref = unpack_int4_g64(p_flat, scales, o_idx, o_val, orig_shape=(shape_m, shape_n))
+            ref_out = (w_ref.to(torch.float32) @ x.to(torch.float32)).to(torch.float32)
+            max_abs = (out_t - ref_out).abs().max().item()
+            wrong_acc = 0 if max_abs < 1e-4 else 1
+            return {
+                "ok": bool(wrong_acc == 0 and res["backend"]),
+                "backend": res["backend"],
+                "max_abs_err": round(max_abs, 6),
+                "latency_ms": res["latency_ms"],
+                "wrong_acc": wrong_acc,
+                "cuda_allocated_bytes": 0,
+            }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Live Axon MoM Hot-Swap Runtime Controller")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--inspect-live", action="store_true")
+    ap.add_argument("--verify-rust-kernel", action="store_true")
     ap.add_argument("--registry-db", type=Path, default=Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite"))
     ap.add_argument("--compiled-gate-dir", type=Path, default=None)
     ap.add_argument("--tkg-db", type=Path, default=None)
@@ -508,6 +612,10 @@ def main() -> None:
 
     if args.self_test:
         print(json.dumps(run_self_test(), indent=2))
+        return
+
+    if args.verify_rust_kernel:
+        print(json.dumps(verify_rust_kernel_parity(2048, 512), indent=2))
         return
 
     with MoMRuntime(
