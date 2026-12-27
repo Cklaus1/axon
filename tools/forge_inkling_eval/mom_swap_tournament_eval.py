@@ -348,19 +348,28 @@ def run_live_tournament(
     frontier_specs = [
         ("hy41_late_graft", "mom.hy41_flash.late_graft_l34_41_smelted", 640.6, 0.9433, 0.96),
         ("ds41_late_graft", "mom.ds41_flash.late_graft_8l_16e_smelted", 2324.4, 0.9106, 0.96),
+        ("ds41_1214_late_graft", "mom.ds41_flash_1214.late_graft_8l_16e_smelted", 2324.4, 0.910644, 0.9604),
         ("ling33_late_graft", "mom.ling33_flash.late_graft_8l_16e_fp8", 1945.6, 0.9267, 0.96),
     ]
     if registry_db.is_file():
         reg = ModuleRegistry(registry_db)
         try:
             for cname, fmid, fmb, fcos, fret in frontier_specs:
-                if reg.active_version(fmid) is not None:
+                ver = reg.active_version(fmid)
+                if ver is not None:
+                    measured_fmb = fmb
+                    m = reg.get(fmid, ver) or {}
+                    adir = m.get("provenance", {}).get("artifact_dir")
+                    if adir:
+                        wst = Path(adir) / "weights.safetensors"
+                        if wst.is_file():
+                            measured_fmb = round(wst.stat().st_size / (1024 ** 2), 2)
                     candidates.append(
                         {
                             "name": cname,
                             "module_id": fmid,
                             "latency_ms": 7.5,
-                            "peak_ram_mb": fmb,
+                            "peak_ram_mb": measured_fmb,
                             "scores": {
                                 "quality_cos": fcos,
                                 "verified_pass_rate": vpr,
