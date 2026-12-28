@@ -556,6 +556,37 @@ impl PtxFnCtx {
                     ))),
                 }
             }
+            Expr::Cast { expr, target } => {
+                let (reg, ty) = self.emit_expr(expr)?;
+                let dst_ty = if target.is_float() {
+                    PolyType::F64
+                } else {
+                    PolyType::I64
+                };
+                Ok((self.coerce_to_new(&reg, ty, dst_ty), dst_ty))
+            }
+            Expr::Select {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let pred = self.emit_cond_pred(cond)?;
+                let (tr, tty) = self.emit_expr(then_expr)?;
+                let (er, ety) = self.emit_expr(else_expr)?;
+                if tty.is_float() || ety.is_float() {
+                    let tf = self.coerce_to_new(&tr, tty, PolyType::F64);
+                    let ef = self.coerce_to_new(&er, ety, PolyType::F64);
+                    let d = self.alloc_fd();
+                    let _ = writeln!(self.body, "    selp.f64 {d}, {tf}, {ef}, {pred};");
+                    Ok((d, PolyType::F64))
+                } else {
+                    let ti = self.coerce_to_new(&tr, tty, PolyType::I64);
+                    let ei = self.coerce_to_new(&er, ety, PolyType::I64);
+                    let d = self.alloc_rd();
+                    let _ = writeln!(self.body, "    selp.s64 {d}, {ti}, {ei}, {pred};");
+                    Ok((d, PolyType::I64))
+                }
+            }
             other => Err(PolyglotError::CodegenError(format!(
                 "direct PTX emitter unsupported expr {other:?}"
             ))),
@@ -701,5 +732,35 @@ mod tests {
                 art.ptx_text
             );
         }
+    }
+
+    #[test]
+    fn test_ptx_select_and_cast_dcfr_kernel() {
+        let py_src = "\
+def dcfr_step(regret: list[float], strat_sum: list[float], strat: list[float], n: int, weight: float) -> float:
+    i: int = 0
+    s: float = 0.0
+    while i < n:
+        r: float = regret[i]
+        p: float = r if r > 0.0 else 0.0
+        strat[i] = p
+        s += p
+        i += 1
+    i = 0
+    while i < n:
+        if s > 1e-12:
+            strat[i] = strat[i] / s
+        else:
+            strat[i] = 1.0 / float(n)
+        strat_sum[i] += weight * strat[i]
+        i += 1
+    return s
+";
+        let m = crate::frontend_python::parse_python("dcfr_ptx", py_src)
+            .expect("parse python dcfr");
+        let art = emit_direct_ptx(&m, "sm_120").expect("emit sm_120 PTX for select/cast");
+        assert!(art.ptx_text.contains(".target sm_120"));
+        assert!(art.ptx_text.contains("selp.f64"));
+        assert!(art.ptx_text.contains("cvt.rn.f64.s64"));
     }
 }
