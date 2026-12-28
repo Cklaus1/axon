@@ -980,7 +980,7 @@ def run_rsi_epoch(
                 cache_meta = build_real_layer_activation_cache(idx, model_dir=Path(model_dir), cache_dir=Path(cache_dir))
                 if cache_meta.get('ok'):
                     r = distill_real_layer_svd_mla(idx, Path(model_dir), Path(str(cache_meta['cache_path'])), kv_compress_ratio=4, min_cosine=min_cosine, out_dir=out_dir)
-                    if not r.get('promoted') and r.get('layer_type') == 'full_attention':
+                    if not r.get('promoted') and layer_priority_tier(idx)[1] == 'full_attention':
                         r2 = distill_real_layer_svd_mla(idx, Path(model_dir), Path(str(cache_meta['cache_path'])), kv_compress_ratio=2, min_cosine=min_cosine, out_dir=out_dir)
                         if r2.get('promoted'):
                             r = {**r2, 'adaptive_fallback_from_4x': True}
