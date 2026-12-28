@@ -1272,6 +1272,18 @@ def _build_required_files_contract(prompt: str, verify_cmd: str, repo: Path) -> 
     return body[:1200]
 
 
+def _build_local_execution_guardrail(context_files: list[str] | None, verify_cmd: str) -> str:
+    lines = [
+        "[LOCAL EXECUTION GUARDRAILS]",
+        "(a) Keep edits minimal and strictly scoped to the target file(s); do not leave duplicate blocks, TODOs or scratch/temp files behind.",
+        "(b) Before editing, verify the exact local variable/function names in the target file to prevent NameError/KeyError at runtime.",
+        f"(c) Before finishing, run the exact verify command: `{verify_cmd}` (with CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1).",
+    ]
+    if len(context_files or []) > 1:
+        lines.append("(d) Edit and syntax-check one file at a time atomically to avoid multi-file drift.")
+    return "\n".join(lines)
+
+
 def _build_stall_cut_recovery_prompt(
     prompt: str,
     attempt: int,
@@ -3484,6 +3496,9 @@ def run_micode_first(
     required_files_contract = _build_required_files_contract(prompt, verify_cmd, repo)
     if required_files_contract:
         attempt_prompt = required_files_contract + "\n\n" + attempt_prompt
+    _exec_guard = _build_local_execution_guardrail(context_files, verify_cmd)
+    if _exec_guard and _exec_guard not in attempt_prompt:
+        attempt_prompt = _exec_guard + "\n\n" + attempt_prompt
 
     _b1_pre = _consult_bucket1_live_oracles(prompt if invoke_fn is None else "")
     bucket1_oracles_active = bool(_b1_pre["active"])
@@ -6716,6 +6731,15 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         self.assertTrue(b1["active"])
         self.assertFalse(b1["formal_ok"])
         self.assertIn("sorry", b1["formal_banned_hits"])
+
+    def test_local_execution_guardrail_single_and_multifile(self) -> None:
+        single = _build_local_execution_guardrail(["a.py"], "pytest -q")
+        self.assertTrue(single.startswith("[LOCAL EXECUTION GUARDRAILS]"))
+        self.assertIn("pytest -q", single)
+        self.assertNotIn("one file at a time", single)
+        multi = _build_local_execution_guardrail(["a.py", "b.py"], "pytest -q")
+        self.assertIn("one file at a time", multi)
+        self.assertIn("pytest -q", multi)
 
 
 def main(argv: list[str] | None = None) -> int:
