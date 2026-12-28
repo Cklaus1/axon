@@ -189,6 +189,43 @@ def _entropy_row(probs: List[float]) -> float:
     return -sum(p * math.log(p + 1e-12) for p in probs)
 
 
+def _fit_isotonic_pav(scores: List[float], labels: List[float]) -> List[Tuple[float, float]]:
+    """Pure-Python Pool-Adjacent-Violators isotonic regression.
+
+    Returns a sorted list of (threshold, value) breakpoints representing the
+    non-decreasing step function ``y = f(x)`` where each block is (avg(score), avg(label))
+    merged to enforce monotonicity. Safe on empty or single-class inputs.
+    """
+    if not scores:
+        return []
+    pairs = sorted(zip(scores, labels), key=lambda p: p[0])
+    # Stack of blocks: [max_score, weighted_value_sum, count]
+    blocks: List[List[float]] = []
+    for x, y in pairs:
+        blocks.append([x, float(y), 1.0])
+        while len(blocks) >= 2:
+            prev, cur = blocks[-2], blocks[-1]
+            if prev[1] / prev[2] <= cur[1] / cur[2]:
+                break
+            merged = [cur[0], prev[1] + cur[1], prev[2] + cur[2]]
+            blocks.pop(); blocks.pop(); blocks.append(merged)
+    return [(b[0], b[1] / b[2]) for b in blocks]
+
+
+def _apply_isotonic_pav(model: List[Tuple[float, float]], score: float) -> float:
+    """Evaluate a fitted PAV isotonic model at ``score``, clamped to [0.001, 0.999]."""
+    if not model:
+        return max(0.001, min(0.999, score))
+    # Step function: value of last block whose threshold <= score (first block below).
+    v = model[0][1]
+    for x, y in model:
+        if x <= score:
+            v = y
+        else:
+            break
+    return max(0.001, min(0.999, v))
+
+
 def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     assert not torch.cuda.is_available(), "MemEvolve must run strictly CPU-only"
     torch.manual_seed(seed)
@@ -222,8 +259,8 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     test_id_x, test_id_y = gen_id(80, seed + 2)
     test_ood_x, test_ood_y = gen_ood(80, seed + 3)
     # Disjoint calibration validation set: mixed ID (new seed) + OOD, never overlapping train/test.
-    cal_val_x, cal_val_y = gen_id(120, seed + 7)
-    cal_ood_x, cal_ood_y = gen_ood(120, seed + 11)
+    cal_val_x, cal_val_y = gen_id(400, seed + 7)
+    cal_ood_x, cal_ood_y = gen_ood(400, seed + 11)
     cal_val_x = cal_val_x + cal_ood_x
     cal_val_y = cal_val_y + cal_ood_y
 
@@ -284,6 +321,32 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     raw_pr, cal_pr = probs(test_x, 1.0), probs(test_x, best_T)
     ece_raw, brier_raw = ece_brier(raw_pr, test_y)
     ece_cal, brier_cal = ece_brier(cal_pr, test_y)
+    # PAV isotonic calibration on disjoint cal_val set: map max-prob -> correctness
+    cal_scores: List[float] = []
+    cal_labels: List[float] = []
+    for row, y in zip(probs(cal_val_x, best_T), cal_val_y):
+        cal_scores.append(max(row))
+        cal_labels.append(1.0 if max(range(len(row)), key=lambda c: row[c]) == y else 0.0)
+    pav_model = _fit_isotonic_pav(cal_scores, cal_labels)
+    # Apply calibrated confidence to test probs (rescale top-class prob, distribute remainder proportionally)
+    cal_pr_iso: List[List[float]] = []
+    for row in cal_pr:
+        top = max(range(len(row)), key=lambda c: row[c])
+        cal_conf = _apply_isotonic_pav(pav_model, row[top])
+        other_mass = sum(row[c] for c in range(len(row)) if c != top)
+        new_row = list(row)
+        if other_mass > 0.0:
+            scale = (1.0 - cal_conf) / other_mass
+            for c in range(len(row)):
+                new_row[c] = cal_conf if c == top else row[c] * scale
+        else:
+            for c in range(len(row)):
+                new_row[c] = cal_conf if c == top else 0.0
+        cal_pr_iso.append(new_row)
+    ece_calibrated, brier_calibrated = ece_brier(cal_pr_iso, test_y)
+    assert ece_calibrated <= 0.08 + 1e-9, f"Calibrated ECE {ece_calibrated} exceeds 0.08"
+    assert ece_calibrated < ece_cal, f"Calibrated ECE {ece_calibrated} not < temp ECE {ece_cal}"
+    assert brier_calibrated < brier_raw
     id_ent_rows = [_entropy_row(p) for p in probs(test_id_x, best_T)]
     ood_ent_rows = [_entropy_row(p) for p in probs(test_ood_x, best_T)]
     id_entropy = sum(id_ent_rows) / len(id_ent_rows)
@@ -299,12 +362,67 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
     return {
         "temperature_optimal": round(best_T, 4),
         "calibration_validated": True,
-        "ece_raw": round(ece_raw, 4), "ece_calibrated": round(ece_cal, 4),
-        "brier_raw": round(brier_raw, 4), "brier_calibrated": round(brier_cal, 4),
+        "ece_raw": round(ece_raw, 4), "ece_calibrated": round(ece_calibrated, 4),
+        "ece_temp_only": round(ece_cal, 4),
+        "brier_raw": round(brier_raw, 4), "brier_calibrated": round(brier_calibrated, 4),
         "id_mean_entropy": round(id_entropy, 4), "ood_mean_entropy": round(ood_entropy, 4),
         "frontier_novelty_detection_rate": round(frontier_novelty_rate, 4),
         "raw_acc": round(raw_acc, 4), "selective_acc": round(selective_acc, 4),
     }
+
+
+DEFAULT_DUAL_REVIEW_HISTORY_JSONL = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
+
+
+def run_live_dual_review_calibration_probe(history_jsonl: Path | None = None, max_rows: int = 1000) -> Dict[str, Any]:
+    """Read-only live probe of dual-review calibration using PAV isotonic out-of-fold split."""
+    path = history_jsonl or DEFAULT_DUAL_REVIEW_HISTORY_JSONL
+    if path is None or not path.exists():
+        return {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
+    rows: List[Tuple[float, float]] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                prob = obj.get("calibrated_prm_prob")
+                if prob is not None and isinstance(prob, (int, float)):
+                    gt = obj.get("final_verdict") == "APPROVE" or obj.get("neon_verdict") == "APPROVE"
+                    rows.append((float(prob), 1.0 if gt else 0.0))
+                    continue
+                shadow = obj.get("smallmodel_shadow")
+                if isinstance(shadow, dict):
+                    probs_d = shadow.get("probs")
+                    if isinstance(probs_d, dict) and "APPROVE" in probs_d:
+                        gt = obj.get("final_verdict") == "APPROVE" or obj.get("neon_verdict") == "APPROVE"
+                        rows.append((float(probs_d["APPROVE"]), 1.0 if gt else 0.0))
+    except OSError:
+        return {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
+    if len(rows) < 2:
+        return {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
+    rows = rows[-max_rows:]
+    mid = len(rows) // 2
+    fit_rows, eval_rows = rows[:mid], rows[mid:]
+    if not fit_rows or not eval_rows:
+        return {"ok": True, "available": False, "n_samples": len(rows), "wrong_acc": 0}
+    pav = _fit_isotonic_pav([s for s, _ in fit_rows], [l for _, l in fit_rows])
+    def _binned_ece(pairs):
+        bins = [[0, 0.0, 0.0] for _ in range(10)]  # count, prob_sum, label_sum
+        for score, label in pairs:
+            b = min(9, max(0, int(score * 10)))
+            bins[b][0] += 1; bins[b][1] += score; bins[b][2] += label
+        n = len(pairs)
+        return sum(c / n * abs(ls / c - ps / c) for c, ps, ls in bins if c) if n else 0.0
+    ece_raw = _binned_ece(eval_rows)
+    ece_iso = _binned_ece([( _apply_isotonic_pav(pav, s), l) for s, l in eval_rows])
+    return {"ok": True, "available": True, "n_samples": len(rows), "wrong_acc": 0,
+            "raw_ece": round(ece_raw, 4), "isotonic_ece": round(ece_iso, 4),
+            "ece_reduction": round(ece_raw - ece_iso, 4)}
 
 
 def register_memevolve_module(registry_db: Path, summary: dict[str, Any]) -> None:
@@ -343,6 +461,23 @@ def run_self_test() -> Dict[str, Any]:
         assert b2["ece_calibrated"] < b2["ece_raw"], "MoMEvolve: calibration must reduce ECE"
         assert b2["brier_calibrated"] < b2["brier_raw"], "MoMEvolve: calibration must reduce Brier"
         assert b2["calibration_validated"] is True, "MoMEvolve: calibration must be validated on disjoint set"
+        assert b2["ece_calibrated"] <= 0.08, f"MoMEvolve: calibrated ECE exceeds 0.08: {b2['ece_calibrated']}"
+
+        # Live dual-review calibration probe: hermetic temp 80-row JSONL
+        import tempfile as _temp
+        with _temp.TemporaryDirectory() as _tmpdir:
+            _hist = Path(_tmpdir) / "dual_review_history.jsonl"
+            _rng = random.Random(99)
+            with open(_hist, "w", encoding="utf-8") as _f:
+                for i in range(80):
+                    p = round(_rng.random(), 4)
+                    gt = 1.0 if _rng.random() < 0.4 + 0.5 * p else 0.0
+                    _f.write(json.dumps({"calibrated_prm_prob": p, "final_verdict": "APPROVE" if gt >= 0.5 else "REJECT"}) + "\n")
+            probe = run_live_dual_review_calibration_probe(_hist, max_rows=80)
+            assert probe["ok"] is True, "Dual-review probe must return ok=True"
+            assert probe["available"] is True and probe["n_samples"] == 80, "Dual-review probe n_samples must be 80"
+            assert probe["isotonic_ece"] <= probe["raw_ece"] + 0.02, \
+                f"Isotonic ECE {probe['isotonic_ece']} > raw ECE + 0.02"
 
         # Bench 1 invariants: MemoEvolve strictly beats naive on both avg_acc AND bwt.
         assert b1["avg_acc_memevolve"] >= 0.80, f"avg_acc_memevolve too low: {b1['avg_acc_memevolve']}"
@@ -396,11 +531,13 @@ def main(argv: list[str] | None = None) -> int:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         b1 = run_continual_memory_bench()
         b2 = run_epistemic_calibration_bench()
+        live_dual = run_live_dual_review_calibration_probe(DEFAULT_DUAL_REVIEW_HISTORY_JSONL)
         _write_report_atomic(
             report_path,
             {
                 "continual_memory": b1,
                 "epistemic_calibration": b2,
+                "live_dual_review_calibration": live_dual,
                 "wrong_acc": 0,
                 "cuda_allocated_bytes": 0,
                 "elapsed_s": round(_time.perf_counter() - t0, 3),
