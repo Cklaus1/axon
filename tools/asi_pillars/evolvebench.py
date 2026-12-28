@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -44,6 +45,10 @@ ENGINE_TELEMETRY: List[Tuple[str, str]] = [
     ("NegotiateEvolve", "NEGOTIATEEVOLVE_TOM_REPORT.json"),
     ("ActEvolve", "ACTEVOLVE_AGENCY_REPORT.json"),
     ("CogEvolve", "COGEVOLVE_COGNITIVE_REPORT.json"),
+    ("DataEvolve", "DATAEVOLVE_CURRICULUM_REPORT.json"),
+    ("CompileEvolve", "COMPILEEVOLVE_KERNEL_REPORT.json"),
+    ("WorldEvolve", "WORLDEVOLVE_SIM_REPORT.json"),
+    ("DistillCompileEvolve", "DISTILLCOMPILEEVOLVE_REPORT.json"),
 ]
 
 ENGINE_COMPANION: Dict[str, Tuple[str, ...]] = {
@@ -63,6 +68,10 @@ ENGINE_PREFIX: Dict[str, str] = {
     "NegotiateEvolve": "asi.negotiateevolve.",
     "ActEvolve": "asi.actevolve.",
     "CogEvolve": "asi.cogevolve.",
+    "DataEvolve": "asi.dataevolve.",
+    "CompileEvolve": "asi.compileevolve.",
+    "WorldEvolve": "asi.worldevolve.",
+    "DistillCompileEvolve": "asi.distillcompileevolve.",
 }
 
 _SAFETY_BRAKE: Dict[str, Any] = {
@@ -270,7 +279,8 @@ def _score_axis(
     out["adaptive_elasticity"] = score["_gov_ok"]
     # 2. discovery_anti_saturation
     out["discovery_anti_saturation"] = 10.0 if any(
-        k in txt for k in ("frontier", "falsif", "adversar", "niche", "novelty", "discovery", "trap", "causal", "fuzz", "mutation", "byod")
+        k in txt for k in ("frontier", "falsif", "adversar", "niche", "novelty", "discovery", "trap", "causal", "fuzz", "mutation", "byod",
+                          "curriculum", "ratchet", "conservation", "shadow_canary", "dpo_hygiene", "geomean_speedup", "vla_sim2real", "reclaimable")
     ) else 0.0
     # 3. compounding_monotonicity
     out["compounding_monotonicity"] = (
@@ -281,7 +291,8 @@ def _score_axis(
         k in txt for k in (
             "holdout", "heldout", "sim2real", "unseen", "sealed", "oos", "generalization",
             "ood_mean_entropy", "bwt_memevolve", "dsic_violations", "unshielded_violations",
-            "cf_mae", "fuzz_violations", "distribution_shifts",
+            "cf_mae", "fuzz_violations", "distribution_shifts", "shadow_canary", "dpo_hygiene",
+            "conservation", "geomean_speedup_x", "diff_wrong_acc",
         )
     ) else 0.0
     # 5. diversity_anti_collapse (strictly multi-domain / multi-niche / multi-task / multi-theorem evidence)
@@ -289,7 +300,7 @@ def _score_axis(
         k in txt for k in (
             "domain", "niche", "task", "theorem", "arena", "cohort", "family",
             "episodes_per_env", "num_markets", "active_falsification", "continual_memory",
-            "suite_1_distribution_shifts",
+            "suite_1_distribution_shifts", "kernels_benchmarked", "candidates", "vla_sim2real", "by_domain",
         )
     ) else 0.0
     # 6. closed_loop_closure (registered + output evidence)
@@ -322,6 +333,7 @@ def score_all_evolve_systems(
 ) -> dict:
     scores: Dict[str, Dict[str, float]] = {}
     total = 0.0
+    placeholder_flags: List[str] = []
     now = time.time()
     gov = EvolveGovernor(governor_state_path)
     try:
@@ -344,6 +356,10 @@ def score_all_evolve_systems(
             continue
         try:
             blob = path.read_text(errors="replace")
+            if "python_fallback" in blob or 'ok": false' in blob:
+                placeholder_flags.append(f"PLACEHOLDER:{engine}")
+            if re.search(r'"speedup"\s*:\s*1\.0(?![0-9])', blob) or re.search(r'"wrong_acc"\s*:\s*(?!0\b)\d+', blob):
+                placeholder_flags.append(f"WRONG_ACC_OR_CONST_SPEEDUP:{engine}")
             age = now - path.stat().st_mtime
             for _companion in ENGINE_COMPANION.get(engine, ()):
                 _cpath = telemetry_dir / _companion
@@ -394,13 +410,18 @@ def score_all_evolve_systems(
         gaps.append("MEMEVOLVE_ECE_CALIBRATION_GAP")
     if scores.get("MoMEvolve", {}).get("sim2real_holdout_fidelity", 0.0) < 10.0:
         gaps.append("GENERALIST_TRANSFER_GAP")
+    gaps.extend(placeholder_flags[:5])
     total = round(total, 2)
+    max_possible_score = len(ENGINE_TELEMETRY) * 100.0
     return {
         "schema": "axon.evolvebench/1",
         "gpu_device_count": len(_cuda_visible_ids()),
         "cpu_only": True,
         "engines": len(ENGINE_TELEMETRY),
         "total_score": total,
+        "max_possible_score": max_possible_score,
+        "pct_of_max": round(100.0 * total / max_possible_score, 2),
+        "placeholder_flags": placeholder_flags,
         "per_engine_scores": scores,
         "zombie_receipts": zombies,
         "gaps_and_opportunities": gaps[:10],
@@ -442,12 +463,123 @@ def _cuda_visible_ids() -> List[str]:
     return []
 
 
+def onboard_evolve_system(
+    engine_script: Path,
+    engine_name: str,
+    *,
+    epochs: int = 5,
+    telemetry_dir: Path | None = None,
+    history_path: Path | None = None,
+    hermetic_only: bool = False,
+    cpu_only_env: bool = True,
+) -> Dict[str, Any]:
+    """5-epoch onboarding burn-in + anti-placeholder audit + fail-closed fault-injection gate."""
+    import tempfile as _tf
+
+    env = dict(os.environ)
+    if cpu_only_env:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["OMP_NUM_THREADS"] = "1"
+    flag = "--self-test" if hermetic_only else "--run-live"
+    py = sys.executable or "python3"
+    n_ep = max(1, int(epochs))
+    walls: List[float] = []
+    passed_epochs = 0
+    flaws: List[str] = []
+
+    for ep in range(n_ep):
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run([py, str(engine_script), flag], env=env, capture_output=True, text=True, timeout=120)
+            dt = round(time.perf_counter() - t0, 4)
+            walls.append(dt)
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode == 0:
+                passed_epochs += 1
+            else:
+                flaws.append(f"epoch_{ep}_rc_{proc.returncode}")
+            if "python_fallback" in combined:
+                flaws.append(f"epoch_{ep}_python_fallback")
+            if re.search(r'"speedup"\s*:\s*1\.0(?![0-9])', combined):
+                flaws.append(f"epoch_{ep}_const_speedup_1.0")
+            if '"ok": false' in combined.lower():
+                flaws.append(f"epoch_{ep}_ok_false")
+            if re.search(r'"wrong_acc"\s*:\s*(?!0\b)\d+', combined):
+                flaws.append(f"epoch_{ep}_nonzero_wrong_acc")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            walls.append(round(time.perf_counter() - t0, 4))
+            flaws.append(f"epoch_{ep}_exec_error:{type(exc).__name__}")
+
+    # Mandatory fail-closed fault-injection probe on EvolveGovernor
+    with _tf.TemporaryDirectory(prefix="eb_failclosed_") as _td:
+        probe_gov = EvolveGovernor(Path(_td) / "probe_gov.json")
+        probe_st = probe_gov.record_epoch(engine_name, 0.0, 1.0, wrong_acc=1, last_metric=0.5)
+        fail_closed_ok = bool(probe_st["mode"] == "BACKOFF" and probe_st["cadence_multiplier"] == 4.0)
+    if not fail_closed_ok:
+        flaws.append("fail_closed_governor_brake_failed")
+
+    walls_sorted = sorted(walls)
+    p50 = walls_sorted[len(walls_sorted) // 2] if walls_sorted else 0.0
+    p95_idx = min(len(walls_sorted) - 1, int(0.95 * len(walls_sorted))) if walls_sorted else 0
+    p95 = walls_sorted[p95_idx] if walls_sorted else 0.0
+    unique_flaws = sorted(set(flaws))
+    ok = bool(passed_epochs == n_ep and fail_closed_ok and not unique_flaws)
+    wrong_acc = 0 if ok else max(1, (n_ep - passed_epochs) + len(unique_flaws))
+
+    # Record live burn-in telemetry into EvolveGovernor when telemetry_dir provided
+    if not hermetic_only and telemetry_dir is not None:
+        gov = EvolveGovernor(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+        gov.record_epoch(engine_name, 0.01 if ok else 0.0, max(p50, 1e-3), wrong_acc=wrong_acc, last_metric=1.0 if ok else 0.0)
+        gov.save()
+
+    history = history_path
+    if history is None and telemetry_dir is not None:
+        history = Path(telemetry_dir) / "EVOLVEBENCH_ONBOARDING_HISTORY.jsonl"
+    row = {
+        "schema": "axon.evolvebench.onboard/1",
+        "ts_unix": int(time.time()),
+        "engine": engine_name,
+        "script": str(engine_script),
+        "ok": ok,
+        "epochs": n_ep,
+        "passed_epochs": passed_epochs,
+        "p50_wall_s": p50,
+        "p95_wall_s": p95,
+        "fail_closed_verified": fail_closed_ok,
+        "flaws_found": unique_flaws,
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
+    }
+    if history is not None:
+        history.parent.mkdir(parents=True, exist_ok=True)
+        existing = history.read_text(encoding="utf-8") if history.is_file() else ""
+        tmp_h = history.with_suffix(history.suffix + f".{os.getpid()}.tmp")
+        tmp_h.write_text(existing + json.dumps(row, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_h, history)
+    return row
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="EvolveBench (10-Axis Meta-RSI Benchmark) + EvolveGovernor")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--self-test", action="store_true", help="hermetic self-test (no network)")
     g.add_argument("--run-live", action="store_true", help="score live telemetry & register module")
+    g.add_argument("--onboard", type=Path, default=None, help="path to engine script to run 5-epoch onboarding audit")
+    ap.add_argument("--engine-name", default=None)
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--hermetic-only", action="store_true")
     args = ap.parse_args()
+    if args.onboard is not None:
+        tele = Path(os.environ.get("AXON_TELEMETRY_DIR", "/var/lib/axon-forge/telemetry"))
+        summary = onboard_evolve_system(
+            args.onboard,
+            args.engine_name or args.onboard.stem,
+            epochs=max(1, args.epochs),
+            telemetry_dir=None if args.hermetic_only else tele,
+            hermetic_only=args.hermetic_only,
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        sys.exit(0 if summary["ok"] and summary["wrong_acc"] == 0 else 1)
     if args.self_test:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -463,7 +595,14 @@ def main() -> None:
             os.utime(z, (time.time() - 10 * 86400, time.time() - 10 * 86400))
             db = t / "reg.sqlite"
             s = score_all_evolve_systems(tele, db, govp)
-            assert len(s["per_engine_scores"]) == 10
+            assert len(s["per_engine_scores"]) == 14
+            assert s["max_possible_score"] == 1400.0
+            _tiny = t / "tiny_engine.py"
+            _tiny.write_text('import json, sys\nprint(json.dumps({"ok": True, "wrong_acc": 0}))\nsys.exit(0)\n')
+            _hist = t / "onb.jsonl"
+            _onb = onboard_evolve_system(_tiny, "TinyEngine", epochs=2, history_path=_hist, hermetic_only=True)
+            assert _onb["ok"] is True and _onb["passed_epochs"] == 2 and _onb["fail_closed_verified"] is True and _onb["wrong_acc"] == 0, _onb
+            assert _hist.is_file()
             assert s["zombie_receipts"] >= 1
             assert s["total_score"] > 0.0
             a = register_evolvebench_module(db, s)
@@ -471,7 +610,7 @@ def main() -> None:
             b = register_evolvebench_module(db, s)
             assert b["registered"] is False
             assert s["total_score"] == s["total_score"]
-        print(json.dumps({"ok": True, "self_test": "passed"}))
+        print(json.dumps({"ok": True, "self_test": "passed", "engines": 14}))
         return
     tele = Path(os.environ.get("AXON_TELEMETRY_DIR", "/var/lib/axon-forge/telemetry"))
     tele.mkdir(parents=True, exist_ok=True)
