@@ -13,10 +13,13 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +28,7 @@ SCHEMA = "axon.ring1_distill_intake/1"
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 DEFAULT_CURATED_DIR = DEFAULT_INTAKE_DIR / "curated_v1"
 DEFAULT_MANIFEST_JSON = Path("/var/lib/axon-forge/telemetry/RING1_DISTILL_INTAKE_MANIFEST.json")
+DEFAULT_GPU0_LOCK_PATH = Path("/var/lib/axon-forge/telemetry/gpu0_train.lock")
 DEFAULT_SOURCES: dict[str, Path] = {
     "micode_coding_sft": DEFAULT_INTAKE_DIR / "micode_coding_sft.jsonl",
     "micode_coding_dpo": DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl",
@@ -49,6 +53,30 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def acquire_gpu0_train_lock(
+    lock_path: Path = DEFAULT_GPU0_LOCK_PATH, *, owner: str = "ring1_distill"
+) -> Iterator[dict[str, Any]]:
+    """Non-blocking mutual-exclusion lockfile guard for GPU-0 training (never touches GPU 1)."""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        yield {"acquired": False, "lock_path": str(lock_path), "reason": "GPU0_LOCK_HELD"}
+        return
+    os.ftruncate(fd, 0)
+    meta = {"owner": owner, "pid": os.getpid(), "ts_utc": datetime.now(timezone.utc).isoformat()}
+    os.write(fd, json.dumps(meta).encode("utf-8"))
+    try:
+        yield {"acquired": True, "lock_path": str(lock_path), "owner": owner}
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def check_gpu0_idle(*, min_free_vram_mb: int = 22000, max_util_pct: int = 15) -> dict[str, Any]:
@@ -93,6 +121,7 @@ def package_distill_intake(
     manifest_path: Path | None = None,
     *,
     gpu0_check: dict[str, Any] | None = None,
+    lock_path: Path = DEFAULT_GPU0_LOCK_PATH,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Stream-deduplicate JSONL datasets by canonical SHA-256 and emit a verified Ring-1 manifest."""
@@ -229,6 +258,12 @@ def package_distill_intake(
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
     }
+    if status == "READY_FOR_GPU0_LORA_EPOCH":
+        with acquire_gpu0_train_lock(lock_path, owner="ring1_distill_intake") as lock_info:
+            if not lock_info.get("acquired", False):
+                status = "DEFERRED_GPU0_LOCKED"
+                manifest["status"] = status
+            manifest["gpu0_lock"] = lock_info
     if manifest_path is not None:
         _atomic_write_json(Path(manifest_path), manifest)
     return manifest
@@ -289,6 +324,30 @@ def run_self_test() -> dict[str, Any]:
         assert res_cur["total_invalid_skipped"] == 1 and res_cur["total_duplicates_removed"] == 0, res_cur
         assert len(resolve_intake_sources(include_curated=True)) == len(DEFAULT_SOURCES) + len(DEFAULT_CURATED_SOURCES)
         assert resolve_intake_sources(include_curated=False) == dict(DEFAULT_SOURCES)
+
+        # Hermetic GPU-0 train lockfile mutual-exclusion test (never touches GPU 1).
+        tmp_lock = root / "gpu0_train.lock"
+        held_fd = os.open(str(tmp_lock), os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        try:
+            res_locked = package_distill_intake(
+                {"micode_coding_sft": sft_p, "micode_coding_dpo": dpo_p, "cerestrat_llm_dpo": strat_p},
+                out_dir, man_p, gpu0_check={"ok": True, "gpu_index": 0, "free_vram_mb": 40000, "util_pct": 2, "idle": True}, lock_path=tmp_lock,
+            )
+            assert res_locked["status"] == "DEFERRED_GPU0_LOCKED", res_locked
+            assert res_locked["gpu0_lock"]["acquired"] is False, res_locked
+        finally:
+            fcntl.flock(held_fd, fcntl.LOCK_UN)
+            os.close(held_fd)
+        res_lock_free = package_distill_intake(
+            {"micode_coding_sft": sft_p, "micode_coding_dpo": dpo_p, "cerestrat_llm_dpo": strat_p},
+            out_dir, man_p, gpu0_check={"ok": True, "gpu_index": 0, "free_vram_mb": 40000, "util_pct": 2, "idle": True}, lock_path=tmp_lock,
+        )
+        assert res_lock_free["status"] == "READY_FOR_GPU0_LORA_EPOCH", res_lock_free
+        assert res_lock_free["gpu0_lock"]["acquired"] is True, res_lock_free
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
@@ -296,6 +355,8 @@ def run_self_test() -> dict[str, Any]:
             "idle_status": res_idle["status"],
             "unique_records": res_idle["total_unique_records"],
             "duplicates_removed": res_idle["total_duplicates_removed"],
+            "lock_deferred_status": res_locked["status"],
+            "lock_free_status": res_lock_free["status"],
             "wrong_acc": 0,
             "cuda_allocated_bytes": 0,
         }
