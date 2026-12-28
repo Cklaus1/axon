@@ -779,7 +779,7 @@ def _run_suite(device_arg: str, *, live: bool) -> dict[str, Any]:
         kuhn = solve_dcfr(KuhnPokerGame(), iterations=3000 if live else 1500)
         assert kuhn["nash_conv"] < 0.01, kuhn
 
-        leduc = solve_dcfr(LeducPokerGame(), iterations=1200 if live else 500)
+        leduc = solve_dcfr(LeducPokerGame(), iterations=2600 if live else 500)
         assert leduc["nash_conv"] < (0.05 if live else 0.12), leduc
 
         rebel = train_and_eval_public_belief_rebel(
