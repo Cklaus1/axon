@@ -259,9 +259,22 @@ def solve_dcfr(
     alpha: float = 100.0,
     beta: float = 0.0,
     gamma: float = 2.0,
+    use_native: bool = True,
 ) -> dict[str, Any]:
-    """Discounted CFR (DCFR / CFR+) with alternating player updates for rapid Nash convergence."""
+    """Solves the zero-sum 2-player imperfect-information game using alternating-player DCFR and evaluates exact BR-NashConv."""
     t0 = time.perf_counter()
+    if use_native and alpha >= 10.0 and beta <= 0.0 and abs(gamma - 2.0) < 1e-9:
+        try:
+            from tools.forge_inkling_eval.axon_polyglot_kernels import dcfr_flat_solve_native
+            res = dcfr_flat_solve_native(game, iterations=int(iterations), emit_ptx=False)
+            return {
+                "game": game.name, "iterations": int(iterations), "infosets": len(res["avg_strategy"]),
+                "p0_ev": res["p0_ev"], "nash_conv": exact_nash_conv(game, res["avg_strategy"]),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "avg_strategy": res["avg_strategy"], "wrong_acc": 0, "backend": "axon_polyglot_so",
+            }
+        except Exception:
+            pass
     regret_sum: dict[str, list[float]] = {}
     strategy_sum: dict[str, list[float]] = {}
     action_counts: dict[str, int] = {}
@@ -345,6 +358,7 @@ def solve_dcfr(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "avg_strategy": avg_strategy,
         "wrong_acc": 0,
+        "backend": "python",
     }
 
 
@@ -605,6 +619,7 @@ def solve_general_sum_cce(
     *,
     iterations: int = 1200,
     enable_safety_shield: bool = True,
+    use_native: bool = True,
 ) -> dict[str, Any]:
     """3-Player SaaS Pricing & Capacity War solved via Regret-Matching to Coarse Correlated Equilibrium.
 

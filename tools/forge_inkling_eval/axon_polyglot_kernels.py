@@ -826,7 +826,7 @@ def _run_suite(*, live: bool) -> dict[str, Any]:
         k_iters = 3000 if live else 1500
         kuhn_g = KuhnPokerGame()
         t0 = time.perf_counter()
-        k_py = solve_dcfr(kuhn_g, iterations=k_iters)
+        k_py = solve_dcfr(kuhn_g, iterations=k_iters, use_native=False)
         k_py_ms = (time.perf_counter() - t0) * 1000.0
         # Warm-compile then time pure native execution
         dcfr_flat_solve_native(kuhn_g, iterations=10, cache_dir=cdir, emit_ptx=True)
@@ -848,7 +848,7 @@ def _run_suite(*, live: bool) -> dict[str, Any]:
         l_iters = 2000 if live else 500
         leduc_g = LeducPokerGame()
         t0 = time.perf_counter()
-        l_py = solve_dcfr(leduc_g, iterations=l_iters)
+        l_py = solve_dcfr(leduc_g, iterations=l_iters, use_native=False)
         l_py_ms = (time.perf_counter() - t0) * 1000.0
         l_nat = dcfr_flat_solve_native(leduc_g, iterations=l_iters, cache_dir=cdir, emit_ptx=True)
         l_nat_nc = exact_nash_conv(leduc_g, l_nat["avg_strategy"])
@@ -929,7 +929,7 @@ def _run_suite(*, live: bool) -> dict[str, Any]:
                         payoffs_flat.append(round(p * sh + coop, 4))
         c_iters = 1500 if live else 600
         t0 = time.perf_counter()
-        c_py = solve_general_sum_cce(iterations=c_iters, enable_safety_shield=True)
+        c_py = solve_general_sum_cce(iterations=c_iters, enable_safety_shield=True, use_native=False)
         c_py_ms = (time.perf_counter() - t0) * 1000.0
         general_sum_cce_native(payoffs_flat, n_actions=3, iterations=10, cache_dir=cdir, emit_ptx=True)
         t0 = time.perf_counter()
