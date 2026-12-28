@@ -1284,6 +1284,18 @@ def _build_local_execution_guardrail(context_files: list[str] | None, verify_cmd
     return "\n".join(lines)
 
 
+_ERROR_SIG_NORM_RX = re.compile(r"([0-9a-fA-F]{8,}|/tmp/\S+|\b\d+\b)", re.IGNORECASE)
+
+
+def _error_signature(err: str) -> str:
+    """Canonical, line/path/digit-insensitive signature of an error message (16 hex chars)."""
+    norm = " ".join((err or "").strip().split())[:240]
+    if not norm:
+        return ""
+    norm = _ERROR_SIG_NORM_RX.sub("#", norm)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
 def _consult_stratevolve_shadow_arm_hint(
     domain: str, ledger_path: Path | None = None, min_samples: int = 30
 ) -> tuple[str, dict[str, Any] | None]:
@@ -3506,8 +3518,15 @@ def run_micode_first(
     last_diff = ""
     last_error = ""
     attempt_errors: list[str] = []
+    prev_err_sig = ""
+    repeated_error_early_abort = False
     def _record_attempt_error() -> None:
+        nonlocal prev_err_sig, repeated_error_early_abort
         if last_error:
+            sig = _error_signature(last_error)
+            if attempts_used >= 2 and sig and sig == prev_err_sig:
+                repeated_error_early_abort = True
+            prev_err_sig = sig
             attempt_errors.append(f"attempt {attempts_used}: {last_error[:300]}")
     cereworld_prescreen: dict[str, Any] | None = None
     # Compute active graft URL: explicit kwarg wins, otherwise default for host forge_dir
@@ -3870,6 +3889,8 @@ def run_micode_first(
                     last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
                     _record_attempt_error()
 
+                if repeated_error_early_abort:
+                    break
                 attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
                 if ("file or directory not found" in verify_out.lower()
                         or "no such file or directory" in verify_out.lower()):
@@ -4206,6 +4227,7 @@ def run_micode_first(
         "muse_tier15_resolved": False,
         "muse_graduated": muse_graduated,
         "process_prm_stall_cut": process_prm_stall_cut,
+        "repeated_error_early_abort": repeated_error_early_abort,
     }
 
 
@@ -4344,6 +4366,11 @@ def record_escalation(
         "prompt": prompt_clean[:2000],
         "verify_ok": True,
         "review_verdict": "APPROVE",
+        "task_class": (
+            str((pending_obj or {}).get("task_class") or "").strip()
+            or str(classify_micode_task(prompt_clean, None, Path(repo) if repo else DEFAULT_FORGE_DIR, domain, forge_dir).get("task_class") or "").strip()
+            or "surgical_edit"
+        ),
         "dpo_written": dpo_written,
         "sft_written": sft_written,
         "tkg_written": tkg_written,
@@ -6825,6 +6852,57 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         multi = _build_local_execution_guardrail(["a.py", "b.py"], "pytest -q")
         self.assertIn("one file at a time", multi)
         self.assertIn("pytest -q", multi)
+
+    def test_repeated_error_early_abort_and_escalation_task_class(self) -> None:
+        self.assertEqual(
+            _error_signature("AssertionError: line 123"),
+            _error_signature("AssertionError: line 456"),
+        )
+        self.assertNotEqual(
+            _error_signature("AssertionError: line 123"),
+            _error_signature("SyntaxError: bad"),
+        )
+        with tempfile.TemporaryDirectory(prefix="mfd_earlyabort_") as td:
+            repo = Path(td)
+            forge = repo / "forge"
+            calls: list[int] = []
+
+            def always_fail_verify(cmd: str, r: Path) -> tuple[bool, str]:
+                calls.append(1)
+                return (False, "AssertionError: the exact same failing assertion")
+
+            res = run_micode_first(
+                prompt="fix it",
+                repo=repo,
+                verify_cmd="pytest -q",
+                domain="coding",
+                max_attempts=3,
+                forge_dir=forge,
+                invoke_fn=lambda p, r, t: (0, "diff", "ok"),
+                verify_fn=always_fail_verify,
+            )
+            self.assertTrue(calls, "verify_fn should have been invoked")
+            self.assertFalse(bool(res.get("local_resolved")))
+            self.assertTrue(bool(res.get("repeated_error_early_abort")))
+            self.assertEqual(int(res.get("attempts") or 0), 2)
+            self.assertLess(len(calls), 3)
+        with tempfile.TemporaryDirectory(prefix="mfd_escal_") as td:
+            forge = Path(td) / "forge"
+            res = record_escalation(
+                chosen_diff="+++ b/x.py\n+x = 1",
+                verify_ok=True,
+                approved=True,
+                prompt="create a brand-new module tools/thing.py",
+                rejected_diff="+++ b/x.py\n- old = 1",
+                domain="coding",
+                forge_dir=forge,
+            )
+            self.assertTrue(bool(res.get("ok")))
+            receipts = (forge / "telemetry" / "micode_first_receipts.jsonl").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            self.assertIn('"escalated_resolved": true', receipts)
+            self.assertIn('"task_class": "greenfield_large"', receipts)
 
 
 def main(argv: list[str] | None = None) -> int:
