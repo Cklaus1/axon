@@ -48,7 +48,14 @@ from tools.asi_pillars.cross_evolve_bus import (  # noqa: E402
     DEFAULT_STAGE4_DIR,
     build_and_sync_cross_evolve_bus,
 )
-from tools.asi_pillars.evalevolve import run_evalevolve_audit  # noqa: E402
+from tools.asi_pillars.evalevolve import (  # noqa: E402
+    DEFAULT_CANARY_STATE_PATH,
+    DEFAULT_DUAL_REVIEW_HISTORY,
+    DEFAULT_EVALEVOLVE_DPO,
+    DEFAULT_MICODE_RECEIPTS,
+    DEFAULT_REGRESSION_PATH,
+    run_evalevolve_audit,
+)
 from tools.asi_pillars.evolvebench import (  # noqa: E402
     EvolveGovernor,
     score_all_evolve_systems,
@@ -140,9 +147,18 @@ def run_asi_pillars_epoch(
 
     # 1. EvalEvolve
     ts = time.perf_counter()
-    ev_dpo = work_dir / "evalevolve_epoch_dpo.jsonl"
-    ev_reg = work_dir / "evalevolve_epoch_reg.json"
-    ev = run_evalevolve_audit(seed=seed, dpo_path=ev_dpo, reg_path=ev_reg, master_dpo_path=master_dpo_path)
+    is_live_tel = telemetry_dir == DEFAULT_TELEMETRY_DIR
+    ev_dpo = DEFAULT_EVALEVOLVE_DPO if is_live_tel else work_dir / "evalevolve_epoch_dpo.jsonl"
+    ev_reg = DEFAULT_REGRESSION_PATH if is_live_tel else work_dir / "evalevolve_epoch_reg.json"
+    ev = run_evalevolve_audit(
+        seed=seed,
+        dpo_path=ev_dpo,
+        reg_path=ev_reg,
+        master_dpo_path=master_dpo_path,
+        canary_state_path=DEFAULT_CANARY_STATE_PATH if is_live_tel else (work_dir / "evalevolve_canary_state.json"),
+        dual_review_jsonl=DEFAULT_DUAL_REVIEW_HISTORY if (is_live_tel and DEFAULT_DUAL_REVIEW_HISTORY.exists()) else None,
+        receipts_jsonl=DEFAULT_MICODE_RECEIPTS if (is_live_tel and DEFAULT_MICODE_RECEIPTS.exists()) else None,
+    )
     ev_w = int(ev.get("wrong_acc", 0))
     ev_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += ev_w
