@@ -23,12 +23,25 @@ from typing import Any
 
 SCHEMA = "axon.ring1_distill_intake/1"
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_CURATED_DIR = DEFAULT_INTAKE_DIR / "curated_v1"
 DEFAULT_MANIFEST_JSON = Path("/var/lib/axon-forge/telemetry/RING1_DISTILL_INTAKE_MANIFEST.json")
 DEFAULT_SOURCES: dict[str, Path] = {
     "micode_coding_sft": DEFAULT_INTAKE_DIR / "micode_coding_sft.jsonl",
     "micode_coding_dpo": DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl",
     "cerestrat_llm_dpo": DEFAULT_INTAKE_DIR / "cerestrat_llm_dpo.jsonl",
 }
+DEFAULT_CURATED_SOURCES: dict[str, Path] = {
+    "curated_dpo": DEFAULT_CURATED_DIR / "dpo_pairs.curated.jsonl",
+    "curated_sft": DEFAULT_CURATED_DIR / "sft_pairs.curated.jsonl",
+    "curated_rlvr": DEFAULT_CURATED_DIR / "rlvr_verified.curated.jsonl",
+}
+
+
+def resolve_intake_sources(include_curated: bool = True) -> dict[str, Path]:
+    """Backwards-compatible resolution: DEFAULT_SOURCES always; curated_v1 when enabled."""
+    if include_curated:
+        return {**DEFAULT_SOURCES, **DEFAULT_CURATED_SOURCES}
+    return dict(DEFAULT_SOURCES)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -105,6 +118,50 @@ def package_distill_intake(
         out_file = out_merged_dir / f"{name}.dedup.jsonl"
         tmp_file = out_file.with_suffix(".jsonl.tmp")
         src_hasher = hashlib.sha256()
+        is_curated = sp.name.endswith(".curated.jsonl")
+        if is_curated:
+            # 300MB+ curated corpora are validated and hashed in-place; never copied to the dedup dir.
+            raw_cnt = 0
+            inv_cnt = 0
+            dedup_path = str(sp)
+            seen_set: set[str] = set()
+            with sp.open("r", encoding="utf-8", errors="replace") as fin:
+                for line in fin:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    raw_cnt += 1
+                    try:
+                        obj = json.loads(s)
+                        if not isinstance(obj, dict):
+                            inv_cnt += 1
+                            continue
+                    except json.JSONDecodeError:
+                        inv_cnt += 1
+                        continue
+                    canon = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+                    h = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+                    if h in seen_set:
+                        continue
+                    seen_set.add(h)
+                    src_hasher.update(h.encode("ascii"))
+                    combined_hasher.update(h.encode("ascii"))
+            uniq_cnt = len(seen_set)
+            total_raw += raw_cnt
+            total_unique += uniq_cnt
+            total_invalid += inv_cnt
+            per_source[name] = {
+                "present": True,
+                "path": str(sp),
+                "dedup_path": dedup_path,
+                "raw": raw_cnt,
+                "unique": uniq_cnt,
+                "duplicates": 0,
+                "invalid": inv_cnt,
+                "content_sha256": src_hasher.hexdigest()[:16],
+            }
+            continue
+        seen: set[str] = set()
         with sp.open("r", encoding="utf-8", errors="replace") as fin, tmp_file.open("w", encoding="utf-8") as fout:
             for line in fin:
                 s = line.strip()
@@ -213,6 +270,25 @@ def run_self_test() -> dict[str, Any]:
         )
         assert res_idle["ok"] and res_idle["status"] == "READY_FOR_GPU0_LORA_EPOCH", res_idle
         assert man_p.is_file()
+
+        curated_p = root / "curated_v1" / "dpo_pairs.curated.jsonl"
+        curated_p.parent.mkdir(parents=True)
+        curated_p.write_text(
+            '{"prompt":"p1","chosen":"c1","rejected":"r1"}\n'
+            '{"prompt":"p1","chosen":"c1","rejected":"r1"}\n'
+            'bad-json\n',
+            encoding="utf-8",
+        )
+        res_cur = package_distill_intake(
+            {"curated_dpo": curated_p},
+            root / "dedup_cur",
+            man_p,
+            gpu0_check={"ok": True, "gpu_index": 0, "free_vram_mb": 40000, "util_pct": 2, "idle": True},
+        )
+        assert res_cur["ok"] and res_cur["total_unique_records"] == 1, res_cur
+        assert res_cur["total_invalid_skipped"] == 1 and res_cur["total_duplicates_removed"] == 0, res_cur
+        assert len(resolve_intake_sources(include_curated=True)) == len(DEFAULT_SOURCES) + len(DEFAULT_CURATED_SOURCES)
+        assert resolve_intake_sources(include_curated=False) == dict(DEFAULT_SOURCES)
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
@@ -232,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_INTAKE_DIR / "ring1_dedup")
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_JSON)
+    ap.add_argument("--no-curated", action="store_true", help="exclude curated_v1 corpora from intake")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -241,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run_live and not args.dry_run:
         ap.print_help()
         return 2
-    res = package_distill_intake(DEFAULT_SOURCES, args.out_dir, args.manifest, dry_run=bool(args.dry_run))
+    res = package_distill_intake(resolve_intake_sources(include_curated=not args.no_curated), args.out_dir, args.manifest, dry_run=bool(args.dry_run))
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
