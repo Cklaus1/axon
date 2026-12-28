@@ -646,6 +646,12 @@ def run_self_test() -> dict[str, Any]:
         s1_again = benchmark_and_save_nonlinear_bridge(tmp / "bridge", registry_db=db, seed=42)
         assert s1_again["registry"]["registered_new"] is False
 
+        # Stage 5 permanent CERE harvest integration check (weight-memory inventory + refusal surgery)
+        import weight_memory_inventory_harvester as wmih
+
+        s5 = wmih.run_self_test()
+        assert s5["ok"] and int(s5["wrong_acc"]) == 0 and s5["surgery_refusal_suppression_pct"] >= 99.0, s5
+
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -657,12 +663,17 @@ def run_self_test() -> dict[str, Any]:
         "slice_2_steering": {"max_abs_dot": s2["max_abs_dot_coding_refusal"], "certified": s2["orthogonality_certified"]},
         "slice_3_tkg": {"triples_count": s3["triples_count"], "top1_recall": s3["fts5_top1_recall"]},
         "slice_4_dpo_organs": {"dpo_added": s4["master_dpo_sync"]["added"], "organs_registered": len(s4["new_nas_organs_registered"])},
+        "slice_5_weight_memory_inventory": {
+            "bpe_utf8_decoded": s5["bpe_utf8_decoded"],
+            "surgery_refusal_suppression_pct": s5["surgery_refusal_suppression_pct"],
+            "surgery_factual_preserve_cosine": s5["surgery_factual_preserve_cosine"],
+        },
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
     }
 
 
-def run_live() -> dict[str, Any]:
+def run_live(*, skip_stage5: bool = False, stage5_max_experts: int = 256) -> dict[str, Any]:
     t0 = time.perf_counter()
     s1 = benchmark_and_save_nonlinear_bridge(DEFAULT_OUT_ROOT / "chimera-nonlinear-bridge-v1", registry_db=DEFAULT_REGISTRY_DB, seed=42)
     s2 = harvest_orthogonal_steering_vectors(DEFAULT_OUT_ROOT / "frontier-steering-vectors-v1", registry_db=DEFAULT_REGISTRY_DB, seed=42)
@@ -674,7 +685,13 @@ def run_live() -> dict[str, Any]:
         nas_scout_dir=DEFAULT_NAS_SCOUT_DIR,
         seed=42,
     )
-    wrong_acc = int(s1["wrong_acc"]) + int(s2["wrong_acc"]) + int(s3["wrong_acc"]) + int(s4["wrong_acc"])
+    if skip_stage5:
+        s5: dict[str, Any] = {"ok": True, "skipped": True, "wrong_acc": 0}
+    else:
+        import weight_memory_inventory_harvester as wmih
+
+        s5 = wmih.run_live([wmih.DEFAULT_ENDPOINT], max_experts=stage5_max_experts, scan_mid_layers=True)
+    wrong_acc = int(s1["wrong_acc"]) + int(s2["wrong_acc"]) + int(s3["wrong_acc"]) + int(s4["wrong_acc"]) + int(s5.get("wrong_acc", 0))
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -686,6 +703,7 @@ def run_live() -> dict[str, Any]:
         "slice_2_orthogonal_steering": s2,
         "slice_3_dec2026_tkg": s3,
         "slice_4_reasoning_dpo_and_organs": s4,
+        "slice_5_weight_memory_inventory_and_surgery": s5,
     }
     _atomic_write_json(DEFAULT_REPORT_JSON, report)
     return report
@@ -696,8 +714,10 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--self-test", action="store_true")
     g.add_argument("--run-live", action="store_true")
+    ap.add_argument("--skip-stage5", action="store_true", help="Skip Stage 5 weight-memory inventory & surgery")
+    ap.add_argument("--stage5-max-experts", type=int, default=256)
     args = ap.parse_args(argv)
-    out = run_self_test() if args.self_test else run_live()
+    out = run_self_test() if args.self_test else run_live(skip_stage5=args.skip_stage5, stage5_max_experts=args.stage5_max_experts)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if out.get("ok") and int(out.get("wrong_acc", 1)) == 0 else 1
 

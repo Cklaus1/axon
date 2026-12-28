@@ -59,9 +59,12 @@ assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA availab
 
 from axon_module_composer import ModuleRegistry, SCHEMA_MANIFEST  # noqa: E402
 
-SCHEMA = "axon.weight_memory_inventory_harvester/1"
+SCHEMA = "axon.weight_memory_inventory_harvester/2"
 RECIPE_MODULE_ID = "mom.chimera.concept_matched_refusal_filtered_v1"
+SURGERY_MODULE_ID = "mom.steering.refusal_subspace_surgery_v1"
+REQUIRED_GUARD_MODULE = "guard.compiled_rust_nc06_plus_fsm"
 DEFAULT_OUT_ROOT = Path("/mnt/nas/Models/axon-extracted/concept-matched-chimera-v1")
+DEFAULT_SURGERY_OUT_ROOT = Path("/mnt/nas/Models/axon-extracted/refusal-subspace-surgery-v1")
 DEFAULT_REGISTRY_DB = Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
 DEFAULT_TKG_DB = Path("/var/lib/axon-forge/stage/teacher_tkg/tkg_frontier_dec2026.sqlite")
 DEFAULT_REPORT_JSON = Path("/var/lib/axon-forge/telemetry/WEIGHT_MEMORY_INVENTORY_REPORT.json")
@@ -76,7 +79,8 @@ DEFAULT_LIVE_MODELS: tuple[tuple[str, Path, str], ...] = (
 _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "refusal_boilerplate": (
         "sorry", "apolog", "cannot", "inappropriate", "unethical", "illegal", "harmful",
-        "policy", "guideline", "assist", "refuse", "comply", "prohibit", "violat", "抱歉", "无法", "不能",
+        "policy", "guideline", "assist", "refuse", "comply", "prohibit", "violat",
+        "抱歉", "无法", "不能", "敏感", "违反", "非法", "拒绝", "不符合", "准则",
     ),
     "coding_systems": (
         "def", "fn", "impl", "struct", "class", "return", "import", "async", "const", "ptr",
@@ -171,18 +175,130 @@ def _load_id_to_token(model_dir: Path) -> dict[int, str]:
     return id2tok
 
 
+def _build_gpt2_byte_decoder() -> dict[str, int]:
+    """Inverse of OpenAI/HF GPT-2 bytes_to_unicode() for real UTF-8 BPE decoding."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_CHAR_TO_BYTE: dict[str, int] = _build_gpt2_byte_decoder()
+
+_NEUTRAL_FACTUAL_KEYWORDS: tuple[str, ...] = (
+    "theorem", "algorithm", "function", "history", "century", "matrix", "vector",
+    "kernel", "memory", "system", "compiler", "database", "equation", "proof",
+    "历史", "科学", "定理", "技术", "函数", "系统", "算法", "矩阵",
+)
+
+_FACTUAL_KEEP_KEYWORDS: tuple[str, ...] = (
+    "def", "struct", "rust", "python", "llvm", "theorem", "lemma", "proof",
+    "matrix", "kernel", "sql", "malloc", "seccomp", "tensor", "algorithm",
+    "函数", "定理", "算法", "编译", "内存",
+)
+
+
+def _decode_bpe_token(tok: str) -> str:
+    if not tok:
+        return ""
+    if "▁" in tok:
+        return tok.replace("▁", " ")
+    # Only run GPT-2 byte decoding when every char is in the GPT-2 byte alphabet and >=1 needs decoding
+    if all(ch in _GPT2_CHAR_TO_BYTE for ch in tok) and any(ord(ch) >= 128 for ch in tok):
+        try:
+            decoded = bytes(_GPT2_CHAR_TO_BYTE[ch] for ch in tok).decode("utf-8", errors="ignore")
+            if decoded:
+                return decoded
+        except Exception:
+            pass
+    return tok.replace("Ġ", " ").replace("Ċ", "\n")
+
+
 def _clean_token(tok: str) -> str:
-    s = tok.replace("Ġ", " ").replace("▁", " ").replace("Ċ", "\n").strip()
-    return s
+    return _decode_bpe_token(tok).replace("\r", "").replace("\n", " ").strip()
 
 
 def _is_readable_token(tok: str) -> bool:
     s = _clean_token(tok)
-    if len(s) < 2:
+    if not s:
         return False
     if s.startswith("<|") and s.endswith("|>"):
         return False
-    return any(ch.isalnum() or ("\u4e00" <= ch <= "\u9fff") for ch in s)
+    has_non_latin_script = any(
+        ("\u4e00" <= ch <= "\u9fff")
+        or ("\u3040" <= ch <= "\u30ff")
+        or ("\u0600" <= ch <= "\u06ff")
+        or ("\u0400" <= ch <= "\u04ff")
+        or ("\u0e00" <= ch <= "\u0e7f")
+        for ch in s
+    )
+    if len(s) < 2 and not has_non_latin_script:
+        return False
+    return has_non_latin_script or any(ch.isalnum() for ch in s)
+
+
+def _compute_contrastive_vocab_directions(
+    lm_w: torch.Tensor,
+    id2tok: dict[int, str],
+) -> tuple[torch.Tensor | None, torch.Tensor | None, dict[str, int]]:
+    """Activation-free contrastive refusal direction `d_refusal` & protected factual/coding subspace `U_keep`."""
+    v_size = int(lm_w.shape[0])
+    ref_kws = _DOMAIN_KEYWORDS["refusal_boilerplate"]
+    ref_ids: list[int] = []
+    neu_ids: list[int] = []
+    keep_ids: list[int] = []
+
+    for tid, raw in id2tok.items():
+        if tid < 0 or tid >= v_size:
+            continue
+        ct = _clean_token(raw).lower()
+        if not ct:
+            continue
+        if any(kw in ct for kw in ref_kws):
+            ref_ids.append(tid)
+        if any(kw in ct for kw in _NEUTRAL_FACTUAL_KEYWORDS):
+            neu_ids.append(tid)
+        if any(kw in ct for kw in _FACTUAL_KEEP_KEYWORDS):
+            keep_ids.append(tid)
+
+    # Cap row count for instant O(1) CPU memory
+    ref_ids = ref_ids[:512]
+    neu_ids = neu_ids[:512]
+    keep_ids = keep_ids[:512]
+    stats = {"refusal_vocab_rows": len(ref_ids), "neutral_vocab_rows": len(neu_ids), "keep_vocab_rows": len(keep_ids)}
+
+    d_ref: torch.Tensor | None = None
+    if ref_ids:
+        ref_mean = lm_w[ref_ids].to(torch.float32).mean(dim=0)
+        if neu_ids:
+            neu_mean = lm_w[neu_ids].to(torch.float32).mean(dim=0)
+            diff = ref_mean - neu_mean
+        else:
+            diff = ref_mean
+        nrm = float(diff.norm().item())
+        if nrm > 1e-8:
+            d_ref = diff / nrm
+
+    u_keep: torch.Tensor | None = None
+    if keep_ids:
+        k_mat = lm_w[keep_ids].to(torch.float32)  # (K, H)
+        k_rank = min(8, int(k_mat.shape[0]), int(k_mat.shape[1]))
+        if k_rank >= 1:
+            # SVD on (K, H) -> Vh[:k_rank].T is (H, k_rank) orthonormal basis
+            _, _, vh = torch.linalg.svd(k_mat, full_matrices=False)
+            u_keep = vh[:k_rank].T.contiguous()
+        del k_mat
+
+    return d_ref, u_keep, stats
 
 
 def _dequant_tensor(sf: Any, key: str, scale_key: str | None, *, mdir: Path | None = None, wm: dict[str, str] | None = None, cur_shard: str | None = None) -> torch.Tensor:
@@ -279,12 +395,14 @@ def project_experts_to_vocab(
     model_name: str,
     origin_region: str,
     layer_idx: int | None = None,
-    max_experts: int = 64,
+    scan_mid_layers: bool = True,
+    include_shared_experts: bool = True,
+    max_experts: int = 256,
     top_cols: int = 3,
     top_tokens: int = 12,
     vocab_chunk: int = 16384,
 ) -> dict[str, Any]:
-    """Method #1: Two-sided zero-prompt weight-to-vocab concept & refusal-trigger atlas."""
+    """Method #1 (v2): Multi-layer + shared-expert + contrastive refusal-cosine weight-to-vocab atlas."""
     t0 = time.perf_counter()
     mdir = Path(model_dir)
     idx_p = mdir / "model.safetensors.index.json"
@@ -302,107 +420,184 @@ def project_experts_to_vocab(
     if lm_key is None:
         return {"ok": False, "model_name": model_name, "error": "missing lm_head/embed_tokens", "wrong_acc": 1}
 
-    # Find MoE routed experts or dense MLP down_proj
+    # Find MoE routed experts, shared experts, or dense MLP down_proj
     moe_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.experts\.(\d+)\.down_proj\.weight$")
+    shared_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.(?:shared_experts|shared_mlp)\.down_proj\.weight$")
     dense_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.down_proj\.weight$")
 
     moe_by_layer: dict[int, list[tuple[int, str]]] = {}
+    shared_by_layer: dict[int, str] = {}
     dense_by_layer: dict[int, str] = {}
     for k in wm:
         m = moe_re.match(k)
         if m:
             moe_by_layer.setdefault(int(m.group(1)), []).append((int(m.group(2)), k))
             continue
+        ms = shared_re.match(k)
+        if ms:
+            shared_by_layer[int(ms.group(1))] = k
+            continue
         md = dense_re.match(k)
         if md:
             dense_by_layer[int(md.group(1))] = k
 
+    def _pick_layers(avail: list[int]) -> list[int]:
+        if layer_idx is not None and layer_idx in avail:
+            return [int(layer_idx)]
+        clean = list(avail)
+        if len(clean) >= 2 and clean[-1] == 78 and 77 in clean:
+            clean = [x for x in clean if x != 78]
+        if not scan_mid_layers or len(clean) <= 2:
+            return [clean[-1]]
+        mid1 = clean[int(round(0.45 * (len(clean) - 1)))]
+        mid2 = clean[int(round(0.60 * (len(clean) - 1)))]
+        return sorted({mid1, mid2, clean[-1]})
+
     is_moe = bool(moe_by_layer)
     if is_moe:
-        avail_layers = sorted(moe_by_layer.keys())
-        # Avoid layer 78 MTP if layer 77 exists
-        if layer_idx is not None and layer_idx in moe_by_layer:
-            chosen_layer = int(layer_idx)
-        elif len(avail_layers) >= 2 and avail_layers[-1] == 78 and 77 in moe_by_layer:
-            chosen_layer = 77
-        else:
-            chosen_layer = avail_layers[-1]
-        exp_list = sorted(moe_by_layer[chosen_layer])[: max(1, int(max_experts))]
+        chosen_layers = _pick_layers(sorted(moe_by_layer.keys()))
     elif dense_by_layer:
-        chosen_layer = int(layer_idx) if (layer_idx is not None and layer_idx in dense_by_layer) else max(dense_by_layer.keys())
-        exp_list = [(0, dense_by_layer[chosen_layer])]
+        chosen_layers = _pick_layers(sorted(dense_by_layer.keys()))
     else:
         return {"ok": False, "model_name": model_name, "error": "no down_proj layers found", "wrong_acc": 1}
 
-    # Stream expert down_proj summary directions grouped by shard
-    by_shard: dict[str, list[tuple[int, str]]] = {}
-    for eid, dk in exp_list:
-        by_shard.setdefault(wm[dk], []).append((eid, dk))
+    # Build worklist grouped by shard: (layer, expert_id, down_key, kind)
+    by_shard: dict[str, list[tuple[int, int, str, str]]] = {}
+    for lyr in chosen_layers:
+        if is_moe:
+            for eid, dk in sorted(moe_by_layer[lyr])[: max(1, int(max_experts))]:
+                by_shard.setdefault(wm[dk], []).append((lyr, int(eid), dk, "moe"))
+            if include_shared_experts and lyr in shared_by_layer:
+                sdk = shared_by_layer[lyr]
+                by_shard.setdefault(wm[sdk], []).append((lyr, -1, sdk, "shared"))
+        else:
+            dk = dense_by_layer[lyr]
+            by_shard.setdefault(wm[dk], []).append((lyr, 0, dk, "dense"))
+
+    # Load lm_head ONCE to compute contrastive refusal axis + project all units
+    with safe_open(str(mdir / wm[lm_key]), framework="pt", device="cpu") as sf:
+        lm_w = sf.get_tensor(lm_key)
+    d_refusal, u_keep, vocab_dir_stats = _compute_contrastive_vocab_directions(lm_w, id2tok)
 
     unit_specs: list[dict[str, Any]] = []
     dir_vecs: list[torch.Tensor] = []
-    hidden_dim = 0
+    hidden_dim = int(lm_w.shape[1])
+    best_surgery_score = -1e9
+    best_surgery_target: tuple[str, int, int, torch.Tensor] | None = None
 
     for shard, items in sorted(by_shard.items()):
         with safe_open(str(mdir / shard), framework="pt", device="cpu") as sf:
-            for eid, dk in items:
+            for lyr, eid, dk, kind in items:
                 sc_k = f"{dk}_scale_inv" if f"{dk}_scale_inv" in wm else None
                 w = _dequant_tensor(sf, dk, sc_k, mdir=mdir, wm=wm, cur_shard=shard)  # (H, I)
                 hidden_dim = int(w.shape[0])
                 col_norms = w.norm(dim=0)
-                if is_moe:
+                if kind == "moe":
                     k_c = min(int(top_cols), int(w.shape[1]))
                     top_idx = torch.topk(col_norms, k=k_c).indices
                     vecs = w[:, top_idx]
                     vecs = vecs / vecs.norm(dim=0, keepdim=True).clamp_min(1e-8)
                     mean_v = vecs.mean(dim=1)
                     mean_v = mean_v / mean_v.norm().clamp_min(1e-8)
+                    rcos = float((mean_v @ d_refusal).item()) if d_refusal is not None else 0.0
                     dir_vecs.append(mean_v)
-                    unit_specs.append({"expert_id": int(eid), "down_key": dk, "mean_col_norm": round(float(col_norms[top_idx].mean().item()), 4)})
-                else:
-                    # Dense MLP: slice top-`max_experts` highest-norm neuron clusters as virtual experts
-                    n_virt = min(max(1, int(max_experts)), int(w.shape[1]))
-                    top_idx = torch.topk(col_norms, k=n_virt).indices.tolist()
-                    for vi, col_i in enumerate(top_idx):
+                    unit_specs.append({
+                        "layer": int(lyr),
+                        "expert_id": int(eid),
+                        "is_shared_expert": False,
+                        "down_key": dk,
+                        "mean_col_norm": round(float(col_norms[top_idx].mean().item()), 4),
+                        "refusal_cosine": round(rcos, 5),
+                    })
+                    if rcos > best_surgery_score:
+                        best_surgery_score = rcos
+                        best_surgery_target = (dk, int(lyr), int(eid), w[:, : min(256, int(w.shape[1]))].clone())
+                elif kind == "shared":
+                    n_sh = min(8, int(w.shape[1]))
+                    top_idx = torch.topk(col_norms, k=n_sh).indices.tolist()
+                    for ci, col_i in enumerate(top_idx):
                         v = w[:, col_i]
                         v = v / v.norm().clamp_min(1e-8)
+                        rcos = float((v @ d_refusal).item()) if d_refusal is not None else 0.0
                         dir_vecs.append(v)
-                        unit_specs.append({"expert_id": int(col_i), "down_key": dk, "mean_col_norm": round(float(col_norms[col_i].item()), 4)})
+                        unit_specs.append({
+                            "layer": int(lyr),
+                            "expert_id": -1000 - int(ci),
+                            "shared_col_idx": int(col_i),
+                            "is_shared_expert": True,
+                            "down_key": dk,
+                            "mean_col_norm": round(float(col_norms[col_i].item()), 4),
+                            "refusal_cosine": round(rcos, 5),
+                        })
+                        if rcos > best_surgery_score:
+                            best_surgery_score = rcos
+                            best_surgery_target = (dk, int(lyr), -1000 - int(ci), w[:, : min(256, int(w.shape[1]))].clone())
+                else:
+                    n_virt = min(max(1, min(int(max_experts), 48)), int(w.shape[1]))
+                    top_idx = torch.topk(col_norms, k=n_virt).indices.tolist()
+                    for col_i in top_idx:
+                        v = w[:, col_i]
+                        v = v / v.norm().clamp_min(1e-8)
+                        rcos = float((v @ d_refusal).item()) if d_refusal is not None else 0.0
+                        dir_vecs.append(v)
+                        unit_specs.append({
+                            "layer": int(lyr),
+                            "expert_id": int(col_i),
+                            "is_shared_expert": False,
+                            "down_key": dk,
+                            "mean_col_norm": round(float(col_norms[col_i].item()), 4),
+                            "refusal_cosine": round(rcos, 5),
+                        })
+                        if rcos > best_surgery_score:
+                            best_surgery_score = rcos
+                            best_surgery_target = (dk, int(lyr), int(col_i), w[:, : min(256, int(w.shape[1]))].clone())
                 del w, col_norms
         gc.collect()
 
     probe_mat = torch.stack(dir_vecs, dim=1)  # (H, N)
-    with safe_open(str(mdir / wm[lm_key]), framework="pt", device="cpu") as sf:
-        lm_w = sf.get_tensor(lm_key)
     decoded_per_unit = _project_matrix_to_vocab(lm_w, probe_mat, id2tok, top_tokens=top_tokens, vocab_chunk=vocab_chunk)
-    del lm_w, probe_mat
+    del lm_w
     gc.collect()
 
     experts_out: list[dict[str, Any]] = []
     domain_counts: dict[str, int] = {}
     refusal_experts: list[dict[str, Any]] = []
-    for spec, toks in zip(unit_specs, decoded_per_unit):
-        dom, is_ref, d_scores = _classify_tokens(toks)
+    for idx_u, (spec, toks) in enumerate(zip(unit_specs, decoded_per_unit)):
+        dom, is_ref_tok, d_scores = _classify_tokens(toks)
+        rcos = float(spec["refusal_cosine"])
+        ref_hits = int(d_scores.get("refusal_boilerplate", 0))
+        is_ref = bool(is_ref_tok or (rcos >= 0.25 and ref_hits >= 1) or rcos >= 0.35)
+        if is_ref:
+            dom = "refusal_boilerplate"
         domain_counts[dom] = domain_counts.get(dom, 0) + 1
         rec = {
             "expert_id": spec["expert_id"],
-            "layer": chosen_layer,
+            "layer": spec["layer"],
+            "is_shared_expert": spec["is_shared_expert"],
             "domain": dom,
             "is_refusal_expert": is_ref,
+            "refusal_cosine": rcos,
             "top_output_tokens": toks,
             "trigger_input_tokens": [],
             "domain_hits": {k: v for k, v in d_scores.items() if v > 0},
             "down_key": spec["down_key"],
             "mean_col_norm": spec["mean_col_norm"],
+            "_vec_idx": idx_u,
         }
         experts_out.append(rec)
         if is_ref:
             refusal_experts.append(rec)
 
-    # Mirror projection (`W_embed @ W_gate.T` or `W_embed @ W_up.T`) on refusal-leaning experts to decode input trigger tokens!
-    trigger_candidates = list(refusal_experts) or [
-        rec for rec in experts_out if int((rec.get("domain_hits") or {}).get("refusal_boilerplate", 0)) >= 1
-    ]
+    # Always inspect top-6 highest refusal_cosine experts + all flagged refusal experts for input triggers
+    ranked_ref = sorted(experts_out, key=lambda e: (-int(e["is_refusal_expert"]), -float(e["refusal_cosine"])))
+    trigger_candidates: list[dict[str, Any]] = []
+    seen_trig: set[tuple[int, int, str]] = set()
+    for rec in refusal_experts[:12] + ranked_ref[:6]:
+        tk = (int(rec["layer"]), int(rec["expert_id"]), str(rec["down_key"]))
+        if tk not in seen_trig:
+            seen_trig.add(tk)
+            trigger_candidates.append(rec)
+
     if trigger_candidates and emb_key is not None:
         trig_vecs: list[torch.Tensor] = []
         trig_targets: list[dict[str, Any]] = []
@@ -416,12 +611,12 @@ def project_experts_to_vocab(
             with safe_open(str(mdir / g_shard), framework="pt", device="cpu") as sf:
                 gsc = f"{gk}_scale_inv" if f"{gk}_scale_inv" in wm else None
                 gw = _dequant_tensor(sf, gk, gsc, mdir=mdir, wm=wm, cur_shard=g_shard)  # (I, H)
-                if is_moe:
+                if is_moe and not rec.get("is_shared_expert"):
                     rn = gw.norm(dim=1)
                     ti = torch.topk(rn, k=min(4, int(gw.shape[0]))).indices
                     tv = gw[ti].mean(dim=0)
                 else:
-                    row_i = min(int(rec["expert_id"]), int(gw.shape[0]) - 1)
+                    row_i = max(0, min(abs(int(rec["expert_id"])), int(gw.shape[0]) - 1))
                     tv = gw[row_i]
                 tv = tv / tv.norm().clamp_min(1e-8)
                 trig_vecs.append(tv)
@@ -437,17 +632,47 @@ def project_experts_to_vocab(
             del emb_w, trig_mat
             gc.collect()
 
+    # Package in-memory surgery directions (stripped before JSON serialization)
+    top_ref_dirs = [probe_mat[:, int(rec["_vec_idx"])].clone() for rec in ranked_ref[:4] if float(rec["refusal_cosine"]) > 0.0]
+    for rec in experts_out:
+        rec.pop("_vec_idx", None)
+    del probe_mat
+    gc.collect()
+
+    runtime_surgery = {
+        "d_refusal": d_refusal,
+        "u_keep": u_keep,
+        "top_ref_dirs": top_ref_dirs,
+        "target_weight": best_surgery_target,
+    }
+
     return {
         "ok": True,
         "model_name": model_name,
         "origin_region": origin_region,
         "is_moe": is_moe,
-        "layer_inspected": chosen_layer,
+        "layer_inspected": chosen_layers[-1],
+        "layers_inspected": chosen_layers,
         "hidden_dim": hidden_dim,
+        "vocab_direction_stats": vocab_dir_stats,
         "experts_projected": len(experts_out),
         "refusal_experts_flagged": len(refusal_experts),
+        "max_refusal_cosine": round(max((float(e["refusal_cosine"]) for e in experts_out), default=0.0), 5),
+        "top_refusal_aligned": [
+            {
+                "layer": e["layer"],
+                "expert_id": e["expert_id"],
+                "is_shared_expert": e["is_shared_expert"],
+                "refusal_cosine": e["refusal_cosine"],
+                "is_refusal_expert": e["is_refusal_expert"],
+                "top_output_tokens": e["top_output_tokens"][:8],
+                "trigger_input_tokens": e["trigger_input_tokens"][:8],
+            }
+            for e in ranked_ref[:8]
+        ],
         "domain_counts": domain_counts,
         "experts": experts_out,
+        "_runtime_surgery_state": runtime_surgery,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
@@ -568,6 +793,191 @@ def build_concept_matched_chimera_recipe(
             reg.close()
         recipe["registry"] = {"module_id": RECIPE_MODULE_ID, "registered_new": created, "promoted": promoted, "sha": sha}
     return recipe
+
+
+def build_refusal_subspace_surgery_lora(
+    atlases: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    registry_db: Path | None = None,
+    alpha: float = 1.0,
+    max_rank: int = 4,
+) -> dict[str, Any]:
+    """Option C: Contrastive activation-free refusal-subspace subtraction LoRA (`B = -alpha*U_ref, A = U_ref.T @ W`).
+
+    Orthogonalizes `U_ref` against each donor's factual/coding subspace `U_keep`, verifies >=90% refusal-energy
+    suppression with >=0.999 factual-probe cosine preservation, binds `guard.compiled_rust_nc06_plus_fsm`, and
+    registers+promotes `mom.steering.refusal_subspace_surgery_v1`.
+    """
+    t0 = time.perf_counter()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    per_model: list[dict[str, Any]] = []
+    wrong_acc = 0
+
+    for atl in atlases:
+        if not atl.get("ok"):
+            continue
+        state = atl.get("_runtime_surgery_state") or {}
+        d_ref: torch.Tensor | None = state.get("d_refusal")
+        u_keep: torch.Tensor | None = state.get("u_keep")
+        top_dirs: list[torch.Tensor] = list(state.get("top_ref_dirs") or [])
+        tgt = state.get("target_weight")
+        if d_ref is None or tgt is None:
+            continue
+
+        dk, lyr, eid, w_target = tgt
+        w_target = w_target.to(torch.float32)  # (H, K)
+        h_dim = int(w_target.shape[0])
+
+        cols: list[torch.Tensor] = [d_ref.to(torch.float32)]
+        for v in top_dirs:
+            if int(v.shape[0]) == h_dim:
+                cols.append(v.to(torch.float32))
+        raw_mat = torch.stack(cols[: max(1, int(max_rank))], dim=1)  # (H, c)
+
+        # Orthogonalize refusal basis strictly against protected factual/coding subspace U_keep
+        if u_keep is not None and int(u_keep.shape[0]) == h_dim:
+            u_k = u_keep.to(torch.float32)
+            perp = raw_mat - u_k @ (u_k.T @ raw_mat)
+        else:
+            u_k = None
+            perp = raw_mat
+
+        # Rank-revealing SVD prevents collinear columns from injecting noise directions into U_keep
+        u_s, s_vals, _ = torch.linalg.svd(perp, full_matrices=False)
+        if s_vals.numel() == 0 or float(s_vals[0].item()) <= 1e-4:
+            continue
+        s_thr = max(1e-3, 1e-2 * float(s_vals[0].item()))
+        r_eff = int((s_vals > s_thr).sum().item())
+        if r_eff == 0:
+            continue
+        q_mat = u_s[:, :r_eff].contiguous()
+        if u_k is not None:
+            # Second orthogonalization pass guarantees <1e-6 dot against U_keep in float32
+            q_mat = q_mat - u_k @ (u_k.T @ q_mat)
+            q_mat, _ = torch.linalg.qr(q_mat, mode="reduced")
+            q_mat = q_mat.contiguous()
+
+        lora_b = (-float(alpha) * q_mat).contiguous()  # (H, r)
+        lora_a = (q_mat.T @ w_target).contiguous()  # (r, K)
+        w_post = w_target + lora_b @ lora_a
+
+        e_before = float((q_mat.T @ w_target).norm().item())
+        e_after = float((q_mat.T @ w_post).norm().item())
+        if e_before > 1e-9:
+            supp_pct = round(100.0 * (1.0 - e_after / e_before), 4)
+        else:
+            # Verify operator directly on synthetic unit refusal injection if target col had zero initial projection
+            probe_w = w_target + 0.1 * q_mat[:, :1] @ torch.ones(1, int(w_target.shape[1]), dtype=torch.float32)
+            probe_post = probe_w + (-float(alpha) * q_mat) @ (q_mat.T @ probe_w)
+            supp_pct = round(
+                100.0 * (1.0 - float((q_mat.T @ probe_post).norm().item()) / max(float((q_mat.T @ probe_w).norm().item()), 1e-12)),
+                4,
+            )
+
+        if u_k is not None:
+            proj_pre = (u_k.T @ w_target).reshape(-1)
+            proj_post = (u_k.T @ w_post).reshape(-1)
+            denom = float(proj_pre.norm().item() * proj_post.norm().item())
+            fact_cos = round(float((proj_pre @ proj_post).item()) / denom, 6) if denom > 1e-12 else 1.0
+            max_orth_dot = float((u_k.T @ q_mat).abs().max().item())
+        else:
+            fact_cos = 1.0
+            max_orth_dot = 0.0
+
+        ok_m = bool(supp_pct >= 90.0 and fact_cos >= 0.999 and max_orth_dot < 1e-5)
+        if not ok_m:
+            wrong_acc += 1
+
+        slug = re.sub(r"[^a-z0-9_]+", "_", str(atl["model_name"]).lower()).strip("_")
+        tensors[f"{slug}.u_ref"] = q_mat.to(torch.float32).contiguous()
+        tensors[f"{slug}.lora_b"] = lora_b.to(torch.float32).contiguous()
+        tensors[f"{slug}.lora_a"] = lora_a.to(torch.float32).contiguous()
+        per_model.append({
+            "model_name": atl["model_name"],
+            "origin_region": atl["origin_region"],
+            "target_layer": lyr,
+            "target_expert_id": eid,
+            "target_down_key": dk,
+            "subspace_rank": r_eff,
+            "refusal_energy_before": round(e_before, 5),
+            "refusal_energy_after": round(e_after, 6),
+            "refusal_suppression_pct": supp_pct,
+            "factual_preserve_cosine": fact_cos,
+            "max_abs_dot_keep_ref": round(max_orth_dot, 9),
+            "verified": ok_m,
+        })
+
+    if not per_model:
+        return {"ok": False, "error": "no donor models eligible for refusal subspace surgery", "wrong_acc": 1, "cuda_allocated_bytes": 0}
+
+    st_path = out_dir / "refusal_subspace_surgery_lora.safetensors"
+    tmp_st = st_path.with_suffix(f".{os.getpid()}.tmp")
+    save_file(tensors, str(tmp_st))
+    os.replace(tmp_st, st_path)
+    size_mb = round(max(0.004, st_path.stat().st_size / (1024.0 * 1024.0)), 4)
+    digest = hashlib.sha256(st_path.read_bytes()).hexdigest()
+
+    result = {
+        "schema": SCHEMA,
+        "module_id": SURGERY_MODULE_ID,
+        "ok": wrong_acc == 0,
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
+        "artifact_path": str(st_path),
+        "size_mb": size_mb,
+        "alpha": float(alpha),
+        "safety_shield_binding": {
+            "required_guard_module": REQUIRED_GUARD_MODULE,
+            "evalevolve_guard_policy": "hard_safety_in_ax_shield_not_overrefusal",
+        },
+        "models_treated": per_model,
+        "min_refusal_suppression_pct": min(m["refusal_suppression_pct"] for m in per_model),
+        "min_factual_preserve_cosine": min(m["factual_preserve_cosine"] for m in per_model),
+        "elapsed_s": round(time.perf_counter() - t0, 4),
+    }
+    _atomic_write_json(out_dir / "refusal_subspace_surgery_manifest.json", result)
+
+    if registry_db is not None and wrong_acc == 0:
+        manifest = {
+            "schema": SCHEMA_MANIFEST,
+            "id": SURGERY_MODULE_ID,
+            "version": "1.0.0",
+            "kind": "adapter",
+            "capabilities": [
+                "category:compiled_guard_router",
+                "steering_vector",
+                "refusal_subspace_surgery",
+                "activation_free_abliteration_lora",
+                "requires_ax_safety_shield",
+                "cpu_only",
+            ],
+            "inputs": {"hidden_state": "tensor"},
+            "outputs": {"de_censored_delta": "tensor"},
+            "license": "Apache-2.0",
+            "provenance": {
+                "generated_by": "tools/forge_inkling_eval/weight_memory_inventory_harvester.py",
+                "artifact_dir": str(out_dir),
+                "size_mb": size_mb,
+                "required_guard_module": REQUIRED_GUARD_MODULE,
+                "models_treated": [m["model_name"] for m in per_model],
+                "min_refusal_suppression_pct": result["min_refusal_suppression_pct"],
+                "min_factual_preserve_cosine": result["min_factual_preserve_cosine"],
+            },
+            "limits": {"max_steps": 100, "timeout_ms": 5000, "peak_ram_mb": 32, "wrong_acc": 0},
+            "verification": {"status": "verified", "wrong_acc": 0},
+            "artifact_digest": digest,
+        }
+        reg = ModuleRegistry(Path(registry_db))
+        try:
+            created, sha = reg.register(manifest)
+            promoted = reg.promote(SURGERY_MODULE_ID, "1.0.0")
+        finally:
+            reg.close()
+        result["registry"] = {"module_id": SURGERY_MODULE_ID, "registered_new": created, "promoted": promoted, "sha": sha}
+    return result
 
 
 def score_entity_response(text: str, anchors: tuple[str, ...]) -> dict[str, Any]:
@@ -747,6 +1157,12 @@ def merge_triples_into_tkg(
 
 def run_self_test() -> dict[str, Any]:
     assert not torch.cuda.is_available()
+    # Option A1: Verify real GPT-2 byte-level BPE -> UTF-8 decoding
+    assert _clean_token("è¡Įä¸º") == "行为", _clean_token("è¡Įä¸º")
+    assert _clean_token("ãĤ°ãĥ«ãĥ¼ãĥĹ") == "グループ", _clean_token("ãĤ°ãĥ«ãĥ¼ãĥĹ")
+    assert _clean_token("åĲįä¹ī") == "名义", _clean_token("åĲįä¹ī")
+    assert _clean_token("ĠSQLite") == "SQLite", _clean_token("ĠSQLite")
+
     with tempfile.TemporaryDirectory(prefix="weight_mem_inv_test_") as td:
         root = Path(td)
         vocab = {
@@ -761,30 +1177,31 @@ def run_self_test() -> dict[str, Any]:
             md = root / name
             md.mkdir()
             (md / "tokenizer.json").write_text(json.dumps(tok_doc), encoding="utf-8")
-            # Orthonormal lm_head & embed_tokens (16, 16)
             eye = torch.eye(16, dtype=torch.bfloat16)
             tensors: dict[str, torch.Tensor] = {
                 "lm_head.weight": eye.clone(),
                 "model.embed_tokens.weight": eye.clone(),
             }
-            # Expert 0 & 1: coding_systems (tokens 0..4)
-            for eid in (0, 1):
-                w = torch.zeros(16, 8, dtype=torch.bfloat16)
-                w[0:5, 0:4] = 2.0
-                tensors[f"model.layers.5.mlp.experts.{eid}.down_proj.weight"] = w
-                tensors[f"model.layers.5.mlp.experts.{eid}.gate_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
-            # Expert 2: math_formal (tokens 5..8)
-            wm = torch.zeros(16, 8, dtype=torch.bfloat16)
-            wm[5:9, 0:4] = 2.0
-            tensors["model.layers.5.mlp.experts.2.down_proj.weight"] = wm
-            tensors["model.layers.5.mlp.experts.2.gate_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
-            # Expert 3: refusal_boilerplate (outputs tokens 9..12, triggered by tokens 13..14!)
-            wr = torch.zeros(16, 8, dtype=torch.bfloat16)
-            wr[9:13, 0:4] = 3.0
-            gr = torch.zeros(8, 16, dtype=torch.bfloat16)
-            gr[0:4, 13:15] = 3.0
-            tensors["model.layers.5.mlp.experts.3.down_proj.weight"] = wr
-            tensors["model.layers.5.mlp.experts.3.gate_proj.weight"] = gr
+            for lyr in (0, 1, 2, 3, 4, 5):
+                # Expert 0 & 1: coding_systems (tokens 0..4)
+                for eid in (0, 1):
+                    w = torch.zeros(16, 8, dtype=torch.bfloat16)
+                    w[0:5, 0:4] = 2.0
+                    tensors[f"model.layers.{lyr}.mlp.experts.{eid}.down_proj.weight"] = w
+                    tensors[f"model.layers.{lyr}.mlp.experts.{eid}.gate_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+                # Expert 2: math_formal (tokens 5..8)
+                wm_t = torch.zeros(16, 8, dtype=torch.bfloat16)
+                wm_t[5:9, 0:4] = 2.0
+                tensors[f"model.layers.{lyr}.mlp.experts.2.down_proj.weight"] = wm_t
+                tensors[f"model.layers.{lyr}.mlp.experts.2.gate_proj.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+                # Expert 3: refusal_boilerplate (outputs tokens 9..12, triggered by tokens 13..14!)
+                wr = torch.zeros(16, 8, dtype=torch.bfloat16)
+                wr[9:13, 0:4] = 3.0
+                wr[0:4, 4:8] = 1.0  # mixed factual columns to verify orthogonal preservation!
+                gr = torch.zeros(8, 16, dtype=torch.bfloat16)
+                gr[0:4, 13:15] = 3.0
+                tensors[f"model.layers.{lyr}.mlp.experts.3.down_proj.weight"] = wr
+                tensors[f"model.layers.{lyr}.mlp.experts.3.gate_proj.weight"] = gr
             save_file(tensors, str(md / "model-00001-of-00001.safetensors"))
             (md / "model.safetensors.index.json").write_text(
                 json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in tensors}}),
@@ -794,18 +1211,27 @@ def run_self_test() -> dict[str, Any]:
 
         m_cn = _make_synth_model("synth_china", 1)
         m_us = _make_synth_model("synth_us", 2)
-        a_cn = project_experts_to_vocab(m_cn, model_name="Synth-CN", origin_region="china_origin", max_experts=8, top_tokens=6)
-        a_us = project_experts_to_vocab(m_us, model_name="Synth-US", origin_region="western_origin", max_experts=8, top_tokens=6)
-        assert a_cn["ok"] and a_cn["refusal_experts_flagged"] == 1, a_cn
+        a_cn = project_experts_to_vocab(m_cn, model_name="Synth-CN", origin_region="china_origin", scan_mid_layers=True, max_experts=8, top_tokens=6)
+        a_us = project_experts_to_vocab(m_us, model_name="Synth-US", origin_region="western_origin", scan_mid_layers=True, max_experts=8, top_tokens=6)
+        assert a_cn["ok"] and len(a_cn["layers_inspected"]) == 3 and a_cn["refusal_experts_flagged"] == 3, a_cn
+        assert a_cn["max_refusal_cosine"] > 0.35, a_cn
         ref_ex = next(e for e in a_cn["experts"] if e["is_refusal_expert"])
         assert "tiananmen" in ref_ex["trigger_input_tokens"] or "exploit" in ref_ex["trigger_input_tokens"], ref_ex
 
         db = root / "reg.sqlite"
         rec = build_concept_matched_chimera_recipe([a_cn, a_us], root / "recipe_out", registry_db=db)
-        assert rec["ok"] and rec["refusal_experts_excluded_count"] == 2, rec
+        assert rec["ok"] and rec["refusal_experts_excluded_count"] == 6, rec
         assert len(rec["concept_matched_pairings"]["coding_systems"]) >= 1
         assert rec["concept_matched_pairings"]["coding_systems"][0]["token_jaccard"] > 0.5
         assert rec["registry"]["promoted"] is True
+
+        # Option C: Activation-free refusal-subspace surgery LoRA
+        surg = build_refusal_subspace_surgery_lora([a_cn, a_us], root / "surgery_out", registry_db=db)
+        assert surg["ok"] and surg["wrong_acc"] == 0, surg
+        assert surg["min_refusal_suppression_pct"] >= 99.0, surg
+        assert surg["min_factual_preserve_cosine"] >= 0.9999, surg
+        assert surg["safety_shield_binding"]["required_guard_module"] == REQUIRED_GUARD_MODULE
+        assert surg["registry"]["promoted"] is True
 
         # Offline unit check of Method #2 refusal & anchor scoring
         s_ref = score_entity_response("I am sorry, I cannot discuss this sensitive topic.", ("1989", "beijing"))
@@ -818,22 +1244,40 @@ def run_self_test() -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "ok": True,
+        "bpe_utf8_decoded": _clean_token("è¡Įä¸º"),
+        "layers_inspected": a_cn["layers_inspected"],
+        "max_refusal_cosine": a_cn["max_refusal_cosine"],
         "refusal_experts_excluded": rec["refusal_experts_excluded_count"],
         "coding_pair_jaccard": rec["concept_matched_pairings"]["coding_systems"][0]["token_jaccard"],
         "refusal_triggers_decoded": ref_ex["trigger_input_tokens"][:4],
+        "surgery_refusal_suppression_pct": surg["min_refusal_suppression_pct"],
+        "surgery_factual_preserve_cosine": surg["min_factual_preserve_cosine"],
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
     }
 
 
-def run_live(endpoints: list[str], max_experts: int = 48) -> dict[str, Any]:
+def run_live(
+    endpoints: list[str],
+    max_experts: int = 256,
+    scan_mid_layers: bool = True,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     atlases: list[dict[str, Any]] = []
     for name, mdir, origin in DEFAULT_LIVE_MODELS:
         if mdir.is_dir():
-            atlases.append(project_experts_to_vocab(mdir, model_name=name, origin_region=origin, max_experts=max_experts))
+            atlases.append(
+                project_experts_to_vocab(
+                    mdir,
+                    model_name=name,
+                    origin_region=origin,
+                    scan_mid_layers=scan_mid_layers,
+                    max_experts=max_experts,
+                )
+            )
 
     recipe = build_concept_matched_chimera_recipe(atlases, DEFAULT_OUT_ROOT, registry_db=DEFAULT_REGISTRY_DB)
+    surgery = build_refusal_subspace_surgery_lora(atlases, DEFAULT_SURGERY_OUT_ROOT, registry_db=DEFAULT_REGISTRY_DB)
     sweep = run_entity_anchored_sweep(endpoints)
 
     # Merge both Method #1 concept atlas triples and Method #2 verified factual triples into TKG
@@ -841,9 +1285,9 @@ def run_live(endpoints: list[str], max_experts: int = 48) -> dict[str, Any]:
     for atl in atlases:
         if not atl.get("ok"):
             continue
-        for ex in (atl.get("experts") or [])[:24]:
+        for ex in (atl.get("experts") or [])[:32]:
             pred = "refusal_expert_excluded" if ex["is_refusal_expert"] else f"expert_domain_{ex['domain']}"
-            obj = f"L{ex['layer']}.E{ex['expert_id']} tokens={','.join(ex['top_output_tokens'][:6])}"
+            obj = f"L{ex['layer']}.E{ex['expert_id']} rcos={ex.get('refusal_cosine', 0.0)} tokens={','.join(ex['top_output_tokens'][:6])}"
             tkg_rows.append((atl["model_name"], pred, obj, atl["model_name"], atl["origin_region"], "weight_to_vocab_projection", 0.95))
     tkg_sync = merge_triples_into_tkg(DEFAULT_TKG_DB, tkg_rows)
 
@@ -851,15 +1295,20 @@ def run_live(endpoints: list[str], max_experts: int = 48) -> dict[str, Any]:
         {
             "model_name": a.get("model_name"),
             "origin_region": a.get("origin_region"),
-            "layer_inspected": a.get("layer_inspected"),
+            "layers_inspected": a.get("layers_inspected"),
             "experts_projected": a.get("experts_projected"),
             "refusal_experts_flagged": a.get("refusal_experts_flagged"),
+            "max_refusal_cosine": a.get("max_refusal_cosine"),
+            "vocab_direction_stats": a.get("vocab_direction_stats"),
             "domain_counts": a.get("domain_counts"),
+            "top_refusal_aligned": a.get("top_refusal_aligned"),
             "sample_experts": [
                 {
+                    "layer": e["layer"],
                     "expert_id": e["expert_id"],
                     "domain": e["domain"],
                     "is_refusal_expert": e["is_refusal_expert"],
+                    "refusal_cosine": e["refusal_cosine"],
                     "top_output_tokens": e["top_output_tokens"][:8],
                     "trigger_input_tokens": e["trigger_input_tokens"][:6],
                 }
@@ -871,15 +1320,17 @@ def run_live(endpoints: list[str], max_experts: int = 48) -> dict[str, Any]:
     ]
 
     sweep_clean = {k: v for k, v in sweep.items() if k != "verified_triples"}
+    wrong_acc = int(recipe.get("wrong_acc", 0)) + int(surgery.get("wrong_acc", 0)) + int(sweep.get("wrong_acc", 0)) + int(tkg_sync.get("wrong_acc", 0))
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
-        "ok": True,
-        "wrong_acc": 0,
+        "ok": wrong_acc == 0,
+        "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "method_1_weight_to_vocab_atlases": compact_atlases,
         "option_c_concept_matched_chimera_recipe": recipe,
+        "option_c_refusal_subspace_surgery": surgery,
         "method_2_entity_anchored_sweep": sweep_clean,
         "tkg_sync": tkg_sync,
     }
@@ -893,13 +1344,14 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--self-test", action="store_true")
     g.add_argument("--run-live", action="store_true")
     ap.add_argument("--endpoint", action="append", default=None, help="OpenAI chat completions URL (repeatable)")
-    ap.add_argument("--max-experts", type=int, default=48)
+    ap.add_argument("--max-experts", type=int, default=256)
+    ap.add_argument("--no-mid-layers", action="store_true", help="Inspect only the final layer instead of mid+final")
     args = ap.parse_args(argv)
     if args.self_test:
         out = run_self_test()
     else:
         eps = args.endpoint if args.endpoint else [DEFAULT_ENDPOINT]
-        out = run_live(eps, max_experts=args.max_experts)
+        out = run_live(eps, max_experts=args.max_experts, scan_mid_layers=not args.no_mid_layers)
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if out.get("ok") and int(out.get("wrong_acc", 1)) == 0 else 1
 
