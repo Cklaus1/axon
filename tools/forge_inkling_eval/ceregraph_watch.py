@@ -103,6 +103,15 @@ def watch_once(
     """Single self-healing CereGraph watch tick."""
     store = CereGraphStore(Path(store_dir))
     live_m = dict(metrics_override) if metrics_override is not None else _collect_live_metrics(Path(telemetry_dir), Path(tkg_db))
+    # Tier-2 EvolveBench v2 frontier score auto-promotion (Option C)
+    if metrics_override is None:
+        v2p = Path(telemetry_dir) / "EVOLVEBENCH_V2_FRONTIER_REPORT.json"
+        if v2p.is_file():
+            try:
+                v2 = json.loads(v2p.read_text(encoding="utf-8"))
+                live_m["evolvebench_v2_score"] = float(v2.get("total_score", 0.0) or 0.0)
+            except Exception:
+                pass
 
     prev_main: str | None = None
     prev_metrics: dict[str, float] = {}
@@ -146,7 +155,7 @@ def watch_once(
     else:
         if float(live_m.get("pareto_hypervolume", 0.0)) > float(prev_metrics.get("pareto_hypervolume", 0.0)) + min_hv_delta:
             improved_keys.append("pareto_hypervolume")
-        for k in ("evolvebench_total_score", "tkg_triples", "crystallized_diag_codes"):
+        for k in ("evolvebench_total_score", "tkg_triples", "crystallized_diag_codes", "evolvebench_v2_score"):
             if float(live_m.get(k, 0.0)) > float(prev_metrics.get(k, 0.0)):
                 improved_keys.append(k)
         if prev_metrics.get("max_refusal_residual_ratio") is not None and float(live_m.get("max_refusal_residual_ratio", 1.0)) < float(prev_metrics["max_refusal_residual_ratio"]) - 1e-9:

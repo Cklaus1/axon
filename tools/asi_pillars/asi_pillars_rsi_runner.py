@@ -40,6 +40,7 @@ from tools.asi_pillars.actevolve import (  # noqa: E402
     run_actevolve_bench,
 )
 from tools.asi_pillars.cogevolve import run_cogevolve  # noqa: E402
+from tools.asi_pillars.evolvebench_v2_frontier import run_evolvebench_v2  # noqa: E402
 from tools.asi_pillars.cross_evolve_bus import (  # noqa: E402
     DEFAULT_STAGE4_DIR,
     build_and_sync_cross_evolve_bus,
@@ -317,6 +318,19 @@ def run_asi_pillars_epoch(
     eb = score_all_evolve_systems(telemetry_dir, registry_db, telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
     _atomic_write_json(telemetry_dir / "EVOLVEBENCH_REPORT.json", eb)
 
+    # Tier-2 EvolveBench v2 frontier benchmark (only on live telemetry dir to keep hermetic tests fast)
+    eb_v2_score: float | None = None
+    eb_v2_headroom_gaps: list[dict[str, Any]] = []
+    if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+        try:
+            eb_v2 = run_evolvebench_v2(report_json=telemetry_dir / "EVOLVEBENCH_V2_FRONTIER_REPORT.json")
+            eb_v2_score = float(eb_v2.get("total_score", 0.0))
+            eb_v2_headroom_gaps = list(eb_v2.get("headroom_gaps", []))
+            if int(eb_v2.get("wrong_acc", 0)) != 0 or not bool(eb_v2.get("ok", False)):
+                total_wrong_acc += 1
+        except Exception:
+            eb_v2_score = 0.0
+
     bus = build_and_sync_cross_evolve_bus(
         telemetry_dir,
         registry_db=registry_db,
@@ -339,6 +353,8 @@ def run_asi_pillars_epoch(
         "frontier_dpo_sync": frontier_dpo_sync,
         "evolvebench_total_score": eb.get("total_score"),
         "evolvebench_zombie_receipts": eb.get("zombie_receipts"),
+        "evolvebench_v2_score": eb_v2_score,
+        "evolvebench_v2_headroom_gaps": eb_v2_headroom_gaps,
         "cross_evolve_bus": {
             "ok": bool(bus.get("ok")),
             "engines_connected": int(bus.get("engines_connected", 0)),

@@ -327,7 +327,8 @@ def run_self_test() -> dict[str, Any]:
         assert rep["axes"]["smelted_framework_recall"]["score"] == 100.0, rep["axes"]
         assert rep["axes"]["local_self_sufficiency"]["score"] == 50.0, rep["axes"]
         assert rep["axes"]["ceregraph_lineage_integrity"]["score"] == 100.0, rep["axes"]
-        assert rep["saturated"] is False and len(rep["headroom_gaps"]) >= 2, rep
+        assert rep["axes"]["adversarial_ood_traps"]["score"] >= 50.0, rep["axes"]
+        assert rep["saturated"] is False and len(rep["headroom_gaps"]) >= 1, rep
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,

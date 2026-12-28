@@ -894,6 +894,18 @@ FUSEN_MODELS = [
         "mode": "local",
     },
     {
+        "id": "cereworld-v4.5",
+        "display_name": "CereWorld v4.5 (Sovereign 5-Ring)",
+        "description": "CereWorld-v4.5 unified runtime (5-ring OOD shield, trace-JIT, federated TKG)",
+        "mode": "local",
+    },
+    {
+        "id": "cereworld-v4.5-sovereign-5ring",
+        "display_name": "CereWorld v4.5 Sovereign (5-Ring)",
+        "description": "CereWorld-v4.5 sovereign 5-ring runtime for offline airgapped deployment",
+        "mode": "local",
+    },
+    {
         "id": "cereworld-max",
         "display_name": "CereWorld Max (Deep Architecture)",
         "description": "CereWorld Max deep architecture lane on CereOmniMoE",
@@ -18764,6 +18776,33 @@ def make_handler(engine: FusenRouterEngine):
             except Exception as exc:
                 self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
                 return
+            # CereWorld v4.5 non-stream sidecar forward (Option B)
+            if shape == "openai" and not bool(body.get("stream", False)):
+                _mname = str(body.get("model") or "").strip().lower()
+                if _mname in ("cereworld-v4.5", "cereworld-v4.5-sovereign-5ring"):
+                    _sc_url = os.environ.get("CEREWORLD_V45_SIDECAR_URL", "http://127.0.0.1:18510/v1/chat/completions")
+                    try:
+                        import urllib.request as _ur
+                        _fwd_hdrs = {
+                            "Content-Type": "application/json",
+                            **{
+                                k: v
+                                for k, v in (in_hdrs or {}).items()
+                                if k.lower() not in ("host", "content-length", "transfer-encoding", "content-type")
+                            },
+                        }
+                        _req = _ur.Request(
+                            _sc_url,
+                            data=json.dumps(body).encode("utf-8"),
+                            headers=_fwd_hdrs,
+                            method="POST",
+                        )
+                        with _ur.urlopen(_req, timeout=30) as _resp:
+                            _rb = _resp.read()
+                            self._send(_resp.status, "application/json", _rb, {"X-Fusen-Tier": "cereworld_v45_5ring"})
+                            return
+                    except Exception:
+                        pass
             sw = _HandlerStreamWriter(self) if bool(body.get("stream", False)) else None
             code, ctype, raw_out, extra = engine.handle_inference(shape, body, in_hdrs, stream_writer=sw)
             if sw is not None and sw.headers_sent:
@@ -19064,6 +19103,14 @@ def _run_self_test() -> int:
     return 0 if _SELF_OK else 1
 
 
+class _FusenHTTPServer(ThreadingHTTPServer):
+    """Production-grade ThreadingHTTPServer subclass with hardened socket options."""
+
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fusen Virtual Meta-Model Router (:18496)")
     ap.add_argument("--host", default=DEFAULT_HOST)
@@ -19101,7 +19148,7 @@ def main() -> int:
     if args.unix_socket:
         ready_evt["unix_socket"] = args.unix_socket
     print(json.dumps(ready_evt), flush=True)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    server = _FusenHTTPServer((args.host, args.port), make_handler(engine))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
