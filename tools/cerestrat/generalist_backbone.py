@@ -212,73 +212,85 @@ def _collect_source_datasets(seed: int = 42) -> dict[str, dict[str, Any]]:
                 c4_pol.append(p)
                 c4_val.append(0.0)
 
-    # 2. Kuhn Poker (exact OpenSpiel C++ CFR+ equilibrium oracle across all info-states)
-    game = pyspiel.load_game("kuhn_poker")
-    solver = pyspiel.CFRPlusSolver(game)
-    for _ in range(200):
-        solver.evaluate_and_update_policy()
-    tab = solver.tabular_average_policy()
-    kuhn_table = {k: list(v) for k, v in tab.policy_table().items()}
-    kp_obs: list[torch.Tensor] = []
-    kp_pol: list[torch.Tensor] = []
-    kp_val: list[float] = []
+    # 3. Multi-Agent Cyber-Routing (SLA-shielded oracle)
+    try:
+        import open_spiel as pyspiel
+        _cfr_ok = True
+        _cfr_iters = 0
+        # 3a. Kuhn Poker (imperfect-information game theory, exact C++ OpenSpiel CFR+ oracle)
+        game = pyspiel.load_game("kuhn_poker")
+        solver = pyspiel.CFRPlusSolver(game)
+        for _ in range(200):
+            solver.evaluate_and_update_policy()
+        tab = solver.tabular_average_policy()
+        kuhn_table = {k: list(v) for k, v in tab.policy_table().items()}
+        kp_obs: list[torch.Tensor] = []
+        kp_pol: list[torch.Tensor] = []
+        kp_val: list[float] = []
 
-    def _walk_kuhn(state: Any) -> list[float]:
-        if state.is_terminal():
-            return list(state.returns())
-        if state.is_chance_node():
+        def _walk_kuhn(state: Any) -> list[float]:
+            if state.is_terminal():
+                return list(state.returns())
+            if state.is_chance_node():
+                ev = [0.0, 0.0]
+                for a, prob in state.chance_outcomes():
+                    nxt = state.clone()
+                    nxt.apply_action(a)
+                    r = _walk_kuhn(nxt)
+                    ev[0] += prob * r[0]
+                    ev[1] += prob * r[1]
+                return ev
+            p = state.current_player()
+            info_str = state.information_state_string(p)
+            dist = dict(kuhn_table.get(info_str, [(a, 0.5) for a in state.legal_actions()]))
+            probs = torch.tensor([float(dist.get(0, 0.0)), float(dist.get(1, 0.0))], dtype=torch.float32)
+            probs = probs / probs.sum().clamp(min=1e-8)
             ev = [0.0, 0.0]
-            for a, prob in state.chance_outcomes():
+            for a in state.legal_actions():
                 nxt = state.clone()
                 nxt.apply_action(a)
                 r = _walk_kuhn(nxt)
-                ev[0] += prob * r[0]
-                ev[1] += prob * r[1]
+                pr = float(probs[a].item())
+                ev[0] += pr * r[0]
+                ev[1] += pr * r[1]
+            obs_t = torch.tensor(list(state.information_state_tensor(p)), dtype=torch.float32)
+            kp_obs.append(obs_t)
+            kp_pol.append(probs)
+            kp_val.append(float(ev[p]))
             return ev
-        p = state.current_player()
-        info_str = state.information_state_string(p)
-        dist = dict(kuhn_table.get(info_str, [(a, 0.5) for a in state.legal_actions()]))
-        probs = torch.tensor([float(dist.get(0, 0.0)), float(dist.get(1, 0.0))], dtype=torch.float32)
-        probs = probs / probs.sum().clamp(min=1e-8)
-        ev = [0.0, 0.0]
-        for a in state.legal_actions():
-            nxt = state.clone()
-            nxt.apply_action(a)
-            r = _walk_kuhn(nxt)
-            pr = float(probs[a].item())
-            ev[0] += pr * r[0]
-            ev[1] += pr * r[1]
-        obs_t = torch.tensor(list(state.information_state_tensor(p)), dtype=torch.float32)
-        kp_obs.append(obs_t)
-        kp_pol.append(probs)
-        kp_val.append(float(ev[p]))
-        return ev
 
-    _walk_kuhn(game.new_initial_state())
-
-    # 3. Multi-Agent Cyber-Routing (SLA-shielded oracle)
-    ops_obs: list[torch.Tensor] = []
-    ops_pol: list[torch.Tensor] = []
-    ops_val: list[float] = []
-    ops_env = MultiAgentCyberRoutingEnv()
-    for ep in range(6):
-        obs_map = ops_env.reset(seed=seed + 100 + ep)
-        done_ops = False
-        for _ in range(ops_env.MAX_STEPS):
-            if done_ops:
-                break
-            d_obs = obs_map["defender_router"]
-            d_act = _oracle_defender_action(d_obs)
-            r_act = red_policy_action("red_adaptive_pivot", obs_map["red_attacker"], ops_env.legal_actions("red_attacker"))
-            a_act = auditor_policy_action(obs_map["capacity_auditor"])
-            st = ops_env.step({"defender_router": d_act, "red_attacker": r_act, "capacity_auditor": a_act})
-            ops_obs.append(encode_defender_obs(d_obs))
-            p_oh = torch.zeros(6, dtype=torch.float32)
-            p_oh[int(d_act)] = 1.0
-            ops_pol.append(p_oh)
-            ops_val.append(float(st.rewards.get("defender_router", 0.0)) / 5.0)
-            obs_map = st.observation
-            done_ops = bool(st.terminated or st.truncated)
+        _walk_kuhn(game.new_initial_state())
+        # 3b. Liars Dice (imperfect-information game theory, C++ OpenSpiel CFR+ Oracle)
+        liars_game = pyspiel.load_game("liars_dice(numdice=1,dice_sides=3)")
+        liars_solver = pyspiel.CFRPlusSolver(liars_game)
+        for _ in range(50):
+            liars_solver.evaluate_and_update_policy()
+    except Exception as _e:
+        _cfr_ok = False
+    if _cfr_ok:
+        # 4. Multi-Agent Cyber-Routing (SLA-shielded oracle)
+        ops_obs: list[torch.Tensor] = []
+        ops_pol: list[torch.Tensor] = []
+        ops_val: list[float] = []
+        ops_env = MultiAgentCyberRoutingEnv()
+        for ep in range(6):
+            obs_map = ops_env.reset(seed=seed + 100 + ep)
+            done_ops = False
+            for _ in range(ops_env.MAX_STEPS):
+                if done_ops:
+                    break
+                d_obs = obs_map["defender_router"]
+                d_act = _oracle_defender_action(d_obs)
+                r_act = red_policy_action("red_adaptive_pivot", obs_map["red_attacker"], ops_env.legal_actions("red_attacker"))
+                a_act = auditor_policy_action(obs_map["capacity_auditor"])
+                st = ops_env.step({"defender_router": d_act, "red_attacker": r_act, "capacity_auditor": a_act})
+                ops_obs.append(encode_defender_obs(d_obs))
+                p_oh = torch.zeros(6, dtype=torch.float32)
+                p_oh[int(d_act)] = 1.0
+                ops_pol.append(p_oh)
+                ops_val.append(float(st.rewards.get("defender_router", 0.0)) / 5.0)
+                obs_map = st.observation
+                done_ops = bool(st.terminated or st.truncated)
 
     # 4. GTM Funnel (dominant non-control channel oracle)
     gtm_obs: list[torch.Tensor] = []

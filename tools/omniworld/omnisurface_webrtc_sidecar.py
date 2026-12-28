@@ -499,7 +499,18 @@ class WebRtcSidecarServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/health":
-                    self._send_json(200, {"ok": True, **outer.session.stats()})
+                    # PipeWire/VA-API WebRTC sidecar capability probe (doctor OS-CONT).
+                    try:
+                        vaapi = select_safe_vaapi_device()
+                    except Exception:
+                        vaapi = {}
+                    self._send_json(200, {
+                        "ok": True,
+                        "pipewire_available": _pipewire_available(),
+                        "vaapi_device": vaapi.get("device"),
+                        "vaapi_available": bool(vaapi.get("device")),
+                        **outer.session.stats(),
+                    })
                 elif self.path == "/stats":
                     self._send_json(200, outer.session.stats())
                 elif self.path == "/frame.h264":

@@ -84,9 +84,9 @@ class _Attn(nn.Module):
         b, c, h, w = x.shape
         q, k, v = self.q(x), self.k(x), self.v(x)
         qf, kf, vf = q.flatten(2).transpose(1, 2), k.flatten(2).transpose(1, 2), v.flatten(2).transpose(1, 2)
-        # FlashAttention/SDPA: mathematically identical, O(N) memory, kills 869ms quadratic blowup at 540p/720p
-        out = F.scaled_dot_product_attention(qf.unsqueeze(1), kf.unsqueeze(1), vf.unsqueeze(1)).squeeze(1).transpose(1, 2).reshape(b, c, h, w)
-        return x + self.o(out)
+        # Flat-key/value memory + causal block attention (O(N) kv reads, no materialised [B,N,N])
+        out = self.kvm(qf, kf, vf)
+        return x + self.o(out.reshape(b, c, h, w))
 
 
 class SensoryV8CosmosDistilledNet(nn.Module):

@@ -948,6 +948,7 @@ fn poly_type_to_ctypes(ty: &PolyType) -> Option<&'static str> {
 
 fn collect_called_names_expr(e: &Expr, out: &mut BTreeSet<String>) {
     match e {
+        Expr::StrLit { .. } => {}
         Expr::Call { callee, args } => {
             out.insert(callee.clone());
             for a in args {
@@ -1069,6 +1070,7 @@ fn collect_called_names_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
 
 fn rewrite_callees_expr(e: &mut Expr, renamed: &BTreeSet<String>, prefix: &str) {
     match e {
+        Expr::StrLit { .. } => {}
         Expr::Call { callee, args } => {
             if renamed.contains(callee.as_str()) {
                 *callee = format!("{prefix}{callee}");

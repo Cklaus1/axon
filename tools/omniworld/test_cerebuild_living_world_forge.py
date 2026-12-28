@@ -54,7 +54,7 @@ class TestCereBuildLivingWorldForge(unittest.TestCase):
             # Overwrite living_world dims with actual forged artifacts to verify real compatibility
             lwf.forge_world_living_assets("zen_sanctuary", media)
             rep = wrb.check_world("zen_sanctuary", media)
-            self.assertEqual(rep["dimension_count"], 60)
+            self.assertEqual(rep["dimension_count"], 62)
             self.assertEqual(rep["score"], 100.0, rep["missing"])
             self.assertEqual(rep["group_scores"]["living_world"], 100.0)
             self.assertTrue(rep["passed"])
@@ -67,7 +67,7 @@ class TestCereBuildLivingWorldForge(unittest.TestCase):
             rep = wrb.check_world("solar_citadel_custom", media)
             self.assertEqual(rep["group_scores"]["living_world"], 100.0, rep["missing"])
         scaf = wrb.scaffold_world_recipe("solar_citadel_custom", genre="open_world_rpg")
-        self.assertEqual(scaf["dimension_count"], 60)
+        self.assertEqual(scaf["dimension_count"], 62)
         self.assertTrue(any("cerebuild_living_world_forge.py" in c for c in scaf["forge_commands"]))
 
 

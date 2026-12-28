@@ -1,0 +1,4 @@
+# ARCH-FORGE: archevolve-rsi-cycle62-llm-open-promo-136722
+task: 2026-05-27:archevolve-rsi-cycle62-open-world-llm-diff-sg-lc-promo
+hypothesis: 'Un-saturate long_ctx_sparse_attn at T=512 (16 needles) in tools/forge_inkling_eval/archevolve_rsi_domains.py:  - In eval_operator_rsi_domain for domain == ''long_ctx_sparse_attn'': change T_bench = max(int(seq_len), 128) to:     T_bench = int(seq_len) if int(seq_len) >= 128 else 512     (so ArchEvolve''s default Stage-1/2/3 calls with seq_len=16/32/48/64 automatically evaluate at T=512 with n_needles=16 to un-saturate the domain, while explicit caller/test seq_len >= 128 like 128, 256, 512, 2048 is honored verbatim!).   - Add a unit test in tests/test_archevolve_dosa_plus_plus.py verifying that passing default short seq_len=32 to eval_operator_rsi_domain(''long_ctx_sparse_attn'', ...) evaluates at seq_len=512 while explicit seq_len=128 stays 128.'
+k_blocks: 8

@@ -1,0 +1,13 @@
+{
+  "cpu_only": true,
+  "cuda_allocations": 0,
+  "wrong_acc": 0,
+  "candidates": [
+    {
+      "module_id": "v4_hadamard64",
+      "quality": 0.0,
+      "ram_mb": 0,
+      "latency_ms": 0.0
+    }
+  ]
+}

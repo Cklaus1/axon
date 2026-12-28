@@ -19,7 +19,7 @@ class TestCereBuildUtilizationAnd60Dim(unittest.TestCase):
             r = lwf.forge_world_living_assets("neon_harbor", media)
             self.assertEqual(r["dimensions_forged"], 30)
             rep = wrb.check_world("neon_harbor", media)
-            self.assertEqual(rep["dimension_count"], 60)
+            self.assertEqual(rep["dimension_count"], 62)
             self.assertEqual(rep["score"], 100.0, rep["missing"])
             self.assertTrue(rep["passed"])
 

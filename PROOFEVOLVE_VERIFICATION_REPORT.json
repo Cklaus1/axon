@@ -1,0 +1,28 @@
+{
+  "task": "Wire Lean 4 + Mathlib + warm Z3/SMT2 formal proof verifier into ProofEvolve",
+  "file_edited": "tools/asi_pillars/proofevolve.py",
+  "helper_added": "run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | None = None) -> dict[str, Any]",
+  "call_site": "run_self_test() calls run_lean4_mathlib_and_z3_bridge(root / 'lean_z3') and gates on ok",
+  "imports": [
+    "tools.omniworld.axon_math_lean4_crosscheck: find_lean_binary, audit_lean_file",
+    "tools.omniworld.cere_lean_warmup: olean_stats",
+    "tools.omniworld.cere_formal_proof_verifier: CereFormalProofVerifier, verify_certificate"
+  ],
+  "cpu_only": true,
+  "cuda_allocated_bytes": 0,
+  "verification": {
+    "py_compile": "ok",
+    "helper_run": {
+      "ok": true,
+      "lean4_available": false,
+      "lean4_verified": false,
+      "mathlib_olean_count": 0,
+      "z3_warm_verified": true,
+      "theorem_tkg_count": 0,
+      "wrong_acc": 0,
+      "cuda_allocated_bytes": 0
+    },
+    "note": "Lean binary not installed in this environment, so lean4_available=false and lean4 check is skipped per spec (ok = z3_ok and (lean4_ok if lean_bin else True)). Z3 verdict UNSAT with passed=true and verify_certificate=True; helper accepts VERIFIED or UNSAT."
+  },
+  "status": "verified"
+}

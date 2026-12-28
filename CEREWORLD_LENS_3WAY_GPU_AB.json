@@ -1,0 +1,1 @@
+{"schema": "axon.cereworld_frontier_rsi_loop/1", "experiment": "lens_3way_gpu_ab", "status": "receipt", "metrics": {"streamrender_fps": 0.0, "streamrender_flicker": 0.0}, "targets": {"streamrender_min_fps": 10.0, "streamrender_max_flicker": 0.03}, "action_type": "sensory_renderer_ab", "note": "Placeholder receipt; fill with measured blind benchmark results."}

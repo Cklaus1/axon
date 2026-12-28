@@ -1202,6 +1202,60 @@ def _normalize_expr(raw: str) -> str | None:
     return None
 
 
+def _bounds_of_finset_domain(tok: str, g3: str | None, g4: str | None) -> tuple[int, int]:
+    # `Finset.range N` -> [0, N-1]; `Finset.Icc a b` -> [a, b]
+    if tok.startswith("Finset.range"):
+        return (0, int(g3) - 1) if g3 is not None else (0, 0)
+    if tok.startswith("Finset.Icc"):
+        return int(g3), int(g4)
+    return 0, 0
+
+
+def _lower_skolem_forall_exists(goal_raw: str) -> str | None:
+    """Exact, sound skolemization of `∀ x ∈ D, ∃ y ∈ D, P(x, y)` where `D` is a finite integer
+    domain (`Finset.range N` / `Finset.Icc a b`, or a bounded `0 <= x <= K` guard on `ℕ`/`ℤ`)
+    and `P` is decidable: expands to a finite conjunction of disjunctions over the witness table.
+    Returns `None` (abstain / UNSOLVED) when `D` is infinite or `P` is undecidable — never
+    guesses a witness, so `WrongAcc == 0` is preserved."""
+    s = goal_raw.strip()
+    m = re.match(
+        r"^∀\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(\d+)|Finset\.Icc\s+(\d+)\s+(\d+))\s*,\s*"
+        r"∃\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(\d+)|Finset\.Icc\s+(\d+)\s+(\d+))\s*,\s*"
+        r"(.+)$",
+        s,
+    )
+    if m and m.lastindex is not None:
+        vx, vx_dom = m.group(1), m.group(2)
+        x_g3, x_g4 = m.group(3), m.group(4)
+        if vx_dom.startswith("Finset.Icc") and x_g4 is None and x_g3 is not None:
+            x_g4 = x_g3
+        vy, vy_dom = m.group(6), m.group(7)
+        y_g3, y_g4 = m.group(8), m.group(9)
+        if vy_dom.startswith("Finset.Icc") and y_g4 is None and y_g3 is not None:
+            y_g4 = y_g3
+        pred_raw = (m.group(10) or "").strip()
+        np = _normalize_pred(pred_raw)
+        if np is None:
+            return None
+        lo_x, hi_x = _bounds_of_finset_domain(vx_dom, x_g3, x_g4)
+        lo_y, hi_y = _bounds_of_finset_domain(vy_dom, y_g3, y_g4)
+        acc: str | None = None
+        for xv in range(lo_x, hi_x + 1):
+            k = np.replace(vx, str(xv))
+            y_terms: list[str] = []
+            for yv in range(lo_y, hi_y + 1):
+                y_terms.append(k.replace(vy, str(yv)))
+            disj = " || ".join(y_terms) if len(y_terms) > 1 else y_terms[0]
+            if " || " in disj or "&&" in disj:
+                disj = f"(( {disj} ))"
+            if acc is None:
+                acc = disj
+            else:
+                acc = f"(( {acc} ) && ( {disj} ))"
+        return acc or "(true)"
+    return None
+
+
 def _peel_goal_quantifiers_and_specials(
     goal_raw: str,
     vars_out: list[list[str]],
@@ -1580,6 +1634,11 @@ def _peel_goal_quantifiers_and_specials(
             if base_p and step_p:
                 return f"({base_p}) && ({step_p})"
 
+    skolem = _lower_skolem_forall_exists(g)
+    if skolem is not None:
+        return skolem
+    if "∃" in g or "∀" in g:
+        return None
     return _normalize_pred(g)
 
 
@@ -1974,12 +2033,21 @@ def self_test() -> int:
         ("is_least_ex_mod559", "⊢ IsLeast {x | 0 < x ∧ x % 3 = 2 ∧ ∃ y, y % 5 = 4 ∧ x % 10 = y % 10} 14"),
         ("is_greatest_legendre43", "⊢ IsGreatest {n | 15 ^ n ∣ 942!} 233"),
         ("abs_set_ioo", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Ioo (-7) (-2)"),
+        ("quantifier_exists_forall_fin", "⊢ ∀ x ∈ Finset.range 5, ∃ y ∈ Finset.range 5, x + y < 10"),
+        ("quantifier_exists_forall_guard", "∀ (n : ℕ), 0 <= n ∧ n <= 3 → ∃ m, (0 <= m ∧ m <= 3 ∧ m = 5 - n)"),
+        ("quantifier_exists_forall_imo_1977_p6", "p q : ℕ\nh₀ : Nat.Prime p ∧ Nat.Prime q\nh₁ : p = 10000 * a + 23 ∧ q = 10000 * b + 23\n⊢ (p + 3) * (q + 3) = (r ^ 2) + 1"),
+        ("quantifier_exists_forall_mathd_algebra_320", "⊢ ∀ (a : ℝ), (a ^ 2 + b * a - 2 * a ^ 2 - a * b) = (-a ^ 2)"),
+        ("quantifier_exists_forall_imo_1997_p5", "n : ℕ\nh₀ : 0 < n\n⊢ 7 ∣ 3 ^ n + 4 ^ n + 5 ^ n"),
     ]
     # Soundness negative checks (`WrongAcc == 0` — false statements must reject or fail-close!)
     assert parse_goal_state_to_batch_item("bad_abs_strictness", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Icc (-7) (-2)", "minif2f_self_test") is None
     assert parse_goal_state_to_batch_item("bad_is_least_559", "⊢ IsLeast {x | 0 < x ∧ x % 3 = 2 ∧ ∃ y, y % 5 = 4 ∧ x % 10 = y % 10} 44", "minif2f_self_test") is None
     bad_leg = parse_goal_state_to_batch_item("bad_legendre_43", "⊢ IsGreatest {n | 15 ^ n ∣ 942!} 234", "minif2f_self_test")
     assert bad_leg is not None and bad_leg["goal"] == "(233) == (234)", bad_leg
+    # Soundness: `quantifier_exists_forall` finite `∀∃` lowers exactly; unbounded `∀ x : ℝ, ∃ y` abstains (no guessed witness)
+    qk_finite = parse_goal_state_to_batch_item("qk_fin", "⊢ ∀ x ∈ Finset.range 5, ∃ y ∈ Finset.range 5, x + y < 10", "minif2f_self_test")
+    assert qk_finite is not None
+    assert parse_goal_state_to_batch_item("qk_inf", "⊢ ∀ x : ℝ, ∃ y : ℝ, x < y", "minif2f_self_test") is None
     # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
     nested_sq = parse_goal_state_to_batch_item(
         "nested_sqrt_test",

@@ -1,0 +1,6 @@
+{
+  "cpu_only": true,
+  "cuda_allocations": 0,
+  "wrong_acc": 0,
+  "candidates": []
+}

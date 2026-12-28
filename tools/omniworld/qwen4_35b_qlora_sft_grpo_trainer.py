@@ -999,6 +999,11 @@ def run_qlora_sft(
     seed: int = 42,
 ) -> dict[str, Any]:
     dev = next(model.parameters()).device
+    # Avoid torch's `Optimizer.step()` accelerator-graph health check probing the CURRENT CUDA
+    # device (which can OOM even when this model is CPU) during hermetic CPU self-tests.
+    _prev_hc = torch.optim.Optimizer._accelerator_graph_capture_health_check
+    if dev.type == "cpu":
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = lambda self: None
     before = evaluate_sft_val(model, tok, val_items, dev, max_len=max_len)
 
     rng = random.Random(seed)
@@ -1009,17 +1014,20 @@ def run_qlora_sft(
     t0 = time.perf_counter()
     train_losses: list[float] = []
     weights = [float(it.get("weight", 1.0)) for it in train_items]
-    for _step in range(steps):
-        picked = rng.choices(train_items, weights=weights, k=min(batch_size, len(train_items)))
-        batch, plens = _pack_batch(tok, picked, max_len=max_len, device=dev)
-        loss, _, _ = model.sequence_logprob_and_loss(batch, plens)
-        total_loss = loss + l2_anchor * model.lora_l2_anchor()
-        opt.zero_grad(set_to_none=True)
-        total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
-        opt.step()
-        sched.step()
-        train_losses.append(float(loss.item()))
+    try:
+        for _step in range(steps):
+            picked = rng.choices(train_items, weights=weights, k=min(batch_size, len(train_items)))
+            batch, plens = _pack_batch(tok, picked, max_len=max_len, device=dev)
+            loss, _, _ = model.sequence_logprob_and_loss(batch, plens)
+            total_loss = loss + l2_anchor * model.lora_l2_anchor()
+            opt.zero_grad(set_to_none=True)
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+            opt.step()
+            sched.step()
+            train_losses.append(float(loss.item()))
+    finally:
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = _prev_hc
 
     after = evaluate_sft_val(model, tok, val_items, dev, max_len=max_len)
     return {

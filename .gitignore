@@ -128,3 +128,9 @@ experiments/**/*.log
 # a gate log) but never committed.
 /.axon-runs
 /.axon-runs/
+
+# Generated compiler/bench reports (runtime artifacts, not stubs)
+WEIGHT_COMPILE_REPORT.json
+MEDIA_IR_COMPILER_REPORT.json
+MEMORY_BENCH_REPORT.json
+MEMEVOLVE_CALIBRATION_REPORT.json
