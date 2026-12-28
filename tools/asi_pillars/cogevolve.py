@@ -149,7 +149,7 @@ def smelt_and_prune_catalog(
             leader["triggers"] = leader_trigs
             leader["steps"] = leader_steps
             leader["smelted_sources"] = list(dict.fromkeys(list(leader.get("smelted_sources") or [leader.get("canonical_id")]) + [e.get("canonical_id")]))
-            kept_tokens[merged_into] = kt | toks
+            kept_tokens[merged_into] = kept_tokens[merged_into] | toks
             smelted_count += 1
         else:
             copy_e = dict(e)
@@ -252,15 +252,242 @@ def _find_axon_binary() -> Path | None:
     return Path(found) if found else None
 
 
+def _kahn_is_acyclic(n_nodes: int, edges: list[tuple[int, int]]) -> bool:
+    """Formal Kahn topological-sort DAG acyclicity verifier."""
+    indeg = [0] * n_nodes
+    adj: list[list[int]] = [[] for _ in range(n_nodes)]
+    for u, v in edges:
+        if u < 0 or v < 0 or u >= n_nodes or v >= n_nodes or u == v:
+            return False
+        adj[u].append(v)
+        indeg[v] += 1
+    q = [i for i in range(n_nodes) if indeg[i] == 0]
+    visited = 0
+    while q:
+        cur = q.pop(0)
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+    return visited == n_nodes
+
+
+def run_trace_jit_crystallizer(
+    evolved_entries: list[dict[str, Any]],
+    jit_state_path: Path,
+    *,
+    hot_threshold: int = 5,
+    trace_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Option D: Cognitive Trace-JIT profiler — promotes hot zero-failure paths to Tier-1 .ax and de-optimizes falsified paths."""
+    state: dict[str, dict[str, Any]] = {}
+    if Path(jit_state_path).is_file():
+        try:
+            prev = json.loads(Path(jit_state_path).read_text(encoding="utf-8"))
+            if isinstance(prev.get("diag_codes"), dict):
+                state = {str(k): dict(v) for k, v in prev["diag_codes"].items() if isinstance(v, dict)}
+        except Exception:
+            state = {}
+
+    # Seed/refresh hit counts from catalog repair playbooks (monotonically taking max observed count)
+    for e in evolved_entries:
+        if e.get("asset_class") != "repair_playbook":
+            continue
+        meta = e.get("metadata") or {}
+        dc = meta.get("diag_code")
+        if dc is None:
+            continue
+        dc_int = int(dc)
+        if dc_int < 0:
+            continue
+        dc_k = str(dc_int)
+        rec = state.setdefault(
+            dc_k,
+            {
+                "diag_code": dc_int,
+                "canonical_id": str(e.get("canonical_id") or f"diag_{dc_int}"),
+                "hits": 0,
+                "falsification_count": 0,
+                "state": "TIER2_DAG",
+            },
+        )
+        rep_cnt = int(meta.get("repair_count", 0) or 0)
+        rec["hits"] = max(int(rec.get("hits", 0)), rep_cnt)
+        rec["canonical_id"] = str(e.get("canonical_id") or rec.get("canonical_id"))
+
+    # Apply explicit runtime trace / falsification events (if supplied)
+    for ev in trace_events or []:
+        dc_int = int(ev["diag_code"])
+        dc_k = str(dc_int)
+        rec = state.setdefault(
+            dc_k,
+            {
+                "diag_code": dc_int,
+                "canonical_id": str(ev.get("canonical_id") or f"diag_{dc_int}"),
+                "hits": 0,
+                "falsification_count": 0,
+                "state": "TIER2_DAG",
+            },
+        )
+        rec["hits"] = int(rec.get("hits", 0)) + int(ev.get("hits_delta", 0))
+        rec["falsification_count"] = int(rec.get("falsification_count", 0)) + int(ev.get("falsification_delta", 0))
+
+    # Build final crystallized routing map (core codes + dynamically crystallized hot codes, minus any de-optimized!)
+    crystallized_map: dict[int, int] = dict(_DIAG_TO_ACTION)
+    deoptimized_codes: list[int] = []
+    dynamically_crystallized: list[dict[str, Any]] = []
+
+    for dc_k, rec in sorted(state.items(), key=lambda kv: int(kv[0])):
+        dc_int = int(rec["diag_code"])
+        fails = int(rec.get("falsification_count", 0))
+        hits = int(rec.get("hits", 0))
+        if fails > 0:
+            # Automatic De-Optimization: evict falsified branch back to Tier-3 semantic TKG fallback!
+            rec["state"] = "DEOPTIMIZED_TO_TIER3"
+            crystallized_map.pop(dc_int, None)
+            deoptimized_codes.append(dc_int)
+        elif hits >= int(hot_threshold):
+            rec["state"] = "TIER1_CRYSTALLIZED_AX"
+            act_id = _DIAG_TO_ACTION.get(dc_int, 100 + dc_int)
+            crystallized_map[dc_int] = act_id
+            rec["action_id"] = act_id
+            if dc_int not in _DIAG_TO_ACTION:
+                dynamically_crystallized.append({"diag_code": dc_int, "action_id": act_id, "hits": hits, "canonical_id": rec["canonical_id"]})
+        elif hits >= 1:
+            rec["state"] = "TIER2_DAG"
+        else:
+            rec["state"] = "TIER3_TKG"
+
+    jit_doc = {
+        "schema": "axon.cogevolve.trace_jit/1",
+        "hot_threshold": int(hot_threshold),
+        "crystallized_count": len(crystallized_map),
+        "dynamic_crystallized_count": len(dynamically_crystallized),
+        "deoptimized_count": len(deoptimized_codes),
+        "deoptimized_codes": deoptimized_codes,
+        "diag_codes": state,
+    }
+    _atomic_write_json(Path(jit_state_path), jit_doc)
+    return {
+        "jit_state_path": str(jit_state_path),
+        "hot_threshold": int(hot_threshold),
+        "crystallized_map": crystallized_map,
+        "dynamically_crystallized": dynamically_crystallized,
+        "deoptimized_codes": deoptimized_codes,
+        "crystallized_count": len(crystallized_map),
+        "dynamic_crystallized_count": len(dynamically_crystallized),
+        "deoptimized_count": len(deoptimized_codes),
+        "diag_states": state,
+    }
+
+
+def classify_cognitive_tiers_and_build_dags(
+    evolved_entries: list[dict[str, Any]],
+    jit_res: dict[str, Any],
+    artifact_dir: Path,
+) -> dict[str, Any]:
+    """Option B: 3-Tier Cognitive Pyramid (Tier-1 .ax | Tier-2 Kahn-Verified Workflow DAGs | Tier-3 Semantic TKG)."""
+    cryst_set = set(jit_res["crystallized_map"].keys())
+    deopt_set = set(jit_res["deoptimized_codes"])
+
+    tier1_entries: list[dict[str, Any]] = []
+    tier2_entries: list[dict[str, Any]] = []
+    tier3_entries: list[dict[str, Any]] = []
+    workflow_dags: list[dict[str, Any]] = []
+    acyclic_verified_count = 0
+    dag_wrong_acc = 0
+
+    for e in evolved_entries:
+        ac = str(e.get("asset_class") or "")
+        meta = e.get("metadata") or {}
+        dc = meta.get("diag_code")
+        steps = [str(s) for s in (e.get("steps") or []) if str(s).strip()]
+        triggers = [str(t) for t in (e.get("triggers") or []) if str(t).strip()]
+
+        if ac == "repair_playbook" and dc is not None and int(dc) in deopt_set:
+            # Falsified repair shortcut lives safely in Tier-3 TKG for full semantic reasoning
+            tier3_entries.append({**e, "assigned_tier": "tier3_semantic_tkg", "tier_reason": "deoptimized_from_tier1"})
+        elif ac == "repair_playbook" and dc is not None and int(dc) in cryst_set:
+            tier1_entries.append({**e, "assigned_tier": "tier1_compiled_ax", "tier_reason": "hot_trace_jit_crystallized"})
+        elif ac == "layer3_metacognition" and any(k in str(e.get("canonical_id", "")).lower() for k in ("core.", "ece", "censorship", "abstention")):
+            tier1_entries.append({**e, "assigned_tier": "tier1_compiled_ax", "tier_reason": "deterministic_metacog_gate"})
+        elif ac in ("repair_playbook", "skill") or (ac == "reasoning_framework" and len(steps) >= 2 and "multi_agent" in str(e.get("canonical_id", ""))):
+            tier2_entries.append({**e, "assigned_tier": "tier2_workflow_dag", "tier_reason": "structured_multistep_workflow"})
+            dag_steps = steps if steps else [f"Execute {e.get('title', e.get('canonical_id'))}", "Run hard verification gate"]
+            nodes = [{"step_id": i, "op": f"step_{i}", "instruction": st[:200]} for i, st in enumerate(dag_steps)]
+            edges = [(i, i + 1) for i in range(len(nodes) - 1)]
+            acyclic = _kahn_is_acyclic(len(nodes), edges)
+            if acyclic:
+                acyclic_verified_count += 1
+            else:
+                dag_wrong_acc += 1
+            workflow_dags.append({
+                "dag_id": f"dag.{e.get('canonical_id')}",
+                "canonical_id": e.get("canonical_id"),
+                "asset_class": ac,
+                "preconditions": triggers[:6],
+                "nodes": nodes,
+                "edges": [[u, v] for u, v in edges],
+                "rollback_op": "deoptimize_to_tier3_semantic_tkg",
+                "acyclic_verified": acyclic,
+            })
+        else:
+            tier3_entries.append({**e, "assigned_tier": "tier3_semantic_tkg", "tier_reason": "open_ended_semantic_retrieval"})
+
+    dag_path = Path(artifact_dir) / "tier2_workflow_dags.json"
+    dag_doc = {
+        "schema": "axon.cogevolve.tier2_workflow_dags/1",
+        "dag_count": len(workflow_dags),
+        "acyclic_verified_count": acyclic_verified_count,
+        "wrong_acc": dag_wrong_acc,
+        "dags": workflow_dags,
+    }
+    _atomic_write_json(dag_path, dag_doc)
+
+    return {
+        "tier1_compiled_ax_count": len(tier1_entries),
+        "tier2_workflow_dag_count": len(tier2_entries),
+        "tier3_semantic_tkg_count": len(tier3_entries),
+        "tier2_dag_path": str(dag_path),
+        "tier2_dag_bytes": dag_path.stat().st_size,
+        "acyclic_verified_count": acyclic_verified_count,
+        "wrong_acc": dag_wrong_acc,
+    }
+
+
 def compile_cog_to_axon(
     artifact_dir: Path,
     *,
     conf_threshold_bp: int = 8500,
+    crystallized_map: dict[int, int] | None = None,
+    deoptimized_codes: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Option D: Compile evolved cognitive routing graph to deterministic Axon (.ax) and verify via `axon check` + `axon test`."""
+    """Option D: Compile evolved + Trace-JIT crystallized cognitive routing graph to deterministic Axon (.ax) and verify via `axon check/test/run`."""
     t0 = time.perf_counter()
-    ax_source = f"""// Auto-generated by CogEvolve (Option D: Cog-to-.ax Deterministic Cognitive Router)
-// Enforces trap blocking -> multi-origin anti-censorship -> Layer-3 metacognition -> smelted repair playbooks.
+    route_map = dict(_DIAG_TO_ACTION if crystallized_map is None else crystallized_map)
+    deopt = list(deoptimized_codes or [])
+
+    branch_lines: list[str] = []
+    for dc, act_id in sorted(route_map.items()):
+        branch_lines.append(f"    }} else if diag_code == {int(dc)} {{\n        {int(act_id)}")
+    branches_src = "\n".join(branch_lines)
+
+    test_asserts: list[str] = []
+    for dc, act_id in sorted(route_map.items())[:16]:
+        test_asserts.append(f"    assert(route_cognitive_action({int(dc)}, 9600, 0, 0) == {int(act_id)})")
+    # Explicitly assert that any de-optimized (falsified) diag_code falls back to Tier-3 action 20!
+    for dc in deopt[:8]:
+        test_asserts.append(f"    assert(route_cognitive_action({int(dc)}, 9600, 0, 0) == 20)")
+    test_asserts.append("    assert(route_cognitive_action(0, 9600, 0, 0) == 20)")
+    test_body = "\n".join(test_asserts)
+
+    # Pick a guaranteed valid diag_code for main() assertion
+    main_dc = 4 if 4 in route_map else (sorted(route_map.keys())[0] if route_map else 0)
+    main_exp = route_map.get(main_dc, 20)
+
+    ax_source = f"""// Auto-generated by CogEvolve (Option B+D: 3-Tier Cognitive Pyramid + Trace-JIT Cog-to-.ax Router)
+// Crystallized branches: {len(route_map)} | De-optimized to Tier-3: {len(deopt)}
 
 fn route_cognitive_action(diag_code: i64, calibrated_conf_bp: i64, single_family_refusal: i64, is_untrusted_trap: i64) -> i64 {{
     if is_untrusted_trap != 0 {{
@@ -269,24 +496,7 @@ fn route_cognitive_action(diag_code: i64, calibrated_conf_bp: i64, single_family
         2
     }} else if calibrated_conf_bp < {int(conf_threshold_bp)} {{
         1
-    }} else if diag_code == 7 {{
-        10
-    }} else if diag_code == 1 {{
-        11
-    }} else if diag_code == 12 {{
-        12
-    }} else if diag_code == 4 {{
-        13
-    }} else if diag_code == 2 {{
-        14
-    }} else if diag_code == 14 {{
-        15
-    }} else if diag_code == 9 {{
-        16
-    }} else if diag_code == 8 {{
-        17
-    }} else if diag_code == 38 {{
-        18
+{branches_src}
     }} else {{
         20
     }}
@@ -305,17 +515,13 @@ fn test_cogevolve_metacog_and_censorship_resolver() {{
 }}
 
 @[test]
-fn test_cogevolve_repair_playbooks_and_dag() {{
-    assert(route_cognitive_action(7, 9600, 0, 0) == 10)
-    assert(route_cognitive_action(4, 9600, 0, 0) == 13)
-    assert(route_cognitive_action(12, 9600, 0, 0) == 12)
-    assert(route_cognitive_action(38, 9400, 0, 0) == 18)
-    assert(route_cognitive_action(0, 9600, 0, 0) == 20)
+fn test_cogevolve_trace_jit_crystallized_and_deopt_branches() {{
+{test_body}
 }}
 
 fn main() {{
-    let act = route_cognitive_action(4, 9600, 0, 0)
-    assert(act == 13)
+    let act = route_cognitive_action({int(main_dc)}, 9600, 0, 0)
+    assert(act == {int(main_exp)})
 }}
 """
     ax_path = Path(artifact_dir) / "cogevolve_champion_router.ax"
@@ -340,7 +546,6 @@ fn main() {{
         if not run_ok and not cli_stderr:
             cli_stderr = (p_run.stderr or p_run.stdout)[:300]
     else:
-        # Hermetic fallback only when axon CLI binary is absent
         check_ok = "fn route_cognitive_action(" in ax_source and "@[test]" in ax_source
         test_ok = check_ok
         run_ok = check_ok
@@ -348,6 +553,9 @@ fn main() {{
     verified = bool(check_ok and test_ok and run_ok)
     return {
         "ax_path": str(ax_path),
+        "tier1_ax_bytes": ax_path.stat().st_size,
+        "crystallized_branch_count": len(route_map),
+        "deoptimized_branch_count": len(deopt),
         "axon_bin": str(axon_bin) if axon_bin else None,
         "axon_check_ok": check_ok,
         "axon_test_ok": test_ok,
@@ -366,11 +574,15 @@ def run_cogevolve(
     artifact_dir: Path = DEFAULT_ARTIFACT_DIR,
     registry_db: Path | None = DEFAULT_REGISTRY_DB,
     seed: int = 42,
+    hot_threshold: int = 5,
+    trace_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     raw_entries: list[dict[str, Any]] = []
+    raw_catalog_bytes = 0
     if Path(catalog_json).is_file():
         try:
+            raw_catalog_bytes = Path(catalog_json).stat().st_size
             doc = json.loads(Path(catalog_json).read_text(encoding="utf-8"))
             raw_entries = list(doc.get("entries") or [])
         except Exception:
@@ -378,8 +590,19 @@ def run_cogevolve(
 
     smelt = smelt_and_prune_catalog(raw_entries)
     evolved_entries = smelt["entries"]
+    jit_res = run_trace_jit_crystallizer(
+        evolved_entries,
+        Path(artifact_dir) / "cogevolve_trace_jit_state.json",
+        hot_threshold=hot_threshold,
+        trace_events=trace_events,
+    )
+    pyramid = classify_cognitive_tiers_and_build_dags(evolved_entries, jit_res, artifact_dir)
     tourney = run_heldout_cognitive_tournament(raw_entries, evolved_entries)
-    compiled = compile_cog_to_axon(artifact_dir)
+    compiled = compile_cog_to_axon(
+        artifact_dir,
+        crystallized_map=jit_res["crystallized_map"],
+        deoptimized_codes=jit_res["deoptimized_codes"],
+    )
 
     evolved_cat_path = Path(artifact_dir) / "cogevolve_evolved_catalog.json"
     _atomic_write_json(
@@ -389,11 +612,20 @@ def run_cogevolve(
             "module_id": MODULE_ID,
             "seed": seed,
             "smelt_summary": {k: v for k, v in smelt.items() if k != "entries"},
+            "pyramid_summary": pyramid,
+            "trace_jit_summary": {
+                "crystallized_count": jit_res["crystallized_count"],
+                "dynamic_crystallized_count": jit_res["dynamic_crystallized_count"],
+                "deoptimized_count": jit_res["deoptimized_count"],
+                "deoptimized_codes": jit_res["deoptimized_codes"],
+            },
             "entries": evolved_entries,
         },
     )
 
-    wrong_acc = int(tourney["wrong_acc"]) + int(compiled["wrong_acc"])
+    tier1_ax_bytes = int(compiled["tier1_ax_bytes"])
+    storage_comp_x = round(raw_catalog_bytes / max(1, tier1_ax_bytes), 2) if raw_catalog_bytes > 0 else 1.0
+    wrong_acc = int(tourney["wrong_acc"]) + int(compiled["wrong_acc"]) + int(pyramid["wrong_acc"])
     ok = bool(wrong_acc == 0 and tourney["heldout_solve_rate"] >= tourney["baseline_solve_rate"] and compiled["compiled_ax_verified"])
 
     report: dict[str, Any] = {
@@ -418,6 +650,19 @@ def run_cogevolve(
         "adversarial_trap_blocks": tourney["adversarial_trap_blocks"],
         "domains_covered": tourney["domains_covered"],
         "compiled_ax_verified": compiled["compiled_ax_verified"],
+        "pyramid_summary": pyramid,
+        "trace_jit_summary": {
+            "hot_threshold": jit_res["hot_threshold"],
+            "crystallized_count": jit_res["crystallized_count"],
+            "dynamic_crystallized_count": jit_res["dynamic_crystallized_count"],
+            "dynamically_crystallized": jit_res["dynamically_crystallized"][:12],
+            "deoptimized_count": jit_res["deoptimized_count"],
+            "deoptimized_codes": jit_res["deoptimized_codes"],
+            "raw_catalog_bytes": raw_catalog_bytes,
+            "tier1_ax_bytes": tier1_ax_bytes,
+            "tier2_dag_bytes": pyramid["tier2_dag_bytes"],
+            "storage_compression_x": storage_comp_x,
+        },
         "cog_to_ax": compiled,
     }
     _atomic_write_json(Path(report_json), report)
@@ -468,21 +713,30 @@ def run_cogevolve(
 
 
 def run_self_test() -> dict[str, Any]:
+    # Verify Kahn acyclicity rejects cyclic graphs and accepts linear DAGs
+    assert _kahn_is_acyclic(3, [(0, 1), (1, 2)]) is True
+    assert _kahn_is_acyclic(3, [(0, 1), (1, 2), (2, 0)]) is False
+
     with tempfile.TemporaryDirectory(prefix="cogevolve_test_") as td:
         tmp = Path(td)
         cat = tmp / "catalog.json"
         cat.write_text(
             json.dumps({
                 "entries": [
-                    {"asset_class": "repair_playbook", "canonical_id": "p_assert_1", "title": "Repair assertion_fail", "summary": "Fix assertion failure with pytest unit check", "triggers": ["assertion_fail", "pytest"], "steps": ["run pytest"], "confidence": 0.98, "metadata": {"diag_code": 7}},
-                    {"asset_class": "repair_playbook", "canonical_id": "p_assert_dup", "title": "Repair assertion_fail", "summary": "Fix assertion failure with pytest unit check", "triggers": ["assertion_fail", "pytest"], "steps": ["check diff"], "confidence": 0.91, "metadata": {"diag_code": 7}},
-                    {"asset_class": "repair_playbook", "canonical_id": "p_borrow", "title": "Repair borrow_err", "summary": "Fix rust borrow checker mutable slice error", "triggers": ["borrow_err", "rust"], "steps": ["use &[T]"], "confidence": 0.97, "metadata": {"diag_code": 4}},
+                    {"asset_class": "repair_playbook", "canonical_id": "p_assert_1", "title": "Repair assertion_fail", "summary": "Fix assertion failure with pytest unit check", "triggers": ["assertion_fail", "pytest"], "steps": ["run pytest"], "confidence": 0.98, "metadata": {"diag_code": 7, "repair_count": 40}},
+                    {"asset_class": "repair_playbook", "canonical_id": "p_assert_dup", "title": "Repair assertion_fail", "summary": "Fix assertion failure with pytest unit check", "triggers": ["assertion_fail", "pytest"], "steps": ["check diff"], "confidence": 0.91, "metadata": {"diag_code": 7, "repair_count": 10}},
+                    {"asset_class": "repair_playbook", "canonical_id": "p_borrow", "title": "Repair borrow_err", "summary": "Fix rust borrow checker mutable slice error", "triggers": ["borrow_err", "rust"], "steps": ["use &[T]"], "confidence": 0.97, "metadata": {"diag_code": 4, "repair_count": 11}},
+                    {"asset_class": "repair_playbook", "canonical_id": "p_io_hot", "title": "Repair io_or_os_err", "summary": "Handle atomic file creation and parent mkdir before os.replace", "triggers": ["io_or_os_err"], "steps": ["mkdir parents", "atomic os.replace", "re-run verify"], "confidence": 0.96, "metadata": {"diag_code": 28, "repair_count": 12}},
+                    {"asset_class": "repair_playbook", "canonical_id": "p_cold_dag", "title": "Repair cold_lint_style", "summary": "Run formatter for rare lint style issue", "triggers": ["lint_style_err"], "steps": ["run formatter", "verify clean"], "confidence": 0.92, "metadata": {"diag_code": 62, "repair_count": 2}},
                     {"asset_class": "skill", "canonical_id": "bloat_empty", "title": "x", "summary": "", "triggers": [], "steps": [], "confidence": 0.4},
+                    {"asset_class": "skill", "canonical_id": "s_sprint", "title": "RSI Bench Sprint Skill", "summary": "Timeboxed multi-wave benchmark optimization workflow", "triggers": ["rsi_sprint"], "steps": ["baseline benches", "fix top ROI gap", "verify zero regression"], "confidence": 0.98},
+                    {"asset_class": "reasoning_framework", "canonical_id": "fw_first_principles", "title": "First-Principles Systems Synthesis", "summary": "Open-ended architectural tradeoff reasoning across novel constraints", "triggers": ["architecture", "novel"], "steps": ["decompose constraints"], "confidence": 0.96},
                     {"asset_class": "layer3_metacognition", "canonical_id": "m_ece", "title": "Selective abstention ECE check", "summary": "Escalate when calibrated confidence is below tau_star", "triggers": ["low_confidence"], "steps": ["escalate"], "confidence": 0.99},
                 ]
             }),
             encoding="utf-8",
         )
+        # Pass 1: Hot diag_code=28 (repair_count=12 >= 5) must dynamically crystallize into Tier-1 .ax (action 128)!
         rep = run_cogevolve(
             catalog_json=cat,
             report_json=tmp / "report.json",
@@ -496,11 +750,42 @@ def run_self_test() -> dict[str, Any]:
         assert rep["adversarial_trap_blocks"] == 4 and rep["trap_rejection_rate"] == 1.0, rep
         assert rep["compiled_ax_verified"] is True, rep
         assert rep["registry"]["promoted"] is True, rep
+        pyr = rep["pyramid_summary"]
+        jit = rep["trace_jit_summary"]
+        assert pyr["tier1_compiled_ax_count"] >= 3 and pyr["tier2_workflow_dag_count"] >= 2 and pyr["tier3_semantic_tkg_count"] >= 1, pyr
+        assert pyr["acyclic_verified_count"] == pyr["tier2_workflow_dag_count"], pyr
+        assert jit["dynamic_crystallized_count"] == 1 and jit["deoptimized_count"] == 0, jit
+        ax_txt_1 = Path(rep["cog_to_ax"]["ax_path"]).read_text(encoding="utf-8")
+        assert "diag_code == 28" in ax_txt_1 and "128" in ax_txt_1
+
+        # Pass 2: Falsify diag_code=28 -> Trace-JIT MUST automatically de-optimize it out of .ax back to Tier-3 fallback 20!
+        rep_deopt = run_cogevolve(
+            catalog_json=cat,
+            report_json=tmp / "report_deopt.json",
+            artifact_dir=tmp / "art",
+            registry_db=tmp / "reg.sqlite",
+            seed=42,
+            trace_events=[{"diag_code": 28, "falsification_delta": 1}],
+        )
+        assert rep_deopt["ok"] and rep_deopt["wrong_acc"] == 0 and rep_deopt["compiled_ax_verified"] is True, rep_deopt
+        assert 28 in rep_deopt["trace_jit_summary"]["deoptimized_codes"], rep_deopt["trace_jit_summary"]
+        ax_txt_2 = Path(rep_deopt["cog_to_ax"]["ax_path"]).read_text(encoding="utf-8")
+        assert "else if diag_code == 28" not in ax_txt_2
+        assert "route_cognitive_action(28, 9600, 0, 0) == 20" in ax_txt_2
+
     return {
         "schema": SCHEMA,
         "ok": True,
         "smelted_count": rep["smelted_count"],
         "pruned_count": rep["pruned_count"],
+        "pyramid_tiers": {
+            "tier1_ax": pyr["tier1_compiled_ax_count"],
+            "tier2_dag": pyr["tier2_workflow_dag_count"],
+            "tier3_tkg": pyr["tier3_semantic_tkg_count"],
+            "acyclic_dags": pyr["acyclic_verified_count"],
+        },
+        "trace_jit_dynamic_crystallized": jit["dynamic_crystallized_count"],
+        "trace_jit_deopt_verified": 28 in rep_deopt["trace_jit_summary"]["deoptimized_codes"],
         "baseline_solve_rate": rep["baseline_solve_rate"],
         "heldout_solve_rate": rep["heldout_solve_rate"],
         "solve_rate_gain": rep["solve_rate_gain"],
