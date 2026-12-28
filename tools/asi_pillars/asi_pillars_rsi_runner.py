@@ -36,6 +36,9 @@ import torch  # noqa: E402
 assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
 
 from tools.asi_pillars.actevolve import (  # noqa: E402
+    DEFAULT_AGENCY_DPO_PATH,
+    DEFAULT_MICODE_TRAJ_JSONL,
+    DEFAULT_POLICY_CKPT,
     compile_actevolve_ax_guard,
     run_actevolve_bench,
 )
@@ -234,13 +237,21 @@ def run_asi_pillars_epoch(
     ts = time.perf_counter()
     act_guard_dir = work_dir / "actevolve_guard"
     ag = compile_actevolve_ax_guard(act_guard_dir)
-    ab = run_actevolve_bench(act_guard_dir, seed=seed)
+    act_kwargs: dict[str, Any] = {}
+    if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+        act_kwargs = {
+            "dpo_out_path": DEFAULT_AGENCY_DPO_PATH,
+            "ckpt_path": DEFAULT_POLICY_CKPT,
+            "traj_jsonl": DEFAULT_MICODE_TRAJ_JSONL,
+        }
+    ab = run_actevolve_bench(act_guard_dir, seed=seed, **act_kwargs)
     act_ok = bool(ag["wrong_acc"] == 0 and ab["shielded_violations"] == 0 and ab["gui_completion_rate"] == 1.0 and ab["vla_completion_rate"] == 1.0)
     act_w = 0 if act_ok else 1
     act_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += act_w
-    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": 1.0 if act_ok else 0.0, "wall_s": act_wall, "wrong_acc": act_w}
-    _record("ActEvolve", 1.0 if act_ok else 0.0, act_wall, act_w)
+    act_m = round(min(0.999, float(ab.get("composite_agency_score", 10.0)) / 25.0), 4) if act_ok else 0.0
+    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": act_m, "wall_s": act_wall, "wrong_acc": act_w}
+    _record("ActEvolve", act_m, act_wall, act_w)
     _atomic_write_json(
         telemetry_dir / "ACTEVOLVE_AGENCY_REPORT.json",
         {
