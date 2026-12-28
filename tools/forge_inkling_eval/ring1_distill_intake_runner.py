@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Step B: Guarded Ring-1 DPO/SFT Distillation Intake Packager & GPU-0-Idle Trigger.
+
+Deduplicates and SHA-seals harvested coding SFT, coding DPO, and CereStrat strategic blunder DPO
+datasets into a verified intake manifest (`RING1_DISTILL_INTAKE_MANIFEST.json`) and checks strict
+GPU-0-only idle headroom (`nvidia-smi -i 0`; NEVER touches GPU 1 / `cere-t4.service`) before
+admitting a guarded Ring-1 LoRA/MoM distillation epoch.
+"""
+from __future__ import annotations
+
+import os
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+import argparse
+import hashlib
+import json
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "axon.ring1_distill_intake/1"
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_MANIFEST_JSON = Path("/var/lib/axon-forge/telemetry/RING1_DISTILL_INTAKE_MANIFEST.json")
+DEFAULT_SOURCES: dict[str, Path] = {
+    "micode_coding_sft": DEFAULT_INTAKE_DIR / "micode_coding_sft.jsonl",
+    "micode_coding_dpo": DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl",
+    "cerestrat_llm_dpo": DEFAULT_INTAKE_DIR / "cerestrat_llm_dpo.jsonl",
+}
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_gpu0_idle(*, min_free_vram_mb: int = 22000, max_util_pct: int = 15) -> dict[str, Any]:
+    """Strictly inspect GPU 0 only (`-i 0`); never queries or mutates GPU 1."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=memory.free,memory.used,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        parts = [int(float(x.strip())) for x in out.splitlines()[0].split(",")]
+        free_mb, used_mb, util_pct = parts[0], parts[1], parts[2]
+        idle = (free_mb >= int(min_free_vram_mb)) and (util_pct <= int(max_util_pct))
+        return {
+            "ok": True,
+            "gpu_index": 0,
+            "free_vram_mb": free_mb,
+            "used_vram_mb": used_mb,
+            "util_pct": util_pct,
+            "idle": idle,
+            "min_free_vram_mb": int(min_free_vram_mb),
+            "max_util_pct": int(max_util_pct),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "gpu_index": 0,
+            "idle": False,
+            "error": str(exc)[:160],
+        }
+
+
+def package_distill_intake(
+    sources: dict[str, Path],
+    out_merged_dir: Path,
+    manifest_path: Path | None = None,
+    *,
+    gpu0_check: dict[str, Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Stream-deduplicate JSONL datasets by canonical SHA-256 and emit a verified Ring-1 manifest."""
+    out_merged_dir = Path(out_merged_dir)
+    out_merged_dir.mkdir(parents=True, exist_ok=True)
+
+    per_source: dict[str, Any] = {}
+    total_raw = 0
+    total_unique = 0
+    total_dups = 0
+    total_invalid = 0
+    combined_hasher = hashlib.sha256()
+
+    for name, src_path in sorted(sources.items()):
+        sp = Path(src_path)
+        if not sp.is_file():
+            per_source[name] = {"present": False, "path": str(sp), "raw": 0, "unique": 0, "duplicates": 0, "invalid": 0}
+            continue
+        seen: set[str] = set()
+        raw_cnt = 0
+        dup_cnt = 0
+        inv_cnt = 0
+        out_file = out_merged_dir / f"{name}.dedup.jsonl"
+        tmp_file = out_file.with_suffix(".jsonl.tmp")
+        src_hasher = hashlib.sha256()
+        with sp.open("r", encoding="utf-8", errors="replace") as fin, tmp_file.open("w", encoding="utf-8") as fout:
+            for line in fin:
+                s = line.strip()
+                if not s:
+                    continue
+                raw_cnt += 1
+                try:
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict):
+                        inv_cnt += 1
+                        continue
+                except json.JSONDecodeError:
+                    inv_cnt += 1
+                    continue
+                canon = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+                h = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+                if h in seen:
+                    dup_cnt += 1
+                    continue
+                seen.add(h)
+                src_hasher.update(h.encode("ascii"))
+                combined_hasher.update(h.encode("ascii"))
+                fout.write(canon + "\n")
+        os.replace(tmp_file, out_file)
+        uniq_cnt = len(seen)
+        total_raw += raw_cnt
+        total_unique += uniq_cnt
+        total_dups += dup_cnt
+        total_invalid += inv_cnt
+        per_source[name] = {
+            "present": True,
+            "path": str(sp),
+            "dedup_path": str(out_file),
+            "raw": raw_cnt,
+            "unique": uniq_cnt,
+            "duplicates": dup_cnt,
+            "invalid": inv_cnt,
+            "content_sha256": src_hasher.hexdigest()[:16],
+        }
+
+    g0 = gpu0_check if gpu0_check is not None else check_gpu0_idle()
+    if dry_run:
+        status = "DRY_RUN_PACKAGED"
+    elif not g0.get("idle", False):
+        status = "DEFERRED_GPU0_BUSY"
+    else:
+        status = "READY_FOR_GPU0_LORA_EPOCH"
+
+    manifest = {
+        "schema": SCHEMA,
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "ok": True,
+        "status": status,
+        "total_raw_records": total_raw,
+        "total_unique_records": total_unique,
+        "total_duplicates_removed": total_dups,
+        "total_invalid_skipped": total_invalid,
+        "combined_dataset_sha256": combined_hasher.hexdigest(),
+        "sources": per_source,
+        "gpu0_guard": g0,
+        "recommended_train_cmd": (
+            "CUDA_VISIBLE_DEVICES=0 python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/gpu0_lora_sidecar.py "
+            "--help"
+        ),
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
+    if manifest_path is not None:
+        _atomic_write_json(Path(manifest_path), manifest)
+    return manifest
+
+
+def run_self_test() -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="ring1_distill_test_") as td:
+        root = Path(td)
+        sft_p = root / "sft.jsonl"
+        dpo_p = root / "dpo.jsonl"
+        strat_p = root / "strat.jsonl"
+        sft_p.write_text(
+            '{"prompt":"fix A","response":"ok A"}\n'
+            '{"response":"ok A","prompt":"fix A"}\n'
+            '{"prompt":"fix B","response":"ok B"}\n'
+            'not-valid-json\n',
+            encoding="utf-8",
+        )
+        dpo_p.write_text('{"prompt":"p1","chosen":"c1","rejected":"r1"}\n', encoding="utf-8")
+        strat_p.write_text('{"prompt":"chess blunder","chosen":"Nf3","rejected":"Qh5"}\n', encoding="utf-8")
+
+        out_dir = root / "dedup"
+        man_p = root / "manifest.json"
+        res_busy = package_distill_intake(
+            {"micode_coding_sft": sft_p, "micode_coding_dpo": dpo_p, "cerestrat_llm_dpo": strat_p},
+            out_dir,
+            man_p,
+            gpu0_check={"ok": True, "gpu_index": 0, "free_vram_mb": 10000, "util_pct": 95, "idle": False},
+        )
+        assert res_busy["ok"] and res_busy["status"] == "DEFERRED_GPU0_BUSY", res_busy
+        assert res_busy["total_raw_records"] == 6 and res_busy["total_unique_records"] == 4, res_busy
+        assert res_busy["total_duplicates_removed"] == 1 and res_busy["total_invalid_skipped"] == 1, res_busy
+
+        res_idle = package_distill_intake(
+            {"micode_coding_sft": sft_p, "micode_coding_dpo": dpo_p, "cerestrat_llm_dpo": strat_p},
+            out_dir,
+            man_p,
+            gpu0_check={"ok": True, "gpu_index": 0, "free_vram_mb": 40000, "util_pct": 2, "idle": True},
+        )
+        assert res_idle["ok"] and res_idle["status"] == "READY_FOR_GPU0_LORA_EPOCH", res_idle
+        assert man_p.is_file()
+        return {
+            "schema": f"{SCHEMA}.selftest",
+            "ok": True,
+            "busy_status": res_busy["status"],
+            "idle_status": res_idle["status"],
+            "unique_records": res_idle["total_unique_records"],
+            "duplicates_removed": res_idle["total_duplicates_removed"],
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Guarded Ring-1 DPO/SFT Distillation Intake Packager")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_INTAKE_DIR / "ring1_dedup")
+    ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_JSON)
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if not args.run_live and not args.dry_run:
+        ap.print_help()
+        return 2
+    res = package_distill_intake(DEFAULT_SOURCES, args.out_dir, args.manifest, dry_run=bool(args.dry_run))
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -117,6 +117,12 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     self._respond_json(200, cw.status())
                 except Exception as exc:
                     self._respond_json(500, {"ok": False, "error": str(exc)})
+            elif self.path in ("/v1/ceregraph/status", "/v1/ceregraph/log"):
+                try:
+                    from ceregraph_watch import get_ceregraph_status
+                    self._respond_json(200, get_ceregraph_status(limit=20 if self.path.endswith("/log") else 5))
+                except Exception as exc:
+                    self._respond_json(500, {"ok": False, "error": str(exc)})
             else:
                 self._respond_json(404, {"error": "not_found"})
 
@@ -182,6 +188,19 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     domain_hint=payload.get("domain_hint"),
                     force_llm=bool(payload.get("force_llm", False)),
                     max_tokens=int(payload.get("max_tokens", 160)),
+                )
+            except Exception as exc:
+                self._respond_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._respond_json(200, res)
+            return
+
+        if self.path == "/v1/ceregraph/watch":
+            try:
+                from ceregraph_watch import watch_once
+                res = watch_once(
+                    force_snapshot=bool(payload.get("force_snapshot", False)),
+                    auto_rollback=False,
                 )
             except Exception as exc:
                 self._respond_json(500, {"ok": False, "error": str(exc)})

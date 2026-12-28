@@ -435,10 +435,21 @@ class CereWorldV4Runtime:
                 cur = con.execute(
                     "SELECT t.subject, t.predicate, t.object, t.origin_region, t.confidence "
                     "FROM triples_fts f JOIN triples t ON f.rowid = t.id "
-                    "WHERE triples_fts MATCH ? LIMIT ?",
+                    "WHERE triples_fts MATCH ? AND t.predicate NOT LIKE 'expert_domain_%' "
+                    "ORDER BY CASE WHEN t.source = 'entity_anchored_sweep' THEN 0 ELSE 1 END, t.confidence DESC "
+                    "LIMIT ?",
                     (fts_query, int(limit)),
                 )
-                for subj, pred, obj, reg, conf in cur.fetchall():
+                fetched = cur.fetchall()
+                if not fetched:
+                    cur = con.execute(
+                        "SELECT t.subject, t.predicate, t.object, t.origin_region, t.confidence "
+                        "FROM triples_fts f JOIN triples t ON f.rowid = t.id "
+                        "WHERE triples_fts MATCH ? LIMIT ?",
+                        (fts_query, int(limit)),
+                    )
+                    fetched = cur.fetchall()
+                for subj, pred, obj, reg, conf in fetched:
                     rows.append({
                         "subject": str(subj),
                         "predicate": str(pred),
@@ -679,12 +690,15 @@ class CereWorldV4Runtime:
         return rec
 
     def _ceregraph_head_sha(self) -> str:
-        ref = self.ceregraph_store_dir / "refs" / "heads" / "main"
-        if ref.is_file():
-            try:
-                return ref.read_text(encoding="utf-8").strip()
-            except Exception:
-                return ""
+        for rel in (("refs", "main"), ("refs", "heads", "main")):
+            ref = self.ceregraph_store_dir.joinpath(*rel)
+            if ref.is_file():
+                try:
+                    val = ref.read_text(encoding="utf-8").strip()
+                    if val:
+                        return val
+                except Exception:
+                    continue
         return ""
 
     def status(self) -> dict[str, Any]:
