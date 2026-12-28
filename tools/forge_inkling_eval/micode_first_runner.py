@@ -1284,6 +1284,53 @@ def _build_local_execution_guardrail(context_files: list[str] | None, verify_cmd
     return "\n".join(lines)
 
 
+def _consult_stratevolve_shadow_arm_hint(
+    domain: str, ledger_path: Path | None = None, min_samples: int = 30
+) -> tuple[str, dict[str, Any] | None]:
+    """Return a read-only advisory (str, meta) from the last JSON line of the
+    StratEvolve RSI orchestrator ledger. Fail-closed: missing/invalid file or
+    non-dict shadow -> ("", None)."""
+    path = ledger_path or (DEFAULT_FORGE_DIR / "telemetry" / "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ("", None)
+    if not lines:
+        return ("", None)
+    try:
+        rec = json.loads(lines[-1])
+    except ValueError:
+        return ("", None)
+    if not isinstance(rec, dict):
+        return ("", None)
+    shadow = rec.get("coding_strategy_shadow")
+    if not isinstance(shadow, dict):
+        return ("", None)
+    sc = int(shadow.get("sample_count", 0))
+    if sc < int(min_samples):
+        return ("", None)
+    rec_arm = (shadow.get("recommended_arms_by_domain") or {}).get(domain)
+    if not isinstance(rec_arm, str) or not rec_arm.strip():
+        return ("", None)
+    try:
+        win_rate = float(shadow.get("local_win_rate", 0.0))
+    except (TypeError, ValueError):
+        win_rate = 0.0
+    hint = (
+        f"[STRATEVOLVE ADVISORY HINT] For domain {domain!r} (n={sc}, "
+        f"local_win_rate={win_rate:.2f}), StratEvolve recommends arm {rec_arm.strip()!r}. "
+        f"Keep edits tightly scoped to match this arm."
+    )
+    meta = {
+        "domain": domain,
+        "recommended_arm": rec_arm.strip(),
+        "sample_count": sc,
+        "local_win_rate": round(win_rate, 4),
+        "advisory_only": True,
+    }
+    return (hint, meta)
+
+
 def _build_stall_cut_recovery_prompt(
     prompt: str,
     attempt: int,
@@ -3400,6 +3447,10 @@ def run_micode_first(
     symbol_ctx = _build_symbol_context(repo, context_files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
     dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
+    strat_hint = ""
+    strat_meta: dict[str, Any] | None = None
+    if forge_dir == DEFAULT_FORGE_DIR and strategy_ab.get("ab_arm") != "holdout":
+        strat_hint, strat_meta = _consult_stratevolve_shadow_arm_hint(domain)
     # Stage-B: Coding Super-TKG v2 grounding.  Consulted when `coding_tkg_db`
     # is explicitly passed, or when running against the host forge dir.  A
     # custom hermetic `forge_dir` never touches host /var/lib/axon-forge/kg/.
@@ -3450,7 +3501,7 @@ def run_micode_first(
             "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
             "coding_dreamer": _cd_meta,
         }
-    ctx_blocks = [b for b in (symbol_ctx, anchor_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
+    ctx_blocks = [b for b in (symbol_ctx, anchor_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn, strat_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -4531,6 +4582,40 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_consult_stratevolve_shadow_arm_hint(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "ledger.jsonl"
+            # Missing file -> fail closed
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger)
+            self.assertEqual(("", None), (hint, meta))
+            # Below min_samples -> no advisory
+            ledger.write_text(json.dumps({
+                "coding_strategy_shadow": {
+                    "sample_count": 10,
+                    "local_win_rate": 0.6,
+                    "recommended_arms_by_domain": {"coding": "minimal_surgical_edit"},
+                }
+            }) + "\n")
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger, min_samples=30)
+            self.assertEqual(("", None), (hint, meta))
+            # At/above min_samples and matching domain -> advisory hint
+            ledger.write_text(json.dumps({
+                "coding_strategy_shadow": {
+                    "sample_count": 40,
+                    "local_win_rate": 0.75,
+                    "recommended_arms_by_domain": {"coding": "minimal_surgical_edit"},
+                }
+            }) + "\n")
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger, min_samples=30)
+            self.assertTrue(hint.startswith("[STRATEVOLVE ADVISORY HINT]"))
+            self.assertIsNotNone(meta)
+            self.assertTrue(meta["advisory_only"])
+            self.assertEqual(meta["recommended_arm"], "minimal_surgical_edit")
+            # Domain mismatch -> no advisory
+            hint, meta = _consult_stratevolve_shadow_arm_hint("rust", ledger_path=ledger, min_samples=30)
+            self.assertEqual(("", None), (hint, meta))
+
     def test_contract_gate_catches_silent_selftest_and_missing_flag(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
