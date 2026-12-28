@@ -44,7 +44,7 @@ from axon_module_composer import ModuleRegistry  # noqa: E402
 
 SCHEMA = "axon.cereworld.runtime_stack_opt/1"
 MODULE_ID = "mom.runtime.cereworld_stack_opt_v1"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "CEREWORLD_RUNTIME_STACK_OPT_REPORT.json"
 DEFAULT_REGISTRY_DB = DEFAULT_TELEMETRY_DIR / "axon_module_registry.sqlite"

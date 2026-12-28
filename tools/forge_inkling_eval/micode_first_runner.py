@@ -867,8 +867,57 @@ def _compute_merkle_impact_cone(repo: Path, files: Sequence[str] | None) -> dict
     skipped (Holdout-B sealing guard) and never analyzed. A per-file failure is
     skipped, never fatal.
     """
-    if not _MERKLE_AVAILABLE or _merkle_decl_verifier is None or not files:
+    if not files:
         return None
+    if not _MERKLE_AVAILABLE or _merkle_decl_verifier is None:
+        # Fall back to MerkleImpactGraph grouped by each changed .py file's parent directory
+        try:
+            _here = Path(__file__).resolve().parent
+            if str(_here) not in sys.path:
+                sys.path.insert(0, str(_here))
+            from cereworld_runtime_stack_opt import MerkleImpactGraph
+            groups: dict[Path, set[str]] = {}
+            files_analyzed = 0
+            for rel in files:
+                rel_str = str(rel)
+                low = rel_str.lower()
+                if "holdout_b" in low or "holdout-b" in low:
+                    continue
+                p = Path(rel_str)
+                if p.is_absolute() or ".." in p.parts:
+                    continue
+                if p.suffix != ".py":
+                    continue
+                groups.setdefault((repo / p).parent, set()).add(p.name)
+                files_analyzed += 1
+            if files_analyzed == 0:
+                return None
+            total_cone = 0
+            impacted: set[str] = set()
+            reduction_sum = 0.0
+            analyzed_dirs = 0
+            merkle_root = ""
+            for d in sorted(groups):
+                if d.exists():
+                    g = MerkleImpactGraph(d).impact_cone(sorted(groups[d]))
+                    total_cone += len(g.get("impacted_modules") or [])
+                    impacted.update(g.get("impacted_modules") or [])
+                    reduction_sum += float(g.get("verify_reduction_x") or 0.0)
+                    analyzed_dirs += 1
+                    merkle_root = str(g.get("merkle_root") or merkle_root)
+            if analyzed_dirs == 0:
+                return None
+            return {
+                "backend": "merkle_impact_graph_ast",
+                "files_analyzed": files_analyzed,
+                "impact_cone_size": total_cone,
+                "impacted_modules": sorted(impacted),
+                "verify_reduction_x": round(reduction_sum / analyzed_dirs, 3),
+                "merkle_root": merkle_root,
+                "comment_only": False,
+            }
+        except Exception:
+            return None
     try:
         files_analyzed = 0
         total_decls = 0
@@ -938,6 +987,34 @@ def _compute_merkle_impact_cone(repo: Path, files: Sequence[str] | None) -> dict
         }
     except Exception:
         return None
+
+
+def decompose_and_select_best_of_2(
+    prompt: str,
+    target_files: Sequence[str] | None,
+    cand_a: dict[str, Any],
+    cand_b: dict[str, Any],
+) -> dict[str, Any]:
+    """Delegate to PlanDecomposer.decompose() and DualLaneBestOf2Selector.select().
+
+    Gracefully falls back if the import fails. Returns {'plan_steps': [...], 'selection': {...}}.
+    """
+    try:
+        _here = Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        from cereworld_runtime_stack_opt import DualLaneBestOf2Selector, PlanDecomposer
+    except Exception:
+        return {"plan_steps": [], "selection": {"winner_id": "cand_a", "hard_gate_passed": False}}
+    try:
+        steps = PlanDecomposer.decompose(prompt, list(target_files or []))
+    except Exception:
+        steps = []
+    try:
+        sel = DualLaneBestOf2Selector.select(cand_a, cand_b)
+    except Exception:
+        sel = {"winner_id": "cand_a", "hard_gate_passed": False}
+    return {"plan_steps": steps, "selection": sel}
 
 
 def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[bool, str]:
