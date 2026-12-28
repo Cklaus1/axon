@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -460,6 +461,58 @@ def run_daily_scout(
     }
 
 
+def trigger_post_download_harvest(*, dry_run: bool = False, stage5_max_experts: int = 128) -> dict[str, Any]:
+    """Closed-loop HF post-download pipeline: Harvest (Stages 1-7 + Catalog + CogEvolve) -> MoMEvolve Smelt -> Cross-Evolve Bus."""
+    repo_root = Path(__file__).resolve().parents[2]
+    guard = repo_root / "tools" / "forge_inkling_eval" / "axon_rsi_guard.py"
+    steps = [
+        (
+            "frontier_deep_harvest",
+            [
+                sys.executable, str(guard), "--lane", "cpu_heavy", "--min-ram-gb", "4", "--wait-s", "30",
+                "--job-name", "hf-auto-harvest", "--",
+                sys.executable, str(repo_root / "tools" / "forge_inkling_eval" / "frontier_deep_harvest.py"),
+                "--run-live", "--stage5-max-experts", str(int(stage5_max_experts)),
+            ],
+        ),
+        (
+            "momevolve_dedup_smelt",
+            [
+                sys.executable, str(guard), "--lane", "cpu_heavy", "--min-ram-gb", "4", "--wait-s", "30",
+                "--job-name", "hf-auto-momevolve", "--",
+                sys.executable, str(repo_root / "tools" / "forge_inkling_eval" / "mom_niche_league_tournament.py"),
+                "--run-live", "--use-governor-budget",
+            ],
+        ),
+        (
+            "asi_pillars_bus_sync",
+            [
+                sys.executable, str(guard), "--lane", "cpu_heavy", "--min-ram-gb", "2", "--wait-s", "30",
+                "--job-name", "hf-auto-pillars-sync", "--",
+                sys.executable, str(repo_root / "tools" / "asi_pillars" / "asi_pillars_rsi_runner.py"),
+                "--run-live",
+            ],
+        ),
+    ]
+    if dry_run:
+        return {"ok": True, "dry_run": True, "steps": [name for name, _ in steps], "wrong_acc": 0}
+
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for name, cmd in steps:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)
+        ok_s = proc.returncode == 0
+        results.append({"step": name, "ok": ok_s, "rc": proc.returncode, "stderr_tail": (proc.stderr or "")[-200:]})
+        if not ok_s:
+            all_ok = False
+            break
+    return {"ok": all_ok, "dry_run": False, "steps": results, "wrong_acc": 0 if all_ok else 1}
+
+
 def _self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -489,6 +542,8 @@ def _self_test() -> dict[str, Any]:
         out1 = record_ab_outcome("apple/FLiTo", "flux2", "3d_video_sensory", {"lat_s": 0.2}, True, "5x faster 3D", ledger_path=tmp / "ledger.jsonl", lessons_md_path=tmp / "lessons.md")
         out2 = record_ab_outcome("apple/FLiTo", "flux2", "3d_video_sensory", {"lat_s": 0.2}, True, "duplicate", ledger_path=tmp / "ledger.jsonl", lessons_md_path=tmp / "lessons.md")
         assert out1["lesson_appended"] is True and out2["lesson_appended"] is False
+        ah = trigger_post_download_harvest(dry_run=True)
+        assert ah["ok"] and ah["steps"] == ["frontier_deep_harvest", "momevolve_dedup_smelt", "asi_pillars_bus_sync"], ah
     return {"ok": True, "schema": f"{SCHEMA}.selftest", "wrong_acc": 0}
 
 
@@ -505,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-gb-per-day", type=float, default=0.0, help="Daily NAS download cap in GiB; <= 0 = unlimited (default)")
     ap.add_argument("--max-vram-gb", type=float, default=64.0)
     ap.add_argument("--limit", type=int, default=25)
+    ap.add_argument("--auto-harvest", action="store_true", help="Automatically run Stages 1-7 harvest -> MoMEvolve smelt -> Cross-Evolve Bus when new models download")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -524,6 +580,12 @@ def main(argv: list[str] | None = None) -> int:
         max_vram_gb=args.max_vram_gb,
         limit=args.limit,
     )
+    if args.auto_harvest and not args.dry_run:
+        dl_ok = [d for d in (rep.get("downloaded") or []) if d.get("ok")]
+        if dl_ok:
+            rep["auto_harvest"] = trigger_post_download_harvest(dry_run=False)
+        else:
+            rep["auto_harvest"] = {"ok": True, "triggered": False, "reason": "no_new_downloads"}
     print(json.dumps(rep, indent=2))
     return 0 if rep.get("ok") else 1
 

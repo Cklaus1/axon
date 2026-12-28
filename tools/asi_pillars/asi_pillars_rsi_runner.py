@@ -39,6 +39,7 @@ from tools.asi_pillars.actevolve import (  # noqa: E402
     compile_actevolve_ax_guard,
     run_actevolve_bench,
 )
+from tools.asi_pillars.cogevolve import run_cogevolve  # noqa: E402
 from tools.asi_pillars.cross_evolve_bus import (  # noqa: E402
     DEFAULT_STAGE4_DIR,
     build_and_sync_cross_evolve_bus,
@@ -251,7 +252,24 @@ def run_asi_pillars_epoch(
         },
     )
 
-    # 7..9. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
+    # 7. CogEvolve (Cognitive OS + Cog-to-.ax compiled decision graph)
+    ts = time.perf_counter()
+    cog_rep = run_cogevolve(
+        catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
+        report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
+        artifact_dir=work_dir / "cogevolve_artifacts",
+        registry_db=registry_db,
+        seed=seed,
+    )
+    cog_ok = bool(cog_rep.get("ok") and int(cog_rep.get("wrong_acc", 1)) == 0)
+    cog_w = 0 if cog_ok else 1
+    cog_wall = round(time.perf_counter() - ts, 3)
+    total_wrong_acc += cog_w
+    cog_m = float(cog_rep.get("heldout_solve_rate", 0.0))
+    pillar_results["CogEvolve"] = {"ok": cog_ok, "metric": round(cog_m, 4), "wall_s": cog_wall, "wrong_acc": cog_w}
+    _record("CogEvolve", cog_m, cog_wall, cog_w)
+
+    # 8..10. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
     arch_m = 0.0
     _arch_p = telemetry_dir / "ARCHEVOLVE_MAP_ELITES.json"
     if _arch_p.is_file():
@@ -355,7 +373,7 @@ def run_self_test() -> dict[str, Any]:
         if not (lines and lines[0].get("dedup_id") == "keep_me" and len(lines) >= 2):
             out["wrong_acc"] += 1
             out["ok"] = False
-        if out["governor_engines"] != 9:
+        if out["governor_engines"] != 10:
             out["wrong_acc"] += 1
             out["ok"] = False
         expected_reports = (
@@ -365,6 +383,7 @@ def run_self_test() -> dict[str, Any]:
             "MEMEVOLVE_CALIBRATION_REPORT.json",
             "NEGOTIATEEVOLVE_TOM_REPORT.json",
             "ACTEVOLVE_AGENCY_REPORT.json",
+            "COGEVOLVE_COGNITIVE_REPORT.json",
             "CROSS_EVOLVE_BUS.json",
         )
         for rep_name in expected_reports:

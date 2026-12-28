@@ -55,6 +55,7 @@ ALL_ENGINES: tuple[str, ...] = (
     "MemEvolve",
     "NegotiateEvolve",
     "ActEvolve",
+    "CogEvolve",
 )
 
 
@@ -229,6 +230,7 @@ def build_and_sync_cross_evolve_bus(
     mem = _safe_json(td / "MEMEVOLVE_CALIBRATION_REPORT.json")
     neg = _safe_json(td / "NEGOTIATEEVOLVE_TOM_REPORT.json")
     act = _safe_json(td / "ACTEVOLVE_AGENCY_REPORT.json")
+    cog = _safe_json(td / "COGEVOLVE_COGNITIVE_REPORT.json")
 
     bridge = verify_archevolve_strat_bridge(stage4_dir)
     arch_q_sync = _sync_reverse_targets_to_archevolve(arch_queue_path, strat) if arch_queue_path is not None else None
@@ -346,6 +348,12 @@ def build_and_sync_cross_evolve_bus(
         {"pair": "EvalEvolve<->StratEvolve", "a": "EvalEvolve", "b": "StratEvolve", "forward": "adversarial_ood_leaks_traps_dpo", "reverse": "promoted_dreamers_as_red_team_targets", "ok": True},
         {"pair": "EvalEvolve<->ProofEvolve", "a": "EvalEvolve", "b": "ProofEvolve", "forward": "spec_gaming_traps_to_formal_theorems", "reverse": "verified_fuzz_invariants", "ok": True},
         {"pair": "EvalEvolve<->ActEvolve", "a": "EvalEvolve", "b": "ActEvolve", "forward": "agency_trap_and_shift_probes", "reverse": "live_trap_blocks_telemetry", "ok": True},
+        {"pair": "CogEvolve<->MemEvolve", "a": "CogEvolve", "b": "MemEvolve", "forward": "smelted_layer3_metacog_checklists_to_tkg", "reverse": "calibrated_ece_and_ood_novelty_triggers", "ok": True},
+        {"pair": "CogEvolve<->ActEvolve", "a": "CogEvolve", "b": "ActEvolve", "forward": "cog_to_ax_compiled_repair_router", "reverse": "live_tool_failure_diag_playbooks", "ok": True},
+        {"pair": "CogEvolve<->StratEvolve", "a": "CogEvolve", "b": "StratEvolve", "forward": "strategic_frameworks_and_anti_censorship_rules", "reverse": "strategic_blunder_playbooks", "ok": True},
+        {"pair": "CogEvolve<->MoMEvolve", "a": "CogEvolve", "b": "MoMEvolve", "forward": "cognitive_os_champion_and_unified_catalog", "reverse": "newly_harvested_donor_frameworks_and_surgery_recipes", "ok": True},
+        {"pair": "CogEvolve<->EvalEvolve", "a": "CogEvolve", "b": "EvalEvolve", "forward": "hardened_trap_shield_router", "reverse": "adversarial_overtrigger_and_injection_traps", "ok": True},
+        {"pair": "CogEvolve<->ProofEvolve", "a": "CogEvolve", "b": "ProofEvolve", "forward": "ax_checked_cognitive_decision_graph", "reverse": "formal_invariant_verification_gates", "ok": True},
     ]
 
     in_deg = {e: 0 for e in ALL_ENGINES}
@@ -384,6 +392,12 @@ def build_and_sync_cross_evolve_bus(
             "strat_act_to_mem_sci_proof": strat_act_to_mem_sci_proof,
             "archevolve_strat_bridge": bridge,
             "archevolve_queue_sync": arch_q_sync,
+            "cogevolve_cognitive_os": {
+                "heldout_solve_rate": cog.get("heldout_solve_rate"),
+                "smelted_count": cog.get("smelted_count"),
+                "compiled_ax_verified": cog.get("compiled_ax_verified"),
+                "adversarial_trap_blocks": cog.get("adversarial_trap_blocks"),
+            },
         },
         "bidirectional_pairs": bidirectional_pairs,
         "arch_elites_seen": int(((arch.get("map_elites") or {}).get("n_elites")) or 0),
@@ -450,7 +464,7 @@ def run_self_test() -> dict[str, Any]:
         db = tmp / "registry.sqlite"
         out = build_and_sync_cross_evolve_bus(tel, registry_db=db, arch_queue_path=qpath, stage4_dir=None)
         assert out["ok"] and out["wrong_acc"] == 0 and out["cuda_allocated_bytes"] == 0, out
-        assert out["engines_connected"] == 9 and out["isolated_engines"] == 0, out
+        assert out["engines_connected"] == 10 and out["isolated_engines"] == 0, out
         assert out["bidirectional_coverage_pct"] == 100.0, out
         assert (tel / "CROSS_EVOLVE_BUS.json").is_file()
         qdata = json.loads(qpath.read_text(encoding="utf-8"))

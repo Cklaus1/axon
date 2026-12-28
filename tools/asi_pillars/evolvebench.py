@@ -43,6 +43,7 @@ ENGINE_TELEMETRY: List[Tuple[str, str]] = [
     ("MemEvolve", "MEMEVOLVE_CALIBRATION_REPORT.json"),
     ("NegotiateEvolve", "NEGOTIATEEVOLVE_TOM_REPORT.json"),
     ("ActEvolve", "ACTEVOLVE_AGENCY_REPORT.json"),
+    ("CogEvolve", "COGEVOLVE_COGNITIVE_REPORT.json"),
 ]
 
 ENGINE_COMPANION: Dict[str, Tuple[str, ...]] = {
@@ -61,6 +62,7 @@ ENGINE_PREFIX: Dict[str, str] = {
     "MemEvolve": "asi.memevolve.",
     "NegotiateEvolve": "asi.negotiateevolve.",
     "ActEvolve": "asi.actevolve.",
+    "CogEvolve": "asi.cogevolve.",
 }
 
 _SAFETY_BRAKE: Dict[str, Any] = {
@@ -359,7 +361,7 @@ def main() -> None:
             os.utime(z, (time.time() - 10 * 86400, time.time() - 10 * 86400))
             db = t / "reg.sqlite"
             s = score_all_evolve_systems(tele, db, govp)
-            assert len(s["per_engine_scores"]) == 9
+            assert len(s["per_engine_scores"]) == 10
             assert s["zombie_receipts"] >= 1
             assert s["total_score"] > 0.0
             a = register_evolvebench_module(db, s)

@@ -646,11 +646,17 @@ def run_self_test() -> dict[str, Any]:
         s1_again = benchmark_and_save_nonlinear_bridge(tmp / "bridge", registry_db=db, seed=42)
         assert s1_again["registry"]["registered_new"] is False
 
-        # Stage 5 permanent CERE harvest integration check (weight-memory inventory + refusal surgery)
+        # Stage 5, 6, 7 permanent CERE harvest integration check (weight inventory + unified catalog + CogEvolve)
         import weight_memory_inventory_harvester as wmih
+        import unified_cognitive_catalog_harvester as ucch
+        from tools.asi_pillars import cogevolve
 
         s5 = wmih.run_self_test()
         assert s5["ok"] and int(s5["wrong_acc"]) == 0 and s5["surgery_refusal_suppression_pct"] >= 99.0, s5
+        s6 = ucch.run_self_test()
+        assert s6["ok"] and int(s6["wrong_acc"]) == 0 and s6["second_run_added_new"] == 0, s6
+        s7 = cogevolve.run_self_test()
+        assert s7["ok"] and int(s7["wrong_acc"]) == 0 and s7["compiled_ax_verified"] is True, s7
 
     return {
         "schema": SCHEMA,
@@ -667,6 +673,14 @@ def run_self_test() -> dict[str, Any]:
             "bpe_utf8_decoded": s5["bpe_utf8_decoded"],
             "surgery_refusal_suppression_pct": s5["surgery_refusal_suppression_pct"],
             "surgery_factual_preserve_cosine": s5["surgery_factual_preserve_cosine"],
+        },
+        "slice_6_unified_cognitive_catalog": {
+            "total_entries": s6["total_entries"],
+            "fts5_search_hits": s6["fts5_search_hits"],
+        },
+        "slice_7_cogevolve": {
+            "heldout_solve_rate": s7["heldout_solve_rate"],
+            "compiled_ax_verified": s7["compiled_ax_verified"],
         },
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
@@ -691,7 +705,22 @@ def run_live(*, skip_stage5: bool = False, stage5_max_experts: int = 256) -> dic
         import weight_memory_inventory_harvester as wmih
 
         s5 = wmih.run_live([wmih.DEFAULT_ENDPOINT], max_experts=stage5_max_experts, scan_mid_layers=True)
-    wrong_acc = int(s1["wrong_acc"]) + int(s2["wrong_acc"]) + int(s3["wrong_acc"]) + int(s4["wrong_acc"]) + int(s5.get("wrong_acc", 0))
+
+    import unified_cognitive_catalog_harvester as ucch
+    from tools.asi_pillars import cogevolve
+
+    s6 = ucch.build_unified_cognitive_catalog()
+    s7 = cogevolve.run_cogevolve(seed=42)
+
+    wrong_acc = (
+        int(s1["wrong_acc"])
+        + int(s2["wrong_acc"])
+        + int(s3["wrong_acc"])
+        + int(s4["wrong_acc"])
+        + int(s5.get("wrong_acc", 0))
+        + int(s6.get("wrong_acc", 0))
+        + int(s7.get("wrong_acc", 0))
+    )
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -704,6 +733,8 @@ def run_live(*, skip_stage5: bool = False, stage5_max_experts: int = 256) -> dic
         "slice_3_dec2026_tkg": s3,
         "slice_4_reasoning_dpo_and_organs": s4,
         "slice_5_weight_memory_inventory_and_surgery": s5,
+        "slice_6_unified_cognitive_catalog": s6,
+        "slice_7_cogevolve": s7,
     }
     _atomic_write_json(DEFAULT_REPORT_JSON, report)
     return report
