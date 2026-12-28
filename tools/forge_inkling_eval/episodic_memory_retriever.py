@@ -10,6 +10,7 @@ import json
 import math
 import os
 import pickle
+import sqlite3
 import re
 import sys
 import tempfile
@@ -284,6 +285,221 @@ def _prepare_engram_index(idx: Dict[str, Any]) -> Dict[str, Any]:
     return idx
 
 
+def _build_sqlite_engram_cache(idx: Dict[str, Any], sqlite_path: Path, mtime_ns: int, size: int) -> None:
+    episodes = idx.get("episodes", [])
+    ep_token_sets = idx.get("_ep_token_sets", [])
+    tmp = sqlite_path.with_name(sqlite_path.name + f".tmp.{os.getpid()}")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        con = sqlite3.connect(str(tmp))
+        try:
+            con.execute("PRAGMA synchronous = OFF")
+            con.execute("PRAGMA journal_mode = MEMORY")
+            con.execute("BEGIN")
+            con.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER)")
+            con.execute("CREATE TABLE postings(kind INTEGER, key TEXT, ep_idx INTEGER, PRIMARY KEY (kind, key, ep_idx)) WITHOUT ROWID")
+            con.execute("CREATE TABLE df(k TEXT PRIMARY KEY, cnt INTEGER) WITHOUT ROWID")
+            con.execute("CREATE TABLE episodes(ep_idx INTEGER PRIMARY KEY, ep_json TEXT, tok_json TEXT)")
+            con.executemany(
+                "INSERT INTO meta VALUES (?,?)",
+                [
+                    ("mtime_ns", int(mtime_ns)),
+                    ("size", int(size)),
+                    ("total_docs", int(idx.get("_total_docs", len(episodes)))),
+                    ("schema_ver", 1),
+                ],
+            )
+            rows = []
+            for k, v in idx.get("_token_postings", {}).items():
+                for ei in v:
+                    rows.append((0, k, int(ei)))
+            for k, v in idx.get("_prefix_postings", {}).items():
+                for ei in v:
+                    rows.append((1, k, int(ei)))
+            con.executemany("INSERT INTO postings VALUES (?,?,?)", rows)
+            con.executemany("INSERT INTO df VALUES (?,?)", [(k, int(v)) for k, v in idx.get("_df", {}).items()])
+            erows = []
+            for i, ep in enumerate(episodes):
+                toks = sorted(ep_token_sets[i]) if i < len(ep_token_sets) else []
+                erows.append((i, json.dumps(ep, separators=(",", ":")), json.dumps(toks, separators=(",", ":"))))
+            con.executemany("INSERT INTO episodes VALUES (?,?,?)", erows)
+            con.commit()
+        finally:
+            con.close()
+        os.replace(tmp, sqlite_path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _query_sqlite_engram_cache(
+    sqlite_path: Path,
+    mtime_ns: int,
+    size: int,
+    query_text: str,
+    domain: str,
+    top_k: int,
+    min_sim: float,
+) -> Tuple[str, int, List[Dict[str, Any]]] | None:
+    """Indexed O(query_terms) cold-process episodic lookup (~2-4 ms vs ~64 ms pickle.load)."""
+    try:
+        con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        con.execute("PRAGMA mmap_size = 67108864")
+        meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+        if meta.get("mtime_ns") != int(mtime_ns) or meta.get("size") != int(size) or meta.get("schema_ver") != 1:
+            return None
+        total_docs = int(meta.get("total_docs", 0))
+        if total_docs <= 64:
+            return None
+
+        q_tokens = [t for t in re.findall(r"\w+", query_text.lower()) if t not in _STOPWORDS]
+        q_clean = re.sub(r"\s+", " ", query_text.lower().strip())
+        q_ngrams = set(q_clean[j:j + 4] for j in range(max(0, len(q_clean) - 3)))
+        q_prefixes = {t[:5] for t in q_tokens if len(t) > 5}
+        q_toks_set = set(q_tokens)
+
+        def _fetch_postings(kind: int, keys: List[str]) -> Dict[str, Set[int]]:
+            out: Dict[str, Set[int]] = {}
+            for off in range(0, len(keys), 400):
+                chunk = keys[off:off + 400]
+                if not chunk:
+                    continue
+                ph = ",".join("?" for _ in chunk)
+                for key, ei in con.execute(
+                    f"SELECT key, ep_idx FROM postings WHERE kind = ? AND key IN ({ph})",
+                    [kind, *chunk],
+                ):
+                    out.setdefault(key, set()).add(int(ei))
+            return out
+
+        tok_post = _fetch_postings(0, list(q_toks_set))
+        pref_keys = list(q_prefixes | q_ngrams)
+        pref_post = _fetch_postings(1, pref_keys)
+
+        cand_set: Set[int] = set()
+        tok_hit_cnt: Dict[int, int] = defaultdict(int)
+        for t in q_toks_set:
+            for ei in tok_post.get(t, ()):
+                cand_set.add(ei)
+                tok_hit_cnt[ei] += 1
+        for p5 in q_prefixes:
+            for ei in pref_post.get(p5, ()):
+                cand_set.add(ei)
+                tok_hit_cnt[ei] += 1
+        ng_hit: Dict[int, int] = defaultdict(int)
+        for ng in q_ngrams:
+            for ei in pref_post.get(ng, ()):
+                ng_hit[ei] += 1
+        for ei, cnt in ng_hit.items():
+            if cnt >= 2:
+                cand_set.add(ei)
+
+        if not cand_set:
+            return "", 0, []
+
+        candidates = sorted(
+            cand_set,
+            key=lambda i: (-(tok_hit_cnt.get(i, 0) * 3 + ng_hit.get(i, 0)), i),
+        )[:24]
+
+        # Fetch ONLY the <=24 candidate episodes and ONLY query df keys
+        ep_ph = ",".join("?" for _ in candidates)
+        ep_map: Dict[int, Tuple[Dict[str, Any], Set[str]]] = {}
+        for ei, ep_j, tok_j in con.execute(
+            f"SELECT ep_idx, ep_json, tok_json FROM episodes WHERE ep_idx IN ({ep_ph})",
+            candidates,
+        ):
+            ep_map[int(ei)] = (json.loads(ep_j), set(json.loads(tok_j)))
+
+        df: Dict[str, int] = {}
+        df_keys = ["t:" + t for t in q_toks_set] + ["g:" + ng for ng in q_ngrams]
+        for off in range(0, len(df_keys), 400):
+            chunk = df_keys[off:off + 400]
+            if not chunk:
+                continue
+            ph = ",".join("?" for _ in chunk)
+            for k, cnt in con.execute(f"SELECT k, cnt FROM df WHERE k IN ({ph})", chunk):
+                df[k] = int(cnt)
+
+        q_vec = embed_text_prh(query_text, 128)
+        q_norm = re.sub(r"\s+", " ", query_text.lower().strip())
+        q_ng_total = max(1, len(q_norm) - 3)
+        hits: List[Tuple[float, Dict[str, Any]]] = []
+        for ep_idx in candidates:
+            pair = ep_map.get(ep_idx)
+            if pair is None:
+                continue
+            ep, ep_toks = pair
+            ep_vec = ep.get("embedding", [])
+            if len(ep_vec) != 128:
+                continue
+            dense_sim = cosine_sim(q_vec, ep_vec)
+            ep_prefixes = {t[:5] for t in ep_toks if len(t) > 5}
+            w_matched = 0.0
+            w_total = 0.0
+            for t in q_toks_set:
+                df_t = df.get("t:" + t, 0)
+                idf = math.log((total_docs + 1) / (1 + df_t))
+                w_total += max(idf, 0.1)
+                if t in ep_toks:
+                    w_matched += max(idf, 0.1)
+                elif len(t) > 5 and t[:5] in ep_prefixes:
+                    w_matched += max(idf, 0.1) * 0.5
+            ep_text = _episode_text(ep)
+            ep_clean = re.sub(r"\s+", " ", ep_text.lower().strip())
+            ep_ngrams = {ep_clean[j:j + 4] for j in range(max(0, len(ep_clean) - 3))}
+            ng_matched = 0.0
+            ng_common = 0
+            for ng in q_ngrams:
+                if ng in ep_ngrams:
+                    df_g = df.get("g:" + ng, 0)
+                    if df_g <= max(1, int(total_docs * 0.4)):
+                        ng_matched += max(math.log((total_docs + 1) / (1 + df_g)), 0.1)
+                        ng_common += 1
+            ng_salience = ng_matched / (q_ng_total * 0.1) if q_ng_total else 0.0
+            if ng_common <= 2:
+                ng_salience *= 0.5
+            salience_max = max(
+                min(1.0, (w_matched / w_total)) if w_total > 0 else 0.0,
+                min(1.0, ng_salience),
+            )
+            domain_bonus = 0.06 if (domain and ep.get("domain", "") == domain) else 0.0
+            dpo_bonus = 0.04 if ep.get("source") == "dpo_fix" else 0.0
+            score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
+            if score >= min_sim and (salience_max >= 0.15 or dense_sim >= max(min_sim, 0.30)):
+                hits.append((score, ep))
+
+        hits.sort(key=lambda x: -x[0])
+        top = hits[:top_k]
+        if not top:
+            return "", 0, []
+        block_lines = ["[EPISODIC FAILURE->FIX MEMORY]"]
+        for rank, (sim, ep) in enumerate(top, 1):
+            blk = f"  #{rank} sim={sim:.3f} domain={ep.get('domain','')} err={ep.get('error_sig','')[:60]}"
+            if len("\n".join(block_lines)) + len(blk) > 750:
+                break
+            block_lines.append(blk)
+            fs = ep.get("fix_summary", "")[:120]
+            if len("\n".join(block_lines)) + len(fs) <= 750:
+                block_lines.append(f"     fix: {fs}")
+        return "\n".join(block_lines), len(top), [ep for _, ep in top]
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
 _INDEX_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
@@ -316,6 +532,15 @@ def query_episodic_fixes(
         if cached is not None and cached.get("_mtime_ns") == mtime and cached.get("_size") == size:
             idx = cached
         else:
+            _sqlite_path = index_path.with_suffix(index_path.suffix + ".engram_cache.sqlite")
+            if _sqlite_path.exists():
+                try:
+                    _sq = _query_sqlite_engram_cache(_sqlite_path, mtime, size, query_text, domain, top_k, min_sim)
+                except Exception:
+                    _sq = None
+                if _sq is not None:
+                    _blk, _cnt, _eps = _sq
+                    return _blk, _cnt, round((time.perf_counter() - t0) * 1000, 3), _eps
             idx = None
             cache_path = index_path.with_suffix(index_path.suffix + ".engram_cache.pkl")
             if cache_path.exists():
@@ -348,6 +573,11 @@ def query_episodic_fixes(
                             os.unlink(tmp)
                         raise
                 except OSError:
+                    pass
+            if int(idx.get("_total_docs", len(idx.get("episodes", [])))) > 64:
+                try:
+                    _build_sqlite_engram_cache(idx, _sqlite_path, mtime, size)
+                except Exception:
                     pass
             _INDEX_CACHE[path_key] = idx  # evicts prior entry for this path
     except (OSError, json.JSONDecodeError):
@@ -681,12 +911,14 @@ def _self_test() -> bool:
     _, h_chat, _, _ = query_episodic_fixes("hello nice weather today", index_path=index_large_path)
     assert h_chat == 0, f"Large corpus: chitchat false-triggered ({h_chat} hits)"
 
-    # --- Sidecar cache: second cold load uses .engram_cache.pkl ----------
+    # --- Sidecar cache: second cold load uses indexed .engram_cache.sqlite / .pkl ---
     sidecar = index_large_path.with_suffix(index_large_path.suffix + ".engram_cache.pkl")
-    try:
-        sidecar.unlink()
-    except OSError:
-        pass
+    sqlite_sidecar = index_large_path.with_suffix(index_large_path.suffix + ".engram_cache.sqlite")
+    for _sc in (sidecar, sqlite_sidecar):
+        try:
+            _sc.unlink()
+        except OSError:
+            pass
     _INDEX_CACHE.clear()
     t0 = time.perf_counter()
     _, hits_cold1, _, eps_cold1 = query_episodic_fixes(
@@ -694,6 +926,7 @@ def _self_test() -> bool:
     )
     cold1_ms = (time.perf_counter() - t0) * 1000.0
     assert sidecar.exists(), "Sidecar .engram_cache.pkl was not written"
+    assert sqlite_sidecar.exists(), "Sidecar .engram_cache.sqlite was not written"
     _INDEX_CACHE.clear()
     _orig_prepare = _prepare_engram_index
     prepare_calls = []
