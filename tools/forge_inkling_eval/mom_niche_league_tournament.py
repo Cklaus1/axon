@@ -111,7 +111,8 @@ def _is_fp8_eligible(niche: str, m: dict[str, Any], all_ids: set[str]) -> bool:
     if not adir.is_dir() or not any(adir.glob("*.safetensors")):
         return False
     ram = float(m.get("ram_mb", 0.0))
-    return 0.001 <= ram <= 20000.0
+    max_ram = 35000.0 if niche.startswith("specialist_llm:") else 20000.0
+    return 0.001 <= ram <= max_ram
 
 
 def canonical_niche(module_id: str, capabilities: list[str]) -> str:
@@ -119,6 +120,8 @@ def canonical_niche(module_id: str, capabilities: list[str]) -> str:
     mid = module_id.lower()
     caps_l = [str(c).lower() for c in capabilities]
 
+    if "phase2_mla_kv" in mid or "phase2_mla_kv" in caps_l or "mla_kv" in mid:
+        return "phase2_mla_kv"
     if mid.startswith("archevolve."):
         tail = module_id.split(".")[-1].lower()
         if "macro" in mid or "champion_genome" in tail:
@@ -258,6 +261,52 @@ def _score_from_provenance(
     return None, None
 
 
+def _load_online_bandit_adjustments(
+    telemetry_dir: Path | None,
+    *,
+    min_samples: int = 20,
+) -> dict[str, dict[str, float]]:
+    """Aggregate live online Bandit feedback rows into bounded quality deltas per key."""
+    if telemetry_dir is None or not Path(telemetry_dir).is_dir():
+        return {}
+    fpath = Path(telemetry_dir) / "MOM_BANDIT_ONLINE_FEEDBACK.jsonl"
+    if not fpath.is_file():
+        return {}
+    counts: dict[str, int] = {}
+    rewards: dict[str, float] = {}
+    try:
+        with open(fpath, "r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                    if not isinstance(row, dict):
+                        continue
+                    key = str(row.get("module_id") or row.get("family") or "").strip().lower()
+                    if not key:
+                        continue
+                    rew = float(row.get("reward", 0.0))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+                rewards[key] = rewards.get(key, 0.0) + rew
+    except OSError:
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for key, cnt in counts.items():
+        if cnt < int(min_samples):
+            continue
+        mean_reward = rewards.get(key, 0.0) / float(cnt)
+        out[key] = {
+            "count": float(cnt),
+            "mean_reward": round(mean_reward, 4),
+            "quality_delta": round(max(-0.02, min(0.02, (mean_reward - 0.5) * 0.04)), 6),
+        }
+    return out
+
+
 def load_fleet_candidates(
     registry_db: Path,
     telemetry_dir: Path | None = None,
@@ -325,6 +374,7 @@ def load_fleet_candidates(
         con.close()
 
     candidates: list[dict[str, Any]] = []
+    bandit_adj = _load_online_bandit_adjustments(Path(telemetry_dir)) if (telemetry_dir is not None and Path(telemetry_dir).is_dir()) else {}
     for mid, ver, raw in rows:
         m = json.loads(raw) if raw else {}
         caps = [str(c) for c in (m.get("capabilities") or [])]
@@ -462,6 +512,15 @@ def load_fleet_candidates(
                 quality = pq
             if plat is not None:
                 latency_ms = plat
+        if niche == "phase2_mla_kv" and prov.get("mean_heldout_cosine"):
+            quality = max(quality, min(0.999, float(prov["mean_heldout_cosine"])))
+
+        if bandit_adj:
+            mid_low = mid.lower()
+            for k, v in bandit_adj.items():
+                if mid_low == k or (k and k in mid_low):
+                    quality = min(0.999, max(0.05, quality + float(v["quality_delta"])))
+                    break
 
         candidates.append(
             {
@@ -1155,6 +1214,7 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
             ("knowledge", ["engram_knowledge"], False, "unified_cognitive_catalog"),
             ("game_dreamer", ["game_dreamer:compact", "game_dreamer", "game_dreamer:frontier"], False, None),
             ("macro_genome", ["archevolve:macro_genome", "archevolve:llm_router_attn", "archevolve:general"], False, "champion_genome"),
+            ("mla_kv_layers", ["phase2_mla_kv"], False, "mla_kv"),
         ],
     }
 
@@ -1588,13 +1648,13 @@ def run_self_test() -> int:
                 )
                 assert ok, err
                 assert reg.promote(mid, "1.0.0")
-
             _add(
                 "mom.qwen.shared_core",
                 ["shared_core", "fp8_core"],
                 5000.0,
                 extra_prov={"weights_sha256": "deadbeef" * 8},
             )
+    
             _add("mom.qwen.bank.coding", ["int4_hadamard64"], 773.0)
             _add(
                 "mom.cereworld.bank.strategic_planning_hadamard64",
@@ -1602,6 +1662,35 @@ def run_self_test() -> int:
                 6.4,
                 extra_prov={"avg_cos": 0.99489},
             )
+            # Hermetic online Bandit telemetry adjustment aggregation guardrail (n<20 vs n>=20)
+            b_small = root / "bandit_small"
+            b_small.mkdir(exist_ok=True)
+            (b_small / "MOM_BANDIT_ONLINE_FEEDBACK.jsonl").write_text(
+                "\n".join(json.dumps({"module_id": "mom.cereworld.sommelier", "reward": 1.0}) for _ in range(10)) + "\n",
+                encoding="utf-8",
+            )
+            assert _load_online_bandit_adjustments(b_small) == {}
+            b_ok = root / "bandit_ok"
+            b_ok.mkdir(exist_ok=True)
+            (b_ok / "MOM_BANDIT_ONLINE_FEEDBACK.jsonl").write_text(
+                "\n".join(json.dumps({"module_id": "mom.cereworld.sommelier", "reward": 1.0}) for _ in range(25)) + "\n",
+                encoding="utf-8",
+            )
+            badj = _load_online_bandit_adjustments(b_ok)
+            assert badj["mom.cereworld.sommelier"]["count"] == 25.0
+            assert badj["mom.cereworld.sommelier"]["quality_delta"] == 0.02
+            # FP8 eligibility for large specialist LLMs (7B, ~31.6GB) under streaming quant cap (35GB)
+            assert _is_fp8_eligible(
+                "specialist_llm:computer_use",
+                {"module_id": "nas.specialist_llm.ui_tars_15_7b", "capabilities": ["category:specialist_llm", "smelt_policy:fp8_leaf_no_prune"], "ram_mb": 31600.0, "artifact_dir": str(vis_dir)},
+                set(),
+            ) is True
+            assert _is_fp8_eligible(
+                "specialist_llm:computer_use",
+                {"module_id": "nas.specialist_llm.ui_tars_15_7b_fp8", "capabilities": ["category:specialist_llm", "smelted.fp8"], "ram_mb": 15800.0, "artifact_dir": str(vis_dir)},
+                set(),
+            ) is False
+
             # 3 chimeras + 2 single-family grafts -> triggers frontier_coding phylogenetic split
             _add("mom.chimera_4family.coding_16e", ["coding", "chimera"], 27.5)
             _add("mom.chimera_suite.coding_8l_20e", ["coding", "chimera"], 261.8)
@@ -1618,6 +1707,12 @@ def run_self_test() -> int:
             _add("nas.specialist_llm.decompiler", ["binary_decompile", "category:specialist_llm"], 9000.0)
             _add("nas.specialist_llm.math_prm", ["math_prm", "category:specialist_llm"], 7000.0)
             _add("nas.specialist_llm.gui", ["gui_agent", "category:specialist_llm"], 7000.0)
+            _add(
+                "mom.phase2.qwen4_mla_kv_layers_v1",
+                ["phase2_mla_kv", "kv_4x_compressed", "cpu_only"],
+                3100.0,
+                extra_prov={"mean_heldout_cosine": 0.9996},
+            )
             # Un-smelted vision organ + 2-shard embed_leaf organ -> triggers live FP8 challenger spawns!
             _add("nas.glm54_fp8.glm_loop_vision_24l", ["vision_encoder"], 1.0, art=str(vis_dir))
             embed_dir = root / "embed-multishard-test"
@@ -1710,7 +1805,8 @@ def run_self_test() -> int:
         assert "Strategic_Planning_FullStack" in res["tier2_profiles"]
         assert "CereWorld_V4_Sovereign_5Ring" in res["tier2_profiles"]
         cw5 = res["tier2_profiles"]["CereWorld_V4_Sovereign_5Ring"]
-        assert cw5["slot_count"] == 8 and cw5["target_slot_count"] == 8, cw5
+        assert cw5["slot_count"] == 9 and cw5["target_slot_count"] == 9, cw5
+        assert cw5["slots"]["mla_kv_layers"]["module_id"] == "mom.phase2.qwen4_mla_kv_layers_v1", cw5["slots"]
         assert cw5["slots"]["cognitive_os"]["module_id"] == "asi.cogevolve.cognitive_os_champion", cw5["slots"]
         assert cw5["slots"]["macro_genome"]["module_id"] == "archevolve.macro.champion_genome_v1", cw5["slots"]
         assert cw5["slots"]["frontier_chimera"]["module_id"] == "mom.chimera.uncensored_consensus_smelted_v1", cw5["slots"]
