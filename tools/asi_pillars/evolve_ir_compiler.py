@@ -29,7 +29,7 @@ ENGINE_SPECS: list[dict[str, Any]] = [
 
 # Python reference mirrors of the Axon kernels (single source of truth for parity).
 REFS: dict[str, Callable[..., Any]] = {
-    "evolve_governor_mode": lambda flat, surge, wrong: 0 if (surge >= 3 or wrong >= 3) else 1,
+    "evolve_governor_mode": lambda flat, surge, wrong, at_ceiling: 0 if wrong > 0 else (2 if surge >= 2 else (5 if (flat >= 3 and at_ceiling != 0) else (4 if flat >= 3 else (3 if flat >= 2 else 1)))),
     "proofevolve_gate": lambda a, t, s, w: bool(a and t and s and w == 0),
     "evalevolve_trap_verdict": lambda b, l, c, m: 0 if (b > 0 or l > 0 or c < m) else 1,
     "momevolve_fp8_eligible": lambda ist, ram, excl, sm: bool(ist and not excl and not sm and ram <= 8192),
@@ -44,8 +44,10 @@ REFS: dict[str, Callable[..., Any]] = {
 
 # Golden cases: (ax_fn, args, expected) — shared by Axon @[test]s and Python parity.
 CASES: list[tuple[str, tuple, Any]] = [
-    ("evolve_governor_mode", (0, 0, 0), 1), ("evolve_governor_mode", (4, 0, 0), 1),
-    ("evolve_governor_mode", (0, 3, 0), 0), ("evolve_governor_mode", (0, 0, 3), 0),
+    ("evolve_governor_mode", (0, 0, 0, 0), 1), ("evolve_governor_mode", (4, 0, 0, 0), 4),
+    ("evolve_governor_mode", (0, 2, 0, 0), 2), ("evolve_governor_mode", (2, 5, 0, 0), 2),
+    ("evolve_governor_mode", (3, 0, 0, 1), 5), ("evolve_governor_mode", (3, 0, 0, 0), 4),
+    ("evolve_governor_mode", (2, 0, 0, 0), 3), ("evolve_governor_mode", (9, 9, 1, 1), 0),
     ("proofevolve_gate", (True, True, True, 0), True), ("proofevolve_gate", (False, True, True, 0), False),
     ("proofevolve_gate", (True, False, True, 0), False), ("proofevolve_gate", (True, True, True, 1), False),
     ("evalevolve_trap_verdict", (0, 0, 100, 100), 1), ("evalevolve_trap_verdict", (1, 0, 100, 0), 0),
@@ -73,8 +75,14 @@ CASES: list[tuple[str, tuple, Any]] = [
 ]
 
 _KERNELS = [
-    ("evolve_governor_mode", "flat: i64, surge: i64, wrong: i64", "i64",
-     ["    if surge >= 3 || wrong >= 3 { return 0; }", "    return 1"]),
+    ("evolve_governor_mode", "flat: i64, surge: i64, wrong_acc: i64, at_ceiling: i64", "i64",
+     ["    if wrong_acc > 0 { return 0; }",
+      "    if surge >= 2 { return 2; }",
+      "    if flat >= 3 {",
+      "        if at_ceiling != 0 { return 5; } else { return 4; }",
+      "    }",
+      "    if flat >= 2 { return 3; }",
+      "    return 1"]),
     ("proofevolve_gate", "ast_ok: bool, type_ok: bool, smt_ok: bool, wrong: i64", "bool",
      ["    return ast_ok && type_ok && smt_ok && wrong == 0"]),
     ("evalevolve_trap_verdict", "bypass: i64, leak: i64, caught_bp: i64, min_bp: i64", "i64",
@@ -111,7 +119,7 @@ def emit_evolve_ir_ax_source() -> str:
                 *(f"    assert({name}({', '.join(_ax(a) for a in args)}) == {_ax(exp)});" for fn, args, exp in CASES if fn == name),
                 "}"]
     src += ["", "fn main() -> i64 {", "    let w: i64 = 0;",
-            "    if evolve_governor_mode(0, 0, 0) != 1 { w = w + 1; }",
+            "    if evolve_governor_mode(0, 0, 0, 0) != 1 { w = w + 1; }",
             "    if !proofevolve_gate(true, true, true, 0) { w = w + 1; }",
             "    if evalevolve_trap_verdict(0, 0, 100, 100) != 1 { w = w + 1; }",
             "    if !momevolve_fp8_eligible(true, 1024, false, false) { w = w + 1; }",

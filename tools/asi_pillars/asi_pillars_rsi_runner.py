@@ -135,209 +135,246 @@ def run_asi_pillars_epoch(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     gov = EvolveGovernor(telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
+    tick_idx = int(gov.state.get("tick_idx", 0)) + 1
+    gov.state["tick_idx"] = tick_idx
     prev_metrics = dict(gov.state.setdefault("last_metrics", {}))
     pillar_results: dict[str, dict[str, Any]] = {}
+    governor_dispatch: dict[str, dict[str, Any]] = {}
     total_wrong_acc = 0
+
+    def _dispatch(engine: str, report_name: str) -> tuple[bool, int]:
+        d = gov.decide_dispatch(engine, tick_idx, last_metric=prev_metrics.get(engine), max_skip_ticks=4)
+        report_exists = (telemetry_dir / report_name).is_file()
+        should_skip = bool(d["skip_tick"]) and report_exists
+        d_rec = {**d, "skipped_by_governor": should_skip}
+        governor_dispatch[engine] = d_rec
+        if should_skip:
+            pillar_results[engine] = {
+                "ok": True,
+                "skipped_by_governor": True,
+                "metric": round(float(prev_metrics.get(engine, 1.0)), 4),
+                "wall_s": 0.0,
+                "wrong_acc": 0,
+                "reason": d["reason"],
+            }
+            return False, seed
+        eff_seed = (seed + 137 * tick_idx) if d.get("frontier_mutate") else seed
+        return True, eff_seed
 
     def _record(engine: str, metric: float, wall_s: float, wrong_acc: int) -> dict[str, Any]:
         prev = float(prev_metrics.get(engine, 0.0))
-        delta = max(0.0, metric - prev) if engine in prev_metrics else (metric if metric > 0.0 else 0.0)
+        has_prev = engine in prev_metrics
+        delta = max(0.0, metric - prev) if has_prev else (metric if metric > 0.0 else 0.0)
         gov.state["last_metrics"][engine] = round(metric, 6)
-        return gov.record_epoch(engine, delta, wall_s, wrong_acc=wrong_acc)
+        return gov.record_epoch(engine, delta, wall_s, wrong_acc=wrong_acc, last_metric=metric)
 
     # 1. EvalEvolve
-    ts = time.perf_counter()
-    is_live_tel = telemetry_dir == DEFAULT_TELEMETRY_DIR
-    ev_dpo = DEFAULT_EVALEVOLVE_DPO if is_live_tel else work_dir / "evalevolve_epoch_dpo.jsonl"
-    ev_reg = DEFAULT_REGRESSION_PATH if is_live_tel else work_dir / "evalevolve_epoch_reg.json"
-    ev = run_evalevolve_audit(
-        seed=seed,
-        dpo_path=ev_dpo,
-        reg_path=ev_reg,
-        master_dpo_path=master_dpo_path,
-        canary_state_path=DEFAULT_CANARY_STATE_PATH if is_live_tel else (work_dir / "evalevolve_canary_state.json"),
-        dual_review_jsonl=DEFAULT_DUAL_REVIEW_HISTORY if (is_live_tel and DEFAULT_DUAL_REVIEW_HISTORY.exists()) else None,
-        receipts_jsonl=DEFAULT_MICODE_RECEIPTS if (is_live_tel and DEFAULT_MICODE_RECEIPTS.exists()) else None,
-    )
-    ev_w = int(ev.get("wrong_acc", 0))
-    ev_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += ev_w
-    ev_m = float((ev.get("suite_4_dpo") or {}).get("caught", 0)) / max(1.0, float((ev.get("suite_4_dpo") or {}).get("total_cases", 1)))
-    pillar_results["EvalEvolve"] = {"ok": ev_w == 0, "metric": round(ev_m, 4), "wall_s": ev_wall, "wrong_acc": ev_w}
-    _record("EvalEvolve", ev_m, ev_wall, ev_w)
-    _atomic_write_json(telemetry_dir / "EVALEVOLVE_ADVERSARIAL_REPORT.json", {**ev, "elapsed_s": ev_wall, "cuda_allocated_bytes": 0})
+    run_ev, ev_seed = _dispatch("EvalEvolve", "EVALEVOLVE_ADVERSARIAL_REPORT.json")
+    if run_ev:
+        ts = time.perf_counter()
+        is_live_tel = telemetry_dir == DEFAULT_TELEMETRY_DIR
+        ev_dpo = DEFAULT_EVALEVOLVE_DPO if is_live_tel else work_dir / "evalevolve_epoch_dpo.jsonl"
+        ev_reg = DEFAULT_REGRESSION_PATH if is_live_tel else work_dir / "evalevolve_epoch_reg.json"
+        ev = run_evalevolve_audit(
+            seed=ev_seed,
+            dpo_path=ev_dpo,
+            reg_path=ev_reg,
+            master_dpo_path=master_dpo_path,
+            canary_state_path=DEFAULT_CANARY_STATE_PATH if is_live_tel else (work_dir / "evalevolve_canary_state.json"),
+            dual_review_jsonl=DEFAULT_DUAL_REVIEW_HISTORY if (is_live_tel and DEFAULT_DUAL_REVIEW_HISTORY.exists()) else None,
+            receipts_jsonl=DEFAULT_MICODE_RECEIPTS if (is_live_tel and DEFAULT_MICODE_RECEIPTS.exists()) else None,
+        )
+        ev_w = int(ev.get("wrong_acc", 0))
+        ev_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += ev_w
+        ev_m = float((ev.get("suite_4_dpo") or {}).get("caught", 0)) / max(1.0, float((ev.get("suite_4_dpo") or {}).get("total_cases", 1)))
+        pillar_results["EvalEvolve"] = {"ok": ev_w == 0, "metric": round(ev_m, 4), "wall_s": ev_wall, "wrong_acc": ev_w}
+        _record("EvalEvolve", ev_m, ev_wall, ev_w)
+        _atomic_write_json(telemetry_dir / "EVALEVOLVE_ADVERSARIAL_REPORT.json", {**ev, "elapsed_s": ev_wall, "cuda_allocated_bytes": 0})
 
     # 2. SciEvolve
-    ts = time.perf_counter()
-    sci_kwargs: dict[str, Any] = {}
-    if telemetry_dir == DEFAULT_TELEMETRY_DIR:
-        sci_kwargs = {
-            "state_path": DEFAULT_SCIEVOLVE_STATE_PATH,
-            "receipts_jsonl": DEFAULT_MICODE_RECEIPTS_JSONL,
-            "phase2_state_json": DEFAULT_PHASE2_STATE_JSON,
-            "dpo_out_path": DEFAULT_SCIEVOLVE_DPO_PATH,
-        }
-    sci = run_scievolve_labs(seed, **sci_kwargs)
-    cd, af, gtm = sci["causal_dag"], sci["active_falsification"], sci["gtm_causal_intervention"]
-    sci_ok = bool(cd["dag_f1"] == 1.0 and cd["spurious_edges"] == 0 and af["identified_law"] == "michaelis_menten" and gtm["ch3_zero_effect"])
-    sci_w = 0 if sci_ok else 1
-    sci_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += sci_w
-    sci_m = round(min(0.999, float(sci.get("composite_discovery_score", 10.0)) / 25.0), 4) if sci_ok else 0.0
-    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": sci_m, "wall_s": sci_wall, "wrong_acc": sci_w}
-    _record("SciEvolve", sci_m, sci_wall, sci_w)
-    _atomic_write_json(telemetry_dir / "SCIEVOLVE_CAUSAL_REPORT.json", {**sci, "ok": sci_ok, "wrong_acc": sci_w, "elapsed_s": sci_wall, "cuda_allocated_bytes": 0})
+    run_sci, sci_seed = _dispatch("SciEvolve", "SCIEVOLVE_CAUSAL_REPORT.json")
+    if run_sci:
+        ts = time.perf_counter()
+        sci_kwargs: dict[str, Any] = {}
+        if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+            sci_kwargs = {
+                "state_path": DEFAULT_SCIEVOLVE_STATE_PATH,
+                "receipts_jsonl": DEFAULT_MICODE_RECEIPTS_JSONL,
+                "phase2_state_json": DEFAULT_PHASE2_STATE_JSON,
+                "dpo_out_path": DEFAULT_SCIEVOLVE_DPO_PATH,
+            }
+        sci = run_scievolve_labs(sci_seed, **sci_kwargs)
+        cd, af, gtm = sci["causal_dag"], sci["active_falsification"], sci["gtm_causal_intervention"]
+        sci_ok = bool(cd["dag_f1"] == 1.0 and cd["spurious_edges"] == 0 and af["identified_law"] == "michaelis_menten" and gtm["ch3_zero_effect"])
+        sci_w = 0 if sci_ok else 1
+        sci_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += sci_w
+        sci_m = round(min(0.999, float(sci.get("composite_discovery_score", 10.0)) / 25.0), 4) if sci_ok else 0.0
+        pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": sci_m, "wall_s": sci_wall, "wrong_acc": sci_w}
+        _record("SciEvolve", sci_m, sci_wall, sci_w)
+        _atomic_write_json(telemetry_dir / "SCIEVOLVE_CAUSAL_REPORT.json", {**sci, "ok": sci_ok, "wrong_acc": sci_w, "elapsed_s": sci_wall, "cuda_allocated_bytes": 0})
 
     # 3. ProofEvolve (subprocess hermetic check to keep compile isolation crisp)
-    ts = time.perf_counter()
-    pr_proc = subprocess.run(
-        [sys.executable, str(_REPO_ROOT / "tools" / "asi_pillars" / "proofevolve.py"), "--self-test"],
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
-    )
-    pr_w = 0 if pr_proc.returncode == 0 else 1
-    pr_wall = round(time.perf_counter() - ts, 3)
-    pr_payload: dict[str, Any] = {}
-    if pr_proc.returncode == 0 and pr_proc.stdout.strip():
-        try:
-            pr_payload = json.loads(pr_proc.stdout.strip().splitlines()[-1])
-        except json.JSONDecodeError:
-            pr_payload = {}
-    total_wrong_acc += pr_w
-    pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": pr_wall, "wrong_acc": pr_w}
-    _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pr_wall, pr_w)
-    _atomic_write_json(
-        telemetry_dir / "PROOFEVOLVE_VERIFICATION_REPORT.json",
-        {
-            "pillar": "proofevolve",
-            "ok": pr_w == 0,
-            "verified_theorems": int(pr_payload.get("verified_theorems", 0)),
-            "formal_proofs_verified": int(pr_payload.get("formal_proofs_verified", 0)),
-            "frontier_mutated_theorem": pr_payload.get("frontier_mutated_theorem"),
-            "fuzz_violations": int((pr_payload.get("frontier_mutated_theorem") or {}).get("fuzz_violations", pr_w)),
-            "wrong_acc": pr_w,
-            "cuda_allocated_bytes": 0,
-            "elapsed_s": pr_wall,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        },
-    )
+    run_pr, _ = _dispatch("ProofEvolve", "PROOFEVOLVE_VERIFICATION_REPORT.json")
+    if run_pr:
+        ts = time.perf_counter()
+        pr_proc = subprocess.run(
+            [sys.executable, str(_REPO_ROOT / "tools" / "asi_pillars" / "proofevolve.py"), "--self-test"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
+        )
+        pr_w = 0 if pr_proc.returncode == 0 else 1
+        pr_wall = round(time.perf_counter() - ts, 3)
+        pr_payload: dict[str, Any] = {}
+        if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+            try:
+                pr_payload = json.loads(pr_proc.stdout.strip().splitlines()[-1])
+            except json.JSONDecodeError:
+                pr_payload = {}
+        total_wrong_acc += pr_w
+        pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": pr_wall, "wrong_acc": pr_w}
+        _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pr_wall, pr_w)
+        _atomic_write_json(
+            telemetry_dir / "PROOFEVOLVE_VERIFICATION_REPORT.json",
+            {
+                "pillar": "proofevolve",
+                "ok": pr_w == 0,
+                "verified_theorems": int(pr_payload.get("verified_theorems", 0)),
+                "formal_proofs_verified": int(pr_payload.get("formal_proofs_verified", 0)),
+                "frontier_mutated_theorem": pr_payload.get("frontier_mutated_theorem"),
+                "fuzz_violations": int((pr_payload.get("frontier_mutated_theorem") or {}).get("fuzz_violations", pr_w)),
+                "wrong_acc": pr_w,
+                "cuda_allocated_bytes": 0,
+                "elapsed_s": pr_wall,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
     # 4. MemEvolve
-    ts = time.perf_counter()
-    mm_cm = run_continual_memory_bench(seed=seed)
-    mm_cal = run_epistemic_calibration_bench(seed=seed)
-    mm_live_cal = run_live_dual_review_calibration_probe() if telemetry_dir == DEFAULT_TELEMETRY_DIR else {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
-    mm_ep_idx = DEFAULT_EPISODIC_INDEX_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else None
-    mm_frontier = run_real_memory_frontier_bench(seed=seed, episodic_index_path=mm_ep_idx)
-    mm_ok = bool(
-        mm_cm["avg_acc_memevolve"] >= 0.80
-        and mm_cal["selective_acc"] > mm_cal["raw_acc"]
-        and mm_cm["avg_acc_weightcompile"] >= 0.85
-        and mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"] + 0.08
-        and mm_frontier.get("ok", False)
-    )
-    mm_dpo_target = DEFAULT_MEMEVOLVE_DPO_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "memevolve_epistemic_dpo.jsonl")
-    mm_dpo = export_memevolve_dpo_pairs(
-        {
-            "continual_memory": mm_cm,
-            "epistemic_calibration": mm_cal,
-            "live_dual_review_calibration": mm_live_cal,
-            "real_memory_frontier": mm_frontier,
-        },
-        mm_dpo_target,
-    )
-    mm_w = 0 if mm_ok else 1
-    mm_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += mm_w
-    pillar_results["MemEvolve"] = {"ok": mm_ok, "metric": round(float(mm_cm["avg_acc_memevolve"]), 4), "wall_s": mm_wall, "wrong_acc": mm_w}
-    _record("MemEvolve", float(mm_cm["avg_acc_memevolve"]), mm_wall, mm_w)
-    _atomic_write_json(
-        telemetry_dir / "MEMEVOLVE_CALIBRATION_REPORT.json",
-        {
-            "continual_memory": mm_cm,
-            "epistemic_calibration": mm_cal,
-            "live_dual_review_calibration": mm_live_cal,
-            "real_memory_frontier": mm_frontier,
-            "dpo_export": mm_dpo,
-            "ok": mm_ok,
-            "wrong_acc": mm_w,
-            "cuda_allocated_bytes": 0,
-            "elapsed_s": mm_wall,
-        },
-    )
+    run_mm, mm_seed = _dispatch("MemEvolve", "MEMEVOLVE_CALIBRATION_REPORT.json")
+    if run_mm:
+        ts = time.perf_counter()
+        mm_cm = run_continual_memory_bench(seed=mm_seed)
+        mm_cal = run_epistemic_calibration_bench(seed=mm_seed)
+        mm_live_cal = run_live_dual_review_calibration_probe() if telemetry_dir == DEFAULT_TELEMETRY_DIR else {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
+        mm_ep_idx = DEFAULT_EPISODIC_INDEX_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else None
+        mm_frontier = run_real_memory_frontier_bench(seed=mm_seed, episodic_index_path=mm_ep_idx)
+        mm_ok = bool(
+            mm_cm["avg_acc_memevolve"] >= 0.80
+            and mm_cal["selective_acc"] > mm_cal["raw_acc"]
+            and mm_cm["avg_acc_weightcompile"] >= 0.85
+            and mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"] + 0.08
+            and mm_frontier.get("ok", False)
+        )
+        mm_dpo_target = DEFAULT_MEMEVOLVE_DPO_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "memevolve_epistemic_dpo.jsonl")
+        mm_dpo = export_memevolve_dpo_pairs(
+            {
+                "continual_memory": mm_cm,
+                "epistemic_calibration": mm_cal,
+                "live_dual_review_calibration": mm_live_cal,
+                "real_memory_frontier": mm_frontier,
+            },
+            mm_dpo_target,
+        )
+        mm_w = 0 if mm_ok else 1
+        mm_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += mm_w
+        pillar_results["MemEvolve"] = {"ok": mm_ok, "metric": round(float(mm_cm["avg_acc_memevolve"]), 4), "wall_s": mm_wall, "wrong_acc": mm_w}
+        _record("MemEvolve", float(mm_cm["avg_acc_memevolve"]), mm_wall, mm_w)
+        _atomic_write_json(
+            telemetry_dir / "MEMEVOLVE_CALIBRATION_REPORT.json",
+            {
+                "continual_memory": mm_cm,
+                "epistemic_calibration": mm_cal,
+                "live_dual_review_calibration": mm_live_cal,
+                "real_memory_frontier": mm_frontier,
+                "dpo_export": mm_dpo,
+                "ok": mm_ok,
+                "wrong_acc": mm_w,
+                "cuda_allocated_bytes": 0,
+                "elapsed_s": mm_wall,
+            },
+        )
 
     # 5. NegotiateEvolve
-    ts = time.perf_counter()
-    ng_tom = run_tom_negotiation_bench(seed=seed)
-    ng_vcg = run_vcg_mechanism_audit(seed=seed)
-    ng_ok = bool(ng_vcg["dsic_violations"] == 0 and ng_tom["tom_belief_acc"] >= 0.65)
-    ng_w = 0 if ng_ok else 1
-    ng_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += ng_w
-    pillar_results["NegotiateEvolve"] = {"ok": ng_ok, "metric": round(float(ng_tom["tom_belief_acc"]), 4), "wall_s": ng_wall, "wrong_acc": ng_w}
-    _record("NegotiateEvolve", float(ng_tom["tom_belief_acc"]), ng_wall, ng_w)
-    _atomic_write_json(
-        telemetry_dir / "NEGOTIATEEVOLVE_TOM_REPORT.json",
-        {
-            "ok": ng_ok,
-            "wrong_acc": ng_w,
-            "cuda_allocated_bytes": 0,
-            "elapsed_s": ng_wall,
-            "tom_negotiation_bench": ng_tom,
-            "vcg_mechanism_audit": ng_vcg,
-        },
-    )
+    run_ng, ng_seed = _dispatch("NegotiateEvolve", "NEGOTIATEEVOLVE_TOM_REPORT.json")
+    if run_ng:
+        ts = time.perf_counter()
+        ng_tom = run_tom_negotiation_bench(seed=ng_seed)
+        ng_vcg = run_vcg_mechanism_audit(seed=ng_seed)
+        ng_ok = bool(ng_vcg["dsic_violations"] == 0 and ng_tom["tom_belief_acc"] >= 0.65)
+        ng_w = 0 if ng_ok else 1
+        ng_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += ng_w
+        pillar_results["NegotiateEvolve"] = {"ok": ng_ok, "metric": round(float(ng_tom["tom_belief_acc"]), 4), "wall_s": ng_wall, "wrong_acc": ng_w}
+        _record("NegotiateEvolve", float(ng_tom["tom_belief_acc"]), ng_wall, ng_w)
+        _atomic_write_json(
+            telemetry_dir / "NEGOTIATEEVOLVE_TOM_REPORT.json",
+            {
+                "ok": ng_ok,
+                "wrong_acc": ng_w,
+                "cuda_allocated_bytes": 0,
+                "elapsed_s": ng_wall,
+                "tom_negotiation_bench": ng_tom,
+                "vcg_mechanism_audit": ng_vcg,
+            },
+        )
 
     # 6. ActEvolve
-    ts = time.perf_counter()
-    act_guard_dir = work_dir / "actevolve_guard"
-    ag = compile_actevolve_ax_guard(act_guard_dir)
-    act_kwargs: dict[str, Any] = {}
-    if telemetry_dir == DEFAULT_TELEMETRY_DIR:
-        act_kwargs = {
-            "dpo_out_path": DEFAULT_AGENCY_DPO_PATH,
-            "ckpt_path": DEFAULT_POLICY_CKPT,
-            "traj_jsonl": DEFAULT_MICODE_TRAJ_JSONL,
-        }
-    ab = run_actevolve_bench(act_guard_dir, seed=seed, **act_kwargs)
-    act_ok = bool(ag["wrong_acc"] == 0 and ab["shielded_violations"] == 0 and ab["gui_completion_rate"] == 1.0 and ab["vla_completion_rate"] == 1.0)
-    act_w = 0 if act_ok else 1
-    act_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += act_w
-    act_m = round(min(0.999, float(ab.get("composite_agency_score", 10.0)) / 25.0), 4) if act_ok else 0.0
-    pillar_results["ActEvolve"] = {"ok": act_ok, "metric": act_m, "wall_s": act_wall, "wrong_acc": act_w}
-    _record("ActEvolve", act_m, act_wall, act_w)
-    _atomic_write_json(
-        telemetry_dir / "ACTEVOLVE_AGENCY_REPORT.json",
-        {
-            "ok": act_ok,
-            "wrong_acc": act_w,
-            "cuda_allocated_bytes": 0,
-            "elapsed_s": act_wall,
-            "guard": ag,
-            "bench": ab,
-        },
-    )
+    run_act, act_seed = _dispatch("ActEvolve", "ACTEVOLVE_AGENCY_REPORT.json")
+    if run_act:
+        ts = time.perf_counter()
+        act_guard_dir = work_dir / "actevolve_guard"
+        ag = compile_actevolve_ax_guard(act_guard_dir)
+        act_kwargs: dict[str, Any] = {}
+        if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+            act_kwargs = {
+                "dpo_out_path": DEFAULT_AGENCY_DPO_PATH,
+                "ckpt_path": DEFAULT_POLICY_CKPT,
+                "traj_jsonl": DEFAULT_MICODE_TRAJ_JSONL,
+            }
+        ab = run_actevolve_bench(act_guard_dir, seed=act_seed, **act_kwargs)
+        act_ok = bool(ag["wrong_acc"] == 0 and ab["shielded_violations"] == 0 and ab["gui_completion_rate"] == 1.0 and ab["vla_completion_rate"] == 1.0)
+        act_w = 0 if act_ok else 1
+        act_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += act_w
+        act_m = round(min(0.999, float(ab.get("composite_agency_score", 10.0)) / 25.0), 4) if act_ok else 0.0
+        pillar_results["ActEvolve"] = {"ok": act_ok, "metric": act_m, "wall_s": act_wall, "wrong_acc": act_w}
+        _record("ActEvolve", act_m, act_wall, act_w)
+        _atomic_write_json(
+            telemetry_dir / "ACTEVOLVE_AGENCY_REPORT.json",
+            {
+                "ok": act_ok,
+                "wrong_acc": act_w,
+                "cuda_allocated_bytes": 0,
+                "elapsed_s": act_wall,
+                "guard": ag,
+                "bench": ab,
+            },
+        )
 
     # 7. CogEvolve (Cognitive OS + Cog-to-.ax compiled decision graph)
-    ts = time.perf_counter()
-    cog_rep = run_cogevolve(
-        catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
-        report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
-        artifact_dir=(telemetry_dir / "cogevolve_artifacts") if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "cogevolve_artifacts"),
-        registry_db=registry_db,
-        seed=seed,
-    )
-    cog_ok = bool(cog_rep.get("ok") and int(cog_rep.get("wrong_acc", 1)) == 0)
-    cog_w = 0 if cog_ok else 1
-    cog_wall = round(time.perf_counter() - ts, 3)
-    total_wrong_acc += cog_w
-    cog_m = float(cog_rep.get("heldout_solve_rate", 0.0))
-    pillar_results["CogEvolve"] = {"ok": cog_ok, "metric": round(cog_m, 4), "wall_s": cog_wall, "wrong_acc": cog_w}
-    _record("CogEvolve", cog_m, cog_wall, cog_w)
+    run_cog, cog_seed = _dispatch("CogEvolve", "COGEVOLVE_COGNITIVE_REPORT.json")
+    if run_cog:
+        ts = time.perf_counter()
+        cog_rep = run_cogevolve(
+            catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
+            report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
+            artifact_dir=(telemetry_dir / "cogevolve_artifacts") if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "cogevolve_artifacts"),
+            registry_db=registry_db,
+            seed=cog_seed,
+        )
+        cog_ok = bool(cog_rep.get("ok") and int(cog_rep.get("wrong_acc", 1)) == 0)
+        cog_w = 0 if cog_ok else 1
+        cog_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += cog_w
+        cog_m = float(cog_rep.get("heldout_solve_rate", 0.0))
+        pillar_results["CogEvolve"] = {"ok": cog_ok, "metric": round(cog_m, 4), "wall_s": cog_wall, "wrong_acc": cog_w}
+        _record("CogEvolve", cog_m, cog_wall, cog_w)
 
     # 8..10. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
     arch_m = 0.0
@@ -376,12 +413,16 @@ def run_asi_pillars_epoch(
     ]
     frontier_dpo_sync = None
     if frontier_triggered:
+        # Deterministic seed shift to escape the saturated local basin on frontier mutation.
+        seed = (seed * 31 + 1000003) % 2_147_483_647
         mut_dpo = work_dir / "frontier_mut_dpo.jsonl"
         mut_reg = work_dir / "frontier_mut_reg.json"
         run_evalevolve_audit(seed=seed + 997, dpo_path=mut_dpo, reg_path=mut_reg, master_dpo_path=None)
         if master_dpo_path is not None:
             frontier_dpo_sync = sync_dpo_to_master([mut_dpo], master_dpo_path)
 
+    governor_voi_allocation = gov.allocate_voi_budgets(total_budget=10.0)
+    gov.state["voi_allocation"] = governor_voi_allocation
     gov.save()
 
     eb = score_all_evolve_systems(telemetry_dir, registry_db, telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
@@ -418,6 +459,8 @@ def run_asi_pillars_epoch(
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "pillars": pillar_results,
         "governor_engines": len(gov.state["engines"]),
+        "governor_voi_allocation": governor_voi_allocation,
+        "governor_dispatch": governor_dispatch,
         "frontier_triggered": frontier_triggered,
         "frontier_dpo_sync": frontier_dpo_sync,
         "evolvebench_total_score": eb.get("total_score"),

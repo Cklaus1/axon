@@ -105,26 +105,44 @@ class EvolveGovernor:
                 "budget_multiplier": 1.0,
                 "mode": "STEADY",
                 "trigger_frontier_discovery": False,
+                "last_metric": None,
+                "ceiling_status": "ACTIVE",
                 "epochs": 0,
             },
         )
 
-    def record_epoch(self, engine_id: str, metric_delta: float, wall_s: float, wrong_acc: int = 0) -> Dict[str, Any]:
+    def record_epoch(
+        self, engine_id: str, metric_delta: float, wall_s: float, wrong_acc: int = 0,
+        last_metric: float | None = None,
+    ) -> Dict[str, Any]:
         st = self._engine_state(engine_id)
         eps = max(float(wall_s), 1e-6)
         gain = float(metric_delta) / eps
         st["ewma_gain_per_s"] = round(0.8 * st["ewma_gain_per_s"] + 0.2 * gain, 6)
         st["epochs"] += 1
-        if wrong_acc > 0:  # safety brake
+        if last_metric is not None:
+            st["last_metric"] = float(last_metric)
+            if last_metric >= 0.99:
+                st["ceiling_status"] = "SATURATED_AT_CEILING"
+            elif last_metric < 0.95:
+                st["ceiling_status"] = "STALLED_BELOW_CEILING"
+            else:
+                st["ceiling_status"] = "ACTIVE"
+        if wrong_acc > 0:  # safety brake strictly dominates
             st.update(_SAFETY_BRAKE)
         elif metric_delta > 0.01:  # surge
             st["surge_streak"] += 1
             st["flat_streak"] = 0
-            if st["surge_streak"] >= 2:
+            st["trigger_frontier_discovery"] = False
+            if st["surge_streak"] == 1:
+                if st["mode"] in ("FRONTIER_MUTATE", "BACKOFF", "SATURATED_HOLD"):
+                    st["mode"] = "STEADY"
+                    st["cadence_multiplier"] = round((float(st["cadence_multiplier"]) + 1.0) / 2.0, 4)
+                    st["budget_multiplier"] = round((float(st["budget_multiplier"]) + 1.0) / 2.0, 4)
+            else:
                 st["mode"] = "BOOST"
                 st["cadence_multiplier"] = max(0.25, float(st["cadence_multiplier"]) * 0.5)
                 st["budget_multiplier"] = min(2.0, float(st["budget_multiplier"]) * 1.5)
-                st["trigger_frontier_discovery"] = False
         elif metric_delta <= 1e-4:  # exhaustion
             st["flat_streak"] += 1
             st["surge_streak"] = 0
@@ -132,16 +150,69 @@ class EvolveGovernor:
                 st["cadence_multiplier"] = min(4.0, float(st["cadence_multiplier"]) * 2.0)
                 st["budget_multiplier"] = max(0.5, float(st["budget_multiplier"]) * 0.75)
                 if st["flat_streak"] >= 3:
-                    st["mode"] = "FRONTIER_MUTATE"
-                    st["trigger_frontier_discovery"] = True
+                    if st.get("last_metric") is not None and float(st["last_metric"]) >= 0.99:
+                        st["mode"] = "SATURATED_HOLD"
+                        st["trigger_frontier_discovery"] = False
+                    else:
+                        st["mode"] = "FRONTIER_MUTATE"
+                        st["trigger_frontier_discovery"] = True
                 else:
                     st["mode"] = "BACKOFF"
-        else:
+        else:  # steady band (1e-4 < delta <= 0.01)
             st["mode"] = "STEADY"
             st["flat_streak"] = 0
             st["surge_streak"] = 0
             st["trigger_frontier_discovery"] = False
+            st["cadence_multiplier"] = round((float(st["cadence_multiplier"]) + 1.0) / 2.0, 4)
+            st["budget_multiplier"] = round((float(st["budget_multiplier"]) + 1.0) / 2.0, 4)
         return st
+
+    def decide_dispatch(
+        self, engine_id: str, tick_idx: int, last_metric: float | None = None,
+        max_skip_ticks: int = 4,
+    ) -> Dict[str, Any]:
+        """Read-only dispatch decision with strict heartbeat floor (never > max_skip_ticks consecutive skips)."""
+        engines = self.state.get("engines", {})
+        st = engines.get(engine_id) or {}
+        mode = str(st.get("mode", "STEADY"))
+        metric = st.get("last_metric") if last_metric is None else float(last_metric)
+        cadence = max(1, int(round(float(st.get("cadence_multiplier", 1.0)))))
+        window = max(1, int(max_skip_ticks)) + 1
+        skip = False
+        if mode in ("SATURATED_HOLD", "BACKOFF") and metric is not None and float(metric) >= 0.99:
+            skip = (int(tick_idx) % cadence) != 0
+        if skip and (int(tick_idx) % window == 0):
+            # Hard heartbeat floor: always run at least once every (max_skip_ticks + 1) ticks
+            skip = False
+        return {
+            "run": not bool(skip),
+            "skip_tick": bool(skip),
+            "tick_idx": int(tick_idx),
+            "mode": mode,
+            "budget_multiplier": float(st.get("budget_multiplier", 1.0)),
+            "frontier_mutate": bool(st.get("trigger_frontier_discovery", False)),
+            "reason": "governor_cadence_thinning" if skip else "dispatch_active",
+        }
+
+    def allocate_voi_budgets(self, total_budget: float = 10.0) -> Dict[str, float]:
+        """Allocate exploration VOI budget: unsaturated high-headroom engines get strictly more share
+        than saturated engines, with a guaranteed min floor of 0.25 per engine."""
+        engines = self.state.get("engines", {})
+        if not engines:
+            return {}
+        weights: Dict[str, float] = {}
+        for eid, st in engines.items():
+            lm = st.get("last_metric")
+            if st.get("ceiling_status") == "SATURATED_AT_CEILING" or (lm is not None and float(lm) >= 0.99):
+                weights[eid] = 0.25
+            else:
+                headroom = max(0.2, 1.0 - float(lm)) if lm is not None else 0.5
+                ewma_boost = max(0.5, 1.0 + float(st.get("ewma_gain_per_s", 0.0)))
+                weights[eid] = headroom * ewma_boost * float(st.get("budget_multiplier", 1.0))
+        total_w = sum(weights.values()) or 1.0
+        floor = 0.25
+        allocated = {e: max(floor, float(total_budget) * w / total_w) for e, w in weights.items()}
+        return {e: round(b, 6) for e, b in allocated.items()}
 
 
 def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
@@ -156,8 +227,39 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
     assert s["mode"] == "FRONTIER_MUTATE" and s["cadence_multiplier"] >= 2.0 and s["trigger_frontier_discovery"] is True
     s = gov.record_epoch("e", 0.0, 2.0, wrong_acc=1)
     assert s["mode"] == "BACKOFF" and s["cadence_multiplier"] == 4.0 and s["trigger_frontier_discovery"] is False
+    # STEADY relaxes sticky multipliers back toward 1.0
+    s_steady = gov.record_epoch("e", 0.005, 2.0, last_metric=0.80)
+    assert s_steady["mode"] == "STEADY" and s_steady["cadence_multiplier"] < 4.0 and s_steady["budget_multiplier"] > 0.5
+    # ceiling status + SATURATED_HOLD when metrics are at ceiling
+    for _ in range(3):
+        s = gov.record_epoch("e", 0.0, 2.0, last_metric=0.995)
+    assert s["ceiling_status"] == "SATURATED_AT_CEILING"
+    assert s["mode"] == "SATURATED_HOLD" and s["trigger_frontier_discovery"] is False
+    # Heartbeat floor over 20 consecutive ticks at ceiling: never > max_skip_ticks consecutive skips
+    consec = max_consec = 0
+    for t in range(20):
+        d = gov.decide_dispatch("e", t, last_metric=0.995, max_skip_ticks=4)
+        if d["skip_tick"]:
+            consec += 1
+            max_consec = max(max_consec, consec)
+        else:
+            consec = 0
+    assert max_consec <= 4, f"heartbeat floor violated: max_consec={max_consec}"
+    # Single surge exits SATURATED_HOLD immediately to STEADY
+    s_exit = gov.record_epoch("e", 0.05, 2.0, last_metric=0.998)
+    assert s_exit["mode"] == "STEADY" and s_exit["trigger_frontier_discovery"] is False
+    # Re-enter SATURATED_HOLD and verify VOI allocates strictly more to unsaturated engine
+    for _ in range(3):
+        s = gov.record_epoch("e", 0.0, 2.0, last_metric=0.995)
+    gov.record_epoch("u", 0.02, 2.0, last_metric=0.72)
+    budgets = gov.allocate_voi_budgets(total_budget=10.0)
+    assert len(budgets) == 2 and min(budgets.values()) >= 0.25
+    assert budgets["u"] > budgets["e"], budgets
+    # Unknown engine dispatch must be read-only (must not pollute gov.state['engines'])
+    disp_unk = gov.decide_dispatch("unknown_engine", 7, last_metric=0.5)
+    assert disp_unk["run"] is True and "unknown_engine" not in gov.state["engines"]
     gov.save()
-    return {"ok": True, "cadence_multiplier": s["cadence_multiplier"]}
+    return {"ok": True, "cadence_multiplier": s["cadence_multiplier"], "max_consec_skips": max_consec}
 
 def _score_axis(
     engine: str, blob: str, score: dict, now: float
