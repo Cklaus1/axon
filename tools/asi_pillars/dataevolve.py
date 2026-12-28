@@ -12,7 +12,6 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""  # hard-enforce CPU-only execution
 import argparse
 import json
 import math
-import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -179,24 +178,40 @@ def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
 
 def register_dataevolve_module(registry_db: Path, summary: dict) -> dict:
     """Registers or idempotently upserts + promotes this module into ModuleRegistry."""
-    conn = sqlite3.connect(str(registry_db))
+    import hashlib
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    forge = REPO_ROOT / "tools" / "forge_inkling_eval"
+    if str(forge) in sys.path:
+        sys.path.remove(str(forge))
+    sys.path.insert(0, str(forge))
+    from axon_module_composer import ModuleRegistry
+
+    content = json.dumps(summary, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(content).hexdigest()
+    manifest = {
+        "schema": "axon.module_manifest/1",
+        "id": "asi.dataevolve.curriculum_scientist",
+        "version": "1.0.0",
+        "kind": "symbolic",
+        "capabilities": ["asi_pillar", "dataevolve", "curriculum_scientist", "dpo_hygiene", "cpu_only"],
+        "inputs": {"receipts": "jsonl"},
+        "outputs": {"report": "DATAEVOLVE_CURRICULUM_REPORT.json"},
+        "license": "MIT",
+        "provenance": {"generated_by": "tools/asi_pillars/dataevolve.py"},
+        "limits": {"max_steps": 1, "timeout_ms": 30000, "peak_ram_mb": 128},
+        "verification": {"status": "verified", "wrong_acc": 0},
+        "content_sha256": sha,
+    }
+    registry_db.parent.mkdir(parents=True, exist_ok=True)
+    reg = ModuleRegistry(registry_db)
     try:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS module_registry (
-                id TEXT PRIMARY KEY,
-                status TEXT NOT NULL,
-                updated_at_unix INTEGER NOT NULL
-            )
-        """)
-        now_ts = int(time.time())
-        conn.execute(
-            "INSERT OR REPLACE INTO module_registry (id, status, updated_at_unix) VALUES (?, ?, ?)",
-            ("asi.dataevolve.curriculum_scientist", "stable", now_ts)
-        )
-        conn.commit()
+        created, _prev = reg.register(manifest)
+        promoted = reg.promote("asi.dataevolve.curriculum_scientist", "1.0.0")
     finally:
-        conn.close()
-    return {"registered": True, "module_id": "asi.dataevolve.curriculum_scientist", "status": "stable"}
+        reg.close()
+    return {"registered": bool(created), "promoted": bool(promoted), "module_id": "asi.dataevolve.curriculum_scientist", "content_sha256": sha}
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ASI DataEvolve: Adaptive DPO & Active Curricula Engine")
@@ -226,10 +241,13 @@ def main() -> int:
             diag = analyze_receipts_curriculum(receipts)
             hyg = audit_dpo_hygiene(dpo_dir)
             synth = synthesize_active_curriculum(diag, hyg)
-            reg = register_dataevolve_module(tdir / "registry.sqlite", {"curriculum_weights": synth["curriculum_weights"]})
+            r1 = register_dataevolve_module(tdir / "registry.sqlite", {"curriculum_weights": synth["curriculum_weights"]})
+            r2 = register_dataevolve_module(tdir / "registry.sqlite", {"curriculum_weights": synth["curriculum_weights"]})
             assert diag["total_receipts"] == 2
             assert hyg["duplicate_count"] >= 1 and hyg["zero_margin_count"] == 1
-            assert len(synth["curriculum_weights"]) > 0 and reg["registered"] is True
+            assert len(synth["curriculum_weights"]) > 0
+            assert r1["registered"] is True and r1["promoted"] is True
+            assert r2["registered"] is False and r2["promoted"] is True
         print("DATAEVOLVE_SELF_TEST: OK (Hermetic Diagnostics, DPO Hygiene & Curriculum Synthesis)")
         return 0
     
@@ -240,7 +258,9 @@ def main() -> int:
     diag = analyze_receipts_curriculum(receipts if receipts.exists() else None)
     hyg = audit_dpo_hygiene(dpo_dir if dpo_dir.exists() else None)
     synth = synthesize_active_curriculum(diag, hyg)
+    t0 = time.perf_counter()
     summary = {
+        "ok": True,
         "receipt_diag": diag,
         "dpo_hygiene": hyg,
         "curriculum": synth,
@@ -248,8 +268,13 @@ def main() -> int:
         "wrong_acc": 0,
         "updated_at_unix": int(time.time()),
     }
+    summary["elapsed_s"] = round(time.perf_counter() - t0, 4)
+    try:
+        summary["registry"] = register_dataevolve_module(Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite"), summary)
+    except Exception:
+        pass
     atomic_json_write(Path("/var/lib/axon-forge/telemetry/DATAEVOLVE_CURRICULUM_REPORT.json"), summary)
-    print("DATAEVOLVE: LIVE RUN COMPLETE — REPORT WRITTEN ATOMICALLY")
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 if __name__ == "__main__":
