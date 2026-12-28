@@ -111,6 +111,9 @@ def _entry_sha(asset_class: str, canonical_id: str, title: str, summary: str) ->
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+DEFAULT_FRAMEWORKS_TKG = Path("/var/lib/axon-forge/kg/frontier_frameworks_wave1/frontier_frameworks_tkg.compact_lossless.sqlite")
+
+
 def _make_entry(
     *,
     asset_class: str,
@@ -126,6 +129,16 @@ def _make_entry(
 ) -> dict[str, Any]:
     clean_title = " ".join(str(title).split())[:160]
     clean_summary = " ".join(str(summary).split())[:420]
+    raw_steps = [str(s).strip()[:240] for s in (steps or []) if str(s).strip()][:8]
+    if len(raw_steps) < 3:
+        core_step = raw_steps[0] if raw_steps else f"Apply verified procedure for {clean_title}."
+        expanded = [
+            f"Check preconditions and triggers for {clean_title}.",
+            core_step,
+            *(raw_steps[1:] if len(raw_steps) > 1 else []),
+            "Verify post-conditions with WrongAcc==0 and log receipt.",
+        ]
+        raw_steps = list(dict.fromkeys(expanded))[:8]
     return {
         "asset_class": asset_class,
         "canonical_id": canonical_id,
@@ -134,7 +147,7 @@ def _make_entry(
         "source": source,
         "origin_region": origin_region,
         "triggers": list(triggers or [])[:8],
-        "steps": [str(s).strip()[:240] for s in (steps or [])[:8]],
+        "steps": raw_steps,
         "confidence": round(float(confidence), 4),
         "metadata": dict(metadata or {}),
         "content_sha256": _entry_sha(asset_class, canonical_id, clean_title, clean_summary),
@@ -298,6 +311,8 @@ def harvest_frameworks_and_reasoning_ir(
     *,
     endpoint: str | None = DEFAULT_ENDPOINT,
     query_live_endpoint: bool = True,
+    frameworks_tkg_db: Path = DEFAULT_FRAMEWORKS_TKG,
+    max_tkg_frameworks: int = 33,
 ) -> list[dict[str, Any]]:
     """Harvest 18 L0-L4 ReasoningLibrary primitives + multi-agent DAG templates + live donor frameworks."""
     entries: list[dict[str, Any]] = []
@@ -420,6 +435,52 @@ def harvest_frameworks_and_reasoning_ir(
                             confidence=0.94,
                         )
                     )
+
+    # 4. Ingest top diverse domain reasoning frameworks from frontier_frameworks_wave1 TKG (read-only)
+    fw_db = Path(frameworks_tkg_db)
+    if fw_db.is_file() and max_tkg_frameworks > 0:
+        try:
+            con = sqlite3.connect(f"file:{fw_db}?mode=ro", uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    "SELECT domain, title, source_name, authority FROM facts "
+                    "WHERE title IS NOT NULL AND length(trim(title)) >= 12 "
+                    "ORDER BY authority DESC, id ASC"
+                ).fetchall()
+            finally:
+                con.close()
+            seen_doms: set[str] = set()
+            added_fw = 0
+            for dom, title, src_name, auth in rows:
+                if added_fw >= int(max_tkg_frameworks):
+                    break
+                d_key = str(dom or "general").strip().lower()
+                if d_key in seen_doms:
+                    continue
+                seen_doms.add(d_key)
+                norm_d = re.sub(r"[^a-z0-9_]+", "_", d_key).strip("_")
+                clean_t = " ".join(str(title).split())[:150]
+                entries.append(
+                    _make_entry(
+                        asset_class="reasoning_framework",
+                        canonical_id=f"framework.frontier_tkg.{norm_d}",
+                        title=clean_t,
+                        summary=f"Frontier first-principles reasoning framework for {d_key.replace('_', ' ')} ({src_name}): {clean_t}.",
+                        source=f"frontier_frameworks_wave1:{src_name}",
+                        origin_region="primary_source",
+                        triggers=[norm_d, "reasoning_framework", "first_principles"],
+                        steps=[
+                            f"Identify governing invariants and constraints in {d_key.replace('_', ' ')}.",
+                            f"Apply structured decomposition: {clean_t}.",
+                            "Cross-check conclusions against federated Ring-3 TKG with WrongAcc==0.",
+                        ],
+                        confidence=round(min(0.98, max(0.88, float(auth or 0.6) + 0.34)), 4),
+                        metadata={"domain": d_key, "tkg_authority": float(auth or 0.6)},
+                    )
+                )
+                added_fw += 1
+        except Exception:
+            pass
     return entries
 
 

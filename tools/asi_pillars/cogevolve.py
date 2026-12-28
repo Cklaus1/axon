@@ -125,12 +125,23 @@ def smelt_and_prune_catalog(
 
     # Sort deterministically by confidence desc, canonical_id asc so strongest entry leads each smelt cluster
     ordered = sorted(entries, key=lambda e: (-float(e.get("confidence", 0.5)), str(e.get("canonical_id", ""))))
+    donor_region_kept: dict[str, int] = {}
     for e in ordered:
         toks = _token_set(e)
-        # Prune empty/zero-utility bloat (no triggers AND no steps AND tiny token set)
-        if len(toks) < 2 and not (e.get("steps") or []) and not (e.get("triggers") or []):
+        conf = float(e.get("confidence", 0.5))
+        cid = str(e.get("canonical_id") or "")
+        # Adversarial usefulness pruning:
+        # 1) low-confidence or zero-utility bloat stubs
+        # 2) redundant regional donor boilerplate beyond 2 distinct checklists per origin_region
+        if conf < 0.70 or (len(toks) < 3 and len(e.get("steps") or []) < 2):
             pruned_count += 1
             continue
+        if cid.startswith("metacog.donor."):
+            reg = str(e.get("origin_region") or "primary_source")
+            if donor_region_kept.get(reg, 0) >= 2:
+                pruned_count += 1
+                continue
+            donor_region_kept[reg] = donor_region_kept.get(reg, 0) + 1
 
         merged_into = -1
         for i, kt in enumerate(kept_tokens):
