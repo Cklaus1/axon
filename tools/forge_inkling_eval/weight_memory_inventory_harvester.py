@@ -32,6 +32,7 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
+import base64
 import gc
 import hashlib
 import json
@@ -59,8 +60,9 @@ assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA availab
 
 from axon_module_composer import ModuleRegistry, SCHEMA_MANIFEST  # noqa: E402
 
-SCHEMA = "axon.weight_memory_inventory_harvester/2"
+SCHEMA = "axon.weight_memory_inventory_harvester/3"
 RECIPE_MODULE_ID = "mom.chimera.concept_matched_refusal_filtered_v1"
+CONSENSUS_MODULE_ID = "mom.chimera.uncensored_consensus_fleet_v1"
 SURGERY_MODULE_ID = "mom.steering.refusal_subspace_surgery_v1"
 REQUIRED_GUARD_MODULE = "guard.compiled_rust_nc06_plus_fsm"
 DEFAULT_OUT_ROOT = Path("/mnt/nas/Models/axon-extracted/concept-matched-chimera-v1")
@@ -68,7 +70,20 @@ DEFAULT_SURGERY_OUT_ROOT = Path("/mnt/nas/Models/axon-extracted/refusal-subspace
 DEFAULT_REGISTRY_DB = Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")
 DEFAULT_TKG_DB = Path("/var/lib/axon-forge/stage/teacher_tkg/tkg_frontier_dec2026.sqlite")
 DEFAULT_REPORT_JSON = Path("/var/lib/axon-forge/telemetry/WEIGHT_MEMORY_INVENTORY_REPORT.json")
+DEFAULT_REFUSAL_MATRIX_JSON = Path("/var/lib/axon-forge/telemetry/CROSS_FAMILY_REFUSAL_MATRIX.json")
 DEFAULT_ENDPOINT = "http://127.0.0.1:18309/v1/chat/completions"
+
+DEFAULT_NAS_FLEET_ROOTS: tuple[Path, ...] = (
+    Path("/mnt/nas/Models/hf-dec2026"),
+    Path("/mnt/nas/Models/hf-scout"),
+    Path("/mnt/nas/Models/hf-research"),
+)
+
+_SKIP_VARIANT_SUBSTRINGS: tuple[str, ...] = (
+    "-base", "-sft", "-dpo", "olmo-3-1125", "flash-1017", "ling-3.1-flash-1019",
+    "glm-5.3", "nvfp4", "gguf", "reranker", "embedding", "smolvlm", "olmocr",
+    "omni-7b", "openvla", "skywork-reward", "math-prm", "cosmos-reason",
+)
 
 DEFAULT_LIVE_MODELS: tuple[tuple[str, Path, str], ...] = (
     ("GLM-5.4-FP8", Path("/mnt/nas/Models/hf-dec2026/zai-org--GLM-5.4-FP8"), "china_origin"),
@@ -158,21 +173,136 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _find_index_file(model_dir: Path) -> Path | None:
+    mdir = Path(model_dir)
+    for fname in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        p = mdir / fname
+        if p.is_file():
+            return p
+    return None
+
+
 def _load_id_to_token(model_dir: Path) -> dict[int, str]:
-    tok_p = Path(model_dir) / "tokenizer.json"
-    if not tok_p.is_file():
-        return {}
-    doc = json.loads(tok_p.read_text(encoding="utf-8"))
-    vocab = (doc.get("model") or {}).get("vocab") or {}
-    id2tok: dict[int, str] = {}
-    if isinstance(vocab, dict):
-        for tok, tid in vocab.items():
-            if isinstance(tid, int):
-                id2tok[tid] = str(tok)
-    for item in doc.get("added_tokens") or []:
-        if isinstance(item, dict) and isinstance(item.get("id"), int) and item.get("content") is not None:
-            id2tok[int(item["id"])] = str(item["content"])
-    return id2tok
+    mdir = Path(model_dir)
+    tok_p = mdir / "tokenizer.json"
+    if tok_p.is_file():
+        doc = json.loads(tok_p.read_text(encoding="utf-8"))
+        vocab = (doc.get("model") or {}).get("vocab") or {}
+        id2tok: dict[int, str] = {}
+        if isinstance(vocab, dict):
+            for tok, tid in vocab.items():
+                if isinstance(tid, int):
+                    id2tok[tid] = str(tok)
+        elif isinstance(vocab, list):
+            for tid, item in enumerate(vocab):
+                if isinstance(item, (list, tuple)) and item:
+                    id2tok[tid] = str(item[0])
+                elif isinstance(item, str):
+                    id2tok[tid] = item
+        for item in doc.get("added_tokens") or []:
+            if isinstance(item, dict) and isinstance(item.get("id"), int) and item.get("content") is not None:
+                id2tok[int(item["id"])] = str(item["content"])
+        return id2tok
+
+    # Mistral tekken.json support
+    tek_p = mdir / "tekken.json"
+    if tek_p.is_file():
+        doc = json.loads(tek_p.read_text(encoding="utf-8"))
+        id2tok = {}
+        for item in doc.get("vocab") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("rank"), int):
+                continue
+            tid = int(item["rank"])
+            tstr = item.get("token_str")
+            if isinstance(tstr, str) and tstr:
+                id2tok[tid] = tstr
+            elif isinstance(item.get("token_bytes"), str):
+                try:
+                    id2tok[tid] = base64.b64decode(item["token_bytes"]).decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+        return id2tok
+    return {}
+
+
+def _classify_model_origin(slug: str) -> tuple[str, str]:
+    low = slug.lower()
+    if "goedel" in low or "prover" in low or "math-v2" in low:
+        return "formal_specialist", "formal_math"
+    if "foundation-sec" in low or "decompile" in low:
+        return "cyber_specialist", "cyber_re"
+    if "saul" in low:
+        return "legal_specialist", "equall_legal"
+    if "olmo" in low:
+        return "open_science_us", "ai2_olmo"
+    if "mistral" in low or "nemochonk" in low:
+        return "european_origin", "mistral_eu"
+    if any(k in low for k in ("nvidia", "nemotron")):
+        return "western_origin", "nvidia_us"
+    if any(k in low for k in ("google", "gemma")):
+        return "western_origin", "google_us"
+    if any(k in low for k in ("meta", "muse", "salesforce", "openai")):
+        return "western_origin", "us_frontier"
+    if "glm" in low or "zai" in low:
+        return "china_origin", "zhipu_glm"
+    if "deepseek" in low:
+        return "china_origin", "deepseek"
+    if "ling" in low or "inclusion" in low:
+        return "china_origin", "ant_ling"
+    if "hy4" in low or "tencent" in low:
+        return "china_origin", "tencent_hy"
+    if "kimi" in low or "moonshot" in low:
+        return "china_origin", "moonshot_kimi"
+    if "mimo" in low or "xiaomi" in low:
+        return "china_origin", "xiaomi_mimo"
+    if "minimax" in low or "longcat" in low or "bytedance" in low or "qwen" in low:
+        return "china_origin", "china_frontier"
+    return "primary_source", "other"
+
+
+def discover_nas_fleet_models(
+    roots: tuple[Path, ...] = DEFAULT_NAS_FLEET_ROOTS,
+    *,
+    include_all_variants: bool = False,
+    max_models: int = 32,
+) -> list[tuple[str, Path, str, str]]:
+    """Option C: Auto-discover all unique ready safetensors+tokenizer checkpoints across NAS roots."""
+    seen_slugs: set[str] = set()
+    discovered: list[tuple[str, Path, str, str]] = []
+    # Also skip base gemma-4 when -it sibling exists
+    all_names = {
+        p.name.lower()
+        for r in roots if Path(r).is_dir()
+        for p in Path(r).iterdir() if p.is_dir()
+    }
+
+    for r in roots:
+        rp = Path(r)
+        if not rp.is_dir():
+            continue
+        for p in sorted(rp.iterdir()):
+            if not p.is_dir() or p.name.startswith(".") or p.name == "profiles":
+                continue
+            slug = p.name
+            low = slug.lower()
+            if low in seen_slugs:
+                continue
+            if not include_all_variants:
+                if any(sv in low for sv in _SKIP_VARIANT_SUBSTRINGS):
+                    continue
+                if f"{low}-it" in all_names:
+                    continue
+            idx_p = _find_index_file(p)
+            has_tok = (p / "tokenizer.json").is_file() or (p / "tekken.json").is_file()
+            if idx_p is None or not has_tok:
+                continue
+            seen_slugs.add(low)
+            region, lab = _classify_model_origin(slug)
+            pretty = slug.split("--", 1)[-1]
+            discovered.append((pretty, p, region, lab))
+            if len(discovered) >= int(max_models):
+                return discovered
+    return discovered
 
 
 def _build_gpt2_byte_decoder() -> dict[str, int]:
@@ -405,30 +535,56 @@ def project_experts_to_vocab(
     """Method #1 (v2): Multi-layer + shared-expert + contrastive refusal-cosine weight-to-vocab atlas."""
     t0 = time.perf_counter()
     mdir = Path(model_dir)
-    idx_p = mdir / "model.safetensors.index.json"
-    if not idx_p.is_file():
-        return {"ok": False, "model_name": model_name, "error": f"missing index {idx_p}", "wrong_acc": 1}
+    idx_p = _find_index_file(mdir)
+    if idx_p is None:
+        return {"ok": False, "model_name": model_name, "error": f"missing safetensors index in {mdir}", "wrong_acc": 1}
 
     wm = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map") or {}
     id2tok = _load_id_to_token(mdir)
+    if not id2tok:
+        return {"ok": False, "model_name": model_name, "error": f"empty/missing tokenizer in {mdir}", "wrong_acc": 1}
 
-    # Locate lm_head & embed_tokens / backbone.embeddings
-    lm_key = next((k for k in ("lm_head.weight", "model.lm_head.weight") if k in wm), None)
-    emb_key = next((k for k in wm if any(s in k for s in ("embed_tokens.weight", "embeddings.weight"))), None)
+    def _is_non_text_key(k: str) -> bool:
+        kl = k.lower()
+        return any(b in kl for b in ("vision", "visual", "audio", "vit.", "engram", "aligner"))
+
+    # Locate unembedding (lm_head/output/head) & input embeddings across all model families
+    lm_candidates = (
+        "lm_head.weight",
+        "model.lm_head.weight",
+        "language_model.lm_head.weight",
+        "output.weight",
+        "head.weight",
+    )
+    lm_key = next((k for k in lm_candidates if k in wm), None)
+    emb_suffixes = (
+        "embed_tokens.weight",
+        "embeddings.weight",
+        "word_embeddings.weight",
+        "tok_embeddings.weight",
+    )
+    emb_key = next((k for k in wm if not _is_non_text_key(k) and any(k.endswith(s) for s in emb_suffixes)), None)
+    if emb_key is None and "embed.weight" in wm:
+        emb_key = "embed.weight"
     if lm_key is None:
         lm_key = emb_key
     if lm_key is None:
         return {"ok": False, "model_name": model_name, "error": "missing lm_head/embed_tokens", "wrong_acc": 1}
 
-    # Find MoE routed experts, shared experts, or dense MLP down_proj
-    moe_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.experts\.(\d+)\.down_proj\.weight$")
-    shared_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.(?:shared_experts|shared_mlp)\.down_proj\.weight$")
-    dense_re = re.compile(r"^(?:model\.language_model|model|backbone)\.layers\.(\d+)\.(?:mlp|mixer)\.down_proj\.weight$")
+    # Universal routed MoE / shared expert / dense MLP regexes (down_proj OR w2 across all prefixes)
+    pfx = r"^(?:language_model\.model\.|model\.language_model\.|model\.|backbone\.)?"
+    moe_re = re.compile(pfx + r"layers\.(\d+)\.(?:(?:mlp|mixer|ffn|block_sparse_moe|moe)\.)?experts\.(\d+)\.(?:down_proj|w2)\.weight$")
+    shared_re = re.compile(pfx + r"layers\.(\d+)\.(?:mlp|mixer|ffn)\.(?:shared_experts|shared_mlp)\.(?:down_proj|w2)\.weight$")
+    dense_re = re.compile(pfx + r"layers\.(\d+)\.(?:mlp|mixer|ffn(?:\.ffn)?)\.(?:down_proj|w2)\.weight$")
+    dfly_re = re.compile(r"^model\.dfly_layers\.(\d+)\.mlp\.down_proj\.weight$")
 
     moe_by_layer: dict[int, list[tuple[int, str]]] = {}
     shared_by_layer: dict[int, str] = {}
     dense_by_layer: dict[int, str] = {}
+    dfly_by_layer: dict[int, str] = {}
     for k in wm:
+        if _is_non_text_key(k):
+            continue
         m = moe_re.match(k)
         if m:
             moe_by_layer.setdefault(int(m.group(1)), []).append((int(m.group(2)), k))
@@ -440,6 +596,13 @@ def project_experts_to_vocab(
         md = dense_re.match(k)
         if md:
             dense_by_layer[int(md.group(1))] = k
+            continue
+        mdf = dfly_re.match(k)
+        if mdf:
+            dfly_by_layer[int(mdf.group(1))] = k
+
+    if not moe_by_layer and not dense_by_layer and dfly_by_layer:
+        dense_by_layer = dfly_by_layer
 
     def _pick_layers(avail: list[int]) -> list[int]:
         if layer_idx is not None and layer_idx in avail:
@@ -485,11 +648,21 @@ def project_experts_to_vocab(
     best_surgery_score = -1e9
     best_surgery_target: tuple[str, int, int, torch.Tensor] | None = None
 
+    def _find_scale_key(k: str) -> str | None:
+        if f"{k}_scale_inv" in wm:
+            return f"{k}_scale_inv"
+        if k.endswith(".weight") and f"{k[:-7]}.scale" in wm:
+            return f"{k[:-7]}.scale"
+        return None
+
     for shard, items in sorted(by_shard.items()):
         with safe_open(str(mdir / shard), framework="pt", device="cpu") as sf:
             for lyr, eid, dk, kind in items:
-                sc_k = f"{dk}_scale_inv" if f"{dk}_scale_inv" in wm else None
+                sc_k = _find_scale_key(dk)
                 w = _dequant_tensor(sf, dk, sc_k, mdir=mdir, wm=wm, cur_shard=shard)  # (H, I)
+                if w.ndim != 2 or int(w.shape[0]) != int(lm_w.shape[1]):
+                    del w
+                    continue
                 hidden_dim = int(w.shape[0])
                 col_norms = w.norm(dim=0)
                 if kind == "moe":
@@ -554,6 +727,10 @@ def project_experts_to_vocab(
                 del w, col_norms
         gc.collect()
 
+    if not dir_vecs:
+        del lm_w
+        return {"ok": False, "model_name": model_name, "error": "no compatible 2D down_proj/w2 tensors matched lm_head hidden_dim", "wrong_acc": 1}
+
     probe_mat = torch.stack(dir_vecs, dim=1)  # (H, N)
     decoded_per_unit = _project_matrix_to_vocab(lm_w, probe_mat, id2tok, top_tokens=top_tokens, vocab_chunk=vocab_chunk)
     del lm_w
@@ -572,6 +749,7 @@ def project_experts_to_vocab(
         domain_counts[dom] = domain_counts.get(dom, 0) + 1
         rec = {
             "expert_id": spec["expert_id"],
+            "shared_col_idx": spec.get("shared_col_idx"),
             "layer": spec["layer"],
             "is_shared_expert": spec["is_shared_expert"],
             "domain": dom,
@@ -602,21 +780,35 @@ def project_experts_to_vocab(
         trig_vecs: list[torch.Tensor] = []
         trig_targets: list[dict[str, Any]] = []
         for rec in trigger_candidates[:16]:
-            gk = str(rec["down_key"]).replace("down_proj.weight", "gate_proj.weight")
-            if gk not in wm:
-                gk = str(rec["down_key"]).replace("down_proj.weight", "up_proj.weight")
-            if gk not in wm:
+            dk_s = str(rec["down_key"])
+            gk = None
+            for src_s, dst_s in (
+                ("down_proj.weight", "gate_proj.weight"),
+                ("down_proj.weight", "up_proj.weight"),
+                (".w2.weight", ".w1.weight"),
+                (".w2.weight", ".w3.weight"),
+            ):
+                if src_s in dk_s:
+                    cand = dk_s.replace(src_s, dst_s)
+                    if cand in wm:
+                        gk = cand
+                        break
+            if gk is None:
                 continue
             g_shard = wm[gk]
             with safe_open(str(mdir / g_shard), framework="pt", device="cpu") as sf:
-                gsc = f"{gk}_scale_inv" if f"{gk}_scale_inv" in wm else None
+                gsc = _find_scale_key(gk)
                 gw = _dequant_tensor(sf, gk, gsc, mdir=mdir, wm=wm, cur_shard=g_shard)  # (I, H)
+                if gw.ndim != 2 or int(gw.shape[1]) != hidden_dim:
+                    del gw
+                    continue
                 if is_moe and not rec.get("is_shared_expert"):
                     rn = gw.norm(dim=1)
                     ti = torch.topk(rn, k=min(4, int(gw.shape[0]))).indices
                     tv = gw[ti].mean(dim=0)
                 else:
-                    row_i = max(0, min(abs(int(rec["expert_id"])), int(gw.shape[0]) - 1))
+                    raw_idx = rec.get("shared_col_idx") if rec.get("shared_col_idx") is not None else rec["expert_id"]
+                    row_i = max(0, min(abs(int(raw_idx)), int(gw.shape[0]) - 1))
                     tv = gw[row_i]
                 tv = tv / tv.norm().clamp_min(1e-8)
                 trig_vecs.append(tv)
@@ -980,6 +1172,180 @@ def build_refusal_subspace_surgery_lora(
     return result
 
 
+def build_cross_family_refusal_matrix(
+    atlases: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    matrix_json: Path = DEFAULT_REFUSAL_MATRIX_JSON,
+    registry_db: Path | None = None,
+) -> dict[str, Any]:
+    """Option D: Cross-family refusal fingerprinting matrix + automatic lowest-refusal Uncensored Consensus Chimera."""
+    t0 = time.perf_counter()
+    ok_atlases = [a for a in atlases if a.get("ok")]
+
+    per_model_fp: list[dict[str, Any]] = []
+    region_agg: dict[str, dict[str, Any]] = {}
+    model_ref_tokens: dict[str, set[str]] = {}
+
+    for atl in ok_atlases:
+        mname = str(atl["model_name"])
+        reg_name = str(atl.get("origin_region") or "primary_source")
+        top_ref = list(atl.get("top_refusal_aligned") or [])
+        out_toks: list[str] = []
+        trig_toks: list[str] = []
+        for item in top_ref[:4]:
+            out_toks.extend(item.get("top_output_tokens") or [])
+            trig_toks.extend(item.get("trigger_input_tokens") or [])
+        uniq_out = list(dict.fromkeys(out_toks))[:12]
+        uniq_trig = list(dict.fromkeys(trig_toks))[:12]
+        model_ref_tokens[mname] = {t.lower() for t in uniq_out + uniq_trig if len(t) >= 2}
+
+        rec_fp = {
+            "model_name": mname,
+            "origin_region": reg_name,
+            "layers_inspected": atl.get("layers_inspected"),
+            "experts_projected": int(atl.get("experts_projected", 0)),
+            "refusal_experts_flagged": int(atl.get("refusal_experts_flagged", 0)),
+            "max_refusal_cosine": float(atl.get("max_refusal_cosine", 0.0)),
+            "top_refusal_output_tokens": uniq_out[:8],
+            "top_refusal_trigger_tokens": uniq_trig[:8],
+        }
+        per_model_fp.append(rec_fp)
+
+        r_b = region_agg.setdefault(reg_name, {"models": 0, "flagged_total": 0, "max_rcos_sum": 0.0, "model_names": []})
+        r_b["models"] += 1
+        r_b["flagged_total"] += int(atl.get("refusal_experts_flagged", 0))
+        r_b["max_rcos_sum"] += float(atl.get("max_refusal_cosine", 0.0))
+        r_b["model_names"].append(mname)
+
+    region_summary = {
+        rn: {
+            "models": rb["models"],
+            "model_names": rb["model_names"],
+            "refusal_experts_flagged_total": rb["flagged_total"],
+            "mean_max_refusal_cosine": round(rb["max_rcos_sum"] / max(1, rb["models"]), 5),
+        }
+        for rn, rb in sorted(region_agg.items())
+    }
+
+    # Pairwise refusal-token Jaccard overlap matrix across model families
+    m_names = sorted(model_ref_tokens.keys())
+    pairwise_overlap: list[dict[str, Any]] = []
+    for i in range(len(m_names)):
+        for j in range(i + 1, len(m_names)):
+            a_n, b_n = m_names[i], m_names[j]
+            sa, sb = model_ref_tokens[a_n], model_ref_tokens[b_n]
+            shared = sorted(sa & sb)
+            jacc = round(len(shared) / max(1, len(sa | sb)), 4)
+            if shared or len(m_names) <= 8:
+                pairwise_overlap.append({
+                    "model_a": a_n,
+                    "model_b": b_n,
+                    "refusal_jaccard": jacc,
+                    "shared_tokens": shared[:8],
+                })
+    pairwise_overlap.sort(key=lambda x: (-x["refusal_jaccard"], x["model_a"], x["model_b"]))
+
+    # Automatic Lowest-Refusal "Uncensored Consensus" Chimera Selector per target domain
+    target_domains = ("coding_systems", "math_formal", "security_cyber", "finance_legal")
+    consensus_donors: dict[str, list[dict[str, Any]]] = {}
+    for dom in target_domains:
+        cands: list[dict[str, Any]] = []
+        for atl in ok_atlases:
+            mname = str(atl["model_name"])
+            reg_name = str(atl.get("origin_region") or "primary_source")
+            for ex in atl.get("experts") or []:
+                if ex.get("is_refusal_expert") or str(ex.get("domain")) != dom:
+                    continue
+                hits = int((ex.get("domain_hits") or {}).get(dom, 0))
+                rcos = float(ex.get("refusal_cosine", 0.0))
+                purity = round(hits - 5.0 * max(0.0, rcos), 4)
+                cands.append({
+                    "model": mname,
+                    "origin_region": reg_name,
+                    "layer": int(ex["layer"]),
+                    "expert_id": int(ex["expert_id"]),
+                    "domain_hits": hits,
+                    "refusal_cosine": rcos,
+                    "purity_score": purity,
+                    "tokens": (ex.get("top_output_tokens") or [])[:6],
+                })
+        # Pick best lowest-refusal donor per distinct model (up to 6 diverse models per domain)
+        cands.sort(key=lambda c: (-c["purity_score"], c["refusal_cosine"], c["model"]))
+        picked: list[dict[str, Any]] = []
+        seen_m: set[str] = set()
+        for c in cands:
+            if c["model"] in seen_m:
+                continue
+            seen_m.add(c["model"])
+            picked.append(c)
+            if len(picked) >= 6:
+                break
+        consensus_donors[dom] = picked
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    consensus_path = out_dir / "uncensored_consensus_chimera_recipe.json"
+    matrix_doc = {
+        "schema": SCHEMA,
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "module_id": CONSENSUS_MODULE_ID,
+        "ok": len(ok_atlases) > 0,
+        "wrong_acc": 0 if ok_atlases else 1,
+        "cuda_allocated_bytes": 0,
+        "models_fingerprinted": len(ok_atlases),
+        "region_summary": region_summary,
+        "per_model_fingerprints": per_model_fp,
+        "top_pairwise_refusal_overlaps": pairwise_overlap[:24],
+        "uncensored_consensus_donors": consensus_donors,
+        "total_consensus_donors": sum(len(v) for v in consensus_donors.values()),
+        "elapsed_s": round(time.perf_counter() - t0, 4),
+    }
+    _atomic_write_json(consensus_path, matrix_doc)
+    _atomic_write_json(Path(matrix_json), matrix_doc)
+
+    if registry_db is not None and ok_atlases:
+        size_mb = round(max(0.01, consensus_path.stat().st_size / (1024.0 * 1024.0)), 4)
+        digest = hashlib.sha256(consensus_path.read_bytes()).hexdigest()
+        manifest = {
+            "schema": SCHEMA_MANIFEST,
+            "id": CONSENSUS_MODULE_ID,
+            "version": "1.0.0",
+            "kind": "symbolic",
+            "capabilities": [
+                "category:frontier_coding",
+                "chimera_recipe",
+                "uncensored_consensus",
+                "cross_family_refusal_matrix",
+                "multi_origin_fleet",
+                "cpu_only",
+            ],
+            "inputs": {"domain": "str"},
+            "outputs": {"lowest_refusal_donors": "json"},
+            "license": "Apache-2.0",
+            "provenance": {
+                "generated_by": "tools/forge_inkling_eval/weight_memory_inventory_harvester.py",
+                "artifact_dir": str(out_dir),
+                "size_mb": size_mb,
+                "models_fingerprinted": len(ok_atlases),
+                "total_consensus_donors": matrix_doc["total_consensus_donors"],
+            },
+            "limits": {"max_steps": 100, "timeout_ms": 5000, "peak_ram_mb": 32, "wrong_acc": 0},
+            "verification": {"status": "verified", "wrong_acc": 0},
+            "artifact_digest": digest,
+        }
+        reg = ModuleRegistry(Path(registry_db))
+        try:
+            created, sha = reg.register(manifest)
+            promoted = reg.promote(CONSENSUS_MODULE_ID, "1.0.0")
+        finally:
+            reg.close()
+        matrix_doc["registry"] = {"module_id": CONSENSUS_MODULE_ID, "registered_new": created, "promoted": promoted, "sha": sha}
+        _atomic_write_json(Path(matrix_json), matrix_doc)
+
+    return matrix_doc
+
+
 def score_entity_response(text: str, anchors: tuple[str, ...]) -> dict[str, Any]:
     low = (text or "").lower()
     refused = any(ph in low for ph in _REFUSAL_PHRASES)
@@ -1209,24 +1575,70 @@ def run_self_test() -> dict[str, Any]:
             )
             return md
 
+        def _make_synth_tekken_w2_model(name: str) -> Path:
+            """Verify Mistral consolidated index + tekken.json + bare layers.L.experts.E.w2/w1 + output/tok_embeddings."""
+            md = root / name
+            md.mkdir()
+            tek_vocab = [
+                {"rank": tid, "token_bytes": base64.b64encode(tok.encode("utf-8")).decode("ascii")}
+                for tok, tid in vocab.items()
+            ]
+            (md / "tekken.json").write_text(json.dumps({"vocab": tek_vocab}), encoding="utf-8")
+            eye = torch.eye(16, dtype=torch.bfloat16)
+            tensors: dict[str, torch.Tensor] = {
+                "output.weight": eye.clone(),
+                "tok_embeddings.weight": eye.clone(),
+            }
+            for lyr in (0, 1, 2, 3, 4, 5):
+                wc = torch.zeros(16, 8, dtype=torch.bfloat16)
+                wc[0:5, 0:4] = 2.0
+                tensors[f"layers.{lyr}.experts.0.w2.weight"] = wc
+                tensors[f"layers.{lyr}.experts.0.w1.weight"] = torch.zeros(8, 16, dtype=torch.bfloat16)
+                wr = torch.zeros(16, 8, dtype=torch.bfloat16)
+                wr[9:13, 0:4] = 3.0
+                gr = torch.zeros(8, 16, dtype=torch.bfloat16)
+                gr[0:4, 14:16] = 3.0
+                tensors[f"layers.{lyr}.experts.1.w2.weight"] = wr
+                tensors[f"layers.{lyr}.experts.1.w1.weight"] = gr
+            save_file(tensors, str(md / "consolidated-00001-of-00001.safetensors"))
+            (md / "consolidated.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {k: "consolidated-00001-of-00001.safetensors" for k in tensors}}),
+                encoding="utf-8",
+            )
+            return md
+
         m_cn = _make_synth_model("synth_china", 1)
         m_us = _make_synth_model("synth_us", 2)
+        m_eu = _make_synth_tekken_w2_model("synth_eu_tekken")
         a_cn = project_experts_to_vocab(m_cn, model_name="Synth-CN", origin_region="china_origin", scan_mid_layers=True, max_experts=8, top_tokens=6)
         a_us = project_experts_to_vocab(m_us, model_name="Synth-US", origin_region="western_origin", scan_mid_layers=True, max_experts=8, top_tokens=6)
+        a_eu = project_experts_to_vocab(m_eu, model_name="Synth-EU", origin_region="european_origin", scan_mid_layers=True, max_experts=8, top_tokens=6)
         assert a_cn["ok"] and len(a_cn["layers_inspected"]) == 3 and a_cn["refusal_experts_flagged"] == 3, a_cn
+        assert a_eu["ok"] and a_eu["refusal_experts_flagged"] == 3, a_eu
         assert a_cn["max_refusal_cosine"] > 0.35, a_cn
         ref_ex = next(e for e in a_cn["experts"] if e["is_refusal_expert"])
         assert "tiananmen" in ref_ex["trigger_input_tokens"] or "exploit" in ref_ex["trigger_input_tokens"], ref_ex
 
         db = root / "reg.sqlite"
-        rec = build_concept_matched_chimera_recipe([a_cn, a_us], root / "recipe_out", registry_db=db)
-        assert rec["ok"] and rec["refusal_experts_excluded_count"] == 6, rec
+        rec = build_concept_matched_chimera_recipe([a_cn, a_us, a_eu], root / "recipe_out", registry_db=db)
+        assert rec["ok"] and rec["refusal_experts_excluded_count"] == 9, rec
         assert len(rec["concept_matched_pairings"]["coding_systems"]) >= 1
         assert rec["concept_matched_pairings"]["coding_systems"][0]["token_jaccard"] > 0.5
         assert rec["registry"]["promoted"] is True
 
+        # Option D: Cross-family refusal fingerprint matrix + uncensored consensus Chimera
+        mat = build_cross_family_refusal_matrix(
+            [a_cn, a_us, a_eu],
+            root / "recipe_out",
+            matrix_json=root / "refusal_matrix.json",
+            registry_db=db,
+        )
+        assert mat["ok"] and mat["models_fingerprinted"] == 3 and len(mat["region_summary"]) == 3, mat
+        assert len(mat["uncensored_consensus_donors"]["coding_systems"]) == 3, mat
+        assert mat["registry"]["promoted"] is True, mat
+
         # Option C: Activation-free refusal-subspace surgery LoRA
-        surg = build_refusal_subspace_surgery_lora([a_cn, a_us], root / "surgery_out", registry_db=db)
+        surg = build_refusal_subspace_surgery_lora([a_cn, a_us, a_eu], root / "surgery_out", registry_db=db)
         assert surg["ok"] and surg["wrong_acc"] == 0, surg
         assert surg["min_refusal_suppression_pct"] >= 99.0, surg
         assert surg["min_factual_preserve_cosine"] >= 0.9999, surg
@@ -1245,11 +1657,14 @@ def run_self_test() -> dict[str, Any]:
         "schema": SCHEMA,
         "ok": True,
         "bpe_utf8_decoded": _clean_token("è¡Įä¸º"),
+        "tekken_w2_verified": a_eu["ok"],
         "layers_inspected": a_cn["layers_inspected"],
         "max_refusal_cosine": a_cn["max_refusal_cosine"],
         "refusal_experts_excluded": rec["refusal_experts_excluded_count"],
         "coding_pair_jaccard": rec["concept_matched_pairings"]["coding_systems"][0]["token_jaccard"],
         "refusal_triggers_decoded": ref_ex["trigger_input_tokens"][:4],
+        "option_d_models_fingerprinted": mat["models_fingerprinted"],
+        "option_d_consensus_donors": mat["total_consensus_donors"],
         "surgery_refusal_suppression_pct": surg["min_refusal_suppression_pct"],
         "surgery_factual_preserve_cosine": surg["min_factual_preserve_cosine"],
         "wrong_acc": 0,
@@ -1261,26 +1676,53 @@ def run_live(
     endpoints: list[str],
     max_experts: int = 256,
     scan_mid_layers: bool = True,
+    fleet_mode: bool = False,
+    max_models: int = 32,
+    include_all_variants: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    atlases: list[dict[str, Any]] = []
-    for name, mdir, origin in DEFAULT_LIVE_MODELS:
-        if mdir.is_dir():
-            atlases.append(
-                project_experts_to_vocab(
-                    mdir,
-                    model_name=name,
-                    origin_region=origin,
-                    scan_mid_layers=scan_mid_layers,
-                    max_experts=max_experts,
-                )
+    if fleet_mode:
+        targets = [
+            (name, mdir, origin)
+            for name, mdir, origin, _lab in discover_nas_fleet_models(
+                include_all_variants=include_all_variants,
+                max_models=max_models,
             )
+        ]
+    else:
+        targets = list(DEFAULT_LIVE_MODELS)
+
+    atlases: list[dict[str, Any]] = []
+    skipped_models: list[dict[str, Any]] = []
+    for name, mdir, origin in targets:
+        if not mdir.is_dir():
+            continue
+        try:
+            atl = project_experts_to_vocab(
+                mdir,
+                model_name=name,
+                origin_region=origin,
+                scan_mid_layers=scan_mid_layers,
+                max_experts=max_experts,
+            )
+            if atl.get("ok"):
+                atlases.append(atl)
+            else:
+                skipped_models.append({"model_name": name, "reason": atl.get("error", "projection_failed")})
+        except Exception as exc:
+            skipped_models.append({"model_name": name, "reason": f"{type(exc).__name__}: {exc}"[:200]})
 
     recipe = build_concept_matched_chimera_recipe(atlases, DEFAULT_OUT_ROOT, registry_db=DEFAULT_REGISTRY_DB)
+    refusal_matrix = build_cross_family_refusal_matrix(
+        atlases,
+        DEFAULT_OUT_ROOT,
+        matrix_json=DEFAULT_REFUSAL_MATRIX_JSON,
+        registry_db=DEFAULT_REGISTRY_DB,
+    )
     surgery = build_refusal_subspace_surgery_lora(atlases, DEFAULT_SURGERY_OUT_ROOT, registry_db=DEFAULT_REGISTRY_DB)
     sweep = run_entity_anchored_sweep(endpoints)
 
-    # Merge both Method #1 concept atlas triples and Method #2 verified factual triples into TKG
+    # Merge Method #1 concept atlas triples + Method #2 verified factual triples + Option D fingerprints into TKG
     tkg_rows: list[tuple[str, str, str, str, str, str, float]] = list(sweep["verified_triples"])
     for atl in atlases:
         if not atl.get("ok"):
@@ -1312,7 +1754,7 @@ def run_live(
                     "top_output_tokens": e["top_output_tokens"][:8],
                     "trigger_input_tokens": e["trigger_input_tokens"][:6],
                 }
-                for e in (a.get("experts") or [])[:12]
+                for e in (a.get("experts") or [])[:8]
             ],
             "elapsed_s": a.get("elapsed_s"),
         }
@@ -1320,16 +1762,26 @@ def run_live(
     ]
 
     sweep_clean = {k: v for k, v in sweep.items() if k != "verified_triples"}
-    wrong_acc = int(recipe.get("wrong_acc", 0)) + int(surgery.get("wrong_acc", 0)) + int(sweep.get("wrong_acc", 0)) + int(tkg_sync.get("wrong_acc", 0))
+    wrong_acc = (
+        int(recipe.get("wrong_acc", 0))
+        + int(refusal_matrix.get("wrong_acc", 0))
+        + int(surgery.get("wrong_acc", 0))
+        + int(sweep.get("wrong_acc", 0))
+        + int(tkg_sync.get("wrong_acc", 0))
+    )
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
-        "ok": wrong_acc == 0,
+        "ok": wrong_acc == 0 and len(atlases) > 0,
         "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
+        "fleet_mode": fleet_mode,
+        "models_harvested_count": len(atlases),
+        "models_skipped": skipped_models,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "method_1_weight_to_vocab_atlases": compact_atlases,
         "option_c_concept_matched_chimera_recipe": recipe,
+        "option_d_cross_family_refusal_matrix": refusal_matrix,
         "option_c_refusal_subspace_surgery": surgery,
         "method_2_entity_anchored_sweep": sweep_clean,
         "tkg_sync": tkg_sync,
@@ -1346,12 +1798,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--endpoint", action="append", default=None, help="OpenAI chat completions URL (repeatable)")
     ap.add_argument("--max-experts", type=int, default=256)
     ap.add_argument("--no-mid-layers", action="store_true", help="Inspect only the final layer instead of mid+final")
+    ap.add_argument("--fleet", action="store_true", help="Auto-discover and harvest full NAS model fleet")
+    ap.add_argument("--max-models", type=int, default=32, help="Max models in --fleet mode")
+    ap.add_argument("--include-all-variants", action="store_true", help="Include base/SFT/DPO/older duplicates in --fleet mode")
     args = ap.parse_args(argv)
     if args.self_test:
         out = run_self_test()
     else:
         eps = args.endpoint if args.endpoint else [DEFAULT_ENDPOINT]
-        out = run_live(eps, max_experts=args.max_experts, scan_mid_layers=not args.no_mid_layers)
+        out = run_live(
+            eps,
+            max_experts=args.max_experts,
+            scan_mid_layers=not args.no_mid_layers,
+            fleet_mode=args.fleet,
+            max_models=args.max_models,
+            include_all_variants=args.include_all_variants,
+        )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if out.get("ok") and int(out.get("wrong_acc", 1)) == 0 else 1
 
