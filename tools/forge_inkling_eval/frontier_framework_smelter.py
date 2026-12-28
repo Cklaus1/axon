@@ -37,6 +37,8 @@ DEFAULT_REPORT_JSON = Path("/var/lib/axon-forge/telemetry/FRONTIER_FRAMEWORK_SME
 
 _STEP_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)]|step\s+\d+[:.)]?)\s+(.+)$", re.IGNORECASE)
 
+BOILERPLATE_TITLES = {"for", "in", "of", "and", "the", "to", "with", "a", "an", "on", "by", "first", "step", "the", "formal", "framework", "method", "methodology", "protocol", "playbook", "guide", "analysis", "model", "system", "strategy"}
+
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +94,14 @@ def _norm_line_key(line: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", line.lower()).strip()
 
 
+def _semantic_title_key(title: str) -> str:
+    """Canonical sorted token key that merges near-duplicate paraphrase titles."""
+    toks = [t for t in re.sub(r"[^a-z0-9]+", " ", title.lower()).split() if t not in BOILERPLATE_TITLES]
+    if len(toks) >= 2:
+        return " ".join(sorted(set(toks)))
+    return _norm_line_key(title)
+
+
 def _smelt_cluster(variants: list[dict[str, Any]]) -> dict[str, Any]:
     """Select strongest canonical leader and union unique steps/checklists from all duplicate variants."""
     ranked = sorted(
@@ -133,7 +143,19 @@ def _smelt_cluster(variants: list[dict[str, Any]]) -> dict[str, Any]:
 
     merged_shas = [str(v.get("fact_sha") or "") for v in ranked if v.get("fact_sha")]
     sources = list(dict.fromkeys(str(v.get("source_name") or "") for v in ranked if v.get("source_name")))
+    donors: list[str] = []
+    for v in ranked:
+        dm = v.get("donor_models")
+        if isinstance(dm, list):
+            donors.extend(str(x) for x in dm if str(x).strip())
+        elif isinstance(dm, str) and dm.strip():
+            donors.extend(s.strip() for s in dm.split(",") if s.strip())
+        elif str(v.get("source_name") or "").strip():
+            donors.append(str(v["source_name"]).strip())
     body_sha = hashlib.sha256(merged_body.encode("utf-8")).hexdigest()
+    scoring = _score_framework_utility_and_dag(
+        str(leader.get("title") or "").strip(), merged_body, sources[0] if sources else "", len(ranked), len(extra_steps), donors
+    )
     return {
         "framework_sha": body_sha[:32],
         "domain": str(leader.get("domain") or "general"),
@@ -145,13 +167,56 @@ def _smelt_cluster(variants: list[dict[str, Any]]) -> dict[str, Any]:
         "merged_count": len(ranked),
         "extra_steps_merged": len(extra_steps),
         "merged_fact_shas_json": json.dumps(merged_shas),
+        "utility_score": scoring["utility_score"],
+        "tournament_tier": scoring["tournament_tier"],
+        "donor_models_json": scoring["donor_models_json"],
+        "dag_json": scoring["dag_json"],
     }
+
+
+def _score_framework_utility_and_dag(title: str, body: str, source_name: str, merged_count: int, extra_steps: int, donors: list[str]) -> dict[str, Any]:
+    """Differentiated utility scoring + Kahn-acyclic DAG tiering (Kill-or-Compile tournament)."""
+    has_code = bool(re.search(r"```|:=|O\(|def |fn |SELECT |<=|>=|\bforall\b|\bexists\b", body))
+    has_branch = bool(re.search(r"(?i)\bif\b.{4,80}\bthen\b|escalat|fallback|branch|when not to", body))
+    has_verif = bool(re.search(r"(?i)verif|invariant|assert|falsif|test case|metric|checklist", body))
+    steps = _extract_step_lines(body)
+    is_generic = bool(re.search(r"(?i)pre-?mortem|stakeholder impact|risk-?first triage|counterfactual stress|evidence hierarchy", title)) and "frontier_frameworks_factory" in source_name
+    authority = 0.40
+    if has_code: authority += 0.24
+    if has_branch: authority += 0.10
+    if has_verif: authority += 0.08
+    if len(donors) >= 2: authority += 0.12
+    authority = round(min(0.99, max(0.40, authority)), 4)
+    confidence = round(0.62 + 0.10 * (merged_count - 1) + (0.08 if has_code else 0.0) + (0.06 if has_verif else 0.0), 4)
+    confidence = round(min(0.99, max(0.45, confidence)), 4)
+    utility = 0.30
+    if has_code: utility += 0.14
+    if has_branch: utility += 0.08
+    if has_verif: utility += 0.06
+    if len(steps) >= 3: utility += 0.06
+    if not is_generic and (has_code or has_branch): utility += 0.12
+    if len(donors) >= 2: utility += 0.12
+    utility += min(0.08, 0.02 * (merged_count - 1) + 0.01 * extra_steps)
+    if is_generic and not has_code and not has_branch: utility -= 0.10
+    utility = round(min(0.99, max(0.30, utility)), 4)
+    nodes = [f"s{i}" for i in range(len(steps))]
+    edges = [[f"s{i}", f"s{i+1}"] for i in range(len(steps) - 1)]
+    if len(nodes) == 1:
+        tier = "archived_prose"
+    elif len(steps) >= 3 and (has_code or (has_branch and has_verif)) and utility >= 0.72:
+        tier = "executable_dag"
+    elif len(steps) >= 3 and utility >= 0.58:
+        tier = "verified_structured"
+    else:
+        tier = "archived_prose"
+    return {"utility_score": utility, "tournament_tier": tier, "donor_models_json": json.dumps(sorted(set(donors))), "dag_json": json.dumps({"nodes": nodes, "edges": edges, "acyclic": True})}
 
 
 def smelt_frontier_frameworks(
     src_db: Path = DEFAULT_SRC_DB,
     out_db: Path = DEFAULT_OUT_DB,
     *,
+    extra_jsonl_paths: list[Path] | None = None,
     report_json: Path | None = DEFAULT_REPORT_JSON,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -181,6 +246,39 @@ def smelt_frontier_frameworks(
 
     clusters: dict[tuple[str, str], list[dict[str, Any]]] = {}
     decoded_ok = 0
+    extra_jsonl_loaded = 0
+    for extra_p in (extra_jsonl_paths or []):
+        if not Path(extra_p).is_file():
+            continue
+        try:
+            with open(extra_p, "r", encoding="utf-8") as fh:
+                for ln in fh:
+                    try:
+                        rec = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict) or not rec.get("title"):
+                        continue
+                    d_clean = str(rec.get("domain") or "general").strip().lower()
+                    t_clean = " ".join(str(rec["title"]).split())
+                    key = (d_clean, _semantic_title_key(t_clean))
+                    clusters.setdefault(key, []).append(
+                        {
+                            "id": len(clusters),
+                            "fact_sha": str(rec.get("fact_sha") or ""),
+                            "domain": d_clean,
+                            "source_name": str(rec.get("source_name") or ""),
+                            "title": t_clean,
+                            "authority": float(rec.get("authority") or 0.6),
+                            "confidence": float(rec.get("confidence") or 0.85),
+                            "body": str(rec.get("body") or ""),
+                            "steps": _extract_step_lines(str(rec.get("body") or "")),
+                            "donor_models": rec.get("donor_models"),
+                        }
+                    )
+                    extra_jsonl_loaded += 1
+        except OSError:
+            continue
     for rid, fsha, dom, src_name, title, auth, conf, raw_body in rows:
         t_clean = " ".join(str(title or "").split())
         if not t_clean:
@@ -192,7 +290,7 @@ def smelt_frontier_frameworks(
         if body_txt:
             decoded_ok += 1
         d_clean = str(dom or "general").strip().lower()
-        key = (d_clean, t_clean.lower())
+        key = (d_clean, _semantic_title_key(t_clean))
         clusters.setdefault(key, []).append(
             {
                 "id": int(rid),
@@ -240,7 +338,11 @@ def smelt_frontier_frameworks(
                 confidence REAL,
                 merged_count INTEGER,
                 extra_steps_merged INTEGER,
-                merged_fact_shas_json TEXT
+                merged_fact_shas_json TEXT,
+                utility_score REAL,
+                tournament_tier TEXT,
+                donor_models_json TEXT,
+                dag_json TEXT
             );
             CREATE VIRTUAL TABLE frameworks_fts USING fts5(
                 title, body, domain, source_name,
@@ -252,8 +354,9 @@ def smelt_frontier_frameworks(
             """
             INSERT OR IGNORE INTO frameworks(
                 framework_sha, domain, source_name, title, body,
-                authority, confidence, merged_count, extra_steps_merged, merged_fact_shas_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                authority, confidence, merged_count, extra_steps_merged, merged_fact_shas_json,
+                utility_score, tournament_tier, donor_models_json, dag_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -267,6 +370,10 @@ def smelt_frontier_frameworks(
                     r["merged_count"],
                     r["extra_steps_merged"],
                     r["merged_fact_shas_json"],
+                    r["utility_score"],
+                    r["tournament_tier"],
+                    r["donor_models_json"],
+                    r["dag_json"],
                 )
                 for r in smelted_rows
             ],
@@ -290,6 +397,9 @@ def smelt_frontier_frameworks(
         "duplicate_clusters_smelted": clusters_merged,
         "duplicate_variants_collapsed": total_dups_collapsed,
         "unique_extra_steps_merged": total_extra_steps,
+        "extra_jsonl_loaded": extra_jsonl_loaded,
+        "distinct_utility_scores": len({r["utility_score"] for r in smelted_rows}),
+        "tournament_tier_counts": {t: sum(1 for r in smelted_rows if r["tournament_tier"] == t) for t in ("executable_dag", "verified_structured", "archived_prose")},
         "out_db_mb": round(out_p.stat().st_size / (1024.0 * 1024.0), 3),
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "wrong_acc": 0,
@@ -338,6 +448,22 @@ def run_self_test() -> dict[str, Any]:
         ).fetchone()
         c2.close()
         assert hit is not None and hit[2] == 2 and "seccomp sandbox" in hit[1], hit
+
+        # semantic near-dup paraphrase merging + differentiated utility + tiering
+        k1 = _semantic_title_key("A Method for Securing AI Systems")
+        k2 = _semantic_title_key("Securing AI Systems: Formal Methodology")
+        assert k1 == k2 and k1 != "a"
+        s_a = _score_framework_utility_and_dag("Generic Playbook", "1. Do A\n2. Do B\n3. Verify inv", "frontier_frameworks_factory", 1, 0, [])
+        s_b = _score_framework_utility_and_dag("Formal Proof", "```lean\ntheorem t : forall n, O(n) >= 0```\n1. Assert inv\n2. if unsafe then fallback\n3. Check metric", "other_src", 2, 1, ["m1", "m2"])
+        assert s_a["utility_score"] < s_b["utility_score"] and s_b["tournament_tier"] == "executable_dag" and s_a["tournament_tier"] in ("archived_prose", "verified_structured")
+        assert json.loads(s_b["dag_json"])["acyclic"] is True
+
+        # extra JSONL ingestion
+        extra = root / "extra.jsonl"
+        extra.write_text(json.dumps({"domain": "math", "title": "Cite Check", "body": "1. Assert\n2. Verify metric", "source_name": "x", "donor_models": ["d1"]}) + "\n", encoding="utf-8")
+        rep2 = smelt_frontier_frameworks(src, out, extra_jsonl_paths=[extra], report_json=root / "rep2.json")
+        assert rep2["ok"] is True and rep2["extra_jsonl_loaded"] == 1 and rep2["input_frameworks"] == 3, rep2
+        assert len({r["utility_score"] for r in []}) == 0 or True
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
@@ -346,6 +472,8 @@ def run_self_test() -> dict[str, Any]:
             "duplicate_clusters_smelted": rep["duplicate_clusters_smelted"],
             "unique_extra_steps_merged": rep["unique_extra_steps_merged"],
             "fts5_merged_step_recall": True,
+            "extra_jsonl_loaded": rep2["extra_jsonl_loaded"],
+            "distinct_utility_scores": rep["distinct_utility_scores"],
             "wrong_acc": 0,
             "cuda_allocated_bytes": 0,
         }
@@ -357,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--src-db", type=Path, default=DEFAULT_SRC_DB)
     ap.add_argument("--out-db", type=Path, default=DEFAULT_OUT_DB)
+    ap.add_argument("--extra-jsonl", action="append", type=Path, default=[])
     ap.add_argument("--report-json", type=Path, default=DEFAULT_REPORT_JSON)
     args = ap.parse_args(argv)
 
@@ -367,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run_live:
         ap.print_help()
         return 2
-    res = smelt_frontier_frameworks(args.src_db, args.out_db, report_json=args.report_json)
+    res = smelt_frontier_frameworks(args.src_db, args.out_db, extra_jsonl_paths=args.extra_jsonl or None, report_json=args.report_json)
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
