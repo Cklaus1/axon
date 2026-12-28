@@ -111,6 +111,12 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     self._respond_json(200, build_operator_status())
                 except Exception as exc:
                     self._respond_json(500, {"ok": False, "error": str(exc)})
+            elif self.path == "/v1/cereworld/status":
+                try:
+                    cw = self.server.get_cereworld_v4()  # type: ignore[attr-defined]
+                    self._respond_json(200, cw.status())
+                except Exception as exc:
+                    self._respond_json(500, {"ok": False, "error": str(exc)})
             else:
                 self._respond_json(404, {"error": "not_found"})
 
@@ -158,6 +164,27 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 )
             except ValueError as exc:
                 self._respond_json(400, {"error": str(exc)})
+                return
+            self._respond_json(200, res)
+            return
+
+        if self.path == "/v1/cereworld/infer":
+            prompt = str(payload.get("prompt") or "").strip()
+            if not prompt:
+                self._respond_json(400, {"error": "prompt_required"})
+                return
+            try:
+                cw = self.server.get_cereworld_v4()  # type: ignore[attr-defined]
+                res = cw.infer(
+                    prompt,
+                    diag_code=payload.get("diag_code"),
+                    calibrated_conf_bp=int(payload.get("calibrated_conf_bp", 9600)),
+                    domain_hint=payload.get("domain_hint"),
+                    force_llm=bool(payload.get("force_llm", False)),
+                    max_tokens=int(payload.get("max_tokens", 160)),
+                )
+            except Exception as exc:
+                self._respond_json(500, {"ok": False, "error": str(exc)})
                 return
             self._respond_json(200, res)
             return
@@ -331,9 +358,17 @@ class MomSidecarServer(ThreadingHTTPServer):
         self.bandit = bandit if bandit is not None else ContextualFamilyBandit()
         self.feedback_log: Optional[Path] = feedback_log
         self._cerestrat_gateway: Optional[Any] = cerestrat_gateway
+        self._cereworld_v4: Optional[Any] = None
         self.cerestrat_shadow_log: Optional[Path] = cerestrat_shadow_log
         self.cerestrat_shadow_dpo: Optional[Path] = cerestrat_shadow_dpo
         self.bandit_online_updates = 0
+
+    def get_cereworld_v4(self) -> Any:
+        if self._cereworld_v4 is None:
+            from cereworld_v4_unified_runtime import CereWorldV4Runtime
+
+            self._cereworld_v4 = CereWorldV4Runtime()
+        return self._cereworld_v4
 
     def _get_cerestrat_gateway(self) -> Any:
         """Lazily initialize the CereStrat gateway (singleton per server)."""
@@ -543,6 +578,22 @@ def _run_self_test() -> int:
                 assert cs_s["dpo_harvested"] is True  # DPO pair written to dpo_out
             assert (Path(tmp) / "shadow_log.jsonl").is_file()
             assert (Path(tmp) / "dpo_pairs.jsonl").is_file()
+
+            # CereWorld-v4 Unified 5-Ring Runtime endpoints (hermetic Ring-0 check, 0 LLM calls)
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/cereworld/status"), timeout=5
+            ) as r:
+                assert r.status == 200
+                cw_st = json.loads(r.read().decode("utf-8"))
+                assert cw_st["ok"] is True and "ring_version_manifest" in cw_st
+
+            cw_req = json.dumps({"prompt": "pytest failed with AssertionError: expected 1"}).encode("utf-8")
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v1/cereworld/infer", data=cw_req), timeout=5
+            ) as r:
+                assert r.status == 200
+                cw_r = json.loads(r.read().decode("utf-8"))
+                assert cw_r["ok"] is True and cw_r["ring0_short_circuit"] is True and cw_r["action_id"] == 10
         finally:
             server.shutdown()
             server.server_close()
