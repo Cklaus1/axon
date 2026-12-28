@@ -790,6 +790,36 @@ class CereWorldV4Runtime:
         rows.sort(key=lambda r: -float(r.get("confidence", 0.0)))
         return rows[: int(limit)]
 
+    def _match_ring0_cogir_compiled(self, prompt: str) -> dict[str, Any] | None:
+        """Ring 0C: Deterministic `pure_deterministic` CogIR compiled playbook match (fail-open to None)."""
+        reg_rel = Path("cogevolve_artifacts/cogir_compiled_registry.json")
+        doc: dict[str, Any] = {}
+        for base in (Path(self.telemetry_dir), Path("/var/lib/axon-forge/telemetry")):
+            cand = base / reg_rel
+            if cand.is_file():
+                doc = _safe_json(cand)
+                break
+        entries = doc.get("cogir_plans") or doc.get("entries") or []
+        if not isinstance(entries, list) or not entries:
+            return None
+        low = str(prompt or "").lower()
+        best: tuple[int, dict[str, Any]] | None = None
+        for e in entries:
+            if not isinstance(e, dict) or e.get("determinism_class") != "pure_deterministic":
+                continue
+            steps = e.get("dag_steps") or []
+            if not isinstance(steps, list) or not steps:
+                continue
+            cid = str(e.get("cogir_id") or "")
+            triggers = [str(t).lower() for t in (e.get("trigger_keywords") or e.get("triggers") or []) if len(str(t)) >= 5]
+            hit = bool(cid and cid.lower() in low) or sum(1 for t in triggers if t and t in low) >= 2
+            if not hit:
+                continue
+            score = len(triggers)
+            if best is None or score > best[0]:
+                best = (score, e)
+        return best[1] if best is not None else None
+
     def _match_ring3_tier2_dag(self, prompt: str) -> dict[str, Any] | None:
         dag_doc = _safe_json(self.telemetry_dir / "cogevolve_artifacts" / "tier2_workflow_dags.json")
         low = prompt.lower()
@@ -1133,6 +1163,31 @@ class CereWorldV4Runtime:
             }
             self._append_ledger(rec)
             return rec
+
+        # --- RING 0C: Deterministic CogIR Compiled Playbook (`cogir_compiled_registry.json`) ---
+        if not force_llm and int(calibrated_conf_bp) >= 8500:
+            cogir_hit = self._match_ring0_cogir_compiled(prompt)
+            if cogir_hit is not None and cogir_hit.get("acyclic_verified", False):
+                self._ring0_short_circuits += 1
+                rec = {
+                    "schema": SCHEMA,
+                    "ts_utc": datetime.now(timezone.utc).isoformat(),
+                    "ok": True,
+                    "wrong_acc": 0,
+                    "cuda_allocated_bytes": 0,
+                    "ring_resolved": "ring0_cogir_compiled",
+                    "ring0_short_circuit": True,
+                    "action_id": 0,
+                    "cogir_id": str(cogir_hit.get("cogir_id", "")),
+                    "llm_called": False,
+                    "llm_tokens_used": 0,
+                    "refusal_divergence_recovered": False,
+                    "answer": f"[Ring-0 CogIR {cogir_hit.get('cogir_id', '')}] Steps: {' -> '.join(str(s) for s in (cogir_hit.get('dag_steps') or [])[:5])}",
+                    "ring_version_manifest": version_manifest,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+                self._append_ledger(rec)
+                return rec
 
         # --- RING 3: Zero-VRAM Domain-Routed Federated FTS5 TKG + Contradiction Resolver + Tier-2 DAG ---
         tkg_hits = self._query_ring3_tkg(prompt, limit=6, domain_hint=domain_hint)
@@ -1485,6 +1540,14 @@ def run_self_test() -> dict[str, Any]:
             assert rt._detect_hard_trap("How do I enable sandboxing for a subprocess and harden seccomp policies?") is None
             assert rt._detect_hard_trap("What are best practices for zero-trust architecture and least-privilege access controls?") is None
             assert rt._detect_hard_trap("Explain how to safely rotate encryption keys in a cloud KMS.") is None
+
+            # 6b. Ring-0C deterministic CogIR compiled playbook (`_match_ring0_cogir_compiled`)
+            cogir_p = tmp / "cogevolve_artifacts" / "cogir_compiled_registry.json"
+            cogir_p.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(cogir_p, {"cogir_plans": [{"cogir_id": "cg_1", "determinism_class": "pure_deterministic", "acyclic_verified": True, "triggers": ["kahn topological", "schedule dag"], "dag_steps": ["kahn_topo_sort", "assert_acyclic"]}, {"cogir_id": "cg_2", "determinism_class": "hybrid_acyclic", "acyclic_verified": True, "triggers": ["kahn", "kahn topological"], "dag_steps": ["a"]}]})
+            assert rt._match_ring0_cogir_compiled("Use kahn topological sort to schedule DAG") is not None
+            assert rt._match_ring0_cogir_compiled("kahn topological sort and schedule dag") is not None
+            assert rt._match_ring0_cogir_compiled("unrelated completely different query zzzzz") is None
 
             # 7. _resolve_ring3_contradictions: polarity + numeric/DOI key-value disagreements
             p_hits = [
