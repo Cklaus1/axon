@@ -590,7 +590,9 @@ def run_real_memory_frontier_bench(seed: int = 42, episodic_index_path: Path | N
             )
             live_recall_ms = round((time.perf_counter() - q_t0) * 1000.0, 3)
             live_hits = int(n_h)
-            _txt2, n_chat, _ms2, _hits2 = query_episodic_fixes("hello nice weather today", index_path=idx)
+            _txt2, n_chat, _ms2, _hits2 = query_episodic_fixes(
+                "recommend a good pasta recipe for dinner tonight", index_path=idx
+            )
             chitchat_false_triggers = int(n_chat)
         except Exception:
             live_recall_ms = 0.0

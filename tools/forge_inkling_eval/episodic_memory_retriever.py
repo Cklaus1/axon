@@ -464,7 +464,8 @@ def _query_sqlite_engram_cache(
                     if df_g <= max(1, int(total_docs * 0.4)):
                         ng_matched += max(math.log((total_docs + 1) / (1 + df_g)), 0.1)
                         ng_common += 1
-            ng_salience = ng_matched / (q_ng_total * 0.1) if q_ng_total else 0.0
+            max_idf_g = max(1.0, math.log(total_docs + 1)) * 0.35
+            ng_salience = ng_matched / (q_ng_total * max_idf_g) if q_ng_total else 0.0
             if ng_common <= 2:
                 ng_salience *= 0.5
             salience_max = max(
@@ -474,7 +475,7 @@ def _query_sqlite_engram_cache(
             domain_bonus = 0.06 if (domain and ep.get("domain", "") == domain) else 0.0
             dpo_bonus = 0.04 if ep.get("source") == "dpo_fix" else 0.0
             score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
-            if score >= min_sim and (salience_max >= 0.15 or dense_sim >= max(min_sim, 0.30)):
+            if score >= min_sim and (salience_max >= 0.15 or (w_matched > 0.0 and dense_sim >= max(min_sim, 0.35))):
                 hits.append((score, ep))
 
         hits.sort(key=lambda x: -x[0])
@@ -681,7 +682,8 @@ def query_episodic_fixes(
                     idf_g = math.log((total_docs + 1) / (1 + df_g))
                     ng_matched += max(idf_g, 0.1)
                     ng_common += 1
-        ng_salience = ng_matched / (q_ng_total * 0.1) if q_ng_total else 0.0
+        max_idf_g = max(1.0, math.log(total_docs + 1)) * 0.35
+        ng_salience = ng_matched / (q_ng_total * max_idf_g) if q_ng_total else 0.0
         if ng_common <= 2:
             ng_salience *= 0.5
         salience_max = max(
@@ -694,7 +696,7 @@ def query_episodic_fixes(
         score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
 
         # Strict calibration gate: unrelated chitchat returns 0 hits
-        if score >= min_sim and (salience_max >= 0.15 or dense_sim >= max(min_sim, 0.30)):
+        if score >= min_sim and (salience_max >= 0.15 or (w_matched > 0.0 and dense_sim >= max(min_sim, 0.35))):
             hits.append((score, ep))
 
     hits.sort(key=lambda x: -x[0])
