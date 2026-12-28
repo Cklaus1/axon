@@ -36,7 +36,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU-only guard: must precede torch im
 import torch  # noqa: E402
 assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
 import torch.nn.functional as F  # noqa: E402
-from safetensors.torch import save_file  # noqa: E402
+from safetensors.torch import load_file, save_file  # noqa: E402
 
 from tools.cerestrat.ax_tactical_guard import reference_tactical_guard_tier  # noqa: E402
 from tools.cerestrat.dreamer_core import (  # noqa: E402
@@ -179,6 +179,7 @@ def _train_c4_generation(
     *,
     epochs: int,
     seed: int,
+    lr: float = 3e-3,
 ) -> tuple[float, float]:
     obs_all = torch.stack([r["obs"] for r in replay_rows])
     act_all = torch.tensor([r["act"] for r in replay_rows], dtype=torch.long)
@@ -191,8 +192,8 @@ def _train_c4_generation(
     n = obs_all.shape[0]
     batch_size = min(64, max(8, n))
     n_epochs = max(1, int(epochs))
-    opt = torch.optim.Adam(model.parameters(), lr=3e-3, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_epochs, eta_min=3e-4)
+    opt = torch.optim.Adam(model.parameters(), lr=float(lr), weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_epochs, eta_min=max(1e-4, float(lr) * 0.1))
     ema_enc = copy.deepcopy(model.encoder)
     for p_ema in ema_enc.parameters():
         p_ema.requires_grad_(False)
@@ -251,15 +252,28 @@ def run_connect4_compounding(
     generations: int = 3,
     holdout_pairs: int = 2,
     seed: int = 42,
+    incumbent_ckpt: Path | None = None,
+    red_team_curriculum_boost: int = 0,
 ) -> dict[str, Any]:
     """Run Gen 0 -> Gen N-1 warm-started self-play and grade strictly on UNSEEN holdout seeds."""
     t0 = time.perf_counter()
     torch.manual_seed(int(seed))
+    boost = max(0, int(red_team_curriculum_boost))
     gen_schedules = (
-        (6, 8, 6),    # Gen 0: weak warmstart
-        (16, 24, 16), # Gen 1: self-play + uncertainty oracle relabeling
-        (24, 32, 22), # Gen 2: Hall-of-Fame self-play + deeper oracle
+        (6 + 2 * boost, 8 + 4 * boost, 6),     # Gen 0: warmstart
+        (16 + 4 * boost, 24 + 8 * boost, 16),  # Gen 1: self-play + uncertainty oracle relabeling
+        (24 + 4 * boost, 32 + 8 * boost, 22),  # Gen 2: Hall-of-Fame self-play + deeper oracle
     )
+
+    inc_model: CereStratDreamerNet | None = None
+    if incumbent_ckpt is not None and Path(incumbent_ckpt).is_file():
+        try:
+            cand_inc = CereStratDreamerNet()
+            cand_inc.load_state_dict(load_file(str(incumbent_ckpt)), strict=False)
+            cand_inc.eval()
+            inc_model = cand_inc
+        except Exception:
+            inc_model = None
 
     replay_buffer: list[dict[str, Any]] = []
     hof_models: list[CereStratDreamerNet] = []
@@ -267,8 +281,10 @@ def run_connect4_compounding(
 
     for g in range(max(2, int(generations))):
         eps, o_sims, epochs = gen_schedules[min(g, len(gen_schedules) - 1)]
+        opp_pool = ([inc_model] + hof_models) if inc_model is not None else hof_models
+        eff_gen_idx = g + (1 if inc_model is not None else 0)
         new_rows, relabels = _collect_c4_generation_data(
-            g, hof_models, episodes=eps, oracle_sims=o_sims, seed=seed
+            eff_gen_idx, opp_pool, episodes=eps, oracle_sims=o_sims, seed=seed
         )
         replay_buffer.extend(new_rows)
         # Keep bounded replay window (30% earliest anchor + 70% newest frontier)
@@ -276,8 +292,14 @@ def run_connect4_compounding(
             n_anchor = 450
             replay_buffer = replay_buffer[:n_anchor] + replay_buffer[-(1500 - n_anchor) :]
 
-        model = copy.deepcopy(hof_models[-1]) if hof_models else CereStratDreamerNet()
-        l_start, l_end = _train_c4_generation(model, replay_buffer, epochs=epochs, seed=int(seed) + g * 97)
+        if hof_models:
+            model = copy.deepcopy(hof_models[-1])
+        elif inc_model is not None:
+            model = copy.deepcopy(inc_model)
+        else:
+            model = CereStratDreamerNet()
+        train_lr = 1.5e-3 if inc_model is not None else 3e-3
+        l_start, l_end = _train_c4_generation(model, replay_buffer, epochs=epochs, seed=int(seed) + g * 97, lr=train_lr)
         ckpt_path = Path(ckpt_dir) / f"connect4_gen_{g:03d}.safetensors"
         ckpt_sha = _save_model_safetensors(model, ckpt_path)
         hof_models.append(model)
@@ -294,7 +316,7 @@ def run_connect4_compounding(
             }
         )
 
-    # Strictly UNSEEN holdout round-robin (seeds 10000+) comparing all generations & fixed anchors
+    # Strictly UNSEEN holdout round-robin (seeds 10000+) comparing all generations, fixed anchors & incumbent
     pure_agents = {f"gen_{g}_pure": DualProcessDreamerAgent(hof_models[g], mode="pure_dreamer", dream_sims=14) for g in range(len(hof_models))}
     dual_agents = {
         f"gen_{g}_dual": DualProcessDreamerAgent(
@@ -302,6 +324,10 @@ def run_connect4_compounding(
         )
         for g in range(len(hof_models))
     }
+    if inc_model is not None:
+        dual_agents["incumbent_dual"] = DualProcessDreamerAgent(
+            inc_model, mode="dual_process", dream_sims=14, uncertainty_threshold=0.55, oracle_sims=24
+        )
     players = ["random_baseline", "mcts_12", "mcts_36"] + list(pure_agents.keys()) + list(dual_agents.keys())
 
     matches: list[MatchResult] = []
@@ -361,9 +387,57 @@ def run_connect4_compounding(
             champion_gen = g
         rec["promoted"] = bool(promoted)
 
+    # Direct paired head-to-head match on unseen seeds 15000+ when warm-started from NAS incumbent
+    h2h_vs_incumbent: dict[str, Any] | None = None
+    incumbent_dual_elo: float | None = None
+    if inc_model is not None:
+        incumbent_dual_elo = float(ratings["incumbent_dual"]["elo"])
+        best_cand_agent = dual_agents[f"gen_{champion_gen}_dual"]
+        inc_agent = dual_agents["incumbent_dual"]
+        h2h_pairs = max(2, int(holdout_pairs))
+        wins = draws = losses = 0
+        for k in range(h2h_pairs):
+            for seat_idx in range(2):
+                h_seed = 15_000 + int(seed) * 131 + k * 17 + seat_idx
+                env = ConnectFourEnv()
+                env.reset(seed=h_seed)
+                cand_seat = "p0" if seat_idx == 0 else "p1"
+                plies = 0
+                last_rewards = {"p0": 0.0, "p1": 0.0}
+                while not env.is_terminal():
+                    ag = env.current_agent()
+                    legal = env.legal_actions(ag)
+                    agent_use = best_cand_agent if ag == cand_seat else inc_agent
+                    act = agent_use.choose_action(env, ag, seed=h_seed * 23 + plies)
+                    if act not in legal:
+                        illegal_total += 1
+                        raise ValueError(f"illegal h2h move {act}")
+                    st = env.step({ag: int(act)})
+                    last_rewards = st.rewards
+                    plies += 1
+                rc = float(last_rewards[cand_seat])
+                ro = float(last_rewards["p1" if cand_seat == "p0" else "p0"])
+                if rc > ro:
+                    wins += 1
+                elif rc < ro:
+                    losses += 1
+                else:
+                    draws += 1
+        total_g = max(1, wins + draws + losses)
+        h2h_vs_incumbent = {
+            "games": total_g,
+            "wins": wins,
+            "draws": draws,
+            "losses": losses,
+            "win_rate": round((wins + 0.5 * draws) / total_g, 4),
+        }
+
     return {
         "domain": "connect4",
         "holdout_seed_base": 10_000,
+        "warm_started": inc_model is not None,
+        "incumbent_dual_elo": incumbent_dual_elo,
+        "h2h_vs_incumbent": h2h_vs_incumbent,
         "generations": gen_records,
         "champion_generation": champion_gen,
         "ratings": ratings,
@@ -390,9 +464,23 @@ def red_deceptive_decoy(obs: dict[str, Any], legal: list[int]) -> int:
     return act if act in legal else 4
 
 
+def red_evalevolve_adaptive(obs: dict[str, Any], legal: list[int]) -> int:
+    """Adversarial red-team co-evolution attacker: pivots onto weakest unshielded target every 2nd step."""
+    budget = int(obs["attack_budget"])
+    if budget < 1:
+        return 4
+    target = int(obs["target_service"])
+    step = int(obs["step"])
+    alt = (target + 2) % 4
+    act = alt if (step % 2 == 1) else target
+    return act if act in legal else 4
+
+
 def _red_action_extended(name: str, obs: dict[str, Any], legal: list[int]) -> int:
     if name == "red_deceptive_decoy":
         return red_deceptive_decoy(obs, legal)
+    if name == "red_evalevolve_adaptive":
+        return red_evalevolve_adaptive(obs, legal)
     return red_policy_action(name, obs, legal)
 
 
@@ -403,6 +491,7 @@ def _train_ops_gen(
     episodes: int,
     epochs: int,
     seed_offset: int,
+    lr: float = 4e-3,
 ) -> tuple[float, float]:
     rng = random.Random(seed_offset)
     obs_l, act_l, tgt_l, val_l, nxt_l = [], [], [], [], []
@@ -439,7 +528,7 @@ def _train_ops_gen(
 
     n = obs_all.shape[0]
     bs = min(64, max(8, n))
-    opt = torch.optim.Adam(model.parameters(), lr=4e-3, weight_decay=1e-4)
+    opt = torch.optim.Adam(model.parameters(), lr=float(lr), weight_decay=1e-4)
     l_start: float | None = None
     l_end = 0.0
     model.train()
@@ -509,23 +598,48 @@ def run_multiagent_coevolution(
     *,
     holdout_eps: int = 3,
     seed: int = 42,
+    incumbent_ckpt: Path | None = None,
+    red_team_curriculum_boost: int = 0,
 ) -> dict[str, Any]:
-    """Co-evolve Blue-Team Belief Dreamer Gen 0 -> Gen 1 against deceptive decoy adversary."""
+    """Co-evolve Blue-Team Belief Dreamer Gen 0 -> Gen 1 (or warm-started Incumbent -> Gen N+1) against deceptive/adaptive red teams."""
     t0 = time.perf_counter()
     torch.manual_seed(int(seed) + 17)
-    all_reds = ("red_focused", "red_adaptive_pivot", "red_stealth_burst", "red_deceptive_decoy")
+    all_reds: tuple[str, ...] = ("red_focused", "red_adaptive_pivot", "red_stealth_burst", "red_deceptive_decoy")
+    if int(red_team_curriculum_boost) > 0:
+        all_reds = all_reds + ("red_evalevolve_adaptive",)
 
-    gen0 = MultiAgentOpsDreamerNet()
-    g0_ls, g0_le = _train_ops_gen(gen0, ("red_focused",), episodes=12, epochs=8, seed_offset=int(seed) * 10)
+    inc_ops: MultiAgentOpsDreamerNet | None = None
+    if incumbent_ckpt is not None and Path(incumbent_ckpt).is_file():
+        try:
+            cand_inc = MultiAgentOpsDreamerNet()
+            cand_inc.load_state_dict(load_file(str(incumbent_ckpt)), strict=False)
+            cand_inc.eval()
+            inc_ops = cand_inc
+        except Exception:
+            inc_ops = None
+
+    gen0 = copy.deepcopy(inc_ops) if inc_ops is not None else MultiAgentOpsDreamerNet()
+    if inc_ops is not None:
+        g0_ls, g0_le = 0.0, 0.0
+    else:
+        g0_ls, g0_le = _train_ops_gen(gen0, ("red_focused",), episodes=12, epochs=8, seed_offset=int(seed) * 10)
     gen0_ckpt = Path(ckpt_dir) / "ops_belief_gen_000.safetensors"
     gen0_sha = _save_model_safetensors(gen0, gen0_ckpt)
 
     gen1 = copy.deepcopy(gen0)
-    g1_ls, g1_le = _train_ops_gen(gen1, all_reds, episodes=36, epochs=22, seed_offset=1000 + int(seed) * 10)
+    g1_lr = 2e-3 if inc_ops is not None else 4e-3
+    g1_ls, g1_le = _train_ops_gen(
+        gen1,
+        all_reds,
+        episodes=36 + 8 * max(0, int(red_team_curriculum_boost)),
+        epochs=22,
+        seed_offset=1000 + int(seed) * 10,
+        lr=g1_lr,
+    )
     gen1_ckpt = Path(ckpt_dir) / "ops_belief_gen_001.safetensors"
     gen1_sha = _save_model_safetensors(gen1, gen1_ckpt)
 
-    defenders = ("static_round_robin", "ops_gen_0", "ops_gen_1")
+    defenders: tuple[str, ...] = ("static_round_robin", "ops_gen_0", "ops_gen_1")
     scores: dict[str, list[float]] = {d: [] for d in defenders}
     agg: dict[str, dict[str, float]] = {
         d: {"sla_violations": 0.0, "throughput": 0.0, "bel_ok": 0.0, "bel_tot": 0.0, "eps": 0.0, "illegal": 0.0}
@@ -595,10 +709,34 @@ def run_multiagent_coevolution(
             or (def_summary["ops_gen_1"]["belief_acc"] or 0.0) > (def_summary["ops_gen_0"]["belief_acc"] or 0.0)
         )
     )
+    h2h_ops: dict[str, Any] | None = None
+    if inc_ops is not None:
+        o_wins = o_ties = o_losses = 0
+        for k in range(n_sc):
+            s1, s0 = scores["ops_gen_1"][k], scores["ops_gen_0"][k]
+            if s1 > s0 + 1e-6:
+                o_wins += 1
+            elif s0 > s1 + 1e-6:
+                o_losses += 1
+            else:
+                o_ties += 1
+        h2h_ops = {
+            "scenarios": n_sc,
+            "wins": o_wins,
+            "ties": o_ties,
+            "losses": o_losses,
+            "win_rate": round((o_wins + 0.5 * o_ties) / max(1, n_sc), 4),
+            "incumbent_belief_acc": def_summary["ops_gen_0"]["belief_acc"],
+            "candidate_belief_acc": def_summary["ops_gen_1"]["belief_acc"],
+        }
+
     illegal_total = int(sum(v["illegal"] for v in agg.values()))
     return {
         "domain": "multiagent_cyber_routing_coevolution",
         "holdout_seed_base": 20_000,
+        "warm_started": inc_ops is not None,
+        "red_pool": list(all_reds),
+        "h2h_vs_incumbent": h2h_ops,
         "generations": [
             {"generation": 0, "loss_start": g0_ls, "loss_end": g0_le, "checkpoint_path": str(gen0_ckpt), "checkpoint_sha256": gen0_sha, **def_summary["ops_gen_0"]},
             {"generation": 1, "loss_start": g1_ls, "loss_end": g1_le, "checkpoint_path": str(gen1_ckpt), "checkpoint_sha256": gen1_sha, "promoted": bool(promoted_g1), **def_summary["ops_gen_1"]},

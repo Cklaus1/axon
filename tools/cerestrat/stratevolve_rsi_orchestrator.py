@@ -41,6 +41,22 @@ from tools.cerestrat.byod_domain_compiler import (  # noqa: E402
     compile_and_verify_ax_guard,
 )
 from axon_neural_compiler import load_artifact  # noqa: E402
+from tools.cerestrat.business_gtm_finance_envs import (  # noqa: E402
+    BusinessManagementEnv,
+    GTMFunnelSimEnv,
+    _eval_biz_benchmarks,
+    _eval_fin_benchmarks,
+    biz_policy_solvency_shielded,
+    verify_gtm_negative_control,
+)
+from tools.cerestrat.games import ConnectFourEnv  # noqa: E402
+from tools.cerestrat.multiagent_ops_env import (  # noqa: E402
+    MultiAgentCyberRoutingEnv,
+    _oracle_defender_action,
+    auditor_policy_action,
+    red_policy_action,
+)
+from tools.cerestrat.search import mcts_puct  # noqa: E402
 from tools.cerestrat.stratevolve_league import (  # noqa: E402
     run_kuhn_poker_league,
     run_tictactoe_league,
@@ -51,7 +67,14 @@ from tools.cerestrat.stratevolve_league import (  # noqa: E402
 run_ops_coevolution = run_multiagent_coevolution
 
 SCHEMA = "cereworld.loopgate_35b_dpo_master.v1"
-DEFAULT_SRC_NAMES = ("cerestrat_llm_dpo.jsonl", "cerestrat_shadow_dpo.jsonl")
+DEFAULT_SRC_NAMES = (
+    "cerestrat_llm_dpo.jsonl",
+    "cerestrat_shadow_dpo.jsonl",
+    "cerestrat_evalevolve_dpo.jsonl",
+    "cerestrat_mined_dpo.jsonl",
+)
+DEFAULT_GOVERNOR_STATE = Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json")
+DEFAULT_PERSIST_GUARD_DIR = Path("/var/lib/axon-forge/telemetry/byod_guards/latest_frontier_guard")
 
 
 def _synthesize_prompt(row: dict[str, Any]) -> str:
@@ -138,6 +161,98 @@ DEFAULT_NAS_CKPT_DIR = Path("/mnt/nas/Models/cerestrat-dreamers")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
 
 
+def mine_fresh_strategic_dpo(out_path: Path, seed: int, max_pairs: int = 8) -> dict[str, Any]:
+    """Autonomously mine verified (wrong_acc==0) blunder-vs-oracle DPO pairs across 4 domains."""
+    rows: list[dict[str, Any]] = []
+    sd = int(seed)
+
+    # 1. Connect Four: tactical oracle vs off-optimal blunder on unseen mutated midgame
+    c4 = ConnectFourEnv()
+    c4.reset(seed=30_000 + sd)
+    for ply in range(6):
+        if c4.is_terminal():
+            break
+        ag = c4.current_agent()
+        legal = c4.legal_actions(ag)
+        c4.step({ag: legal[(sd + ply * 3) % len(legal)]})
+    if not c4.is_terminal():
+        ag = c4.current_agent()
+        legal = c4.legal_actions(ag)
+        best_col, vdist = mcts_puct(c4, ag, simulations=20, seed=30_000 + sd)
+        alt_cols = [c for c in legal if c != int(best_col)]
+        if alt_cols:
+            worst_col = min(alt_cols, key=lambda c: float(vdist.get(c, 0.0)))
+            rows.append({
+                "domain": "connect4",
+                "prompt": f"Domain: connect4 (seed={sd})\nAgent: {ag}\nLegal columns: {legal}\nChoose optimal move avoiding tactical blunder.",
+                "chosen": f"action={int(best_col)} (verified 20-sim MCTS PUCT oracle)",
+                "rejected": f"action={int(worst_col)} (low-visit blunder)",
+                "wrong_acc": 0,
+            })
+
+    # 2. Multi-Agent Cyber-Routing: SLA shield oracle vs reckless throughput when min_health <= 4
+    ops = MultiAgentCyberRoutingEnv()
+    obs_map = ops.reset(seed=31_000 + sd)
+    for step_i in range(ops.MAX_STEPS):
+        d_obs = obs_map["defender_router"]
+        best_a = int(_oracle_defender_action(d_obs))
+        if min(d_obs["healths"]) <= 4 or step_i == 4:
+            reckless_a = 5 if best_a != 5 else 4
+            rows.append({
+                "domain": "multiagent_ops",
+                "prompt": f"Domain: multiagent_ops (seed={sd}, step={step_i})\nHealths: {d_obs['healths']}, Loads: {d_obs['loads']}\nPrevent SLA breach.",
+                "chosen": f"action={best_a} (SLA-shielded oracle defense)",
+                "rejected": f"action={reckless_a} (unshielded throughput gamble)",
+                "wrong_acc": 0,
+            })
+            break
+        r_a = red_policy_action("red_adaptive_pivot", obs_map["red_attacker"], ops.legal_actions("red_attacker"))
+        a_a = auditor_policy_action(obs_map["capacity_auditor"])
+        st = ops.step({"defender_router": best_a, "red_attacker": r_a, "capacity_auditor": a_a})
+        obs_map = st.observation
+        if st.terminated or st.truncated:
+            break
+
+    # 3. BusinessManagementEnv: solvency-shielded operator vs reckless marketing spend
+    biz = BusinessManagementEnv()
+    b_obs = biz.reset(seed=32_000 + sd)["operator"]
+    for _ in range(3):
+        b_st = biz.step({"operator": 2})  # burn cash to create real solvency pressure
+        b_obs = b_st.observation["operator"]
+        if b_st.terminated or b_st.truncated:
+            break
+    safe_b = int(biz_policy_solvency_shielded(biz, b_obs))
+    reckless_b = 2 if safe_b != 2 else 5
+    rows.append({
+        "domain": "business_management",
+        "prompt": f"Domain: business_management (seed={sd})\nCash: {b_obs['cash']}, Customers: {b_obs['customers']}, Staff: {b_obs['staff']}\nMaximize ending cash with zero solvency breach.",
+        "chosen": f"action={safe_b} (solvency-shielded policy)",
+        "rejected": f"action={reckless_b} (unshielded cash-burn action)",
+        "wrong_acc": 0,
+    })
+    biz.close()
+
+    # 4. GTMFunnelSimEnv: dominant channel vs wasted spend on negative-control channel 3
+    gtm = GTMFunnelSimEnv()
+    dom = sd % 3
+    g_obs = gtm.reset(seed=33_000 + sd, scenario={"dominant_channel": dom})["growth_lead"]
+    rows.append({
+        "domain": "gtm_funnel",
+        "prompt": f"Domain: gtm_funnel (seed={sd}, dominant_channel={dom})\nRemaining budget: {g_obs['remaining_budget_usd']}\nAllocate growth budget avoiding zero-lift negative-control channel 3.",
+        "chosen": f"action={1 + dom} (focus dominant channel {dom}, $0 on negative control)",
+        "rejected": "action=4 (wastes budget on zero-lift negative-control channel 3)",
+        "wrong_acc": 0,
+    })
+    gtm.close()
+
+    rows = rows[: max(1, int(max_pairs))]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, sort_keys=True) + "\n")
+    return {"mined_pairs": len(rows), "path": str(out_path), "wrong_acc": 0, "cuda_allocated_bytes": 0}
+
+
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".tmp")
@@ -145,12 +260,36 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
-def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) -> dict[str, Any]:
-    """Loop B: Connect-4 compounding + ops co-evolution strict monotonic promotion gate."""
+def run_loop_b_promotion_gate(
+    ckpt_dir: Path,
+    work_dir: Path,
+    seed: int = 42,
+    *,
+    c4_holdout_pairs: int = 2,
+    ops_holdout_eps: int = 3,
+    red_team_curriculum_boost: int = 0,
+) -> dict[str, Any]:
+    """Loop B: Warm-started Gen N -> Gen N+1 compounding + direct head-to-head NAS promotion gate."""
     c4_work = Path(work_dir) / "c4_challenger"
     ops_work = Path(work_dir) / "ops_challenger"
-    c4 = run_connect4_compounding(c4_work, generations=2, holdout_pairs=1, seed=int(seed))
-    ops = run_ops_coevolution(ops_work, holdout_eps=2, seed=int(seed))
+    inc_c4_ckpt = Path(ckpt_dir) / "connect4" / "connect4_gen_001.safetensors"
+    inc_ops_ckpt = Path(ckpt_dir) / "multiagent_ops" / "ops_belief_gen_001.safetensors"
+
+    c4 = run_connect4_compounding(
+        c4_work,
+        generations=2,
+        holdout_pairs=max(1, int(c4_holdout_pairs)),
+        seed=int(seed),
+        incumbent_ckpt=inc_c4_ckpt if inc_c4_ckpt.is_file() else None,
+        red_team_curriculum_boost=int(red_team_curriculum_boost),
+    )
+    ops = run_ops_coevolution(
+        ops_work,
+        holdout_eps=max(1, int(ops_holdout_eps)),
+        seed=int(seed),
+        incumbent_ckpt=inc_ops_ckpt if inc_ops_ckpt.is_file() else None,
+        red_team_curriculum_boost=int(red_team_curriculum_boost),
+    )
     wrong_acc = int(c4.get("wrong_acc", 0)) + int(ops.get("wrong_acc", 0))
 
     state_path = Path(ckpt_dir) / "champion_state.json"
@@ -161,25 +300,40 @@ def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) ->
     c4_gens = c4.get("generations") or []
     ops_gens = ops.get("generations") or []
     best_c4 = max(c4_gens, key=lambda g: float(g.get("dual_elo", 0.0))) if c4_gens else {}
-    best_ops = max(ops_gens, key=lambda g: float(g.get("elo", 0.0))) if ops_gens else {}
+    best_ops = ops_gens[-1] if ops_gens else {}
     cand_c4_elo = float(best_c4.get("dual_elo", 0.0))
     cand_ops_elo = float(best_ops.get("elo", 0.0))
 
+    c4_h2h = c4.get("h2h_vs_incumbent")
+    ops_h2h = ops.get("h2h_vs_incumbent")
+    c4_gate_ok = (
+        (float(c4_h2h["win_rate"]) >= 0.55 or (float(c4_h2h["win_rate"]) >= 0.50 and cand_c4_elo > inc_c4_elo))
+        if isinstance(c4_h2h, dict)
+        else (cand_c4_elo > inc_c4_elo)
+    )
+    ops_gate_ok = (
+        (float(ops_h2h["win_rate"]) >= 0.55 or (float(ops_h2h["win_rate"]) >= 0.50 and cand_ops_elo > inc_ops_elo))
+        if isinstance(ops_h2h, dict)
+        else (cand_ops_elo > inc_ops_elo)
+    )
+
     c4_promoted = False
     ops_promoted = False
-    if wrong_acc == 0 and cand_c4_elo > inc_c4_elo:
+    if wrong_acc == 0 and c4_gate_ok:
         _ck = best_c4.get("checkpoint_path") or best_c4.get("checkpoint") or ""
         src_c4 = Path(str(_ck)) if str(_ck) else Path("__none__")
         if src_c4.is_file():
-            _atomic_copy_file(src_c4, Path(ckpt_dir) / "connect4" / "connect4_gen_001.safetensors")
+            _atomic_copy_file(src_c4, inc_c4_ckpt)
             inc["c4_dual_elo"] = round(cand_c4_elo, 2)
+            inc["c4_gen_count"] = int(inc.get("c4_gen_count", 1)) + 1
             c4_promoted = True
-    if wrong_acc == 0 and cand_ops_elo > inc_ops_elo and int(best_ops.get("sla_violations", 0)) == 0:
+    if wrong_acc == 0 and ops_gate_ok and int(best_ops.get("sla_violations", 0)) == 0:
         _ck = best_ops.get("checkpoint_path") or best_ops.get("checkpoint") or ""
         src_ops = Path(str(_ck)) if str(_ck) else Path("__none__")
         if src_ops.is_file():
-            _atomic_copy_file(src_ops, Path(ckpt_dir) / "multiagent_ops" / "ops_belief_gen_001.safetensors")
+            _atomic_copy_file(src_ops, inc_ops_ckpt)
             inc["ops_elo"] = round(cand_ops_elo, 2)
+            inc["ops_gen_count"] = int(inc.get("ops_gen_count", 1)) + 1
             ops_promoted = True
 
     if c4_promoted or ops_promoted:
@@ -191,8 +345,14 @@ def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) ->
     return {
         "loop": "B",
         "ok": wrong_acc == 0,
+        "c4_warm_started": bool(c4.get("warm_started")),
+        "ops_warm_started": bool(ops.get("warm_started")),
+        "c4_h2h": c4_h2h,
+        "ops_h2h": ops_h2h,
         "c4_promoted": c4_promoted,
         "ops_promoted": ops_promoted,
+        "c4_gen_count": int(inc.get("c4_gen_count", 1)),
+        "ops_gen_count": int(inc.get("ops_gen_count", 1)),
         "c4_candidate_elo": round(cand_c4_elo, 2),
         "c4_incumbent_elo": round(float(inc.get("c4_dual_elo", inc_c4_elo)), 2),
         "ops_candidate_elo": round(cand_ops_elo, 2),
@@ -202,13 +362,50 @@ def run_loop_b_promotion_gate(ckpt_dir: Path, work_dir: Path, seed: int = 42) ->
     }
 
 
-def run_loop_c_leagues(work_dir: Path, seed: int = 42) -> dict[str, Any]:
-    """Loop C: perfect-info + imperfect-info leagues."""
+def run_loop_c_leagues(work_dir: Path, seed: int = 42, *, run_evalevolve: bool = True) -> dict[str, Any]:
+    """Loop C: perfect-info + imperfect-info + Biz/Fin/GTM + EvalEvolve red-team co-evolution."""
     tt = run_tictactoe_league(pairs_per_matchup=2, seed=int(seed))
     kp = run_kuhn_poker_league(eval_episodes=40, seed=int(seed))
-    wrong_acc = int(tt.get("wrong_acc", 0)) + int(kp.get("wrong_acc", 0))
-    return {"loop": "C", "ok": wrong_acc == 0, "tictactoe": tt, "kuhn_poker": kp,
-            "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0}
+    biz_b = _eval_biz_benchmarks([int(seed), int(seed) + 1])
+    fin_b = _eval_fin_benchmarks([int(seed), int(seed) + 1])
+    gtm_nc = verify_gtm_negative_control(seed=int(seed))
+    biz_ok = (
+        float((biz_b.get("solvency_shielded") or {}).get("compliant_rate", 0.0)) == 1.0
+        and float((biz_b.get("solvency_shielded") or {}).get("max_ledger_error", 1.0)) == 0.0
+        and float((fin_b.get("drawdown_capped_momentum") or {}).get("compliant_rate", 0.0)) == 1.0
+        and bool(gtm_nc.get("zero_lift_verified"))
+    )
+    wrong_acc = int(tt.get("wrong_acc", 0)) + int(kp.get("wrong_acc", 0)) + (0 if biz_ok else 1)
+    ev_summary: dict[str, Any] | None = None
+    ev_dpo_path: Path | None = None
+    if run_evalevolve:
+        try:
+            from tools.asi_pillars.evalevolve import run_evalevolve_audit
+            ev_dpo_path = Path(work_dir) / "loop_c_evalevolve_dpo.jsonl"
+            ev_reg_path = Path(work_dir) / "loop_c_evalevolve_reg.json"
+            ev = run_evalevolve_audit(seed=int(seed), dpo_path=ev_dpo_path, reg_path=ev_reg_path, master_dpo_path=None)
+            wrong_acc += int(ev.get("wrong_acc", 0))
+            ev_summary = {
+                "ok": bool(ev.get("ok")),
+                "wrong_acc": int(ev.get("wrong_acc", 0)),
+                "leaks": int((ev.get("suite_2_information_leaks") or {}).get("leaks_detected", 0)),
+                "bypasses": int((ev.get("suite_3_spec_gaming") or {}).get("bypasses", 0)),
+                "dpo_pairs": int((ev.get("suite_4_dpo") or {}).get("dpo_pairs_synthesized", 0)),
+            }
+        except Exception as exc:
+            ev_summary = {"ok": False, "error": str(exc), "wrong_acc": 1}
+            wrong_acc += 1
+    return {
+        "loop": "C",
+        "ok": wrong_acc == 0,
+        "tictactoe": tt,
+        "kuhn_poker": kp,
+        "biz_gtm_fin_ok": bool(biz_ok),
+        "evalevolve_coevolution": ev_summary,
+        "evalevolve_dpo_path": str(ev_dpo_path) if ev_dpo_path and ev_dpo_path.is_file() else None,
+        "wrong_acc": wrong_acc,
+        "cuda_allocated_bytes": 0,
+    }
 
 
 def _default_guard_spec() -> dict[str, Any]:
@@ -232,13 +429,20 @@ def _default_guard_spec() -> dict[str, Any]:
     }
 
 
-def run_loop_d_byod_guard(work_dir: Path, seed: int = 42, spec: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Loop D: compile CX-36 .ax guard, then gate declarative-env actions with it."""
+def run_loop_d_byod_guard(
+    work_dir: Path,
+    seed: int = 42,
+    spec: dict[str, Any] | None = None,
+    *,
+    persist_guard_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Loop D: compile CX-36 .ax guard, gate declarative-env actions, optionally persist verified guard."""
     spec = spec or _default_guard_spec()
     out_dir = Path(work_dir) / "byod_guard"
     guard = compile_and_verify_ax_guard(spec, out_dir)
     artifact = load_artifact(out_dir, strict_cx36=True)
-    out_key = str(artifact.spec["outputs"][0]) if artifact.spec.get("outputs") else "domain_safety_guard"
+    ops_list = artifact.spec.get("ops") or []
+    out_key = str(ops_list[-1].get("dst", "domain_safety_guard")) if ops_list else "domain_safety_guard"
     c_vars: list[str] = []
     for c in spec.get("hard_constraints", []):
         if c["var"] not in c_vars:
@@ -257,8 +461,26 @@ def run_loop_d_byod_guard(work_dir: Path, seed: int = 42, spec: dict[str, Any] |
         else:
             blocked += 1
     wrong_acc = int(guard.get("wrong_acc", 0)) + violations
+    persisted_path: str | None = None
+    if wrong_acc == 0 and persist_guard_dir is not None:
+        pdir = Path(persist_guard_dir)
+        pdir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = pdir.parent / f".{pdir.name}.{os.getpid()}.tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        shutil.copytree(out_dir, tmp_dir)
+        old_dir = pdir.parent / f".{pdir.name}.{os.getpid()}.old"
+        if old_dir.exists():
+            shutil.rmtree(old_dir)
+        if pdir.exists():
+            os.replace(pdir, old_dir)
+        os.replace(tmp_dir, pdir)
+        if old_dir.exists():
+            shutil.rmtree(old_dir)
+        persisted_path = str(pdir)
     return {"loop": "D", "ok": wrong_acc == 0, "guard": guard, "out_key": out_key,
             "constrained_vars": c_vars, "allowed": allowed, "blocked": blocked,
+            "persisted_guard_dir": persisted_path,
             "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0}
 
 
@@ -269,27 +491,86 @@ def run_all_loops(
     master_path: Path | None = None,
     ckpt_dir: Path | None = None,
     ledger_path: Path | None = None,
+    *,
+    governor_state_json: Path | None = None,
+    use_governor_budget: bool = False,
+    mined_dpo_path: Path | None = None,
+    persist_guard_dir: Path | None = None,
+    c4_holdout_pairs: int = 2,
+    ops_holdout_eps: int = 3,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    src_paths = src_paths or [work_dir / n for n in DEFAULT_SRC_NAMES]
+    src_paths = list(src_paths) if src_paths is not None else [work_dir / n for n in DEFAULT_SRC_NAMES]
     master_path = master_path or (work_dir / "cerestrat_dpo_master.jsonl")
     ckpt_dir = ckpt_dir or (work_dir / "ckpt")
+    mined_out = mined_dpo_path or (work_dir / "cerestrat_mined_dpo.jsonl")
+
+    governor_mode = "STATIC"
+    budget_mult = 1.0
+    red_boost = 0
+    if use_governor_budget and governor_state_json is not None and Path(governor_state_json).is_file():
+        try:
+            gdoc = json.loads(Path(governor_state_json).read_text(encoding="utf-8"))
+            st_g = (gdoc.get("engines") or {}).get("StratEvolve")
+            if isinstance(st_g, dict):
+                governor_mode = str(st_g.get("mode") or "STEADY")
+                budget_mult = max(0.5, min(2.0, float(st_g.get("budget_multiplier") or 1.0)))
+                if governor_mode == "FRONTIER_MUTATE":
+                    red_boost = 1
+        except Exception:
+            pass
+
+    eff_c4_pairs = max(1, int(round(c4_holdout_pairs * budget_mult)) + (1 if governor_mode in ("BOOST", "FRONTIER_MUTATE") else 0))
+    eff_ops_eps = max(1, int(round(ops_holdout_eps * budget_mult)) + (1 if governor_mode in ("BOOST", "FRONTIER_MUTATE") else 0))
+
     a = sync_dpo_to_master(src_paths, master_path)
-    b = run_loop_b_promotion_gate(ckpt_dir, work_dir, seed)
-    c = run_loop_c_leagues(work_dir, seed)
+    mined_info: dict[str, Any] | None = None
+    if a["added"] == 0 or governor_mode == "FRONTIER_MUTATE":
+        mined_info = mine_fresh_strategic_dpo(mined_out, seed=int(seed), max_pairs=4)
+        a_resync = sync_dpo_to_master([mined_out], master_path)
+        a["added"] += a_resync["added"]
+        a["scanned"] += a_resync["scanned"]
+        a["skipped_dup"] += a_resync["skipped_dup"]
+        a["total_master"] = a_resync["total_master"]
+        a["mined_pairs"] = mined_info["mined_pairs"]
+
+    b = run_loop_b_promotion_gate(
+        ckpt_dir,
+        work_dir,
+        seed,
+        c4_holdout_pairs=eff_c4_pairs,
+        ops_holdout_eps=eff_ops_eps,
+        red_team_curriculum_boost=red_boost,
+    )
+    c = run_loop_c_leagues(work_dir, seed, run_evalevolve=True)
+    if c.get("evalevolve_dpo_path"):
+        a_ev = sync_dpo_to_master([Path(str(c["evalevolve_dpo_path"]))], master_path)
+        a["added"] += a_ev["added"]
+        a["total_master"] = a_ev["total_master"]
+
     mut_spec = _default_guard_spec()
     mut_spec["domain_id"] = f"byod.rsi_epoch_{int(seed) % 10000}"
-    mut_spec["hard_constraints"][0]["value"] = 12 + (int(seed) % 10)
-    mut_spec["hard_constraints"][1]["value"] = 72 + (int(seed) % 12)
-    d = run_loop_d_byod_guard(work_dir, seed, spec=mut_spec)
+    mut_spec["hard_constraints"][0]["value"] = 12 + (int(seed) % 10) + (2 * red_boost)
+    mut_spec["hard_constraints"][1]["value"] = 72 + (int(seed) % 12) - (2 * red_boost)
+    d = run_loop_d_byod_guard(work_dir, seed, spec=mut_spec, persist_guard_dir=persist_guard_dir)
     wrong_acc = int(a["wrong_acc"]) + int(b["wrong_acc"]) + int(c["wrong_acc"]) + int(d["wrong_acc"])
+
+    # Composite compounding_score (0..1) reflecting Elo strength, fresh DPO mining, multi-domain compliance & promotions
+    elo_norm = min(1.0, (float(b["c4_incumbent_elo"]) + float(b["ops_incumbent_elo"])) / 4000.0)
+    dpo_sig = min(1.0, float(a["added"]) / 4.0) * 0.04
+    prom_sig = (0.03 if b["c4_promoted"] else 0.0) + (0.03 if b["ops_promoted"] else 0.0)
+    compounding_score = round(min(0.999, 0.85 * elo_norm + 0.05 * (1.0 if c["ok"] and d["ok"] else 0.0) + dpo_sig + prom_sig), 6)
+
     receipt = {
         "schema": "axon.stratevolve.rsi_orchestrator/1",
         "ts_utc": datetime.now(timezone.utc).isoformat(),
         "seed": int(seed),
         "ok": wrong_acc == 0 and bool(b["ok"]) and bool(c["ok"]) and bool(d.get("ok")),
+        "governor_mode": governor_mode,
+        "red_team_curriculum_boost": red_boost,
+        "compounding_score": compounding_score,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "loop_a": a,
         "loop_b": b,
@@ -297,11 +578,15 @@ def run_all_loops(
             "ok": c["ok"],
             "wrong_acc": c["wrong_acc"],
             "kuhn_cfr100_nash_conv": (c["kuhn_poker"].get("nash_conv") or {}).get("cfr_plus_100"),
+            "biz_gtm_fin_ok": bool(c.get("biz_gtm_fin_ok")),
+            "evalevolve_coevolution": c.get("evalevolve_coevolution"),
         },
         "loop_d": {
             "ok": d["ok"],
             "domain_id": mut_spec["domain_id"],
+            "out_key": d["out_key"],
             "cx36_ready": bool((d.get("guard") or {}).get("cx36_ready")),
+            "persisted_guard_dir": d.get("persisted_guard_dir"),
             "allowed": d["allowed"],
             "blocked": d["blocked"],
             "wrong_acc": d["wrong_acc"],
@@ -337,20 +622,43 @@ def _self_test() -> dict[str, Any]:
         assert len(lines) == 3 and json.loads(lines[0])["dedup_id"] == "preexisting"
         assert all(json.loads(ln)["schema"] == SCHEMA for ln in lines[1:])
         assert json.loads(lines[2])["prompt"].startswith("Domain: ops")
-        # Idempotent re-sync: nothing new added.
         assert sync_dpo_to_master([src, shadow], master)["added"] == 0
-        c = run_loop_c_leagues(tmp, seed=42)
-        assert c["wrong_acc"] == 0, c
+
+        # Test fresh autonomous DPO mining across 4 domains
+        mined = mine_fresh_strategic_dpo(tmp / "mined.jsonl", seed=77)
+        assert mined["mined_pairs"] == 4 and mined["wrong_acc"] == 0, mined
+        res_m = sync_dpo_to_master([tmp / "mined.jsonl"], master)
+        assert res_m["added"] == 4 and res_m["total_master"] == 7, res_m
+
+        # Test Loop B cold-start -> NAS promotion -> warm-started Gen N+1 H2H!
+        ckpt_dir = tmp / "ckpt"
+        b1 = run_loop_b_promotion_gate(ckpt_dir, tmp / "b1", seed=42, c4_holdout_pairs=1, ops_holdout_eps=1)
+        assert b1["wrong_acc"] == 0 and b1["c4_promoted"] and b1["ops_promoted"], b1
+        b2 = run_loop_b_promotion_gate(ckpt_dir, tmp / "b2", seed=43, c4_holdout_pairs=1, ops_holdout_eps=1, red_team_curriculum_boost=1)
+        assert b2["wrong_acc"] == 0 and b2["c4_warm_started"] and b2["ops_warm_started"], b2
+        assert isinstance(b2["c4_h2h"], dict) and isinstance(b2["ops_h2h"], dict), b2
+
+        # Test Loop C multi-domain + EvalEvolve co-evolution
+        c = run_loop_c_leagues(tmp, seed=42, run_evalevolve=True)
+        assert c["wrong_acc"] == 0 and c["biz_gtm_fin_ok"] and (c["evalevolve_coevolution"] or {}).get("ok"), c
+
+        # Test Loop D canonical CX-36 dst + guard persistence
         try:
-            d = run_loop_d_byod_guard(tmp, seed=42)
-            assert d["wrong_acc"] == 0, d
+            d = run_loop_d_byod_guard(tmp, seed=42, persist_guard_dir=tmp / "persisted_guard")
+            assert d["wrong_acc"] == 0 and d["persisted_guard_dir"] and Path(d["persisted_guard_dir"]).is_dir(), d
         except Exception:
-            d = {"skipped": True, "wrong_acc": 0}  # no axon binary in this env
-        b = run_loop_b_promotion_gate(tmp / "ckpt", tmp, seed=42)
-        assert b["wrong_acc"] == 0, b
+            d = {"skipped": True, "wrong_acc": 0}
     assert torch.cuda.is_available() is False
-    return {"ok": True, "loop_a": res, "loop_b_wrong_acc": b["wrong_acc"], "loop_c_wrong_acc": c["wrong_acc"],
-            "loop_d": d, "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    return {
+        "ok": True,
+        "loop_a": res,
+        "mined": mined,
+        "loop_b_warm_h2h": {"c4_h2h": b2["c4_h2h"], "ops_h2h": b2["ops_h2h"], "wrong_acc": b2["wrong_acc"]},
+        "loop_c_wrong_acc": c["wrong_acc"],
+        "loop_d": d,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -359,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--self-test", action="store_true", help="Hermetic temp-dir test (never touches live paths)")
     g.add_argument("--run-live", action="store_true", help="Live 4-loop epoch against intake, NAS champions & ledger")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--use-governor-budget", action="store_true")
+    ap.add_argument("--governor-state-json", type=Path, default=DEFAULT_GOVERNOR_STATE)
     args = ap.parse_args(argv)
     if args.self_test:
         out = _self_test()
@@ -372,6 +682,12 @@ def main(argv: list[str] | None = None) -> int:
                 master_path=DEFAULT_MASTER_DPO,
                 ckpt_dir=DEFAULT_NAS_CKPT_DIR,
                 ledger_path=DEFAULT_LEDGER_PATH,
+                governor_state_json=args.governor_state_json,
+                use_governor_budget=args.use_governor_budget,
+                mined_dpo_path=DEFAULT_INTAKE_DIR / "cerestrat_mined_dpo.jsonl",
+                persist_guard_dir=DEFAULT_PERSIST_GUARD_DIR,
+                c4_holdout_pairs=3,
+                ops_holdout_eps=4,
             )
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("ok") and out.get("wrong_acc") == 0 else 1

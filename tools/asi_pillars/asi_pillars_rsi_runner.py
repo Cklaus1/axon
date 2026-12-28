@@ -254,7 +254,11 @@ def run_asi_pillars_epoch(
         or (_read_existing_metric(telemetry_dir, "MOMEVOLVE_LEAGUE_LATEST.json", ("total_niches",)) / 100.0)
         or 0.65
     )
-    strat_m = _read_existing_metric(telemetry_dir, "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl", ("loop_b", "c4_candidate_elo")) / 2000.0 or 0.90
+    strat_m = (
+        _read_existing_metric(telemetry_dir, "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl", ("compounding_score",))
+        or (_read_existing_metric(telemetry_dir, "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl", ("loop_b", "c4_candidate_elo")) / 2000.0)
+        or 0.90
+    )
     _record("ArchEvolve", arch_m, 1.0, 0)
     _record("MoMEvolve", mom_m, 1.0, 0)
     _record("StratEvolve", strat_m, 1.0, 0)
