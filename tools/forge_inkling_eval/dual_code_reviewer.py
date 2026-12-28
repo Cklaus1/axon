@@ -563,6 +563,21 @@ def evaluate_smallmodel_fastpath(
                 "reasons": [],
                 "critic": "archevolve_prm_verifier",
             }
+        try:
+            _l39_auc = float(calibrated_prm_meta.get("l39_val_auc") or 0.0)
+            _l39_ece = float(calibrated_prm_meta.get("l39_val_ece") if calibrated_prm_meta.get("l39_val_ece") is not None else 1.0)
+            _l39_prob = float(calibrated_prm_meta.get("l39_hidden_prob") or 0.0)
+        except (TypeError, ValueError):
+            _l39_auc, _l39_ece, _l39_prob = 0.0, 1.0, 0.0
+        if math.isfinite(_l39_auc) and _l39_auc >= 0.90 and math.isfinite(_l39_ece) and _l39_ece <= 0.08 and math.isfinite(_l39_prob) and _l39_prob >= 0.95 and math.isfinite(_prob) and _prob >= 0.50:
+            audit_sampled = (int(hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()[:8], 16) % 10) == 0
+            return {
+                "eligible": True,
+                "applied": bool(fastpath_enabled and not audit_sampled),
+                "audit_sampled": audit_sampled,
+                "reasons": [],
+                "critic": "l39_hidden_prm_consensus",
+            }
 
     active_cal = (
         calibration_report.get("active_version_smallmodel_shadow")
@@ -2096,6 +2111,23 @@ class _SelfTest(unittest.TestCase):
         r_forbid = evaluate_smallmodel_fastpath(diff_text="+++ b/tools/forge_inkling_eval/dual_code_reviewer.py\n+x=1\n", static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
         self.assertFalse(r_forbid["eligible"])
 
+    def test_l39_hidden_prm_consensus_fastpath(self) -> None:
+        diff = "+++ b/tools/x.py\n@@ -1 +1 @@\n+x = 1\n"
+        ok_meta = {"available": True, "val_auc": 0.74, "val_ece": 0.05, "prob": 0.70,
+                   "l39_val_auc": 0.96, "l39_val_ece": 0.04, "l39_hidden_prob": 0.99}
+        r = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": True},
+                                         smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=ok_meta)
+        self.assertTrue(r["eligible"])
+        self.assertEqual(r["critic"], "l39_hidden_prm_consensus")
+        bad = dict(ok_meta); bad["l39_val_ece"] = 0.15
+        r2 = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": True},
+                                          smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=bad)
+        self.assertFalse(r2["eligible"] and r2["critic"] == "l39_hidden_prm_consensus")
+        r3 = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": False},
+                                          smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=ok_meta)
+        self.assertFalse(r3["eligible"])
+        self.assertNotEqual(r3["critic"], "l39_hidden_prm_consensus")
+
     def test_resolve_smallmodel_fastpath_auto_mode(self) -> None:
         """Hermetic: resolve_smallmodel_fastpath_enabled auto-mode and gate interaction."""
         # 1. Explicit allow_smallmodel_fastpath overrides env
@@ -2615,7 +2647,7 @@ class _SelfTest(unittest.TestCase):
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--self-test", "--selftest", dest="self_test", action="store_true")
     ap.add_argument("--diff-file", default=None, help="Path to git diff file (or - for stdin)")
     ap.add_argument("--summary", default="", help="Test summary")
     ap.add_argument("--fusen-endpoint", default=DEFAULT_FUSEN_ENDPOINT)
