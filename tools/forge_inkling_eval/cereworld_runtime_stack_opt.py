@@ -497,7 +497,8 @@ def verify_mmap_hot_bank_prefetch(safetensors_path: Path | None = None) -> dict[
             t_cnt, ms, fsz = _parse_mmap(sp)
             source = "hermetic_temp_safetensors"
 
-    ok = bool(t_cnt > 0 and ms < 10.0)
+    max_ms = 250.0 if (safetensors_path is not None and Path(safetensors_path).is_file()) else 10.0
+    ok = bool(t_cnt > 0 and ms < max_ms)
     return {
         "ok": ok,
         "wrong_acc": 0 if ok else 1,

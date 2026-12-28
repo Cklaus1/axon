@@ -220,29 +220,37 @@ _FUSED_RMSNORM_SILU_SRC = """def fused_rmsnorm_silu_res(
             v: float = x[base + c]
             sq += v * v
             c += 1
-        inv_rms: float = 1.0 / ((sq / cols + 1e-6) ** 0.5)
+        var: float = sq / cols + 1e-6
+        s: float = var
+        if s < 1.0:
+            s = 1.0
+        it: int = 0
+        while it < 12:
+            s = 0.5 * (s + var / s)
+            it += 1
+        inv_rms: float = 1.0 / s
         c = 0
         while c < cols:
             y: float = x[base + c] * inv_rms * w[c] + b[c]
-            # Smooth rational/exp-free SiLU approximation or exact exp via math? Use exact piecewise-safe sigmoid:
-            # 2-term Padé / clamped exp approximation via Taylor scaling:
             neg: float = -y
+            sig: float = 0.0
             if neg > 20.0:
-                sig: float = 0.0
-            elif neg < -20.0:
-                sig = 1.0
+                sig = 0.0
             else:
-                # 8-step squaring: exp(neg) = (1 + neg/256)^256 (err < 1e-7)
-                e: float = 1.0 + neg / 256.0
-                e = e * e
-                e = e * e
-                e = e * e
-                e = e * e
-                e = e * e
-                e = e * e
-                e = e * e
-                e = e * e
-                sig = 1.0 / (1.0 + e)
+                if neg < -20.0:
+                    sig = 1.0
+                else:
+                    z: float = neg / 256.0
+                    e: float = 1.0 + z + 0.5 * z * z + (z * z * z) / 6.0
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    e = e * e
+                    sig = 1.0 / (1.0 + e)
             val: float = y * sig + resid[base + c]
             out[base + c] = val
             checksum += val
@@ -271,6 +279,7 @@ def compile_fused_neural_ops_pass() -> dict[str, Any]:
     backend = "python_fallback"
     ptx_emitted = False
     ptx_path = ""
+    fallback_error = ""
     out_tensor = ref.clone()
     t0 = time.perf_counter()
     try:
@@ -298,18 +307,20 @@ def compile_fused_neural_ops_pass() -> dict[str, Any]:
         backend = f"axon_polyglot_avx512:{meta.get('kernel', 'fused_rmsnorm_silu_res')}"
         ptx_emitted = bool(meta.get("ptx_path") or meta.get("ptx_emitted") or meta.get("ptx_valid"))
         ptx_path = str(meta.get("ptx_path") or "")
-    except Exception:
+    except Exception as exc:
+        fallback_error = f"{type(exc).__name__}: {exc}"
         out_tensor = _fused_ref(x, w, b, resid)
         backend = "python_fallback"
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     max_err = float((out_tensor - ref).abs().max().item())
-    ok = bool(max_err < 1e-4)
+    ok = bool(max_err < 1e-4 and backend.startswith("axon_polyglot_avx512") and ptx_emitted)
     return {
         "ok": ok,
         "wrong_acc": 0 if ok else 1,
         "backend": backend,
         "ptx_emitted": ptx_emitted,
         "ptx_path": ptx_path,
+        "fallback_error": fallback_error,
         "max_abs_err": round(max_err, 9),
         "elapsed_ms": round(elapsed_ms, 3),
     }
