@@ -121,6 +121,8 @@ def canonical_niche(module_id: str, capabilities: list[str]) -> str:
 
     if mid.startswith("archevolve."):
         tail = module_id.split(".")[-1].lower()
+        if "macro" in mid or "champion_genome" in tail:
+            return "archevolve:macro_genome"
         if any(k in tail for k in ("world", "niagara", "ik_physics", "rigging", "geom_3d", "gfx", "vla_motor", "pde")):
             return "archevolve:world_3d_physics"
         if any(k in tail for k in ("diffusion", "sensory", "dit", "temporal_video")):
@@ -1152,6 +1154,7 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
             ("strategic_bank", ["specialist_bank:compact", "specialist_bank"], True, "strategic_planning"),
             ("knowledge", ["engram_knowledge"], False, "unified_cognitive_catalog"),
             ("game_dreamer", ["game_dreamer:compact", "game_dreamer", "game_dreamer:frontier"], False, None),
+            ("macro_genome", ["archevolve:macro_genome", "archevolve:llm_router_attn", "archevolve:general"], False, "champion_genome"),
         ],
     }
 
@@ -1662,6 +1665,7 @@ def run_self_test() -> int:
             )
             _add("nas.vla.gr00t", ["category:robotics_vla"], 3000.0)
             _add("archevolve.stage4.world_prh_jepa", ["archevolve"], 2.0)
+            _add("archevolve.macro.champion_genome_v1", ["archevolve", "macro_genome"], 0.1, extra_prov={"heldout_solve_rate": 0.992})
             _add("archevolve.stage4.axon_niagara_ik_physics_champion", ["archevolve"], 2.5)
             _add("nas.audio.whisper", ["category:audio_speech"], 800.0, art=str(vis_dir))
         finally:
@@ -1706,8 +1710,9 @@ def run_self_test() -> int:
         assert "Strategic_Planning_FullStack" in res["tier2_profiles"]
         assert "CereWorld_V4_Sovereign_5Ring" in res["tier2_profiles"]
         cw5 = res["tier2_profiles"]["CereWorld_V4_Sovereign_5Ring"]
-        assert cw5["slot_count"] == 7 and cw5["target_slot_count"] == 7, cw5
+        assert cw5["slot_count"] == 8 and cw5["target_slot_count"] == 8, cw5
         assert cw5["slots"]["cognitive_os"]["module_id"] == "asi.cogevolve.cognitive_os_champion", cw5["slots"]
+        assert cw5["slots"]["macro_genome"]["module_id"] == "archevolve.macro.champion_genome_v1", cw5["slots"]
         assert cw5["slots"]["frontier_chimera"]["module_id"] == "mom.chimera.uncensored_consensus_smelted_v1", cw5["slots"]
         assert cw5["slots"]["strategic_bank"]["quality"] > 0.99, cw5["slots"]
         assert cw5["slots"]["core"]["quality"] == 0.985, cw5["slots"]
