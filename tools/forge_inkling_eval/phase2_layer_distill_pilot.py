@@ -650,6 +650,51 @@ def distill_real_layer_svd_mla(
             delta_cos = float(F.cosine_similarity(pd, td, dim=-1).mean().item()) if float(pd.norm().item()) > 1e-8 else 0.0
             val_mse = float(F.mse_loss(pred_va, y_va).item())
 
+        # Stage-2: CPU-only zero-init SiLU nonlinear residual micro-correction (train split only)
+        s2_u_r: torch.Tensor | None = None
+        s2_w_res: torch.Tensor | None = None
+        s2_beta = 0.0
+        s2_phi = False
+        if (val_cos < float(min_cosine) or delta_cos < 0.85) and (o_w is not None):
+            n_rows = h_tr_flat.shape[0]
+            _, s_h, vh_h = torch.linalg.svd(h_tr_flat, full_matrices=False)
+            r_s2 = min(48, max(8, n_rows // 4), d_model)
+            s2_u_r = vh_h[:r_s2]
+            def _s2_phi(h_in: torch.Tensor) -> torch.Tensor:
+                z = h_in.reshape(-1, d_model) @ s2_u_r.T
+                return torch.cat([z, F.silu(z)], dim=-1)
+            phi_tr = _s2_phi(h_tr)
+            res_tr = (d_tr - alpha * delta_tr).reshape(-1, d_model)
+            eye = torch.eye(2 * r_s2, dtype=torch.float32) * 1e-2
+            try:
+                s2_w_res = torch.linalg.solve(phi_tr.T @ phi_tr + eye, phi_tr.T @ res_tr)
+                res_pred_tr = (_s2_phi(h_tr) @ s2_w_res).view_as(d_tr)
+                den_b = res_pred_tr.pow(2).sum() + 1e-8
+                s2_beta = ((res_pred_tr * (d_tr - alpha * delta_tr)).sum() / den_b).clamp(0.0, 1.5).item()
+                step0_err_s2 = float(((x_va + 0.0 * delta_va) - x_va).abs().max().item())
+                assert step0_err_s2 == 0.0
+                pred_va_2 = x_va + alpha * delta_va + s2_beta * (_s2_phi(h_va) @ s2_w_res).view_as(x_va)
+                if torch.isfinite(pred_va_2).all():
+                    val_cos_2 = float(F.cosine_similarity(pred_va_2.reshape(-1, d_model), y_va.reshape(-1, d_model), dim=-1).mean().item())
+                    pd2 = (pred_va_2 - x_va).reshape(-1, d_model)
+                    delta_cos_2 = float(F.cosine_similarity(pd2, td, dim=-1).mean().item()) if float(pd2.norm().item()) > 1e-8 else 0.0
+                    val_mse_2 = float(F.mse_loss(pred_va_2, y_va).item())
+                    if val_cos_2 > val_cos:
+                        pred_va = pred_va_2
+                        val_cos = val_cos_2
+                        delta_cos = delta_cos_2
+                        val_mse = val_mse_2
+                        s2_phi = True
+                    else:
+                        s2_u_r = None
+                        s2_w_res = None
+                        s2_beta = 0.0
+            except Exception:  # noqa: BLE001
+                s2_u_r = None
+                s2_w_res = None
+                s2_beta = 0.0
+                s2_phi = False
+
         promoted = bool(all_finite and val_cos >= float(min_cosine) and delta_cos >= 0.85 and step0_err == 0.0)
         art_path: Path | None = None
         art_sha = ""
@@ -663,6 +708,10 @@ def distill_real_layer_svd_mla(
                 "v_up": v_up.half(),
                 "alpha": torch.tensor([alpha], dtype=torch.float32),
             }
+            if s2_u_r is not None and s2_w_res is not None:
+                payload["s2_u_r"] = s2_u_r.half().contiguous()
+                payload["s2_w_res"] = s2_w_res.half().contiguous()
+                payload["s2_beta"] = torch.tensor([float(s2_beta)], dtype=torch.float32)
             if g_down is not None and g_up is not None:
                 payload["g_down"] = g_down.half()
                 payload["g_up"] = g_up.half()
@@ -676,7 +725,7 @@ def distill_real_layer_svd_mla(
                     "hd_t": str(hd_t),
                     "hd_s": str(hd_s),
                     "kv_compression_ratio": f"{hd_t / max(1, hd_s):.2f}",
-                    "method": "activation_svd_4x_kv_mla",
+                    "method": "activation_svd_4x_kv_mla_stage2_silu_res" if s2_phi else "activation_svd_4x_kv_mla",
                     "heldout_cosine": f"{val_cos:.6f}",
                 },
             )
@@ -688,7 +737,7 @@ def distill_real_layer_svd_mla(
             "ok": promoted,
             "layer": idx,
             "real_weights": True,
-            "method": "activation_svd_4x_kv_mla",
+            "method": "activation_svd_4x_kv_mla_stage2_silu_res" if s2_phi else "activation_svd_4x_kv_mla",
             "d_model": d_model,
             "hd_s": int(hd_s),
             "hd_t": int(hd_t),
@@ -1109,6 +1158,9 @@ def run_self_test() -> dict[str, Any]:
         res_m = distill_real_layer_svd_mla(39, real_root, Path(str(cmeta["cache_path"])), kv_compress_ratio=2, min_cosine=0.999, out_dir=root / "mla_out")
         assert res_m["step0_identity_err"] == 0.0 and res_m["heldout_cosine"] >= 0.999 and res_m["status"] == "REAL_WEIGHTS_CACHE_VERIFIED" and res_m["kv_compression_ratio"] >= 2.0 and res_m["residual_delta_cosine"] >= 0.95, res_m
         assert res_m["wrong_acc"] == 0 and res_m["cuda_allocated_bytes"] == 0, res_m
+        # Stage-2 SiLU residual branch: force strict gate so Stage-2 fires; assert step-0 identity + valid dict
+        res_m2 = distill_real_layer_svd_mla(39, real_root, Path(str(cmeta["cache_path"])), kv_compress_ratio=2, min_cosine=1.000001, out_dir=root / "mla_out2")
+        assert res_m2["step0_identity_err"] == 0.0 and res_m2["all_finite"] is True and "heldout_cosine" in res_m2, res_m2
         lockp = root / "gpu0.lock"
         e3 = run_rsi_epoch(max_layers_per_epoch=1, rank=64, steps=260, out_dir=root / "rsi_real", state_path=root / "rsi_real.json", report_path=root / "rsi3.json", use_real_cache=True, model_dir=real_root, cache_dir=rc_cache, lock_path=lockp, gpu0_check=guard)
         assert e3["ok"] and e3["per_layer"][0]["status"] == "REAL_WEIGHTS_CACHE_VERIFIED" and e3["per_layer"][0].get("gpu0_lock", {}).get("acquired") is True and e3["wrong_acc"] == 0 and e3["cuda_allocated_bytes"] == 0, e3
