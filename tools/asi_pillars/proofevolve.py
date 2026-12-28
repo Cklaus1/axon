@@ -40,6 +40,7 @@ from axon_neural_compiler import (  # noqa: E402
     BACKEND_RELU_TENSOR,
     compute_cx36_artifact_digest,
     interpret,
+    interpret_batch,
     load_artifact,
     verify_artifact_readiness,
 )
@@ -174,10 +175,10 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
     try:
         if len(inputs) == 1:
             lo, hi = ranges[0]
-            for x in range(int(lo), int(hi) + 1):
-                inp: dict[str, Any] = {inputs[0]: x}
+            inp_list = [{inputs[0]: x} for x in range(int(lo), int(hi) + 1)]
+            outs = interpret_batch(artifact.spec, inp_list)
+            for inp, out in zip(inp_list, outs):
                 pred_ok = predicate(inp)
-                out = interpret(artifact.spec, inp)
                 if out.get(OUT_KEY) == 0 and pred_ok:
                     soundness_violations += 1
                 if out.get(OUT_KEY) == 1 and not pred_ok:
@@ -190,10 +191,13 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
                 total *= (r[1] - r[0] + 1)
             if total <= 50_000:
                 import itertools
-                for vals in itertools.product(*[range(int(lo), int(hi) + 1) for lo, hi in ranges]):
-                    inp = {inputs[i]: vals[i] for i in range(n)}
+                inp_list = [
+                    {inputs[i]: vals[i] for i in range(n)}
+                    for vals in itertools.product(*[range(int(lo), int(hi) + 1) for lo, hi in ranges])
+                ]
+                outs = interpret_batch(artifact.spec, inp_list)
+                for inp, out in zip(inp_list, outs):
                     pred_ok = predicate(inp)
-                    out = interpret(artifact.spec, inp)
                     if out.get(OUT_KEY) == 0 and pred_ok:
                         soundness_violations += 1
                     if out.get(OUT_KEY) == 1 and not pred_ok:
@@ -202,18 +206,19 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
             else:
                 import random
                 rng = random.Random(0xC01B0C + sum(r[0] * 100000 + r[1] for r in ranges))
-                sampled: list[dict[str, Any]] = []
-                for _ in range(1_000):
-                    inp = {inputs[i]: rng.randint(int(r[0]), int(r[1])) for i, r in enumerate(ranges)}
+                inp_list = [
+                    {inputs[i]: rng.randint(int(r[0]), int(r[1])) for i, r in enumerate(ranges)}
+                    for _ in range(1_000)
+                ]
+                outs = interpret_batch(artifact.spec, inp_list)
+                for inp, out in zip(inp_list, outs):
                     pred_ok = predicate(inp)
-                    out = interpret(artifact.spec, inp)
                     if out.get(OUT_KEY) == 0 and pred_ok:
                         soundness_violations += 1
                     if out.get(OUT_KEY) == 1 and not pred_ok:
                         completeness_violations += 1
                     total_cases += 1
-                    sampled.append(inp)
-                total_proved = sum(1 for inp in sampled if predicate(inp))
+                total_proved = sum(1 for inp in inp_list if predicate(inp))
                 inv_count = total_proved
                 valid_count = total_cases
                 wrong_acc = soundness_violations + completeness_violations
@@ -229,13 +234,15 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
     # Adversarial 1000-vector boundary fuzz against compiled module (`run_inputs`)
     try:
         rng = _FuzzLCG(0xC01B0C)
+        fuzz_inputs: list[dict[str, Any]] = []
         for _ in range(1000):
             val = {}
             for idx, name in enumerate(inputs):
                 lo, hi = _bounds_of(name)
                 val[name] = int(lo) + rng.randint(0, int(hi) - int(lo))
+            fuzz_inputs.append(val)
+        for val, out in zip(fuzz_inputs, artifact.module.run_inputs_batch(fuzz_inputs)):
             pred = predicate(val)
-            out = artifact.module.run_inputs(val)
             ov = out.get(OUT_KEY, 0) if isinstance(out, dict) else out
             if int(ov) != (1 if pred else 0):
                 wrong_acc += 1

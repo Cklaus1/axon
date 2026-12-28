@@ -357,6 +357,76 @@ def interpret(spec: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     return {out: env[out] for out in spec["outputs"]}
 
 
+_OPMAP: dict[str, int] = {
+    "const": 0, "copy": 1, "not": 2, "and": 3, "or": 4, "xor": 5,
+    "eq": 6, "lt": 7, "le": 8, "gt": 9, "ge": 10, "add": 11, "sub": 12, "select": 13,
+}
+
+
+def interpret_batch(
+    spec: dict[str, Any], inputs_list: list[dict[str, Any]], *, use_native: bool = True
+) -> list[dict[str, Any]]:
+    """Validate the IR once, then evaluate a batch of input dicts. Uses the native
+    scalar-circuit kernel when eligible (all scalar inputs/ops, single output, batch >= 8),
+    falling back to the exact per-item `interpret` on any failure."""
+    if not inputs_list:
+        validate_ir(spec)
+        return []
+    validate_ir(spec)
+    all_scalar = (
+        len(spec["outputs"]) == 1
+        and all(inp["type"]["kind"] in ("bool", "bounded_int", "categorical") for inp in spec["inputs"])
+        and all(op["op"] not in ("fsm_run", "bfs_reachability") for op in spec["ops"])
+    )
+    if use_native and all_scalar and len(inputs_list) >= 8:
+        try:
+            from tools.forge_inkling_eval.axon_polyglot_kernels import neural_ir_eval_batch_native
+
+            slot_of: dict[str, int] = {}
+            for inp in spec["inputs"]:
+                slot_of[inp["name"]] = len(slot_of)
+            for node in spec["ops"]:
+                slot_of[node["dst"]] = len(slot_of)
+            n_slots = len(slot_of)
+            ops_flat: list[int] = []
+            for node in spec["ops"]:
+                opcode = _OPMAP[node["op"]]
+                dst = slot_of[node["dst"]]
+                args = node.get("args", [])
+                if node["op"] == "const":
+                    a0 = int(node["value"])
+                    a1 = 0
+                    a2 = 0
+                else:
+                    a0 = slot_of[args[0]] if args else 0
+                    a1 = slot_of[args[1]] if len(args) >= 2 else 0
+                    a2 = slot_of[args[2]] if len(args) >= 3 else 0
+                ops_flat.extend((opcode, dst, a0, a1, a2))
+            in_slots = [slot_of[inp["name"]] for inp in spec["inputs"]]
+            in_vals_flat: list[int] = []
+            for idx, inp in enumerate(inputs_list):
+                for j, spec_inp in enumerate(spec["inputs"]):
+                    name = spec_inp["name"]
+                    if name not in inp:
+                        raise IRValidationError(f"missing required input {name!r}")
+                    in_vals_flat.append(_validate_runtime_input(inp[name], spec_inp["type"], name))
+            out_name = spec["outputs"][0]
+            out_vals, ret, _ = neural_ir_eval_batch_native(
+                ops_flat, len(spec["ops"]), n_slots, in_slots, in_vals_flat,
+                len(inputs_list), slot_of[out_name],
+                int(spec["bounds"]["min_val"]), int(spec["bounds"]["max_val"]),
+                1 if spec["overflow_policy"] == "clamp" else 0, emit_ptx=False,
+            )
+            if ret < 0:
+                raise IRValidationError(f"overflow in batch item {-1 - ret} under policy='reject'")
+            return [{out_name: int(v)} for v in out_vals]
+        except IRValidationError:
+            raise
+        except Exception:
+            pass
+    return [interpret(spec, inp) for inp in inputs_list]
+
+
 # ---------------------------------------------------------------------------
 # 3. Deterministic Fixed-Weight ReLU / Recurrent Compiler (NC-02..NC-04)
 # ---------------------------------------------------------------------------
@@ -752,6 +822,43 @@ class CompiledNeuralProgram(nn.Module):
             }
 
         return {out: results[out] for out in self.spec["outputs"]}
+
+    @torch.no_grad()
+    def run_inputs_batch(self, inputs_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Batched compiled execution: validates every input, then runs ONE batched
+        tensor forward pass for pure-scalar programs; falls back otherwise."""
+        if not inputs_list:
+            return []
+        if not self.fsm_modules and not self.bfs_modules and self.scalar_circuit.n_slots > 0:
+            validated: list[dict[str, Any]] = []
+            for inputs in inputs_list:
+                ok: dict[str, Any] = {}
+                for inp in self.spec["inputs"]:
+                    name = inp["name"]
+                    if name not in inputs:
+                        raise IRValidationError(f"missing required input {name!r}")
+                    ok[name] = _validate_runtime_input(inputs[name], inp["type"], name)
+                validated.append(ok)
+            states = torch.zeros((len(validated), self.scalar_circuit.n_slots), dtype=torch.float64)
+            for col, name in enumerate(self.scalar_inputs):
+                for r, ok in enumerate(validated):
+                    states[r, self.scalar_circuit.slot_of[name]] = float(ok[name])
+            out_states = self.scalar_circuit(states)
+            results: list[dict[str, Any]] = []
+            lo = int(self.spec["bounds"]["min_val"])
+            hi = int(self.spec["bounds"]["max_val"])
+            for r, ok in enumerate(validated):
+                row = out_states[r]
+                decoded: dict[str, Any] = {}
+                for name, idx in self.scalar_circuit.slot_of.items():
+                    val = int(round(float(row[idx].item())))
+                    if self.spec["overflow_policy"] == "reject" and name not in self.scalar_inputs:
+                        if val < lo or val > hi:
+                            raise IRValidationError(f"compiled output {name}={val} violates [{lo}, {hi}]")
+                    decoded[name] = val
+                results.append({out: decoded[out] for out in self.spec["outputs"]})
+            return results
+        return [self.run_inputs(inp) for inp in inputs_list]
 
 
 @dataclass
