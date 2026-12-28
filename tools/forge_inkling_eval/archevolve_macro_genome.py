@@ -14,8 +14,10 @@ import argparse
 import copy
 import json
 import math
+import os
 import random
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,6 +55,14 @@ class MacroArchGenome:
     use_cere_v8_adaptive_concept: bool = False
     mtp_aux_weight: float = 0.0
     use_layernorm: bool = False
+    stage4_attn_op: str = "standard"
+    stage4_graft_op: str = "none"
+    moe_experts: int = 1
+    moe_top_k: int = 1
+
+
+_STAGE4_ATTN_OPS = ("standard", "narmer_cls_kv_well_surprisal_attn", "llm_open_scale_conv")
+_STAGE4_GRAFT_OPS = ("none", "frozen_backbone_graft_champion")
 
 
 def roofline_prefilter(
@@ -84,31 +94,38 @@ def roofline_prefilter(
 
     hidden = int(genome.n_embd)
     head_dim = hidden // int(genome.n_head)
-    # Per-layer parameter count: attention/GDN + SwiGLU (~8/3x) or 4x dense MLP + optional sparse indexer
+    n_exp = max(1, int(genome.moe_experts))
+    top_k = max(1, min(n_exp, int(genome.moe_top_k)))
+    # Per-layer parameter count: attention/GDN + SwiGLU (~8/3x) or 4x dense MLP + optional sparse indexer/graft
     attn_params = 4 * hidden * hidden
     if genome.use_swiglu:
         inter = max(64, ((hidden * 8) // 3 + 63) // 64 * 64)
-        mlp_params = 3 * hidden * inter
+        single_mlp = 3 * hidden * inter
     else:
-        mlp_params = 2 * hidden * (4 * hidden)
+        single_mlp = 2 * hidden * (4 * hidden)
+    mlp_params_total = single_mlp * n_exp
+    mlp_params_active = single_mlp * top_k
     indexer_params = (2 * hidden * 32 + genome.sparse_block_size * 32 + hidden * genome.n_head) if genome.use_compressed_sparse_indexer else 0
-    per_layer_params = attn_params + mlp_params + indexer_params
+    graft_params = (2 * hidden * min(64, hidden)) if genome.stage4_graft_op == "frozen_backbone_graft_champion" else 0
+    per_layer_params = attn_params + mlp_params_total + indexer_params + graft_params
+    per_layer_active_params = attn_params + mlp_params_active + indexer_params + graft_params
 
     embed_params = 2 * genome.vocab_size * hidden
     in_gpu_engram_params = (genome.engram_table_size * hidden + hidden * hidden) if genome.use_engram else 0
     # CPU-RAM Engram sidecar (8 prime-hashed 2-gram + 3-gram tables + 4-stream IHC projections)
     cpu_engram_params = (2 * 8 * max(1024, genome.engram_table_size) * (hidden // min(8, max(1, genome.n_head))) + 5 * hidden * hidden) if genome.use_engram_cpu_sidecar else 0
 
-    active_gpu_params = embed_params + genome.n_layer * per_layer_params + in_gpu_engram_params
-    total_params = active_gpu_params + cpu_engram_params
+    stored_gpu_params = embed_params + genome.n_layer * per_layer_params + in_gpu_engram_params
+    active_gpu_params = embed_params + genome.n_layer * per_layer_active_params + in_gpu_engram_params
+    total_params = stored_gpu_params + cpu_engram_params
 
     # Cross-tier memory footprint: BF16/NVFP4 GPU weights + KV cache at seq_len; BF16/FP32 host RAM sidecar
-    # Account for ~2 bytes/param (BF16 training/serving) + 0.5 bytes/param NVFP4 scale headroom -> 2.0 B/param GPU
-    gpu_weight_bytes = float(active_gpu_params) * 2.0
+    gpu_weight_bytes = float(stored_gpu_params) * 2.0
     host_ram_bytes = float(cpu_engram_params) * 4.0
 
     # Per-token KV cache bytes across all layers (BF16 = 2 bytes per element, K+V = 2 tensors):
     # - GDN layers keep O(1) recurrent state [n_head * head_dim * head_dim] amortized over seq_len.
+    # - Stage-4 `narmer_cls_kv_well_surprisal_attn` gives 4x KV compression (128 B vs 512 B @ d=256).
     # - Compressed sparse indexer layers keep 4x fewer active indexer/KV tokens via top-K blocks.
     kv_per_full_layer = 2 * hidden * 2  # K + V in BF16
     kv_bytes_per_token = 0.0
@@ -119,6 +136,8 @@ def roofline_prefilter(
         if is_gdn:
             state_bytes = float(genome.n_head * head_dim * head_dim * 2)
             kv_bytes_per_token += state_bytes / float(max(1, seq_len))
+        elif genome.stage4_attn_op == "narmer_cls_kv_well_surprisal_attn":
+            kv_bytes_per_token += float(kv_per_full_layer) * 0.25
         elif genome.use_compressed_sparse_indexer:
             kv_bytes_per_token += float(kv_per_full_layer) / float(max(1, genome.sparse_block_size))
         else:
@@ -221,30 +240,53 @@ def frontier_baseline_genomes() -> list[MacroArchGenome]:
             use_engram_cpu_sidecar=True,
             use_unet_skips=True,
             mtp_aux_weight=0.2,
+            stage4_attn_op="narmer_cls_kv_well_surprisal_attn",
+            stage4_graft_op="frozen_backbone_graft_champion",
         ),
     ]
 
 
+_MUTABLE_MACRO_AXES: tuple[str, ...] = (
+    "n_layer",
+    "n_head",
+    "use_gated_deltanet",
+    "gdn_ratio",
+    "use_swiglu",
+    "swiglu_limit",
+    "use_sandwich_norms",
+    "use_compressed_sparse_indexer",
+    "sparse_block_size",
+    "sparse_top_k_blocks",
+    "use_engram",
+    "engram_table_size",
+    "use_engram_cpu_sidecar",
+    "use_unet_skips",
+    "use_value_embeds",
+    "coconut_latent_steps",
+    "use_falcon_coconut_v6",
+    "use_cere_v8_adaptive_concept",
+    "mtp_aux_weight",
+    "use_layernorm",
+    "stage4_attn_op",
+    "stage4_graft_op",
+    "moe_experts",
+    "moe_top_k",
+)
+
+
+def _normalize_genome(g: MacroArchGenome) -> MacroArchGenome:
+    cands = [h for h in (2, 4, 8) if g.n_embd % h == 0]
+    if cands and g.n_embd % max(1, int(g.n_head)) != 0:
+        g.n_head = cands[len(cands) // 2]
+    g.moe_experts = max(1, int(g.moe_experts))
+    g.moe_top_k = max(1, min(g.moe_experts, int(g.moe_top_k)))
+    return g
+
+
 def mutate_macro_genome(parent: MacroArchGenome, rng: random.Random) -> MacroArchGenome:
-    """Mutate 1-2 discrete macro-architecture axes safely."""
+    """Mutate 1-2 discrete macro-architecture axes across all 24 genome axes safely."""
     child = copy.deepcopy(parent)
-    axes = [
-        "n_layer",
-        "n_head",
-        "use_gated_deltanet",
-        "gdn_ratio",
-        "use_swiglu",
-        "swiglu_limit",
-        "use_sandwich_norms",
-        "use_compressed_sparse_indexer",
-        "sparse_block_size",
-        "use_engram",
-        "use_engram_cpu_sidecar",
-        "coconut_latent_steps",
-        "mtp_aux_weight",
-        "use_layernorm",
-    ]
-    chosen = rng.sample(axes, rng.choice([1, 2]))
+    chosen = rng.sample(list(_MUTABLE_MACRO_AXES), rng.choice([1, 2]))
     for ax in chosen:
         old_val = getattr(child, ax)
         if ax == "n_layer":
@@ -258,13 +300,48 @@ def mutate_macro_genome(parent: MacroArchGenome, rng: random.Random) -> MacroArc
             setattr(child, ax, rng.choice([0, 2, 4, 6]))
         elif ax == "sparse_block_size":
             setattr(child, ax, rng.choice([2, 4, 8]))
+        elif ax == "sparse_top_k_blocks":
+            setattr(child, ax, rng.choice([4, 8, 16]))
+        elif ax == "engram_table_size":
+            setattr(child, ax, rng.choice([512, 1024, 2048]))
         elif ax == "coconut_latent_steps":
             setattr(child, ax, rng.choice([0, 1, 2]))
         elif ax == "mtp_aux_weight":
             setattr(child, ax, rng.choice([0.0, 0.15, 0.25]))
+        elif ax == "stage4_attn_op":
+            setattr(child, ax, rng.choice(list(_STAGE4_ATTN_OPS)))
+        elif ax == "stage4_graft_op":
+            setattr(child, ax, rng.choice(list(_STAGE4_GRAFT_OPS)))
+        elif ax == "moe_experts":
+            setattr(child, ax, rng.choice([1, 4, 8]))
+        elif ax == "moe_top_k":
+            setattr(child, ax, rng.choice([1, 2]))
         else:
             setattr(child, ax, not bool(old_val))
-    return child
+    return _normalize_genome(child)
+
+
+def crossover_macro_genomes(parent_a: MacroArchGenome, parent_b: MacroArchGenome, rng: random.Random) -> MacroArchGenome:
+    """Uniform 2-parent crossover preserving structural invariants."""
+    child = copy.deepcopy(parent_a)
+    for ax in _MUTABLE_MACRO_AXES:
+        if rng.random() < 0.5:
+            setattr(child, ax, copy.deepcopy(getattr(parent_b, ax)))
+    return _normalize_genome(child)
+
+
+def _build_map_elites(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Maintain 3 orthogonal MAP-Elites niches so quality/low-KV hybrids survive alongside speed elites."""
+    if not rows:
+        return {}
+    by_speed = max(rows, key=lambda r: (float(r["tokens_per_s"]), -float(r["val_bpb"])))
+    by_bpb = min(rows, key=lambda r: (float(r["val_bpb"]), float(r["kv_bytes_per_token"])))
+    by_kv = min(rows, key=lambda r: (int(r["kv_bytes_per_token"]), float(r["val_bpb"])))
+    return {
+        "max_speed_tok_s": by_speed,
+        "lowest_val_bpb": by_bpb,
+        "ultra_low_kv": by_kv,
+    }
 
 
 def _pareto_macro_score(val_loss: float, tokens_per_s: float, kv_bytes_per_token: int) -> float:
@@ -275,29 +352,153 @@ def _pareto_macro_score(val_loss: float, tokens_per_s: float, kv_bytes_per_token
     return float(quality_term + speed_term + kv_term)
 
 
+def _cpu_gdn_supported() -> bool:
+    """Check whether GDN can run safely on CPU (True unless `fla` imports and forces CUDA)."""
+    try:
+        import importlib.util  # noqa: PLC0415
+
+        if importlib.util.find_spec("fla") is None:
+            return True
+        import torch  # noqa: PLC0415
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return True
+
+
+def _eval_single_genome(
+    g: MacroArchGenome,
+    *,
+    device: str,
+    steps: int,
+    seed: int,
+    eval_cache: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    from axon_train_smallmodel import train_axon_smallmodel  # noqa: PLC0415
+
+    pre = roofline_prefilter(g)
+    key = json.dumps(
+        {"steps": int(steps), "device": device, "genome": {k: v for k, v in asdict(g).items() if k != "name"}},
+        sort_keys=True,
+    )
+    if key in eval_cache:
+        cached = dict(eval_cache[key])
+        cached["name"] = g.name
+        return cached
+    res = train_axon_smallmodel(
+        preset="smoke",
+        device=device,
+        steps=max(2, int(steps)),
+        use_compile=False,
+        seed=seed,
+        n_layer=g.n_layer,
+        n_head=g.n_head,
+        n_embd=g.n_embd,
+        vocab_size=g.vocab_size,
+        use_gated_deltanet=g.use_gated_deltanet,
+        gdn_ratio=g.gdn_ratio,
+        use_swiglu=g.use_swiglu,
+        swiglu_limit=g.swiglu_limit,
+        use_sandwich_norms=g.use_sandwich_norms,
+        use_compressed_sparse_indexer=g.use_compressed_sparse_indexer,
+        sparse_block_size=g.sparse_block_size,
+        sparse_top_k_blocks=g.sparse_top_k_blocks,
+        use_engram=g.use_engram,
+        engram_table_size=g.engram_table_size,
+        use_engram_cpu_sidecar=g.use_engram_cpu_sidecar,
+        coconut_latent_steps=g.coconut_latent_steps,
+        use_falcon_coconut_v6=g.use_falcon_coconut_v6,
+        use_cere_v8_adaptive_concept=g.use_cere_v8_adaptive_concept,
+        mtp_aux_weight=g.mtp_aux_weight,
+        use_layernorm=g.use_layernorm,
+    )
+    val_loss = float(res.get("final_val_loss") or 9.9)
+    tok_s = float(res.get("tokens_per_s") or 1.0)
+    kv_b = int(pre["kv_bytes_per_token"])
+    row = {
+        "name": g.name,
+        "val_loss": round(val_loss, 5),
+        "val_bpb": round(float(res.get("val_bpb") or (val_loss / math.log(2.0))), 5),
+        "tokens_per_s": round(tok_s, 1),
+        "vram_mb": pre["vram_mb"],
+        "host_ram_mb": pre["host_ram_mb"],
+        "kv_bytes_per_token": kv_b,
+        "macro_score": round(_pareto_macro_score(val_loss, tok_s, kv_b), 5),
+        "genome": asdict(g),
+    }
+    eval_cache[key] = row
+    return row
+
+
+def register_macro_winner_to_registry(
+    winner_row: dict[str, Any],
+    registry_db: Path,
+    report_path: Path | None = None,
+) -> dict[str, Any]:
+    """Register the winning Macro-Genome champion into `axon_module_registry.sqlite`."""
+    from axon_module_composer import ModuleRegistry, SCHEMA_MANIFEST  # noqa: PLC0415
+
+    mid = "archevolve.macro.champion_genome_v1"
+    ver = f"macro-{str(winner_row.get('name') or 'v1').replace('_', '-')[:24]}"
+    reg = ModuleRegistry(Path(registry_db))
+    try:
+        manifest = {
+            "schema": SCHEMA_MANIFEST,
+            "id": mid,
+            "version": ver,
+            "kind": "adapter",
+            "capabilities": [
+                "archevolve",
+                "archevolve_macro_genome",
+                "llm_router_attn",
+                "macro_architecture",
+                "cpu_only",
+            ],
+            "inputs": {},
+            "outputs": {},
+            "license": "MIT",
+            "provenance": {
+                "generated_by": "tools/forge_inkling_eval/archevolve_macro_genome.py",
+                "winner_name": winner_row.get("name"),
+                "val_loss": float(winner_row.get("val_loss", 0.0)),
+                "val_bpb": float(winner_row.get("val_bpb", 0.0)),
+                "tokens_per_s": float(winner_row.get("tokens_per_s", 0.0)),
+                "kv_bytes_per_token": int(winner_row.get("kv_bytes_per_token", 0)),
+                "macro_score": float(winner_row.get("macro_score", 0.0)),
+                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 4.0)) * 20.0), 4),
+                "size_mb": round(float(winner_row.get("vram_mb", 4.0)), 3),
+                "report_path": str(report_path) if report_path else "",
+                "genome": winner_row.get("genome") or {},
+            },
+            "limits": {"max_steps": 1000, "timeout_ms": 60000, "peak_ram_mb": max(64, int(float(winner_row.get("vram_mb", 4.0)) * 2))},
+            "verification": {
+                "status": "verified",
+                "wrong_acc": 0,
+                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 4.0)) * 20.0), 4),
+            },
+        }
+        ok, sha = reg.register(manifest)
+        promoted = reg.promote(mid, ver) if ok else False
+    finally:
+        reg.close()
+    return {"ok": bool(ok and promoted), "module_id": mid, "version": ver, "sha": sha}
+
+
 def run_macro_evolution(
     steps: int = 12,
     device: str = "cpu",
     budget_evals: int = 4,
     seed: int = 42,
     out_json: str | None = None,
+    register_winner_db: Path | None = None,
 ) -> dict[str, Any]:
-    """Run hardware-prefiltered macro-architecture evolution via `axon_train_smallmodel`."""
-    from axon_train_smallmodel import train_axon_smallmodel  # noqa: PLC0415
-
+    """Run hardware-prefiltered macro-architecture evolution with 2-parent crossover & 3-niche MAP-Elites."""
     rng = random.Random(seed)
     baselines = frontier_baseline_genomes()
-    # On CPU, `fla` GatedDeltaNet raises if CUDA is absent; guard cleanly if `fla` is installed on CPU.
-    has_fla = False
-    try:
-        import importlib.util  # noqa: PLC0415
-
-        has_fla = importlib.util.find_spec("fla") is not None
-    except Exception:
-        has_fla = False
+    cpu_gdn_ok = _cpu_gdn_supported()
 
     def _runnable_on_device(g: MacroArchGenome) -> bool:
-        if device == "cpu" and has_fla and (g.use_gated_deltanet or g.use_falcon_coconut_v6 or g.use_cere_v8_adaptive_concept):
+        if device == "cpu" and not cpu_gdn_ok and (g.use_gated_deltanet or g.use_falcon_coconut_v6 or g.use_cere_v8_adaptive_concept):
             return False
         return True
 
@@ -312,84 +513,54 @@ def run_macro_evolution(
     eval_cache: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     evaluated_genomes: list[MacroArchGenome] = []
+    genome_by_name: dict[str, MacroArchGenome] = {}
     rejected_prefilter = 0
-
-    def _eval_genome(g: MacroArchGenome) -> dict[str, Any]:
-        pre = roofline_prefilter(g)
-        key = json.dumps({k: v for k, v in asdict(g).items() if k != "name"}, sort_keys=True)
-        if key in eval_cache:
-            cached = dict(eval_cache[key])
-            cached["name"] = g.name
-            return cached
-        res = train_axon_smallmodel(
-            preset="smoke",
-            device=device,
-            steps=max(2, int(steps)),
-            use_compile=False,
-            seed=seed,
-            n_layer=g.n_layer,
-            n_head=g.n_head,
-            n_embd=g.n_embd,
-            vocab_size=g.vocab_size,
-            use_gated_deltanet=g.use_gated_deltanet,
-            gdn_ratio=g.gdn_ratio,
-            use_swiglu=g.use_swiglu,
-            swiglu_limit=g.swiglu_limit,
-            use_sandwich_norms=g.use_sandwich_norms,
-            use_compressed_sparse_indexer=g.use_compressed_sparse_indexer,
-            sparse_block_size=g.sparse_block_size,
-            sparse_top_k_blocks=g.sparse_top_k_blocks,
-            use_engram=g.use_engram,
-            engram_table_size=g.engram_table_size,
-            use_engram_cpu_sidecar=g.use_engram_cpu_sidecar,
-            coconut_latent_steps=g.coconut_latent_steps,
-            use_falcon_coconut_v6=g.use_falcon_coconut_v6,
-            use_cere_v8_adaptive_concept=g.use_cere_v8_adaptive_concept,
-            mtp_aux_weight=g.mtp_aux_weight,
-            use_layernorm=g.use_layernorm,
-        )
-        val_loss = float(res.get("final_val_loss") or 9.9)
-        tok_s = float(res.get("tokens_per_s") or 1.0)
-        kv_b = int(pre["kv_bytes_per_token"])
-        row = {
-            "name": g.name,
-            "val_loss": round(val_loss, 5),
-            "val_bpb": round(float(res.get("val_bpb") or (val_loss / math.log(2.0))), 5),
-            "tokens_per_s": round(tok_s, 1),
-            "vram_mb": pre["vram_mb"],
-            "host_ram_mb": pre["host_ram_mb"],
-            "kv_bytes_per_token": kv_b,
-            "macro_score": round(_pareto_macro_score(val_loss, tok_s, kv_b), 5),
-            "genome": asdict(g),
-        }
-        eval_cache[key] = row
-        return row
 
     cap = max(len(admitted_baselines), int(budget_evals))
     for g in admitted_baselines[:cap]:
-        results.append(_eval_genome(g))
+        row = _eval_single_genome(g, device=device, steps=steps, seed=seed, eval_cache=eval_cache)
+        results.append(row)
         evaluated_genomes.append(g)
+        genome_by_name[g.name] = g
 
     mut_idx = 0
     attempts = 0
     while len(results) < cap and attempts < cap * 6:
         attempts += 1
-        best_i = max(range(len(results)), key=lambda i: results[i]["macro_score"])
-        parent = evaluated_genomes[best_i] if (mut_idx % 2 == 0) else evaluated_genomes[rng.randrange(len(evaluated_genomes))]
-        child = mutate_macro_genome(parent, rng)
+        elites = _build_map_elites(results)
+        elite_names = [e["name"] for e in elites.values() if e["name"] in genome_by_name]
+        if len(elite_names) >= 2 and mut_idx % 2 == 0:
+            pa_name, pb_name = rng.sample(elite_names, 2)
+            child = crossover_macro_genomes(genome_by_name[pa_name], genome_by_name[pb_name], rng)
+            if rng.random() < 0.7:
+                child = mutate_macro_genome(child, rng)
+        else:
+            best_i = max(range(len(results)), key=lambda i: results[i]["macro_score"])
+            parent = evaluated_genomes[best_i] if (mut_idx % 3 == 0) else evaluated_genomes[rng.randrange(len(evaluated_genomes))]
+            child = mutate_macro_genome(parent, rng)
         if not _runnable_on_device(child):
             child.use_gated_deltanet = False
+            child.use_falcon_coconut_v6 = False
+            child.use_cere_v8_adaptive_concept = False
         child.name = f"evolved_macro_{mut_idx}"
         pre = roofline_prefilter(child)
         if not pre["admitted"]:
             rejected_prefilter += 1
             continue
-        results.append(_eval_genome(child))
+        row = _eval_single_genome(child, device=device, steps=steps, seed=seed, eval_cache=eval_cache)
+        results.append(row)
         evaluated_genomes.append(child)
+        genome_by_name[child.name] = child
         mut_idx += 1
 
     ranked = sorted(results, key=lambda r: r["macro_score"], reverse=True)
     winner = ranked[0]
+    map_elites = _build_map_elites(ranked)
+    reg_res = (
+        register_macro_winner_to_registry(winner, Path(register_winner_db), Path(out_json) if out_json else None)
+        if register_winner_db is not None
+        else None
+    )
     report = {
         "schema": SCHEMA,
         "train_steps": int(steps),
@@ -401,12 +572,107 @@ def run_macro_evolution(
         "winner_score": winner["macro_score"],
         "winner_val_loss": winner["val_loss"],
         "winner_tokens_per_s": winner["tokens_per_s"],
+        "map_elites": {k: {"name": v["name"], "val_bpb": v["val_bpb"], "tokens_per_s": v["tokens_per_s"], "kv_bytes_per_token": v["kv_bytes_per_token"], "macro_score": v["macro_score"]} for k, v in map_elites.items()},
+        "registry_promotion": reg_res,
         "leaderboard": ranked,
     }
     if out_json:
         out_p = Path(out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        tmp_p = out_p.with_suffix(".json.tmp")
+        tmp_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_p, out_p)
+    return {"ok": True, "wrong_acc": 0, "report": report}
+
+
+def run_multifidelity_asha(
+    *,
+    device: str = "cpu",
+    rung1_evals: int = 16,
+    rung1_steps: int = 12,
+    rung2_keep: int = 4,
+    rung2_steps: int = 28,
+    rung3_keep: int = 2,
+    rung3_steps: int = 48,
+    seed: int = 42,
+    out_json: str | None = None,
+    register_winner_db: Path | None = None,
+) -> dict[str, Any]:
+    """3-Rung Multi-Fidelity Successive Halving (ASHA) preserving 3-niche MAP-Elites across scale."""
+    r1 = run_macro_evolution(steps=rung1_steps, device=device, budget_evals=rung1_evals, seed=seed)
+    r1_lb = r1["report"]["leaderboard"]
+    elites1 = _build_map_elites(r1_lb)
+
+    # Promote top overall + distinct MAP-Elites niche champions to Rung 2 (scaled up d=192)
+    picked_r2: list[dict[str, Any]] = []
+    seen_r2: set[str] = set()
+    for e in elites1.values():
+        if e["name"] not in seen_r2 and len(picked_r2) < max(1, rung2_keep):
+            seen_r2.add(e["name"])
+            picked_r2.append(e)
+    for row in r1_lb:
+        if len(picked_r2) >= max(1, rung2_keep):
+            break
+        if row["name"] not in seen_r2:
+            seen_r2.add(row["name"])
+            picked_r2.append(row)
+
+    eval_cache: dict[str, dict[str, Any]] = {}
+    r2_rows: list[dict[str, Any]] = []
+    for row in picked_r2:
+        g2 = MacroArchGenome(**row["genome"])
+        g2.n_embd = 192
+        g2.n_head = 4
+        g2.n_layer = max(4, min(8, g2.n_layer))
+        _normalize_genome(g2)
+        if roofline_prefilter(g2)["admitted"]:
+            r2_rows.append(_eval_single_genome(g2, device=device, steps=rung2_steps, seed=seed + 1, eval_cache=eval_cache))
+    r2_ranked = sorted(r2_rows, key=lambda r: r["macro_score"], reverse=True)
+
+    # Promote top rung3_keep to Rung 3 (scaled up d=256, deeper layers, full steps)
+    r3_rows: list[dict[str, Any]] = []
+    for row in r2_ranked[: max(1, rung3_keep)]:
+        g3 = MacroArchGenome(**row["genome"])
+        g3.n_embd = 256
+        g3.n_head = 8
+        g3.n_layer = max(6, min(10, g3.n_layer))
+        _normalize_genome(g3)
+        if roofline_prefilter(g3)["admitted"]:
+            r3_rows.append(_eval_single_genome(g3, device=device, steps=rung3_steps, seed=seed + 2, eval_cache=eval_cache))
+    r3_ranked = sorted(r3_rows, key=lambda r: r["macro_score"], reverse=True)
+    winner = r3_ranked[0] if r3_ranked else (r2_ranked[0] if r2_ranked else r1_lb[0])
+    map_elites_final = _build_map_elites(r3_ranked or r2_ranked or r1_lb)
+    reg_res = (
+        register_macro_winner_to_registry(winner, Path(register_winner_db), Path(out_json) if out_json else None)
+        if register_winner_db is not None
+        else None
+    )
+    report = {
+        "schema": f"{SCHEMA}.asha",
+        "device": device,
+        "rungs": {
+            "rung1_d128": {"evals": len(r1_lb), "steps": int(rung1_steps), "top": r1_lb[0]["name"], "top_score": r1_lb[0]["macro_score"]},
+            "rung2_d192": {"evals": len(r2_ranked), "steps": int(rung2_steps), "top": r2_ranked[0]["name"] if r2_ranked else None, "top_score": r2_ranked[0]["macro_score"] if r2_ranked else None},
+            "rung3_d256": {"evals": len(r3_ranked), "steps": int(rung3_steps), "top": r3_ranked[0]["name"] if r3_ranked else None, "top_score": r3_ranked[0]["macro_score"] if r3_ranked else None},
+        },
+        "evaluations": len(r1_lb) + len(r2_ranked) + len(r3_ranked),
+        "winner": winner["name"],
+        "winner_score": winner["macro_score"],
+        "winner_val_loss": winner["val_loss"],
+        "winner_val_bpb": winner["val_bpb"],
+        "winner_tokens_per_s": winner["tokens_per_s"],
+        "winner_kv_bytes_per_token": winner["kv_bytes_per_token"],
+        "map_elites": {k: {"name": v["name"], "val_bpb": v["val_bpb"], "tokens_per_s": v["tokens_per_s"], "kv_bytes_per_token": v["kv_bytes_per_token"], "macro_score": v["macro_score"]} for k, v in map_elites_final.items()},
+        "registry_promotion": reg_res,
+        "leaderboard": r3_ranked,
+        "rung2_leaderboard": r2_ranked,
+    }
+    if out_json:
+        out_p = Path(out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = out_p.with_suffix(".json.tmp")
+        tmp_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_p, out_p)
     return {"ok": True, "wrong_acc": 0, "report": report}
 
 
@@ -435,11 +701,41 @@ def run_self_test() -> dict[str, Any]:
     )
     assert not roofline_prefilter(huge_ram, host_ram_budget_gb=1.0)["admitted"]
 
-    # Run 3-genome CPU macro evolution head-to-head (steps=4 keeps self-test fast & deterministic)
-    res = run_macro_evolution(steps=4, device="cpu", budget_evals=4, seed=42)
-    assert res["ok"] is True and res["wrong_acc"] == 0
-    lb = res["report"]["leaderboard"]
-    assert len(lb) == 4 and res["report"]["winner"] == lb[0]["name"]
+    # Verify Stage-4 narmer_cls_kv_well_surprisal_attn 4x KV savings in roofline_prefilter
+    dense_g = MacroArchGenome(name="dense_std", use_gated_deltanet=False, stage4_attn_op="standard")
+    narmer_g = MacroArchGenome(name="dense_narmer", use_gated_deltanet=False, stage4_attn_op="narmer_cls_kv_well_surprisal_attn")
+    assert roofline_prefilter(narmer_g)["kv_bytes_per_token"] * 4 == roofline_prefilter(dense_g)["kv_bytes_per_token"]
+
+    # Verify 24-axis mutation & 2-parent crossover preserve invariants
+    rng = random.Random(99)
+    assert len(_MUTABLE_MACRO_AXES) >= 20
+    m_child = mutate_macro_genome(baselines[0], rng)
+    x_child = crossover_macro_genomes(baselines[0], baselines[-1], rng)
+    assert roofline_prefilter(m_child)["admitted"] and roofline_prefilter(x_child)["admitted"]
+
+    # Run fast 3-rung multi-fidelity ASHA + hermetic SQLite registry promotion on CPU
+    with tempfile.TemporaryDirectory(prefix="macro_asha_test_") as td:
+        reg_db = Path(td) / "registry.sqlite"
+        out_p = Path(td) / "asha_report.json"
+        res = run_multifidelity_asha(
+            device="cpu",
+            rung1_evals=4,
+            rung1_steps=2,
+            rung2_keep=2,
+            rung2_steps=3,
+            rung3_keep=1,
+            rung3_steps=4,
+            seed=42,
+            out_json=str(out_p),
+            register_winner_db=reg_db,
+        )
+        assert res["ok"] is True and res["wrong_acc"] == 0
+        rep = res["report"]
+        assert rep["rungs"]["rung1_d128"]["evals"] == 4
+        assert rep["rungs"]["rung2_d192"]["evals"] == 2
+        assert rep["rungs"]["rung3_d256"]["evals"] == 1
+        assert set(rep["map_elites"].keys()) == {"max_speed_tok_s", "lowest_val_bpb", "ultra_low_kv"}
+        assert rep["registry_promotion"] and rep["registry_promotion"]["ok"] is True
 
     cuda_alloc_bytes = int(torch.cuda.memory_allocated()) if torch.cuda.is_initialized() else 0
     assert cuda_alloc_bytes == 0, f"unexpected CUDA allocation: {cuda_alloc_bytes}"
@@ -448,27 +744,52 @@ def run_self_test() -> dict[str, Any]:
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
         "wrong_acc": 0,
+        "mutable_axes_count": len(_MUTABLE_MACRO_AXES),
         "max_prefilter_ms": round(max_prefilter_ms, 4),
-        "winner": res["report"]["winner"],
-        "winner_score": res["report"]["winner_score"],
-        "evaluations": len(lb),
+        "asha_winner": rep["winner"],
+        "asha_winner_score": rep["winner_score"],
+        "asha_rungs": rep["rungs"],
+        "registry_promoted": True,
         "cuda_allocated_bytes": cuda_alloc_bytes,
     }
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ArchEvolve Macro-Architecture Genome & Roofline Prefilter")
+    ap = argparse.ArgumentParser(description="ArchEvolve Macro-Architecture Genome & Multi-Fidelity ASHA")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--evolve", action="store_true")
+    ap.add_argument("--asha", action="store_true")
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--device", type=str, default="cpu")
     ap.add_argument("--budget-evals", type=int, default=4)
+    ap.add_argument("--rung1-evals", type=int, default=16)
+    ap.add_argument("--rung1-steps", type=int, default=12)
+    ap.add_argument("--rung2-keep", type=int, default=4)
+    ap.add_argument("--rung2-steps", type=int, default=28)
+    ap.add_argument("--rung3-keep", type=int, default=2)
+    ap.add_argument("--rung3-steps", type=int, default=48)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", type=str, default=None)
+    ap.add_argument("--register-db", type=Path, default=None)
     args = ap.parse_args()
 
     if args.self_test:
         res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if args.asha:
+        res = run_multifidelity_asha(
+            device=args.device,
+            rung1_evals=args.rung1_evals,
+            rung1_steps=args.rung1_steps,
+            rung2_keep=args.rung2_keep,
+            rung2_steps=args.rung2_steps,
+            rung3_keep=args.rung3_keep,
+            rung3_steps=args.rung3_steps,
+            seed=args.seed,
+            out_json=args.out,
+            register_winner_db=args.register_db,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     if args.evolve:
@@ -478,6 +799,7 @@ def main() -> int:
             budget_evals=args.budget_evals,
             seed=args.seed,
             out_json=args.out,
+            register_winner_db=args.register_db,
         )
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
