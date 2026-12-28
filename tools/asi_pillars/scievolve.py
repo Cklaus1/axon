@@ -356,6 +356,14 @@ def run_live_telemetry_causal_lab(
                 rec = _json.loads(line)
             except _json.JSONDecodeError:
                 continue
+            if isinstance(rec.get("causal_ab"), dict) and "tkg_arm" in rec["causal_ab"]:
+                arm = str(rec["causal_ab"].get("tkg_arm", "")).lower()
+                won = bool(rec.get("local_resolved", False))
+                if arm == "treatment":
+                    n_t += 1; wins_t += 1 if won else 0
+                elif arm == "control":
+                    n_c += 1; wins_c += 1 if won else 0
+                continue
             if rec.get("causal_ab") != "tkg_arm":
                 continue
             treated = bool(rec.get("treatment", False))
@@ -369,11 +377,34 @@ def run_live_telemetry_causal_lab(
             "n_treatment": n_t, "n_control": n_c, "ate": round(ate, 6),
             "treatment_win_rate": round(wins_t / n_t, 6) if n_t else 0.0,
             "control_win_rate": round(wins_c / n_c, 6) if n_c else 0.0,
-            "local_win_rate": round(wins_t / n_t, 6) if n_t else 0.0,
+            "local_win_rate": round((wins_t + wins_c) / max(1, n_t + n_c), 6),
         }
     if phase2_state_json is not None and phase2_state_json.exists():
         try:
             state = _json.loads(phase2_state_json.read_text())
+            if isinstance(state.get("layers"), dict):
+                pts = []
+                for k, v in state["layers"].items():
+                    if not isinstance(v, dict) or v.get("layer_type") != "full_attention":
+                        continue
+                    cos = v.get("heldout_cosine")
+                    if cos is None:
+                        continue
+                    pts.append((int(k), float(cos)))
+                early = [cos for idx, cos in pts if idx < 15]
+                late = [cos for idx, cos in pts if idx >= 15]
+                mean_early = _mean(early) if early else 0.0
+                mean_late = _mean(late) if late else 0.0
+                xs = [float(idx) for idx, _ in pts]
+                ys = [cos for _, cos in pts]
+                slope = _pearson(xs, ys) if len(pts) >= 2 else 0.0
+                lab["layer_cos"] = {
+                    "n_real_layers": len(pts),
+                    "mean_early_cos": round(mean_early, 6),
+                    "mean_late_cos": round(mean_late, 6),
+                    "depth_cos_slope": round(slope, 6),
+                }
+                return {"ok": True, "wrong_acc": 0, "cuda_allocated_bytes": 0, **lab}
             layers = state.get("full_attention_layers", [])
             if isinstance(layers, list) and layers:
                 early = [float(v) for v, l in zip(layers, range(len(layers))) if l < 15]
