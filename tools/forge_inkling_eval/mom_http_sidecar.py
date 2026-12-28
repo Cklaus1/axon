@@ -123,6 +123,15 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     self._respond_json(200, get_ceregraph_status(limit=20 if self.path.endswith("/log") else 5))
                 except Exception as exc:
                     self._respond_json(500, {"ok": False, "error": str(exc)})
+            elif self.path == "/v1/models":
+                now_ts = int(time.time())
+                self._respond_json(200, {
+                    "object": "list",
+                    "data": [
+                        {"id": "cereworld-v4.5", "object": "model", "created": now_ts, "owned_by": "axon-cereworld"},
+                        {"id": "cereworld-v4.5-sovereign-5ring", "object": "model", "created": now_ts, "owned_by": "axon-cereworld"},
+                    ],
+                })
             else:
                 self._respond_json(404, {"error": "not_found"})
 
@@ -189,6 +198,19 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     force_llm=bool(payload.get("force_llm", False)),
                     max_tokens=int(payload.get("max_tokens", 160)),
                 )
+            except Exception as exc:
+                self._respond_json(500, {"ok": False, "error": str(exc)})
+                return
+            self._respond_json(200, res)
+            return
+
+        if self.path == "/v1/chat/completions":
+            try:
+                cw = self.server.get_cereworld_v4()  # type: ignore[attr-defined]
+                res = cw.chat_completions(payload)
+            except ValueError as exc:
+                self._respond_json(400, {"error": str(exc)})
+                return
             except Exception as exc:
                 self._respond_json(500, {"ok": False, "error": str(exc)})
                 return
@@ -360,6 +382,10 @@ class SidecarHandler(BaseHTTPRequestHandler):
 
 
 class MomSidecarServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
     def __init__(
         self,
         addr: Tuple[str, int],
