@@ -38,6 +38,7 @@ DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/OPTION_C_GLM54_ORGANS_HAR
 
 VISION_MODULE_ID = "nas.glm54_fp8.glm_loop_vision_24l"
 MTP_MODULE_ID = "nas.glm54_fp8.mtp_l78_drafter_16e_fp8"
+DSA_INDEXER_MODULE_ID = "nas.glm54_fp8.dsa_indexer_22l_fp8"
 VERSION = "1.0.0"
 
 _EXPERT_KEY_RE = re.compile(r"^model\.language_model\.layers\.78\.mlp\.experts\.(\d+)\.")
@@ -166,6 +167,55 @@ def _save_organ(
     return size_mb
 
 
+def harvest_glm54_dsa_indexer(
+    model_dir: Path,
+    out_root: Path,
+    *,
+    registry_db: Path | None = None,
+) -> dict[str, Any]:
+    """Harvest GLM-5.4-FP8's 22-layer DSA Sparse-Attention Indexer (`*.self_attn.indexer.*`)."""
+    t0 = time.perf_counter()
+    model_dir = Path(model_dir)
+    out_root = Path(out_root)
+    wm = _load_weight_map(model_dir)
+    dsa_keys = sorted(k for k in wm if ".self_attn.indexer." in k)
+    if not dsa_keys:
+        raise ValueError(f"no .self_attn.indexer. tensors found in {model_dir}")
+    dsa_tensors, dsa_finite, dsa_norm = _copy_keys_bounded(model_dir, wm, dsa_keys)
+    layers = sorted({int(k.split(".")[3]) for k in dsa_keys if len(k.split(".")) > 3 and k.split(".")[3].isdigit()})
+    dsa_dir = out_root / "glm54-dsa-indexer-22l-fp8"
+    dsa_manifest: dict[str, Any] = {
+        "schema": SCHEMA,
+        "organ": "sparse_indexer",
+        "module_id": DSA_INDEXER_MODULE_ID,
+        "version": VERSION,
+        "model_id": "zai-org/GLM-5.4-FP8",
+        "tensor_count": len(dsa_tensors),
+        "layer_count": len(layers),
+        "layers": layers,
+        "all_finite": dsa_finite,
+        "l2_norm": round(dsa_norm, 4),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "wrong_acc": 0 if dsa_finite else 1,
+        "cuda_allocated_bytes": 0,
+    }
+    dsa_mb = _save_organ(dsa_dir, dsa_tensors, dsa_manifest)
+    dsa_reg = (
+        _register_organ(
+            registry_db,
+            module_id=DSA_INDEXER_MODULE_ID,
+            artifact_dir=dsa_dir,
+            capabilities=["multimodal_organ", "category:sparse_indexer", "dsa_indexer", "long_ctx_sparse_attn", "fp8"],
+            size_mb=dsa_mb,
+            tensor_count=len(dsa_tensors),
+        )
+        if (registry_db is not None and dsa_finite)
+        else None
+    )
+    dsa_manifest["registry"] = dsa_reg
+    return dsa_manifest
+
+
 def harvest_glm54_organs(
     model_dir: Path,
     out_root: Path,
@@ -264,13 +314,22 @@ def harvest_glm54_organs(
     )
     mtp_manifest["registry"] = mtp_reg
 
-    ok = bool(vis_finite and mtp_finite)
+    # 3. 22-layer DSA Sparse-Attention Indexer Organ
+    dsa_keys = sorted(k for k in wm if ".self_attn.indexer." in k)
+    dsa_manifest: dict[str, Any] | None = None
+    dsa_finite = True
+    if dsa_keys:
+        dsa_manifest = harvest_glm54_dsa_indexer(model_dir, out_root, registry_db=registry_db)
+        dsa_finite = bool(dsa_manifest.get("all_finite"))
+
+    ok = bool(vis_finite and mtp_finite and dsa_finite)
     return {
         "schema": SCHEMA,
         "ok": ok,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "vision": vis_manifest,
         "mtp_drafter": mtp_manifest,
+        "dsa_indexer": dsa_manifest,
         "shared_core_max_drift": 0.0,
         "cuda_allocated_bytes": 0,
         "wrong_acc": 0 if ok else 1,
@@ -289,6 +348,8 @@ def run_self_test() -> int:
         s1: dict[str, torch.Tensor] = {
             "model.visual.blocks.0.attn.qkv.weight": torch.randn(32, 32, generator=g, dtype=torch.bfloat16) * 0.05,
             "model.visual.merger.proj.weight": torch.randn(64, 32, generator=g, dtype=torch.bfloat16) * 0.05,
+            "model.language_model.layers.0.self_attn.indexer.wk.weight": (torch.randn(16, 32, generator=g) * 0.1).to(torch.float8_e4m3fn),
+            "model.language_model.layers.0.self_attn.indexer.k_norm.weight": torch.ones(16, dtype=torch.bfloat16),
         }
         s2: dict[str, torch.Tensor] = {
             "model.language_model.layers.78.eh_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16) * 0.05,
@@ -312,8 +373,10 @@ def run_self_test() -> int:
         assert res["ok"] is True and res["wrong_acc"] == 0 and res["cuda_allocated_bytes"] == 0, res
         assert res["vision"]["tensor_count"] == 2 and res["vision"]["registry"]["promoted"] is True
         assert len(res["mtp_drafter"]["selected_experts"]) == 4 and res["mtp_drafter"]["registry"]["promoted"] is True
+        assert res["dsa_indexer"] is not None and res["dsa_indexer"]["tensor_count"] == 2 and res["dsa_indexer"]["registry"]["promoted"] is True
         assert (out_d / "glm54-vision-24l" / "weights.safetensors").is_file()
         assert (out_d / "glm54-mtp-l78-drafter-16e" / "weights.safetensors").is_file()
+        assert (out_d / "glm54-dsa-indexer-22l-fp8" / "weights.safetensors").is_file()
         print(json.dumps(res, indent=2))
     return 0
 
@@ -326,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
     ap.add_argument("--registry-db", type=Path, default=DEFAULT_REGISTRY_DB)
     ap.add_argument("--mtp-top-experts", type=int, default=16)
+    ap.add_argument("--dsa-only", action="store_true")
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     args = ap.parse_args(argv)
 
@@ -335,9 +399,13 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help()
         return 2
 
-    res = harvest_glm54_organs(
-        args.model_dir, args.out_root, registry_db=args.registry_db, mtp_top_experts=args.mtp_top_experts
-    )
+    if args.dsa_only:
+        dsa = harvest_glm54_dsa_indexer(args.model_dir, args.out_root, registry_db=args.registry_db)
+        res = {"schema": SCHEMA, "ok": bool(dsa.get("all_finite")), "dsa_indexer": dsa, "wrong_acc": dsa["wrong_acc"], "cuda_allocated_bytes": 0}
+    else:
+        res = harvest_glm54_organs(
+            args.model_dir, args.out_root, registry_db=args.registry_db, mtp_top_experts=args.mtp_top_experts
+        )
     txt = json.dumps(res, indent=2)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
