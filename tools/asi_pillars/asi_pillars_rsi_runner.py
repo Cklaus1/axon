@@ -258,7 +258,7 @@ def run_asi_pillars_epoch(
     cog_rep = run_cogevolve(
         catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
         report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
-        artifact_dir=work_dir / "cogevolve_artifacts",
+        artifact_dir=(telemetry_dir / "cogevolve_artifacts") if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "cogevolve_artifacts"),
         registry_db=registry_db,
         seed=seed,
     )
