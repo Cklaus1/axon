@@ -6805,8 +6805,11 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--target-lines", type=int, default=120)
 
     sub.add_parser("stats", help="Print micode-first win rate and harvested corpus counts")
+    sub.add_parser("test", help="Run hermetic unit tests")
 
     args = ap.parse_args(argv)
+    if (args.cmd == "test" or args.selftest) and args.cmd != "run":
+        args.selftest = True
     if args.selftest:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestMiCodeFirstRunner)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
