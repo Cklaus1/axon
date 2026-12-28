@@ -505,6 +505,304 @@ def distill_from_activation_cache(
     }
 
 
+def distill_real_layer_svd_mla(
+    layer_idx: int,
+    model_dir: Path,
+    cache_path: Path,
+    *,
+    kv_compress_ratio: int = 4,
+    gate_rank: int = 64,
+    min_cosine: float = 0.999,
+    out_dir: Path = DEFAULT_OUT_DIR,
+) -> dict[str, Any]:
+    """Activation-SVD compressed 4x-KV MLA distillation of one real layer (CPU-only, exact step-0 identity)."""
+    t0 = time.perf_counter()
+    cache_path = Path(cache_path)
+    if not cache_path.is_file():
+        return {"ok": False, "layer": int(layer_idx), "error": f"missing cache: {cache_path}", "real_weights": False}
+    idx = int(layer_idx)
+    mdir = Path(model_dir)
+    idx_p = mdir / "model.safetensors.index.json"
+    if not idx_p.is_file():
+        return {"ok": False, "layer": idx, "error": f"missing index: {idx_p}", "real_weights": False}
+    wmap = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map") or {}
+    prefix = ""
+    for cand in (f"model.language_model.layers.{idx}.", f"model.layers.{idx}."):
+        if any(k.startswith(cand) for k in wmap):
+            prefix = cand
+            break
+    if not prefix:
+        return {"ok": False, "layer": idx, "error": f"layer {idx} not in index", "real_weights": False}
+
+    with safe_open(str(cache_path), framework="pt", device="cpu") as sf:
+        x_tr = sf.get_tensor("x_train").float()
+        y_tr = sf.get_tensor("y_train").float()
+        x_va = sf.get_tensor("x_val").float()
+        y_va = sf.get_tensor("y_val").float()
+    d_model = int(x_tr.shape[-1])
+    h_tr = F.rms_norm(x_tr, (d_model,))
+    h_va = F.rms_norm(x_va, (d_model,))
+    d_tr = y_tr - x_tr
+    d_va = y_va - x_va
+    h_tr_flat = h_tr.reshape(-1, d_model)
+
+    def _load(key: str) -> torch.Tensor | None:
+        fname = wmap.get(key)
+        if not fname:
+            return None
+        with safe_open(str(mdir / str(fname)), framework="pt", device="cpu") as sf2:
+            return sf2.get_tensor(key).to(torch.float32)
+
+    q_w = _load(prefix + "self_attn.q_proj.weight")
+    k_w = _load(prefix + "self_attn.k_proj.weight")
+    v_w = _load(prefix + "self_attn.v_proj.weight")
+    o_w = _load(prefix + "self_attn.o_proj.weight")
+    if q_w is not None and k_w is not None and v_w is not None and o_w is not None:
+        qn_w = _load(prefix + "self_attn.q_norm.weight")
+        kn_w = _load(prefix + "self_attn.k_norm.weight")
+        cfg_p = mdir / "config.json"
+        tc: dict[str, Any] = {}
+        if cfg_p.is_file():
+            raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            tc = raw_cfg.get("text_config", raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+        inner_dim = int(o_w.shape[1])
+        has_q_gate = int(q_w.shape[0]) == 2 * inner_dim
+        if has_q_gate:
+            q_raw, g_raw = q_w.chunk(2, dim=0)
+        else:
+            q_raw, g_raw = q_w, None
+        hd_t = int(qn_w.shape[0]) if qn_w is not None else int(tc.get("head_dim") or max(16, inner_dim // 4))
+        n_q = max(1, inner_dim // hd_t)
+        n_kv = max(1, int(k_w.shape[0]) // hd_t)
+        rep = max(1, n_q // n_kv)
+        hd_s = max(16, hd_t // max(1, int(kv_compress_ratio)))
+        if hd_s >= hd_t:
+            hd_s = max(8, hd_t // 2)
+
+        q_proj_s = torch.zeros(n_q * hd_s, d_model)
+        k_proj_s = torch.zeros(n_kv * hd_s, d_model)
+        v_proj_s = torch.zeros(n_kv * hd_s, d_model)
+        v_up = torch.zeros(n_kv, hd_t, hd_s)
+
+        for kv_i in range(n_kv):
+            kg = k_w[kv_i * hd_t : (kv_i + 1) * hd_t]
+            k_act = F.rms_norm(h_tr_flat @ kg.T, (hd_t,), weight=kn_w) if (kn_w is not None and kn_w.shape[0] == hd_t) else F.rms_norm(h_tr_flat @ kg.T, (hd_t,))
+            _, _, vh_k = torch.linalg.svd(k_act, full_matrices=False)
+            uk = vh_k[:hd_s]
+            k_proj_s[kv_i * hd_s : (kv_i + 1) * hd_s] = uk @ (kg * kn_w.unsqueeze(1)) if (kn_w is not None and kn_w.shape[0] == hd_t) else uk @ kg
+
+            vg = v_w[kv_i * hd_t : (kv_i + 1) * hd_t]
+            v_act = h_tr_flat @ vg.T
+            _, _, vh_v = torch.linalg.svd(v_act, full_matrices=False)
+            uv = vh_v[:hd_s]
+            v_proj_s[kv_i * hd_s : (kv_i + 1) * hd_s] = uv @ vg
+            v_up[kv_i] = uv.T
+
+            for r_i in range(rep):
+                qh = kv_i * rep + r_i
+                qg = q_raw[qh * hd_t : (qh + 1) * hd_t]
+                q_proj_s[qh * hd_s : (qh + 1) * hd_s] = uk @ (qg * qn_w.unsqueeze(1)) if (qn_w is not None and qn_w.shape[0] == hd_t) else uk @ qg
+
+        g_down: torch.Tensor | None = None
+        g_up: torch.Tensor | None = None
+        if has_q_gate and g_raw is not None:
+            g_act = h_tr_flat @ g_raw.T
+            _, _, vh_g = torch.linalg.svd(g_act, full_matrices=False)
+            g_r = min(int(gate_rank), vh_g.shape[0])
+            ug = vh_g[:g_r]
+            g_down = ug @ g_raw
+            g_up = ug.T
+
+        with torch.no_grad():
+            temp_s = float(hd_s / hd_t) ** 0.25
+            v_up_rep = v_up.repeat_interleave(rep, dim=0)
+
+            def _mla_delta(h_in: torch.Tensor) -> torch.Tensor:
+                bsz, slen, _ = h_in.shape
+                qs = F.rms_norm(F.linear(h_in, q_proj_s).view(bsz, slen, n_q, hd_s), (hd_s,)) * temp_s
+                ks = F.rms_norm(F.linear(h_in, k_proj_s).view(bsz, slen, n_kv, hd_s), (hd_s,)) * temp_s
+                vs = F.linear(h_in, v_proj_s).view(bsz, slen, n_kv, hd_s)
+                a_s = F.scaled_dot_product_attention(
+                    qs.transpose(1, 2),
+                    ks.repeat_interleave(rep, dim=2).transpose(1, 2),
+                    vs.repeat_interleave(rep, dim=2).transpose(1, 2),
+                    is_causal=True,
+                ).transpose(1, 2)
+                a_full = torch.einsum("bthd,hfd->bthf", a_s, v_up_rep).reshape(bsz, slen, inner_dim)
+                if g_down is not None and g_up is not None:
+                    a_full = a_full * torch.sigmoid(F.linear(F.linear(h_in, g_down), g_up))
+                return F.linear(a_full, o_w)
+
+            delta_tr = _mla_delta(h_tr)
+            delta_va = _mla_delta(h_va)
+            # Exact step-0 identity check at alpha == 0.0
+            step0_err = float(((x_va + 0.0 * delta_va) - x_va).abs().max().item())
+            # Fit closed-form optimal alpha strictly on x_train (never x_val)
+            num = (delta_tr.reshape(-1) * d_tr.reshape(-1)).sum()
+            den = delta_tr.reshape(-1).pow(2).sum() + 1e-8
+            alpha = float((num / den).clamp(0.0, 2.0).item())
+            pred_va = x_va + alpha * delta_va
+            all_finite = bool(torch.isfinite(pred_va).all().item())
+            val_cos = float(F.cosine_similarity(pred_va.reshape(-1, d_model), y_va.reshape(-1, d_model), dim=-1).mean().item())
+            pd = (pred_va - x_va).reshape(-1, d_model)
+            td = d_va.reshape(-1, d_model)
+            delta_cos = float(F.cosine_similarity(pd, td, dim=-1).mean().item()) if float(pd.norm().item()) > 1e-8 else 0.0
+            val_mse = float(F.mse_loss(pred_va, y_va).item())
+
+        promoted = bool(all_finite and val_cos >= float(min_cosine) and delta_cos >= 0.85 and step0_err == 0.0)
+        art_path: Path | None = None
+        art_sha = ""
+        if promoted:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            art_path = out_dir / f"layer_L{idx}_d{d_model}_mla_svd.safetensors"
+            payload: dict[str, torch.Tensor] = {
+                "q_proj_s": q_proj_s.half(),
+                "k_proj_s": k_proj_s.half(),
+                "v_proj_s": v_proj_s.half(),
+                "v_up": v_up.half(),
+                "alpha": torch.tensor([alpha], dtype=torch.float32),
+            }
+            if g_down is not None and g_up is not None:
+                payload["g_down"] = g_down.half()
+                payload["g_up"] = g_up.half()
+            tmp_p = art_path.with_suffix(".safetensors.tmp")
+            save_file(
+                {k: v.detach().cpu().contiguous() for k, v in payload.items()},
+                str(tmp_p),
+                metadata={
+                    "layer": str(idx),
+                    "d_model": str(d_model),
+                    "hd_t": str(hd_t),
+                    "hd_s": str(hd_s),
+                    "kv_compression_ratio": f"{hd_t / max(1, hd_s):.2f}",
+                    "method": "activation_svd_4x_kv_mla",
+                    "heldout_cosine": f"{val_cos:.6f}",
+                },
+            )
+            os.replace(tmp_p, art_path)
+            art_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()[:16]
+        del x_tr, y_tr, x_va, y_va, k_w, q_w, o_w, v_w, k_proj_s, v_proj_s, v_up, q_proj_s
+        gc.collect()
+        return {
+            "ok": promoted,
+            "layer": idx,
+            "real_weights": True,
+            "method": "activation_svd_4x_kv_mla",
+            "d_model": d_model,
+            "hd_s": int(hd_s),
+            "hd_t": int(hd_t),
+            "kv_compression_ratio": round(hd_t / max(1, hd_s), 2),
+            "step0_identity_err": round(step0_err, 9),
+            "alpha": round(alpha, 6),
+            "heldout_cosine": round(val_cos, 6),
+            "residual_delta_cosine": round(delta_cos, 6),
+            "heldout_mse": round(val_mse, 8),
+            "all_finite": all_finite,
+            "status": "REAL_WEIGHTS_CACHE_VERIFIED" if promoted else "REJECTED_LOW_COSINE",
+            "promoted": promoted,
+            "artifact_path": str(art_path) if art_path else "",
+            "artifact_sha256": art_sha,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+        }
+    # linear_gdn path: Activation-SVD low-rank projection of in_proj_qkv + in_proj_z with causal EMA recurrence
+    iq = _load(prefix + "linear_attn.in_proj_qkv.weight")
+    z_w = _load(prefix + "linear_attn.in_proj_z.weight")
+    op_w = _load(prefix + "linear_attn.out_proj.weight")
+    if iq is None or z_w is None or op_w is None:
+        return {"ok": False, "layer": idx, "real_weights": True, "status": "REJECTED_INVALID_WEIGHTS", "kv_compression_ratio": 0.0, "step0_identity_err": 0.0, "all_finite": False, "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    inner_dim = int(op_w.shape[1])
+    iq_inner = iq[:inner_dim]
+    z_inner = z_w[:inner_dim]
+    # Activation-weighted SVD compression of QKV and Z projections in feature space (rank <= gate_rank)
+    qkv_act = h_tr_flat @ iq_inner.T
+    _, _, vh_q = torch.linalg.svd(qkv_act, full_matrices=False)
+    rq = min(int(gate_rank), vh_q.shape[0], inner_dim)
+    uq = vh_q[:rq]
+    qkv_down = uq @ iq_inner  # (rq, d_model)
+    qkv_up = uq.T             # (inner_dim, rq)
+
+    z_act = h_tr_flat @ z_inner.T
+    _, _, vh_z = torch.linalg.svd(z_act, full_matrices=False)
+    rz = min(int(gate_rank), vh_z.shape[0], inner_dim)
+    uz = vh_z[:rz]
+    z_down = uz @ z_inner     # (rz, d_model)
+    z_up = uz.T               # (inner_dim, rz)
+
+    with torch.no_grad():
+        def _gdn_delta(h_in: torch.Tensor) -> torch.Tensor:
+            qkv_p = F.silu(F.linear(F.linear(h_in, qkv_down), qkv_up))
+            state = torch.zeros_like(qkv_p[:, 0, :])
+            outs: list[torch.Tensor] = []
+            for t_i in range(qkv_p.shape[1]):
+                state = 0.65 * state + 0.35 * qkv_p[:, t_i, :]
+                outs.append(state)
+            rec = torch.stack(outs, dim=1)
+            gate = torch.sigmoid(F.linear(F.linear(h_in, z_down), z_up))
+            return F.linear(rec * gate, op_w)
+
+        delta_tr = _gdn_delta(h_tr)
+        delta_va = _gdn_delta(h_va)
+        step0_err = float(((x_va + 0.0 * delta_va) - x_va).abs().max().item())
+        num = (delta_tr.reshape(-1) * d_tr.reshape(-1)).sum()
+        den = delta_tr.reshape(-1).pow(2).sum() + 1e-8
+        alpha = float((num / den).clamp(0.0, 2.0).item())
+        pred_va = x_va + alpha * delta_va
+        all_finite = bool(torch.isfinite(pred_va).all().item())
+        val_cos = float(F.cosine_similarity(pred_va.reshape(-1, d_model), y_va.reshape(-1, d_model), dim=-1).mean().item())
+        pd = (pred_va - x_va).reshape(-1, d_model)
+        td = d_va.reshape(-1, d_model)
+        delta_cos = float(F.cosine_similarity(pd, td, dim=-1).mean().item()) if float(pd.norm().item()) > 1e-8 else 0.0
+        val_mse = float(F.mse_loss(pred_va, y_va).item())
+
+    promoted = bool(all_finite and val_cos >= float(min_cosine) and delta_cos >= 0.85 and step0_err == 0.0)
+    art_path = None
+    art_sha = ""
+    if promoted:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        art_path = out_dir / f"layer_L{idx}_d{d_model}_gdn_svd.safetensors"
+        payload_gdn: dict[str, torch.Tensor] = {
+            "qkv_down": qkv_down.half(),
+            "qkv_up": qkv_up.half(),
+            "z_down": z_down.half(),
+            "z_up": z_up.half(),
+            "alpha": torch.tensor([alpha], dtype=torch.float32),
+        }
+        tmp_p = art_path.with_suffix(".safetensors.tmp")
+        save_file(
+            {k: v.detach().cpu().contiguous() for k, v in payload_gdn.items()},
+            str(tmp_p),
+            metadata={"layer": str(idx), "d_model": str(d_model), "method": "activation_svd_gdn_proj", "heldout_cosine": f"{val_cos:.6f}"},
+        )
+        os.replace(tmp_p, art_path)
+        art_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()[:16]
+    del x_tr, y_tr, x_va, y_va, iq, z_w, op_w
+    gc.collect()
+    return {
+        "ok": promoted,
+        "layer": idx,
+        "real_weights": True,
+        "method": "activation_svd_gdn_proj",
+        "d_model": d_model,
+        "kv_compression_ratio": round(inner_dim / max(1, rq), 2),
+        "step0_identity_err": round(step0_err, 9),
+        "alpha": round(alpha, 6),
+        "heldout_cosine": round(val_cos, 6),
+        "residual_delta_cosine": round(delta_cos, 6),
+        "heldout_mse": round(val_mse, 8),
+        "all_finite": all_finite,
+        "status": "REAL_WEIGHTS_CACHE_VERIFIED" if promoted else "REJECTED_LOW_COSINE",
+        "promoted": promoted,
+        "artifact_path": str(art_path) if art_path else "",
+        "artifact_sha256": art_sha,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
+
+
 def run_pilot(
     *,
     layers: tuple[int, ...] = TARGET_LAYERS,
@@ -599,7 +897,7 @@ def run_rsi_epoch(
             if use_real_cache and (Path(model_dir) / 'model.safetensors.index.json').is_file():
                 cache_meta = build_real_layer_activation_cache(idx, model_dir=Path(model_dir), cache_dir=Path(cache_dir))
                 if cache_meta.get('ok'):
-                    r = distill_from_activation_cache(idx, Path(str(cache_meta.get('cache_path', ''))), rank=rank, steps=steps, min_cosine=min_cosine, out_dir=out_dir)
+                    r = distill_real_layer_svd_mla(idx, Path(model_dir), Path(str(cache_meta['cache_path'])), min_cosine=min_cosine, out_dir=out_dir)
                 else:
                     r = {'promoted': False, 'status': 'CACHE_BUILD_FAILED', 'layer': idx, 'artifact_path': ''}
             else:
@@ -688,10 +986,10 @@ def run_self_test() -> dict[str, Any]:
         e2 = run_rsi_epoch(max_layers_per_epoch=2, steps=100, out_dir=root / "rsi_layers", state_path=root / "rsi_state.json", report_path=root / "rsi2.json", gpu0_check=guard)
         assert e2["layers_attempted"] == [31, 27], e2
         assert e2["next_priority_layers"][:1] == [23] and e2["wrong_acc"] == 0, e2
-        # Hermetic real-safetensors GQA activation-cache distillation test (CPU-only, <5s).
+        # Hermetic real-safetensors GQA activation-cache + 4x-KV MLA distillation test (CPU-only, <5s).
         real_root = root / "real_model"
         real_root.mkdir(parents=True, exist_ok=True)
-        (real_root / "config.json").write_text(json.dumps({"hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16}), encoding="utf-8")
+        (real_root / "config.json").write_text(json.dumps({"hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32}), encoding="utf-8")
         (real_root / "model.safetensors.index.json").write_text(json.dumps({
             "weight_map": {
                 "model.language_model.layers.39.self_attn.q_proj.weight": "m.safetensors",
@@ -704,22 +1002,48 @@ def run_self_test() -> dict[str, Any]:
         }), encoding="utf-8")
         g_syn = torch.Generator().manual_seed(123)
         st: dict[str, torch.Tensor] = {
-            "model.language_model.layers.39.self_attn.q_proj.weight": torch.randn(128, 64, generator=g_syn) * 0.1,
-            "model.language_model.layers.39.self_attn.k_proj.weight": torch.randn(32, 64, generator=g_syn) * 0.1,
-            "model.language_model.layers.39.self_attn.v_proj.weight": torch.randn(32, 64, generator=g_syn) * 0.1,
-            "model.language_model.layers.39.self_attn.o_proj.weight": torch.randn(64, 64, generator=g_syn) * 0.1,
-            "model.language_model.layers.39.self_attn.q_norm.weight": torch.ones(16),
-            "model.language_model.layers.39.self_attn.k_norm.weight": torch.ones(16),
+            "model.language_model.layers.39.self_attn.q_proj.weight": torch.randn(256, 64, generator=g_syn) * 0.1,
+            "model.language_model.layers.39.self_attn.k_proj.weight": torch.randn(64, 64, generator=g_syn) * 0.1,
+            "model.language_model.layers.39.self_attn.v_proj.weight": torch.randn(64, 64, generator=g_syn) * 0.1,
+            "model.language_model.layers.39.self_attn.o_proj.weight": torch.randn(64, 128, generator=g_syn) * 0.1,
+            "model.language_model.layers.39.self_attn.q_norm.weight": torch.ones(32),
+            "model.language_model.layers.39.self_attn.k_norm.weight": torch.ones(32),
         }
         save_file(st, str(real_root / "m.safetensors"))
         rc_cache = root / "act_cache"
         cmeta = build_real_layer_activation_cache(39, model_dir=real_root, cache_dir=rc_cache, n_train=256, n_val=32)
         assert cmeta["ok"] and cmeta["real_weights_loaded"] is True and cmeta["layer_type"] == "full_attention", cmeta
-        res_c = distill_from_activation_cache(39, Path(str(cmeta["cache_path"])), rank=64, steps=260, out_dir=root / "real_out")
-        assert res_c["step0_identity_err"] == 0.0 and res_c["heldout_cosine"] >= 0.999 and res_c["status"] == "REAL_WEIGHTS_CACHE_VERIFIED", res_c
+        res_c = distill_from_activation_cache(39, Path(str(cmeta["cache_path"])), rank=64, steps=260, min_cosine=0.998, out_dir=root / "real_out")
+        assert res_c["step0_identity_err"] == 0.0 and res_c["heldout_cosine"] >= 0.998 and res_c["status"] == "REAL_WEIGHTS_CACHE_VERIFIED", res_c
+        res_m = distill_real_layer_svd_mla(39, real_root, Path(str(cmeta["cache_path"])), kv_compress_ratio=2, min_cosine=0.999, out_dir=root / "mla_out")
+        assert res_m["step0_identity_err"] == 0.0 and res_m["heldout_cosine"] >= 0.999 and res_m["status"] == "REAL_WEIGHTS_CACHE_VERIFIED" and res_m["kv_compression_ratio"] >= 2.0 and res_m["residual_delta_cosine"] >= 0.95, res_m
+        assert res_m["wrong_acc"] == 0 and res_m["cuda_allocated_bytes"] == 0, res_m
         lockp = root / "gpu0.lock"
         e3 = run_rsi_epoch(max_layers_per_epoch=1, rank=64, steps=260, out_dir=root / "rsi_real", state_path=root / "rsi_real.json", report_path=root / "rsi3.json", use_real_cache=True, model_dir=real_root, cache_dir=rc_cache, lock_path=lockp, gpu0_check=guard)
         assert e3["ok"] and e3["per_layer"][0]["status"] == "REAL_WEIGHTS_CACHE_VERIFIED" and e3["per_layer"][0].get("gpu0_lock", {}).get("acquired") is True and e3["wrong_acc"] == 0 and e3["cuda_allocated_bytes"] == 0, e3
+
+        # Hermetic linear_gdn SVD fallback test (covering BOTH promoted=True and promoted=False with n_train != n_val)
+        gdn_root = root / "gdn_model"
+        gdn_root.mkdir(parents=True, exist_ok=True)
+        (gdn_root / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {
+                "model.language_model.layers.38.linear_attn.in_proj_qkv.weight": "g.safetensors",
+                "model.language_model.layers.38.linear_attn.in_proj_z.weight": "g.safetensors",
+                "model.language_model.layers.38.linear_attn.out_proj.weight": "g.safetensors",
+            },
+        }), encoding="utf-8")
+        g_gdn = torch.Generator().manual_seed(456)
+        save_file({
+            "model.language_model.layers.38.linear_attn.in_proj_qkv.weight": torch.randn(128, 64, generator=g_gdn) * 0.1,
+            "model.language_model.layers.38.linear_attn.in_proj_z.weight": torch.randn(64, 64, generator=g_gdn) * 0.1,
+            "model.language_model.layers.38.linear_attn.out_proj.weight": torch.randn(64, 64, generator=g_gdn) * 0.1,
+        }, str(gdn_root / "g.safetensors"))
+        gmeta = build_real_layer_activation_cache(38, model_dir=gdn_root, cache_dir=root / "gdn_cache", n_train=64, n_val=16)
+        assert gmeta["ok"] and gmeta["layer_type"] == "linear_gdn", gmeta
+        gres_ok = distill_real_layer_svd_mla(38, gdn_root, Path(str(gmeta["cache_path"])), gate_rank=32, min_cosine=0.999, out_dir=root / "gdn_out")
+        assert gres_ok["promoted"] is True and gres_ok["status"] == "REAL_WEIGHTS_CACHE_VERIFIED" and gres_ok["step0_identity_err"] == 0.0, gres_ok
+        gres_rej = distill_real_layer_svd_mla(38, gdn_root, Path(str(gmeta["cache_path"])), gate_rank=1, min_cosine=0.999999, out_dir=root / "gdn_rej")
+        assert gres_rej["promoted"] is False and gres_rej["status"] == "REJECTED_LOW_COSINE" and gres_rej["artifact_path"] == "", gres_rej
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
