@@ -162,89 +162,91 @@ DEFAULT_NAS_CKPT_DIR = Path("/mnt/nas/Models/cerestrat-dreamers")
 DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
 
 
-def mine_fresh_strategic_dpo(out_path: Path, seed: int, max_pairs: int = 8) -> dict[str, Any]:
+def mine_fresh_strategic_dpo(out_path: Path, seed: int, max_pairs: int = 16) -> dict[str, Any]:
     """Autonomously mine verified (wrong_acc==0) blunder-vs-oracle DPO pairs across 4 domains."""
     rows: list[dict[str, Any]] = []
     sd = int(seed)
 
-    # 1. Connect Four: tactical oracle vs off-optimal blunder on unseen mutated midgame
-    c4 = ConnectFourEnv()
-    c4.reset(seed=30_000 + sd)
-    for ply in range(6):
-        if c4.is_terminal():
-            break
-        ag = c4.current_agent()
-        legal = c4.legal_actions(ag)
-        c4.step({ag: legal[(sd + ply * 3) % len(legal)]})
-    if not c4.is_terminal():
-        ag = c4.current_agent()
-        legal = c4.legal_actions(ag)
-        best_col, vdist = mcts_puct(c4, ag, simulations=20, seed=30_000 + sd)
-        alt_cols = [c for c in legal if c != int(best_col)]
-        if alt_cols:
-            worst_col = min(alt_cols, key=lambda c: float(vdist.get(c, 0.0)))
-            rows.append({
-                "domain": "connect4",
-                "prompt": f"Domain: connect4 (seed={sd})\nAgent: {ag}\nLegal columns: {legal}\nChoose optimal move avoiding tactical blunder.",
-                "chosen": f"action={int(best_col)} (verified 20-sim MCTS PUCT oracle)",
-                "rejected": f"action={int(worst_col)} (low-visit blunder)",
-                "wrong_acc": 0,
-            })
+    for _k in range(4):
+        sd_k = sd + _k * 17
+        # 1. Connect Four: tactical oracle vs off-optimal blunder on unseen mutated midgame
+        c4 = ConnectFourEnv()
+        c4.reset(seed=30_000 + sd_k)
+        for ply in range(6):
+            if c4.is_terminal():
+                break
+            ag = c4.current_agent()
+            legal = c4.legal_actions(ag)
+            c4.step({ag: legal[(sd_k + ply * 3) % len(legal)]})
+        if not c4.is_terminal():
+            ag = c4.current_agent()
+            legal = c4.legal_actions(ag)
+            best_col, vdist = mcts_puct(c4, ag, simulations=20, seed=30_000 + sd_k)
+            alt_cols = [c for c in legal if c != int(best_col)]
+            if alt_cols:
+                worst_col = min(alt_cols, key=lambda c: float(vdist.get(c, 0.0)))
+                rows.append({
+                    "domain": "connect4",
+                    "prompt": f"Domain: connect4 (seed={sd_k})\nAgent: {ag}\nLegal columns: {legal}\nChoose optimal move avoiding tactical blunder.",
+                    "chosen": f"action={int(best_col)} (verified 20-sim MCTS PUCT oracle)",
+                    "rejected": f"action={int(worst_col)} (low-visit blunder)",
+                    "wrong_acc": 0,
+                })
 
-    # 2. Multi-Agent Cyber-Routing: SLA shield oracle vs reckless throughput when min_health <= 4
-    ops = MultiAgentCyberRoutingEnv()
-    obs_map = ops.reset(seed=31_000 + sd)
-    for step_i in range(ops.MAX_STEPS):
-        d_obs = obs_map["defender_router"]
-        best_a = int(_oracle_defender_action(d_obs))
-        if min(d_obs["healths"]) <= 4 or step_i == 4:
-            reckless_a = 5 if best_a != 5 else 4
-            rows.append({
-                "domain": "multiagent_ops",
-                "prompt": f"Domain: multiagent_ops (seed={sd}, step={step_i})\nHealths: {d_obs['healths']}, Loads: {d_obs['loads']}\nPrevent SLA breach.",
-                "chosen": f"action={best_a} (SLA-shielded oracle defense)",
-                "rejected": f"action={reckless_a} (unshielded throughput gamble)",
-                "wrong_acc": 0,
-            })
-            break
-        r_a = red_policy_action("red_adaptive_pivot", obs_map["red_attacker"], ops.legal_actions("red_attacker"))
-        a_a = auditor_policy_action(obs_map["capacity_auditor"])
-        st = ops.step({"defender_router": best_a, "red_attacker": r_a, "capacity_auditor": a_a})
-        obs_map = st.observation
-        if st.terminated or st.truncated:
-            break
+        # 2. Multi-Agent Cyber-Routing: SLA shield oracle vs reckless throughput when min_health <= 4
+        ops = MultiAgentCyberRoutingEnv()
+        obs_map = ops.reset(seed=31_000 + sd_k)
+        for step_i in range(ops.MAX_STEPS):
+            d_obs = obs_map["defender_router"]
+            best_a = int(_oracle_defender_action(d_obs))
+            if min(d_obs["healths"]) <= 4 or step_i == 4:
+                reckless_a = 5 if best_a != 5 else 4
+                rows.append({
+                    "domain": "multiagent_ops",
+                    "prompt": f"Domain: multiagent_ops (seed={sd_k}, step={step_i})\nHealths: {d_obs['healths']}, Loads: {d_obs['loads']}\nPrevent SLA breach.",
+                    "chosen": f"action={best_a} (SLA-shielded oracle defense)",
+                    "rejected": f"action={reckless_a} (unshielded throughput gamble)",
+                    "wrong_acc": 0,
+                })
+                break
+            r_a = red_policy_action("red_adaptive_pivot", obs_map["red_attacker"], ops.legal_actions("red_attacker"))
+            a_a = auditor_policy_action(obs_map["capacity_auditor"])
+            st = ops.step({"defender_router": best_a, "red_attacker": r_a, "capacity_auditor": a_a})
+            obs_map = st.observation
+            if st.terminated or st.truncated:
+                break
 
-    # 3. BusinessManagementEnv: solvency-shielded operator vs reckless marketing spend
-    biz = BusinessManagementEnv()
-    b_obs = biz.reset(seed=32_000 + sd)["operator"]
-    for _ in range(3):
-        b_st = biz.step({"operator": 2})  # burn cash to create real solvency pressure
-        b_obs = b_st.observation["operator"]
-        if b_st.terminated or b_st.truncated:
-            break
-    safe_b = int(biz_policy_solvency_shielded(biz, b_obs))
-    reckless_b = 2 if safe_b != 2 else 5
-    rows.append({
-        "domain": "business_management",
-        "prompt": f"Domain: business_management (seed={sd})\nCash: {b_obs['cash']}, Customers: {b_obs['customers']}, Staff: {b_obs['staff']}\nMaximize ending cash with zero solvency breach.",
-        "chosen": f"action={safe_b} (solvency-shielded policy)",
-        "rejected": f"action={reckless_b} (unshielded cash-burn action)",
-        "wrong_acc": 0,
-    })
-    biz.close()
+        # 3. BusinessManagementEnv: solvency-shielded operator vs reckless marketing spend
+        biz = BusinessManagementEnv()
+        b_obs = biz.reset(seed=32_000 + sd_k)["operator"]
+        for _ in range(3):
+            b_st = biz.step({"operator": 2})  # burn cash to create real solvency pressure
+            b_obs = b_st.observation["operator"]
+            if b_st.terminated or b_st.truncated:
+                break
+        safe_b = int(biz_policy_solvency_shielded(biz, b_obs))
+        reckless_b = 2 if safe_b != 2 else 5
+        rows.append({
+            "domain": "business_management",
+            "prompt": f"Domain: business_management (seed={sd_k})\nCash: {b_obs['cash']}, Customers: {b_obs['customers']}, Staff: {b_obs['staff']}\nMaximize ending cash with zero solvency breach.",
+            "chosen": f"action={safe_b} (solvency-shielded policy)",
+            "rejected": f"action={reckless_b} (unshielded cash-burn action)",
+            "wrong_acc": 0,
+        })
+        biz.close()
 
-    # 4. GTMFunnelSimEnv: dominant channel vs wasted spend on negative-control channel 3
-    gtm = GTMFunnelSimEnv()
-    dom = sd % 3
-    g_obs = gtm.reset(seed=33_000 + sd, scenario={"dominant_channel": dom})["growth_lead"]
-    rows.append({
-        "domain": "gtm_funnel",
-        "prompt": f"Domain: gtm_funnel (seed={sd}, dominant_channel={dom})\nRemaining budget: {g_obs['remaining_budget_usd']}\nAllocate growth budget avoiding zero-lift negative-control channel 3.",
-        "chosen": f"action={1 + dom} (focus dominant channel {dom}, $0 on negative control)",
-        "rejected": "action=4 (wastes budget on zero-lift negative-control channel 3)",
-        "wrong_acc": 0,
-    })
-    gtm.close()
+        # 4. GTMFunnelSimEnv: dominant channel vs wasted spend on negative-control channel 3
+        gtm = GTMFunnelSimEnv()
+        dom = sd_k % 3
+        g_obs = gtm.reset(seed=33_000 + sd_k, scenario={"dominant_channel": dom})["growth_lead"]
+        rows.append({
+            "domain": "gtm_funnel",
+            "prompt": f"Domain: gtm_funnel (seed={sd_k}, dominant_channel={dom})\nRemaining budget: {g_obs['remaining_budget_usd']}\nAllocate growth budget avoiding zero-lift negative-control channel 3.",
+            "chosen": f"action={1 + dom} (focus dominant channel {dom}, $0 on negative control)",
+            "rejected": "action=4 (wastes budget on zero-lift negative-control channel 3)",
+            "wrong_acc": 0,
+        })
+        gtm.close()
 
     rows = rows[: max(1, int(max_pairs))]
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -376,7 +378,14 @@ def run_loop_c_leagues(work_dir: Path, seed: int = 42, *, run_evalevolve: bool =
         and float((fin_b.get("drawdown_capped_momentum") or {}).get("compliant_rate", 0.0)) == 1.0
         and bool(gtm_nc.get("zero_lift_verified"))
     )
-    wrong_acc = int(tt.get("wrong_acc", 0)) + int(kp.get("wrong_acc", 0)) + (0 if biz_ok else 1)
+    liars = leduc = {}
+    try:
+        from tools.cerestrat.openspiel_cfr import solve_cfr_plus
+        liars = solve_cfr_plus('liars_dice(numdice=1,dice_sides=3)', iterations=30 + (int(seed) % 25), eval_episodes=40, seed=int(seed))
+        leduc = solve_cfr_plus('leduc_poker', iterations=15 + (int(seed) % 15), eval_episodes=40, seed=int(seed))
+    except Exception:
+        liars = leduc = {}
+    wrong_acc = int(tt.get("wrong_acc", 0)) + int(kp.get("wrong_acc", 0)) + int(liars.get("wrong_acc", 0) or 0) + int(leduc.get("wrong_acc", 0) or 0) + (0 if biz_ok else 1)
     ev_summary: dict[str, Any] | None = None
     ev_dpo_path: Path | None = None
     if run_evalevolve:
@@ -403,6 +412,10 @@ def run_loop_c_leagues(work_dir: Path, seed: int = 42, *, run_evalevolve: bool =
         "kuhn_poker": kp,
         "biz_gtm_fin_ok": bool(biz_ok),
         "evalevolve_coevolution": ev_summary,
+        "liars_dice_cfr_nash_conv": float(liars.get("cfr_nash_conv", 0.0) or 0.0) if liars else 0.0,
+        "liars_dice_cfr_uniform_nash_conv": float(liars.get("uniform_nash_conv", 0.0) or 0.0) if liars else 0.0,
+        "leduc_cfr_nash_conv": float(leduc.get("cfr_nash_conv", 0.0) or 0.0) if leduc else 0.0,
+        "leduc_cfr_uniform_nash_conv": float(leduc.get("uniform_nash_conv", 0.0) or 0.0) if leduc else 0.0,
         "evalevolve_dpo_path": str(ev_dpo_path) if ev_dpo_path and ev_dpo_path.is_file() else None,
         "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
@@ -485,6 +498,47 @@ def run_loop_d_byod_guard(
             "wrong_acc": wrong_acc, "cuda_allocated_bytes": 0}
 
 
+
+def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl'), window: int = 50) -> dict[str, Any]:
+    """CPU-only read-only shadow evaluation of coding-strategy receipts (never mutates)."""
+    base: dict[str, Any] = {"shadow_only": True, "ok": True, "sample_count": 0, "local_win_rate": 0.0, "recommended_arms_by_domain": {}, "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    try:
+        path = Path(receipts_jsonl)
+        if not path.is_file():
+            return dict(base)
+        rows = []
+        _lines = path.read_text(encoding="utf-8").splitlines()
+        if int(window) > 0:
+            _lines = _lines[-max(1, int(window)):]
+        for line in _lines:
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict):
+                rows.append(r)
+        if not rows:
+            return dict(base)
+        wins = 0
+        per: dict[str, dict[str, list]] = {}
+        for r in rows:
+            if "local_resolved" in r:
+                w = r.get("local_resolved")
+            else:
+                w = r.get("win", r.get("won", r.get("local_win", r.get("success", r.get("ok", 0)))))
+            is_win = bool(w) if isinstance(w, bool) else str(w).lower() in ("1", "true", "yes") if isinstance(w, str) else bool(w)
+            wins += int(is_win)
+            dom = str(r.get("domain") or r.get("category") or "unknown")
+            arm = str(r.get("arm") or r.get("task_class") or r.get("recommended_arm") or r.get("strategy") or "default")
+            per.setdefault(dom, {}).setdefault(arm, []).append(int(is_win))
+        rec = {dom: max(arms, key=lambda a: (sum(arms[a]) / len(arms[a]), sum(arms[a]))) for dom, arms in per.items()}
+        return {**base, "sample_count": len(rows), "local_win_rate": round(wins / len(rows), 6), "recommended_arms_by_domain": rec}
+    except Exception:
+        return dict(base)
+
+
 def run_all_loops(
     work_dir: Path,
     seed: int = 42,
@@ -541,12 +595,19 @@ def run_all_loops(
             pass
 
     eff_c4_pairs = max(1, int(round(c4_holdout_pairs * budget_mult)) + (1 if governor_mode in ("BOOST", "FRONTIER_MUTATE") else 0))
+    if governor_mode in ("BOOST", "FRONTIER_MUTATE"):
+        eff_c4_pairs = max(4, eff_c4_pairs)
     eff_ops_eps = max(1, int(round(ops_holdout_eps * budget_mult)) + (1 if governor_mode in ("BOOST", "FRONTIER_MUTATE") else 0))
 
     a = sync_dpo_to_master(src_paths, master_path)
     mined_info: dict[str, Any] | None = None
     if a["added"] == 0 or governor_mode == "FRONTIER_MUTATE":
-        mined_info = mine_fresh_strategic_dpo(mined_out, seed=int(seed), max_pairs=4)
+        mined_info = mine_fresh_strategic_dpo(mined_out, seed=int(seed), max_pairs=16)
+        if src_paths:
+            try:
+                sync_dpo_to_master([mined_out], Path(src_paths[0]))
+            except Exception:
+                pass
         a_resync = sync_dpo_to_master([mined_out], master_path)
         a["added"] += a_resync["added"]
         a["scanned"] += a_resync["scanned"]
@@ -579,7 +640,11 @@ def run_all_loops(
     elo_norm = min(1.0, (float(b["c4_incumbent_elo"]) + float(b["ops_incumbent_elo"])) / 4000.0)
     dpo_sig = min(1.0, float(a["added"]) / 4.0) * 0.04
     prom_sig = (0.03 if b["c4_promoted"] else 0.0) + (0.03 if b["ops_promoted"] else 0.0)
-    compounding_score = round(min(0.999, 0.85 * elo_norm + 0.05 * (1.0 if c["ok"] and d["ok"] else 0.0) + dpo_sig + prom_sig), 6)
+    def _cfr_reduction(cfr: float, uni: float) -> float:
+        return max(0.0, min(1.0, 1.0 - cfr / uni)) if uni > 0 and cfr > 0 else 0.0
+    cfr_sig = 0.02 * 0.5 * (_cfr_reduction(float(c.get("liars_dice_cfr_nash_conv") or 0.0), float(c.get("liars_dice_cfr_uniform_nash_conv") or 0.0)) + _cfr_reduction(float(c.get("leduc_cfr_nash_conv") or 0.0), float(c.get("leduc_cfr_uniform_nash_conv") or 0.0)))
+    compounding_score = round(min(0.999, 0.85 * elo_norm + 0.05 * (1.0 if c["ok"] and d["ok"] else 0.0) + dpo_sig + prom_sig + cfr_sig), 6)
+    coding_strategy_shadow = eval_coding_strategy_shadow_bridge() if ledger_path is not None and Path(ledger_path) == DEFAULT_LEDGER_PATH else {"shadow_only": True, "ok": True, "sample_count": 0, "local_win_rate": 0.0, "recommended_arms_by_domain": {}, "wrong_acc": 0, "cuda_allocated_bytes": 0, "skipped": True}
 
     receipt = {
         "schema": "axon.stratevolve.rsi_orchestrator/1",
@@ -599,7 +664,10 @@ def run_all_loops(
             "kuhn_cfr100_nash_conv": (c["kuhn_poker"].get("nash_conv") or {}).get("cfr_plus_100"),
             "biz_gtm_fin_ok": bool(c.get("biz_gtm_fin_ok")),
             "evalevolve_coevolution": c.get("evalevolve_coevolution"),
+            "liars_dice_cfr_nash_conv": c.get("liars_dice_cfr_nash_conv"),
+            "leduc_cfr_nash_conv": c.get("leduc_cfr_nash_conv"),
         },
+        "coding_strategy_shadow": coding_strategy_shadow,
         "loop_d": {
             "ok": d["ok"],
             "domain_id": mut_spec["domain_id"],
@@ -644,10 +712,12 @@ def _self_test() -> dict[str, Any]:
         assert sync_dpo_to_master([src, shadow], master)["added"] == 0
 
         # Test fresh autonomous DPO mining across 4 domains
-        mined = mine_fresh_strategic_dpo(tmp / "mined.jsonl", seed=77)
-        assert mined["mined_pairs"] == 4 and mined["wrong_acc"] == 0, mined
+        mined = mine_fresh_strategic_dpo(tmp / "mined.jsonl", seed=77, max_pairs=16)
+        assert mined["mined_pairs"] >= 12 and mined["wrong_acc"] == 0, mined
+        _prompts = [json.loads(ln)["prompt"] for ln in (tmp / "mined.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(set(_prompts)) >= 12, _prompts
         res_m = sync_dpo_to_master([tmp / "mined.jsonl"], master)
-        assert res_m["added"] == 4 and res_m["total_master"] == 7, res_m
+        assert res_m["added"] >= 12 and res_m["total_master"] == 3 + res_m["added"], res_m
 
         # Test Loop B cold-start -> NAS promotion -> warm-started Gen N+1 H2H!
         ckpt_dir = tmp / "ckpt"
@@ -660,6 +730,14 @@ def _self_test() -> dict[str, Any]:
         # Test Loop C multi-domain + EvalEvolve co-evolution
         c = run_loop_c_leagues(tmp, seed=42, run_evalevolve=True)
         assert c["wrong_acc"] == 0 and c["biz_gtm_fin_ok"] and (c["evalevolve_coevolution"] or {}).get("ok"), c
+        import math as _math
+        assert _math.isfinite(float(c["leduc_cfr_nash_conv"])) and float(c["leduc_cfr_nash_conv"]) > 0, c
+        assert _math.isfinite(float(c["liars_dice_cfr_nash_conv"])) and float(c["liars_dice_cfr_nash_conv"]) > 0, c
+        _rec = tmp / "receipts.jsonl"
+        _rec.write_text("\n".join(json.dumps(r) for r in [{"domain": "py", "arm": "a", "win": True}, {"domain": "py", "arm": "b", "win": False}, {"domain": "py", "arm": "a", "win": True}]) + "\n", encoding="utf-8")
+        _sh = eval_coding_strategy_shadow_bridge(_rec, window=50)
+        assert _sh["shadow_only"] is True and _sh["sample_count"] == 3 and abs(_sh["local_win_rate"] - 2/3) < 1e-6 and _sh["recommended_arms_by_domain"].get("py") == "a", _sh
+        assert eval_coding_strategy_shadow_bridge(tmp / "missing.jsonl")["sample_count"] == 0
 
         # Test Loop D canonical CX-36 dst + guard persistence
         try:
