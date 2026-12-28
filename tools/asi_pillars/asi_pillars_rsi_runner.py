@@ -61,7 +61,13 @@ from tools.asi_pillars.negotiateevolve import (  # noqa: E402
     run_tom_negotiation_bench,
     run_vcg_mechanism_audit,
 )
-from tools.asi_pillars.scievolve import _run_labs as run_scievolve_labs  # noqa: E402
+from tools.asi_pillars.scievolve import (  # noqa: E402
+    DEFAULT_MICODE_RECEIPTS_JSONL,
+    DEFAULT_PHASE2_STATE_JSON,
+    DEFAULT_SCIEVOLVE_DPO_PATH,
+    DEFAULT_SCIEVOLVE_STATE_PATH,
+    _run_labs as run_scievolve_labs,
+)
 from tools.cerestrat.stratevolve_rsi_orchestrator import (  # noqa: E402
     DEFAULT_MASTER_DPO,
     sync_dpo_to_master,
@@ -142,14 +148,23 @@ def run_asi_pillars_epoch(
 
     # 2. SciEvolve
     ts = time.perf_counter()
-    sci = run_scievolve_labs(seed)
+    sci_kwargs: dict[str, Any] = {}
+    if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+        sci_kwargs = {
+            "state_path": DEFAULT_SCIEVOLVE_STATE_PATH,
+            "receipts_jsonl": DEFAULT_MICODE_RECEIPTS_JSONL,
+            "phase2_state_json": DEFAULT_PHASE2_STATE_JSON,
+            "dpo_out_path": DEFAULT_SCIEVOLVE_DPO_PATH,
+        }
+    sci = run_scievolve_labs(seed, **sci_kwargs)
     cd, af, gtm = sci["causal_dag"], sci["active_falsification"], sci["gtm_causal_intervention"]
     sci_ok = bool(cd["dag_f1"] == 1.0 and cd["spurious_edges"] == 0 and af["identified_law"] == "michaelis_menten" and gtm["ch3_zero_effect"])
     sci_w = 0 if sci_ok else 1
     sci_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += sci_w
-    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": float(cd["dag_f1"]), "wall_s": sci_wall, "wrong_acc": sci_w}
-    _record("SciEvolve", float(cd["dag_f1"]), sci_wall, sci_w)
+    sci_m = round(min(0.999, float(sci.get("composite_discovery_score", 10.0)) / 25.0), 4) if sci_ok else 0.0
+    pillar_results["SciEvolve"] = {"ok": sci_ok, "metric": sci_m, "wall_s": sci_wall, "wrong_acc": sci_w}
+    _record("SciEvolve", sci_m, sci_wall, sci_w)
     _atomic_write_json(telemetry_dir / "SCIEVOLVE_CAUSAL_REPORT.json", {**sci, "ok": sci_ok, "wrong_acc": sci_w, "elapsed_s": sci_wall, "cuda_allocated_bytes": 0})
 
     # 3. ProofEvolve (subprocess hermetic check to keep compile isolation crisp)
