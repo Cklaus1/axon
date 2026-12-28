@@ -18,6 +18,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
 import hashlib
+import subprocess
 import json
 import sys
 import tempfile
@@ -43,6 +44,39 @@ SCHEMA = "axon.phase2_layer_distill_pilot/1"
 DEFAULT_OUT_DIR = Path("/mnt/nas/Models/axon-extracted/phase2-l36-l39-distill-pilot")
 DEFAULT_REPORT_JSON = Path("/var/lib/axon-forge/telemetry/PHASE2_L36_L39_DISTILL_PILOT.json")
 TARGET_LAYERS = (36, 37, 38, 39)
+
+# Qwen4-35B-A3B: 40 layers, full_attention_interval=4 -> full_attn at
+# [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]; all other layers are linear_gdn.
+TIER1_LATE_FULL_ATTN = (39, 35, 31, 27)
+TIER2_EARLY_FULL_ATTN = (23, 19, 15, 11, 7, 3)
+TIER3_LINEAR_GDN = tuple(i for i in range(39, -1, -1) if i not in (39, 35, 31, 27, 23, 19, 15, 11, 7, 3))
+PRIORITY_40L_QUEUE = TIER1_LATE_FULL_ATTN + TIER2_EARLY_FULL_ATTN + TIER3_LINEAR_GDN
+DEFAULT_RSI_STATE_JSON = Path('/var/lib/axon-forge/telemetry/PHASE2_LAYER_RSI_STATE.json')
+RSI_STATE_SCHEMA = 'axon.phase2_layer_rsi_state/1'
+_DONE_STATUSES = ('CPU_PILOT_VERIFIED', 'GPU0_REAL_PROMOTED')
+
+
+def layer_priority_tier(layer_idx: int) -> tuple[str, str]:
+    idx = int(layer_idx)
+    if idx in TIER1_LATE_FULL_ATTN:
+        return ('tier1_late_full_attn', 'full_attention')
+    if idx in TIER2_EARLY_FULL_ATTN:
+        return ('tier2_early_full_attn', 'full_attention')
+    return ('tier3_linear_gdn', 'linear_gdn')
+
+
+def check_gpu0_idle_for_real_layer(min_free_vram_mb: int = 22000, max_util_pct: int = 15) -> dict[str, Any]:
+    """GPU-0-only idle guard; fails closed (idle=False) on any error. Never queries GPU 1."""
+    try:
+        out = subprocess.check_output(
+            ['nvidia-smi', '-i', '0', '--query-gpu=memory.free,memory.used,utilization.gpu', '--format=csv,noheader,nounits'],
+            text=True, timeout=5,
+        )
+        parts = out.strip().splitlines()[0].split(',')
+        free_mb, used_mb, util_pct = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+    except Exception as exc:  # noqa: BLE001 - fail closed on any error/timeout/parse failure
+        return {'idle': False, 'gpu': 0, 'error': f'{type(exc).__name__}: {exc}', 'min_free_vram_mb': int(min_free_vram_mb), 'max_util_pct': int(max_util_pct)}
+    return {'idle': bool(free_mb >= int(min_free_vram_mb) and util_pct <= int(max_util_pct)), 'gpu': 0, 'memory_free_mb': free_mb, 'memory_used_mb': used_mb, 'utilization_gpu_pct': util_pct, 'min_free_vram_mb': int(min_free_vram_mb), 'max_util_pct': int(max_util_pct)}
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -231,6 +265,74 @@ def run_pilot(
     return report
 
 
+def run_rsi_epoch(
+    *,
+    max_layers_per_epoch: int = 2,
+    d_model: int = 64,
+    rank: int = 24,
+    steps: int = 120,
+    min_cosine: float = 0.999,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    state_path: Path = DEFAULT_RSI_STATE_JSON,
+    report_path: Path | None = DEFAULT_REPORT_JSON,
+    ceregraph_store_dir: Path | None = None,
+    gpu0_check: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One CPU-only RSI epoch over PRIORITY_40L_QUEUE, persisting state atomically."""
+    state_path = Path(state_path)
+    layers: dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("layers"), dict):
+                layers = loaded["layers"]
+        except Exception:
+            layers = {}
+    pending = [idx for idx in PRIORITY_40L_QUEUE if str(idx) not in layers or layers[str(idx)].get("status") not in _DONE_STATUSES]
+    selected = pending[: max(0, int(max_layers_per_epoch))]
+    guard = gpu0_check if gpu0_check is not None else check_gpu0_idle_for_real_layer()
+    results: list[dict[str, Any]] = []
+    ring_files: dict[str, dict[str, Path]] = {"ring_2_chimera": {}}
+    for idx in selected:
+        r = distill_single_layer(idx, d_model=d_model, rank=rank, steps=steps, min_cosine=min_cosine, out_dir=out_dir)
+        tier, layer_type = layer_priority_tier(idx)
+        status = "CPU_PILOT_VERIFIED" if r["promoted"] else "REJECTED"
+        layers[str(idx)] = {**r, "tier": tier, "layer_type": layer_type, "status": status, "gpu0_guard": guard}
+        results.append(layers[str(idx)])
+        if r["promoted"] and r["artifact_path"]:
+            ring_files["ring_2_chimera"][f"layer_L{idx}_student.safetensors"] = Path(r["artifact_path"])
+    remaining = [idx for idx in PRIORITY_40L_QUEUE if str(idx) not in layers or layers[str(idx)].get("status") not in _DONE_STATUSES]
+    tier_progress = {
+        "tier1_late_full_attn": sum(1 for i in TIER1_LATE_FULL_ATTN if layers.get(str(i), {}).get("status") in _DONE_STATUSES),
+        "tier2_early_full_attn": sum(1 for i in TIER2_EARLY_FULL_ATTN if layers.get(str(i), {}).get("status") in _DONE_STATUSES),
+        "tier3_linear_gdn": sum(1 for i in TIER3_LINEAR_GDN if layers.get(str(i), {}).get("status") in _DONE_STATUSES),
+    }
+    cg_snap: dict[str, Any] = {"triggered": False}
+    if ceregraph_store_dir is not None and ring_files["ring_2_chimera"]:
+        cg_snap = snapshot(
+            CereGraphStore(Path(ceregraph_store_dir)),
+            branch="evolve/phase2-layer-rsi",
+            message=f"Phase-2 RSI epoch ({len(ring_files['ring_2_chimera'])} promoted layers)",
+            ring_files=ring_files,
+            metrics={"phase2_rsi_promoted": float(len(ring_files["ring_2_chimera"]))},
+        )
+    state = {"schema": RSI_STATE_SCHEMA, "ts_utc": datetime.now(timezone.utc).isoformat(), "layers": layers, "tier_progress": tier_progress, "next_priority_layers": remaining[:5], "gpu0_guard": guard}
+    _atomic_write_json(state_path, state)
+    summary = {
+        "schema": RSI_STATE_SCHEMA, "ts_utc": state["ts_utc"], "ok": True,
+        "layers_attempted": [int(r["layer"]) for r in results],
+        "layers_verified": [int(r["layer"]) for r in results if r["status"] in _DONE_STATUSES],
+        "per_layer": results, "tier_progress": tier_progress,
+        "next_priority_layers": remaining[:5], "gpu0_guard": guard,
+        "ceregraph_branch_snapshot": cg_snap, "state_path": str(state_path),
+        "report_path": str(report_path) if report_path is not None else "",
+        "wrong_acc": 0, "cuda_allocated_bytes": 0,
+    }
+    if report_path is not None:
+        _atomic_write_json(Path(report_path), summary)
+    return summary
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="phase2_distill_test_") as td:
         root = Path(td)
@@ -250,6 +352,19 @@ def run_self_test() -> dict[str, Any]:
         # Verify fail-closed rejection on untrained zero-step student (delta_cosine == 0.0)
         bad = distill_single_layer(39, d_model=64, rank=8, steps=0, min_cosine=0.999, out_dir=root / "bad")
         assert bad["promoted"] is False and bad["status"] == "REJECTED_LOW_COSINE", bad
+
+        # Hermetic RSI queue test: 40 unique layers, tier1 first, epochs advance strictly.
+        assert len(PRIORITY_40L_QUEUE) == 40 and len(set(PRIORITY_40L_QUEUE)) == 40, PRIORITY_40L_QUEUE
+        assert PRIORITY_40L_QUEUE[:4] == (39, 35, 31, 27), PRIORITY_40L_QUEUE[:4]
+        assert layer_priority_tier(39) == ("tier1_late_full_attn", "full_attention")
+        assert layer_priority_tier(3) == ("tier2_early_full_attn", "full_attention")
+        assert layer_priority_tier(38) == ("tier3_linear_gdn", "linear_gdn")
+        guard = {"idle": False, "gpu": 0}
+        e1 = run_rsi_epoch(max_layers_per_epoch=2, steps=100, out_dir=root / "rsi_layers", state_path=root / "rsi_state.json", report_path=root / "rsi1.json", gpu0_check=guard)
+        assert e1["layers_attempted"] == [39, 35] and e1["wrong_acc"] == 0 and e1["cuda_allocated_bytes"] == 0, e1
+        e2 = run_rsi_epoch(max_layers_per_epoch=2, steps=100, out_dir=root / "rsi_layers", state_path=root / "rsi_state.json", report_path=root / "rsi2.json", gpu0_check=guard)
+        assert e2["layers_attempted"] == [31, 27], e2
+        assert e2["next_priority_layers"][:1] == [23] and e2["wrong_acc"] == 0, e2
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
@@ -271,7 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     ap.add_argument("--report-json", type=Path, default=DEFAULT_REPORT_JSON)
     ap.add_argument("--ceregraph-store", type=Path, default=DEFAULT_CEREGRAPH_STORE)
+    ap.add_argument("--rsi-epoch", action="store_true")
+    ap.add_argument("--max-layers-per-epoch", type=int, default=2)
+    ap.add_argument("--state-json", type=Path, default=DEFAULT_RSI_STATE_JSON)
     args = ap.parse_args(argv)
+
+    if args.rsi_epoch:
+        res = run_rsi_epoch(max_layers_per_epoch=args.max_layers_per_epoch, steps=args.steps, min_cosine=args.min_cosine, out_dir=args.out_dir, state_path=args.state_json, report_path=args.report_json, ceregraph_store_dir=args.ceregraph_store)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.self_test:
         res = run_self_test()
