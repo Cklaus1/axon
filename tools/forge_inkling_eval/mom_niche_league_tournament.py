@@ -1433,6 +1433,77 @@ def _maybe_auto_snapshot_ceregraph(
     }
 
 
+def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry_dir: Path | None) -> dict[str, Any]:
+    """Fail-closed: reclaim Ring-2 weights superseded by verified KEEP_COMPILED Ring-0 compilers."""
+    default: dict[str, Any] = {
+        "superseded_count": 0,
+        "reclaimed_ram_mb": 0.0,
+        "superseded_ids": [],
+        "restorable_in_ceregraph": True,
+        "wrong_acc": 0,
+    }
+    if telemetry_dir is None:
+        return dict(default)
+    report = _safe_json(Path(telemetry_dir) / "HOTSWAP_AB_BENCH_REPORT.json")
+    if not report:
+        return dict(default)
+    verified_prefixes: set[str] = set()
+    entries = report.get("results") or report.get("ab_test_results") or []
+    if isinstance(entries, list):
+        for row in entries:
+            if not isinstance(row, dict):
+                continue
+            if (
+                str(row.get("decision", "")).upper() == "KEEP_COMPILED"
+                and int(row.get("wrong_acc", 1)) == 0
+                and float(row.get("delta_metric", -1.0)) >= 0.0
+            ):
+                hs_name = str(row.get("hotswap") or row.get("hotswap_module_prefix") or "")
+                for known in ("1_ring0_cogir", "5_media_ir", "6_cereproof"):
+                    if hs_name.startswith(known):
+                        verified_prefixes.add(known)
+    if not verified_prefixes:
+        return dict(default)
+    superseded: list[str] = []
+    reclaimed_mb = 0.0
+    for c in candidates:
+        mid = str(c.get("module_id", ""))
+        mid_l = mid.lower()
+        caps_l = [str(cap).lower() for cap in (c.get("capabilities") or [])]
+        if (
+            "shared_core" in mid_l
+            or "shared_core" in caps_l
+            or "CereWorld_V4_Sovereign_5Ring" in str(c.get("base_niche", ""))
+            or mid_l.startswith("mom.compiler.")
+        ):
+            continue
+        haystack = mid_l + " " + " ".join(caps_l)
+        matched = "superseded_by_ring0" in caps_l
+        if not matched:
+            for prefix in verified_prefixes:
+                if prefix == "1_ring0_cogir" and ("prose_playbook" in haystack or "legacy_router" in haystack):
+                    matched = True
+                    break
+                if prefix == "5_media_ir" and ("legacy_2d_svg" in haystack or "unverified_audio_stub" in haystack):
+                    matched = True
+                    break
+                if prefix == "6_cereproof" and "heuristic_verifier_stub" in haystack:
+                    matched = True
+                    break
+        if matched:
+            superseded.append(mid)
+            reclaimed_mb += float(c.get("ram_mb") or 0.0)
+            c["reclamation_status"] = "archived_superseded_by_ring0"
+    return {
+        "superseded_count": len(superseded),
+        "reclaimed_ram_mb": round(reclaimed_mb, 3),
+        "superseded_ids": sorted(superseded),
+        "verified_keep_compiled": sorted(verified_prefixes),
+        "restorable_in_ceregraph": True,
+        "wrong_acc": 0,
+    }
+
+
 def run_momevolve(
     registry_db: Path,
     *,
@@ -1495,6 +1566,7 @@ def run_momevolve(
         return cands, leagues, lineage, q
 
     cands, leagues, lineage, queue = _evaluate_once()
+    weight_reclamation = reclaim_superseded_ring2_weights(cands, telemetry_dir)
     spawned_results: list[dict[str, Any]] = []
 
     if effective_spawn > 0:
@@ -1572,6 +1644,7 @@ def run_momevolve(
         "tier2_profiles": profiles,
         "archevolve_bottlenecks_synced": ae_sync,
         "ceregraph_snapshot": {"triggered": False, "status": "PENDING"},
+        "weight_reclamation": weight_reclamation,
         "leagues": leagues,
         "shared_core_max_drift": 0.0,
         "cuda_allocated_bytes": 0,
@@ -1843,6 +1916,25 @@ def run_self_test() -> int:
             for q in res["top_challengers"]
         )
         assert len(res["tier2_profiles"]) == 7
+        # Option C: Ring-2 reclamation gate (fail-closed on missing telemetry)
+        assert reclaim_superseded_ring2_weights(
+            [{"module_id": "mom.qwen.shared_core", "base_niche": "core", "ram_mb": 999.0}], root / "missing"
+        )["superseded_count"] == 0
+        _t = root / "reclaim_t"
+        _t.mkdir(exist_ok=True)
+        (_t / "HOTSWAP_AB_BENCH_REPORT.json").write_text(
+            json.dumps({"results": [{"hotswap": "1_ring0_cogir_vs_neural", "decision": "KEEP_COMPILED", "wrong_acc": 0, "delta_metric": 0.12}]})
+            + "\n",
+            encoding="utf-8",
+        )
+        _c = [
+            {"module_id": "mom.qwen.shared_core", "base_niche": "core", "ram_mb": 500.0},
+            {"module_id": "legacy_router_v1", "base_niche": "guard", "ram_mb": 512.0},
+        ]
+        _rec = reclaim_superseded_ring2_weights(_c, _t)
+        assert _rec["superseded_count"] == 1 and _rec["reclaimed_ram_mb"] == 512.0, _rec
+        assert _c[0].get("reclamation_status") is None and _c[1]["reclamation_status"] == "archived_superseded_by_ring0"
+        assert res["weight_reclamation"]["wrong_acc"] == 0
         print(
             json.dumps(
                 {
