@@ -112,6 +112,7 @@ def _entry_sha(asset_class: str, canonical_id: str, title: str, summary: str) ->
 
 
 DEFAULT_FRAMEWORKS_TKG = Path("/var/lib/axon-forge/kg/frontier_frameworks_wave1/frontier_frameworks_tkg.compact_lossless.sqlite")
+DEFAULT_SMELTED_FRAMEWORKS_DB = Path("/var/lib/axon-forge/kg/frontier_frameworks_wave1/frontier_frameworks_smelted_v2.sqlite")
 
 
 def _make_entry(
@@ -163,6 +164,13 @@ def _infer_region(slug: str) -> str:
     return "primary_source"
 
 
+def _extract_markdown_steps(txt: str, fallback_steps: list[str]) -> list[str]:
+    """Extract up to 5 concise markdown headings or numbered steps; fall back if <3."""
+    found = [ln.strip() for ln in re.findall(r"(?m)^(?:#{1,3}\s*|\d+\.\s*)(.+)$", txt)]
+    steps = [x.strip()[:200] for x in found if x.strip()][:5]
+    return steps if len(steps) >= 3 else list(fallback_steps)
+
+
 def harvest_layer3_metacognition(
     *,
     layer3_ledger: Path = DEFAULT_LAYER3_LEDGER,
@@ -187,7 +195,9 @@ def harvest_layer3_metacognition(
                     or json.dumps(row, sort_keys=True)[:320]
                 )
                 triggers = [str(t) for t in (row.get("triggers") or [row.get("trigger") or row.get("domain") or "metacog"]) if t]
-                steps = [str(s) for s in (row.get("steps") or [row.get("action") or "Verify before commit"]) if s]
+                steps = [str(x).strip()[:200] for x in (row.get("steps") or [row.get("action") or "Verify before commit"]) if str(x).strip()]
+                if len(steps) < 3:
+                    steps = [f"Evaluate trigger condition for {title}.", f"Enforce invariant: {summary[:140]}", "Record calibrated receipt and abstain or escalate if invariant fails."]
                 entries.append(
                     _make_entry(
                         asset_class="layer3_metacognition",
@@ -312,7 +322,7 @@ def harvest_frameworks_and_reasoning_ir(
     endpoint: str | None = DEFAULT_ENDPOINT,
     query_live_endpoint: bool = True,
     frameworks_tkg_db: Path = DEFAULT_FRAMEWORKS_TKG,
-    max_tkg_frameworks: int = 33,
+    max_tkg_frameworks: int = 120,
 ) -> list[dict[str, Any]]:
     """Harvest 18 L0-L4 ReasoningLibrary primitives + multi-agent DAG templates + live donor frameworks."""
     entries: list[dict[str, Any]] = []
@@ -438,15 +448,25 @@ def harvest_frameworks_and_reasoning_ir(
 
     # 4. Ingest top diverse domain reasoning frameworks from frontier_frameworks_wave1 TKG (read-only)
     fw_db = Path(frameworks_tkg_db)
+    if frameworks_tkg_db == DEFAULT_FRAMEWORKS_TKG and Path(DEFAULT_SMELTED_FRAMEWORKS_DB).is_file():
+        fw_db = Path(DEFAULT_SMELTED_FRAMEWORKS_DB)
     if fw_db.is_file() and max_tkg_frameworks > 0:
         try:
             con = sqlite3.connect(f"file:{fw_db}?mode=ro", uri=True, timeout=1.0)
             try:
-                rows = con.execute(
-                    "SELECT domain, title, source_name, authority FROM facts "
-                    "WHERE title IS NOT NULL AND length(trim(title)) >= 12 "
-                    "ORDER BY authority DESC, id ASC"
-                ).fetchall()
+                has_fw = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='frameworks'").fetchone() is not None
+                if has_fw:
+                    rows = con.execute(
+                        "SELECT domain, title, source_name, COALESCE(utility_score, 0.5) AS authority FROM frameworks "
+                        "ORDER BY CASE WHEN tournament_tier='executable_dag' THEN 0 WHEN tournament_tier='verified_structured' THEN 1 ELSE 2 END, "
+                        "utility_score DESC, merged_count DESC"
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT domain, title, source_name, authority FROM facts "
+                        "WHERE title IS NOT NULL AND length(trim(title)) >= 12 "
+                        "ORDER BY authority DESC, id ASC"
+                    ).fetchall()
             finally:
                 con.close()
             seen_doms: set[str] = set()
@@ -596,7 +616,7 @@ def harvest_skills_catalog(
                     summary=sdesc or f"Executable skill defined in {sk.name}",
                     source=str(sk),
                     triggers=[sname.lower(), sk.parent.name.lower(), "skill"],
-                    steps=[f"Read {sk} before executing `{sname}` workflow."],
+                    steps=_extract_markdown_steps(txt, [f"Read {sk} instructions and verify preconditions for {sname}.", f"Execute {sname} procedure strictly within host safety invariants.", f"Verify outputs with WrongAcc==0 before marking {sname} complete."]),
                     confidence=0.98,
                     metadata={"skill_path": str(sk)},
                 )
@@ -615,7 +635,7 @@ def harvest_skills_catalog(
                 summary=sdesc,
                 source=str(spath),
                 triggers=[spath.stem.lower(), "axon_spec", "playbook"],
-                steps=[f"Consult {spath} for authoritative Axon language semantics and builtins."],
+                steps=_extract_markdown_steps(txt, [f"Read {spath.name} and identify applicable rules for {sname}.", f"Apply authoritative {sname} semantics to current context.", "Validate output against spec invariants before execution."]),
                 confidence=0.99,
                 metadata={"spec_path": str(spath)},
             )
@@ -816,6 +836,9 @@ def run_self_test() -> dict[str, Any]:
         for cls in ("layer3_metacognition", "reasoning_framework", "repair_playbook", "skill"):
             assert int(r1["by_asset_class"].get(cls, 0)) >= 1, r1
         assert r1["registry"] and r1["registry"]["promoted"] is True
+        _doc = json.loads(cat_p.read_text(encoding="utf-8"))
+        for _e in _doc["entries"]:
+            assert len(_e.get("steps", [])) >= 3, _e["canonical_id"]
 
         # Idempotency check: second run must add 0 new entries & skip all via SHA-256 dedup
         r2 = build_unified_cognitive_catalog(
