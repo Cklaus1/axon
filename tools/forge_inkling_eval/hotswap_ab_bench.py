@@ -68,13 +68,27 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def paired_bootstrap_ci(
-    diffs: list[float], n_boot: int = 200, seed: int = 42
+    diffs: list[float], n_boot: int = 200, seed: int = 42, use_native: bool = True
 ) -> tuple[float, float, float]:
     """Deterministic paired bootstrap returning (mean_diff, ci_lo, ci_hi)."""
     if not diffs:
         return (0.0, 0.0, 0.0)
     n = len(diffs)
     mean_d = sum(diffs) / float(n)
+    if use_native:
+        try:
+            from tools.forge_inkling_eval.axon_polyglot_kernels import paired_bootstrap_means_native
+
+            means, _ = paired_bootstrap_means_native(
+                diffs, n_boot=max(10, int(n_boot)), seed=int(seed), emit_ptx=False
+            )
+            if means:
+                means.sort()
+                lo_idx = max(0, int(0.025 * len(means)))
+                hi_idx = min(len(means) - 1, int(0.975 * len(means)))
+                return (round(mean_d, 6), round(means[lo_idx], 6), round(means[hi_idx], 6))
+        except Exception:
+            pass
     rng = random.Random(int(seed))
     means: list[float] = []
     for _ in range(max(10, int(n_boot))):

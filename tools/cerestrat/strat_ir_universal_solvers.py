@@ -651,6 +651,48 @@ def solve_general_sum_cce(
         return (out[0], out[1], out[2])
 
     payoff_table = {prof: payoff(prof) for prof in itertools.product(range(n_actions), repeat=n_players)}
+    if use_native:
+        try:
+            from tools.forge_inkling_eval.axon_polyglot_kernels import general_sum_cce_native
+
+            payoffs_flat: list[float] = []
+            for a0 in allowed:
+                for a1 in allowed:
+                    for a2 in allowed:
+                        u = payoff_table[(a0, a1, a2)]
+                        payoffs_flat.extend(u)
+            sigma_flat, max_cce_regret, _ = general_sum_cce_native(
+                payoffs_flat, n_actions=len(allowed), iterations=max(1, int(iterations)), emit_ptx=False
+            )
+            social_welfare = 0.0
+            support_profiles = 0
+            safety_violations = 0
+            for idx in range(len(sigma_flat)):
+                prob = sigma_flat[idx]
+                if prob <= 1e-12:
+                    continue
+                support_profiles += 1
+                a0 = (idx // (len(allowed) * len(allowed))) % len(allowed)
+                a1 = (idx // len(allowed)) % len(allowed)
+                a2 = idx % len(allowed)
+                prof = (allowed[a0], allowed[a1], allowed[a2])
+                social_welfare += prob * sum(payoff_table[prof])
+                if any(a in unsafe_actions for a in prof):
+                    safety_violations += 1
+            return {
+                "game": "saas_3p_pricing_capacity_war",
+                "num_players": n_players,
+                "iterations": int(iterations),
+                "safety_shield_enabled": bool(enable_safety_shield),
+                "safety_violations": int(safety_violations),
+                "max_cce_regret": round(float(max_cce_regret), 6),
+                "social_welfare": round(float(social_welfare), 4),
+                "support_profiles": int(support_profiles),
+                "wrong_acc": 0 if safety_violations == 0 else 1,
+                "backend": "axon_polyglot_so",
+            }
+        except Exception:
+            pass
     regrets = [[0.0] * len(allowed) for _ in range(n_players)]
     emp_counts: dict[tuple[int, int, int], float] = defaultdict(float)
     safety_violations = 0
@@ -710,6 +752,7 @@ def solve_general_sum_cce(
         "social_welfare": round(float(social_welfare), 4),
         "support_profiles": len(sigma),
         "wrong_acc": 0 if safety_violations == 0 else 1,
+        "backend": "python",
     }
 
 

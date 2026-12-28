@@ -196,6 +196,14 @@ def _goertzel_power(samples: list[float], sample_rate: int, freq_hz: float) -> f
         return 0.0
     omega = 2.0 * math.pi * freq_hz / float(sample_rate)
     coeff = 2.0 * math.cos(omega)
+    if n >= 256:
+        try:
+            from tools.forge_inkling_eval.axon_polyglot_kernels import goertzel_power_native
+
+            power, _ = goertzel_power_native(samples, coeff, emit_ptx=False)
+            return max(0.0, float(power))
+        except Exception:
+            pass
     s_prev = 0.0
     s_prev2 = 0.0
     for x in samples:
