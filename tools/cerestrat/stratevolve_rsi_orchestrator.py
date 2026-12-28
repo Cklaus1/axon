@@ -75,6 +75,7 @@ DEFAULT_SRC_NAMES = (
 )
 DEFAULT_GOVERNOR_STATE = Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json")
 DEFAULT_PERSIST_GUARD_DIR = Path("/var/lib/axon-forge/telemetry/byod_guards/latest_frontier_guard")
+DEFAULT_BUS_JSON = Path("/var/lib/axon-forge/telemetry/CROSS_EVOLVE_BUS.json")
 
 
 def _synthesize_prompt(row: dict[str, Any]) -> str:
@@ -498,6 +499,7 @@ def run_all_loops(
     persist_guard_dir: Path | None = None,
     c4_holdout_pairs: int = 2,
     ops_holdout_eps: int = 3,
+    bus_json: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     work_dir = Path(work_dir)
@@ -506,6 +508,22 @@ def run_all_loops(
     master_path = master_path or (work_dir / "cerestrat_dpo_master.jsonl")
     ckpt_dir = ckpt_dir or (work_dir / "ckpt")
     mined_out = mined_dpo_path or (work_dir / "cerestrat_mined_dpo.jsonl")
+
+    cross_evolve_consumed: dict[str, Any] = {}
+    if bus_json is not None and Path(bus_json).is_file():
+        try:
+            bdoc = json.loads(Path(bus_json).read_text(encoding="utf-8"))
+            pl = bdoc.get("payloads") if isinstance(bdoc.get("payloads"), dict) else {}
+            cross_evolve_consumed = {
+                "bus_ok": bool(bdoc.get("ok")),
+                "mem_uncertainty_threshold": (pl.get("mem_to_strat") or {}).get("recommended_uncertainty_threshold"),
+                "mem_ewc_anchor_ratio": (pl.get("mem_to_strat") or {}).get("ewc_replay_anchor_ratio"),
+                "sci_zero_lift_channels": (pl.get("sci_to_strat_act_arch") or {}).get("gtm_zero_lift_channels"),
+                "mom_strategic_slots": ((pl.get("mom_to_strat_act") or {}).get("strategic_profile") or {}).get("slot_count"),
+                "archevolve_bridge_ok": (pl.get("archevolve_strat_bridge") or {}).get("ok"),
+            }
+        except Exception:
+            cross_evolve_consumed = {}
 
     governor_mode = "STATIC"
     budget_mult = 1.0
@@ -571,6 +589,7 @@ def run_all_loops(
         "governor_mode": governor_mode,
         "red_team_curriculum_boost": red_boost,
         "compounding_score": compounding_score,
+        "cross_evolve_consumed": cross_evolve_consumed,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "loop_a": a,
         "loop_b": b,
@@ -688,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
                 persist_guard_dir=DEFAULT_PERSIST_GUARD_DIR,
                 c4_holdout_pairs=3,
                 ops_holdout_eps=4,
+                bus_json=DEFAULT_BUS_JSON,
             )
     print(json.dumps(out, indent=2, default=str))
     return 0 if out.get("ok") and out.get("wrong_acc") == 0 else 1

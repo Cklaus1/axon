@@ -39,6 +39,10 @@ from tools.asi_pillars.actevolve import (  # noqa: E402
     compile_actevolve_ax_guard,
     run_actevolve_bench,
 )
+from tools.asi_pillars.cross_evolve_bus import (  # noqa: E402
+    DEFAULT_STAGE4_DIR,
+    build_and_sync_cross_evolve_bus,
+)
 from tools.asi_pillars.evalevolve import run_evalevolve_audit  # noqa: E402
 from tools.asi_pillars.evolvebench import (  # noqa: E402
     EvolveGovernor,
@@ -295,6 +299,14 @@ def run_asi_pillars_epoch(
     eb = score_all_evolve_systems(telemetry_dir, registry_db, telemetry_dir / "EVOLVE_GOVERNOR_STATE.json")
     _atomic_write_json(telemetry_dir / "EVOLVEBENCH_REPORT.json", eb)
 
+    bus = build_and_sync_cross_evolve_bus(
+        telemetry_dir,
+        registry_db=registry_db,
+        arch_queue_path=telemetry_dir / "ARCHEVOLVE_TARGETED_SYNTH_QUEUE.json",
+        stage4_dir=DEFAULT_STAGE4_DIR if telemetry_dir == DEFAULT_TELEMETRY_DIR else None,
+    )
+    total_wrong_acc += int(bus.get("wrong_acc", 0))
+
     receipt = {
         "schema": "axon.asi.pillars_rsi/1",
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -309,6 +321,13 @@ def run_asi_pillars_epoch(
         "frontier_dpo_sync": frontier_dpo_sync,
         "evolvebench_total_score": eb.get("total_score"),
         "evolvebench_zombie_receipts": eb.get("zombie_receipts"),
+        "cross_evolve_bus": {
+            "ok": bool(bus.get("ok")),
+            "engines_connected": int(bus.get("engines_connected", 0)),
+            "isolated_engines": int(bus.get("isolated_engines", 0)),
+            "bidirectional_pairs_count": int(bus.get("bidirectional_pairs_count", 0)),
+            "wrong_acc": int(bus.get("wrong_acc", 0)),
+        },
     }
     ledger_path = telemetry_dir / "ASI_PILLARS_RSI_LEDGER.jsonl"
     with ledger_path.open("a", encoding="utf-8") as fh:
@@ -346,6 +365,7 @@ def run_self_test() -> dict[str, Any]:
             "MEMEVOLVE_CALIBRATION_REPORT.json",
             "NEGOTIATEEVOLVE_TOM_REPORT.json",
             "ACTEVOLVE_AGENCY_REPORT.json",
+            "CROSS_EVOLVE_BUS.json",
         )
         for rep_name in expected_reports:
             if not (tel / rep_name).is_file():

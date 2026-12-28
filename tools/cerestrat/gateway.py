@@ -735,6 +735,7 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
     byod = _safe_json(td / "CERESTRAT_BYOD_COMPILER_REPORT.json")
     eb = _safe_json(td / "EVOLVEBENCH_REPORT.json")
     gov = _safe_json(td / "EVOLVE_GOVERNOR_STATE.json")
+    bus = _safe_json(td / "CROSS_EVOLVE_BUS.json")
 
     return {
         "schema": "axon.cerestrat.operator_status/1",
@@ -798,6 +799,17 @@ def build_operator_status(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> dict[s
                 "modes": {k: v.get("mode") for k, v in (gov.get("engines") or {}).items()},
             }
             if gov
+            else {}
+        ),
+        "cross_evolve_bus": (
+            {
+                "ok": bool(bus.get("ok")),
+                "engines_connected": bus.get("engines_connected"),
+                "isolated_engines": bus.get("isolated_engines"),
+                "bidirectional_pairs_count": bus.get("bidirectional_pairs_count"),
+                "wrong_acc": bus.get("wrong_acc"),
+            }
+            if bus
             else {}
         ),
         "shadow_copilot": {"events": shd_n, "latest": shd_last},
