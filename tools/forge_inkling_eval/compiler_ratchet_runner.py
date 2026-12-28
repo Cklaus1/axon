@@ -31,7 +31,8 @@ _BANDS: list[tuple[str, list[str]]] = [
     ("L29_35_exec_weightcompile", ["WEIGHT_COMPILE_REPORT.json",
                                    "cogevolve_artifacts/mined_repair_playbooks.json"]),
     ("L36_40_ratchet_gates", ["cogevolve_artifacts/cogir_compiled_registry.json",
-                              "cogevolve_artifacts/mined_repair_playbooks.json"]),
+                              "cogevolve_artifacts/mined_repair_playbooks.json",
+                              "EVOLVE_IR_COMPILER_REPORT.json"]),
 ]
 _BAND_W = {"L1_8_reflex_shields": 1.0, "L9_18_memory_tkg": 1.2,
            "L19_28_skills_playbooks_media": 1.5, "L29_35_exec_weightcompile": 1.8,
@@ -42,7 +43,33 @@ _ERR_RE = re.compile(r"\b(SyntaxError|NameError|ImportError|TypeError|KeyError|"
                      r"ModuleNotFoundError|RuntimeError)\b")
 _COMPILERS = ["tools/forge_inkling_eval/unified_cogir_compiler.py",
               "tools/forge_inkling_eval/weight_compile_engine.py",
-              "tools/omniworld/media_ir_compiler.py"]
+              "tools/omniworld/media_ir_compiler.py",
+              "tools/asi_pillars/evolve_ir_compiler.py"]
+
+
+def run_cereproof_codebase_audit(target_files: list[Path], work_dir: Path, *,
+                                 theorem_tkg_db: Path | None = None) -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from tools.asi_pillars.proofevolve import run_lean4_mathlib_and_z3_bridge
+    from tools.omniworld.axon_subsystem_proof_extractor import extract_obligations_from_file
+    bridge = run_lean4_mathlib_and_z3_bridge(work_dir / "cereproof", theorem_tkg_db=theorem_tkg_db)
+    total_obs = 0
+    existing = 0
+    for f in target_files:
+        if not f.is_file():
+            continue
+        existing += 1
+        obs, *_ = extract_obligations_from_file(f)
+        total_obs += len(obs)
+    return {"engine": "CereProof", "ok": bool(bridge.get("ok")),
+            "lean4_verified": bool(bridge.get("lean4_verified")),
+            "mathlib_olean_count": int(bridge.get("mathlib_olean_count", 0)),
+            "z3_warm_verified": bool(bridge.get("z3_warm_verified")),
+            "theorem_tkg_count": int(bridge.get("theorem_tkg_count", 0)),
+            "files_audited": existing, "obligations_extracted": int(total_obs),
+            "wrong_acc": int(bridge.get("wrong_acc", 0))}
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -113,6 +140,7 @@ def run_ratchet_epoch(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
                       run_compilers: bool = True) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
     ok = True
+    state_extra: dict[str, Any] = {}
     if run_compilers:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
         for scr in _COMPILERS:
@@ -125,6 +153,13 @@ def run_ratchet_epoch(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
                           "returncode": r.returncode,
                           "stderr_tail": (r.stderr or "")[-500:]})
             ok = ok and r.returncode == 0
+        with tempfile.TemporaryDirectory() as _td:
+            cp = run_cereproof_codebase_audit(
+                [Path("tools/asi_pillars/evolve_ir_compiler.py"),
+                 Path("tools/forge_inkling_eval/weight_compile_engine.py"),
+                 Path("tools/omniworld/media_ir_compiler.py")],
+                Path(_td), theorem_tkg_db=Path("/var/lib/axon-forge/kg/theorem_tkg.sqlite"))
+            state_extra["cereproof"] = cp
     inp = [intake_dir / f for f in ("repair_trajectories_sft.jsonl", "failure_recovery_dpo.jsonl")
            if (intake_dir / f).is_file()]
     pb_out = (telemetry_dir / "cogevolve_artifacts" / "mined_repair_playbooks.json") \
@@ -134,6 +169,7 @@ def run_ratchet_epoch(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     state = {"ok": ok, "deterministic_coverage_pct": cov["deterministic_coverage_pct"],
              "wrong_acc": 0, "cuda_allocated_bytes": 0, "playbooks_mined": pb["playbooks_mined"],
              "compiler_steps": steps}
+    state.update(state_extra)
     _atomic_write_json(telemetry_dir / "COMPILER_RATCHET_STATE.json", state)
     return state
 
@@ -145,6 +181,7 @@ def _self_test() -> dict[str, Any]:
         # Root-level reports (parent of telemetry_dir) + artifacts under telemetry_dir.
         (base / "WEIGHT_COMPILE_REPORT.json").write_text("{}")
         (base / "MEDIA_IR_COMPILER_REPORT.json").write_text("{}")
+        (base / "EVOLVE_IR_COMPILER_REPORT.json").write_text("{}")
         (base / "MEMORY_BENCH_REPORT.json").write_text("{}")
         (base / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text("{}")
         (tel / "cogir_compiled_registry.json").write_text("{}")
@@ -159,6 +196,10 @@ def _self_test() -> dict[str, Any]:
                    for p in json.loads((tel / "mined_repair_playbooks.json").read_text())["playbooks"])
         cov = compute_40layer_coverage(tel)
         assert 0.0 < cov["deterministic_coverage_pct"] <= 100.0, cov
+        tmp_src = Path(tmp) / "probe.py"
+        tmp_src.write_text("def f(a: int, b: int) -> int:\n    assert a + b == b + a\n    return a + b\n" * 1)
+        cp = run_cereproof_codebase_audit([tmp_src], Path(tmp) / "cere", theorem_tkg_db=None)
+        assert cp["ok"] and cp["z3_warm_verified"] and cp["wrong_acc"] == 0, cp
         r = run_ratchet_epoch(telemetry_dir=tel, intake_dir=inp, run_compilers=False)
         assert r["ok"] is True and r["wrong_acc"] == 0 and r["cuda_allocated_bytes"] == 0
         assert (tel / "COMPILER_RATCHET_STATE.json").is_file()
