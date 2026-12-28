@@ -33,6 +33,7 @@ DEFAULT_SOURCES: dict[str, Path] = {
     "micode_coding_sft": DEFAULT_INTAKE_DIR / "micode_coding_sft.jsonl",
     "micode_coding_dpo": DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl",
     "cerestrat_llm_dpo": DEFAULT_INTAKE_DIR / "cerestrat_llm_dpo.jsonl",
+    "actevolve_agency_dpo": DEFAULT_INTAKE_DIR / "actevolve_agency_dpo.jsonl",
 }
 DEFAULT_CURATED_SOURCES: dict[str, Path] = {
     "curated_dpo": DEFAULT_CURATED_DIR / "dpo_pairs.curated.jsonl",
