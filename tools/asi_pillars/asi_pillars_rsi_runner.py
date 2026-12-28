@@ -54,8 +54,13 @@ from tools.asi_pillars.evolvebench import (  # noqa: E402
     score_all_evolve_systems,
 )
 from tools.asi_pillars.memevolve import (  # noqa: E402
+    DEFAULT_EPISODIC_INDEX_PATH,
+    DEFAULT_MEMEVOLVE_DPO_PATH,
+    export_memevolve_dpo_pairs,
     run_continual_memory_bench,
     run_epistemic_calibration_bench,
+    run_live_dual_review_calibration_probe,
+    run_real_memory_frontier_bench,
 )
 from tools.asi_pillars.negotiateevolve import (  # noqa: E402
     run_tom_negotiation_bench,
@@ -208,7 +213,26 @@ def run_asi_pillars_epoch(
     ts = time.perf_counter()
     mm_cm = run_continual_memory_bench(seed=seed)
     mm_cal = run_epistemic_calibration_bench(seed=seed)
-    mm_ok = bool(mm_cm["avg_acc_memevolve"] >= 0.80 and mm_cal["selective_acc"] > mm_cal["raw_acc"])
+    mm_live_cal = run_live_dual_review_calibration_probe() if telemetry_dir == DEFAULT_TELEMETRY_DIR else {"ok": True, "available": False, "n_samples": 0, "wrong_acc": 0}
+    mm_ep_idx = DEFAULT_EPISODIC_INDEX_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else None
+    mm_frontier = run_real_memory_frontier_bench(seed=seed, episodic_index_path=mm_ep_idx)
+    mm_ok = bool(
+        mm_cm["avg_acc_memevolve"] >= 0.80
+        and mm_cal["selective_acc"] > mm_cal["raw_acc"]
+        and mm_cm["avg_acc_weightcompile"] >= 0.85
+        and mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"] + 0.08
+        and mm_frontier.get("ok", False)
+    )
+    mm_dpo_target = DEFAULT_MEMEVOLVE_DPO_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "memevolve_epistemic_dpo.jsonl")
+    mm_dpo = export_memevolve_dpo_pairs(
+        {
+            "continual_memory": mm_cm,
+            "epistemic_calibration": mm_cal,
+            "live_dual_review_calibration": mm_live_cal,
+            "real_memory_frontier": mm_frontier,
+        },
+        mm_dpo_target,
+    )
     mm_w = 0 if mm_ok else 1
     mm_wall = round(time.perf_counter() - ts, 3)
     total_wrong_acc += mm_w
@@ -219,6 +243,9 @@ def run_asi_pillars_epoch(
         {
             "continual_memory": mm_cm,
             "epistemic_calibration": mm_cal,
+            "live_dual_review_calibration": mm_live_cal,
+            "real_memory_frontier": mm_frontier,
+            "dpo_export": mm_dpo,
             "ok": mm_ok,
             "wrong_acc": mm_w,
             "cuda_allocated_bytes": 0,
