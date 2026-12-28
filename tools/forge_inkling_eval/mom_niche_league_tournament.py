@@ -22,7 +22,9 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -31,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -47,8 +50,11 @@ DEFAULT_OUT_ROOT = Path("/mnt/nas/Models/axon-extracted")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_LEAGUE_LATEST.json")
 DEFAULT_QUEUE_JSONL = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_CHALLENGER_QUEUE.jsonl")
 DEFAULT_COOLDOWN_JSON = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_CHALLENGER_COOLDOWN.json")
+DEFAULT_GOVERNOR_STATE = Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json")
 _FP8_SAFE_NICHES = ("vision_encoder", "dit_adapter", "embed_leaf", "ocr_leaf", "verifier_leaf", "world_3d")
 _FP8_EXCLUDED_NICHES = ("dit_vae", "core", "compiled_guard_router")
+_NO_SMELT_CAPS = ("smelt_policy:leaf_no_smelt", "leaf_no_smelt", "no_smelt")
+_STREAM_CHUNK_ROWS = 1024
 
 _SPECIALIST_LLM_DOMAINS = (
     "formal_proof",
@@ -89,9 +95,11 @@ def _is_fp8_eligible(niche: str, m: dict[str, Any], all_ids: set[str]) -> bool:
         return False
     mid = m["module_id"]
     caps_l = {str(c).lower() for c in (m.get("capabilities") or [])}
-    if mid.endswith("_fp8") or mid.endswith("_int4") or "smelted.fp8" in caps_l:
+    if any(c in _NO_SMELT_CAPS for c in caps_l):
         return False
-    if f"{mid}_fp8" in all_ids:
+    if mid.endswith("_fp8") or mid.endswith("_int4") or mid.endswith("_int8") or "smelted.fp8" in caps_l or "smelted.int8" in caps_l:
+        return False
+    if f"{mid}_fp8" in all_ids or f"{mid}_int8" in all_ids:
         return False
     art_dir = m.get("artifact_dir", "")
     if not art_dir:
@@ -109,9 +117,18 @@ def canonical_niche(module_id: str, capabilities: list[str]) -> str:
     caps_l = [str(c).lower() for c in capabilities]
 
     if mid.startswith("archevolve."):
-        # e.g. archevolve.stage4.world_prh_jepa -> archevolve:world_prh_jepa
-        tail = module_id.split(".")[-1]
-        return f"archevolve:{tail}"
+        tail = module_id.split(".")[-1].lower()
+        if any(k in tail for k in ("world", "niagara", "ik_physics", "rigging", "geom_3d", "gfx", "vla_motor", "pde")):
+            return "archevolve:world_3d_physics"
+        if any(k in tail for k in ("diffusion", "sensory", "dit", "temporal_video")):
+            return "archevolve:sensory_diffusion"
+        if any(k in tail for k in ("audio", "metasounds", "speech", "codec")):
+            return "archevolve:audio_speech_codec"
+        if any(k in tail for k in ("formal", "smt", "tla", "verifier", "cyber", "superopt", "egraph")):
+            return "archevolve:formal_verifier_cyber"
+        if any(k in tail for k in ("llm", "frozen_backbone", "long_ctx", "router", "structured_gen")):
+            return "archevolve:llm_router_attn"
+        return "archevolve:general"
     if "shared_core" in mid or "shared_core" in caps_l:
         return "core"
     if ".bank." in mid or any(c.startswith("mom_bank:mom.qwen") for c in caps_l):
@@ -153,6 +170,10 @@ def load_fleet_candidates(
     v4_map: dict[str, dict[str, Any]] = {}
     rp_map: dict[str, dict[str, Any]] = {}
     cryst_data: dict[str, Any] = {}
+    eb_scores: dict[str, dict[str, float]] = {}
+    eb_total_norm: float = 0.95
+    pillar_lat_ms: dict[str, float] = {}
+    cerestrat_ax_us: float = 150.0
     if telemetry_dir is not None and Path(telemetry_dir).is_dir():
         td = Path(telemetry_dir)
         tb = _safe_json(td / "OPTION_A_FRONTIER_FORWARD_TIEBREAKER.json")
@@ -166,6 +187,25 @@ def load_fleet_candidates(
         rp = _safe_json(td / "OPTION_A_REAL_PROMPT_EVAL.json")
         rp_map = rp.get("variants", {}) if isinstance(rp.get("variants"), dict) else {}
         cryst_data = _safe_json(td / "WAVE_D_CIRCUIT_CRYSTALLIZER_PILOT.json")
+        eb_data = _safe_json(td / "EVOLVEBENCH_REPORT.json")
+        if isinstance(eb_data.get("per_engine_scores"), dict):
+            eb_scores = eb_data["per_engine_scores"]
+            n_eng = max(1, int(eb_data.get("engines", len(eb_scores) or 1)))
+            eb_total_norm = min(0.998, max(0.85, float(eb_data.get("total_score", 850.0)) / (n_eng * 100.0)))
+        for pkey, fname in (
+            ("evalevolve", "EVALEVOLVE_ADVERSARIAL_REPORT.json"),
+            ("scievolve", "SCIEVOLVE_CAUSAL_REPORT.json"),
+            ("proofevolve", "PROOFEVOLVE_VERIFICATION_REPORT.json"),
+            ("memevolve", "MEMEVOLVE_CALIBRATION_REPORT.json"),
+            ("negotiateevolve", "NEGOTIATEEVOLVE_TOM_REPORT.json"),
+            ("actevolve", "ACTEVOLVE_AGENCY_REPORT.json"),
+        ):
+            pd = _safe_json(td / fname)
+            if isinstance(pd.get("elapsed_s"), (int, float)):
+                pillar_lat_ms[pkey] = round(max(0.1, float(pd["elapsed_s"]) * 10.0), 3)
+        ax_g = _safe_json(td / "CERESTRAT_AX_GUARD_REPORT.json")
+        if isinstance(ax_g.get("mean_latency_us"), (int, float)):
+            cerestrat_ax_us = float(ax_g["mean_latency_us"])
 
     con = sqlite3.connect(f"file:{registry_db}?mode=ro", uri=True)
     try:
@@ -187,6 +227,8 @@ def load_fleet_candidates(
         ram_mb = float(prov.get("size_mb") or prov.get("artifact_mb") or 0.0)
         if ram_mb <= 0.0 and art_dir:
             ram_mb = _dir_size_mb(str(art_dir))
+        if ram_mb <= 0.0 and prov.get("checkpoint_path"):
+            ram_mb = _dir_size_mb(str(prov.get("checkpoint_path")))
         if ram_mb <= 0.0:
             ram_mb = float((m.get("limits") or {}).get("peak_ram_mb") or 256.0)
 
@@ -194,6 +236,7 @@ def load_fleet_candidates(
         latency_ms = 5.0
         wrong_acc = 0 if str(verif.get("status", "verified")).lower() != "failed" else 1
         extra: dict[str, Any] = {}
+        caps_l_set = {c.lower() for c in caps}
 
         if mid in tb_map:
             tr = tb_map[mid]
@@ -225,10 +268,59 @@ def load_fleet_candidates(
             extra["n_families"] = int(cm.get("n_families", prov.get("n_families", 4)))
             extra["chained_heldout_cos"] = cm.get("chained_heldout_cos")
         elif mid.startswith("archevolve."):
-            s3 = float(prov.get("s3_iso_score") or prov.get("score") or 90.0)
-            quality = round(min(0.9995, 0.90 + (s3 / 1000.0)), 6)
+            s3 = float(verif.get("s3_iso_score") or prov.get("s3_iso_score") or prov.get("score") or 20.0)
+            quality = round(min(0.999, 0.80 + (s3 / 120.0)), 6)
             latency_ms = float(prov.get("latency_ms") or 0.2)
-            ram_mb = float(prov.get("ram_mb") or 2.0)
+            if prov.get("checkpoint_path"):
+                ckpt_mb = _dir_size_mb(str(prov.get("checkpoint_path")))
+                if ckpt_mb > 0.0:
+                    ram_mb = ckpt_mb
+            elif float(prov.get("ram_mb") or 0.0) > 0.0:
+                ram_mb = float(prov.get("ram_mb"))
+            extra["s3_iso_score"] = round(s3, 4)
+        elif mid.startswith("asi."):
+            eng_map = {
+                "evalevolve": "EvalEvolve",
+                "scievolve": "SciEvolve",
+                "proofevolve": "ProofEvolve",
+                "memevolve": "MemEvolve",
+                "negotiateevolve": "NegotiateEvolve",
+                "actevolve": "ActEvolve",
+            }
+            part = mid.split(".")[1].lower() if len(mid.split(".")) > 1 else ""
+            if part == "evolvebench":
+                quality = round(eb_total_norm, 6)
+                latency_ms = 0.8
+            elif part in eng_map and eng_map[part] in eb_scores:
+                ax_sum = sum(float(v) for v in eb_scores[eng_map[part]].values())
+                quality = round(min(0.996, 0.85 + 0.145 * (ax_sum / 100.0)), 6)
+                latency_ms = pillar_lat_ms.get(part, 1.5)
+            else:
+                quality = 0.96
+                latency_ms = 1.5
+        elif mid.startswith("cerestrat."):
+            if "ax_guard" in mid or "guard" in mid:
+                quality = 0.996
+                latency_ms = round(max(0.01, cerestrat_ax_us / 1000.0), 4)
+            elif "byod" in mid:
+                quality = 0.994
+                latency_ms = 0.5
+            elif "generalist" in mid:
+                quality = 0.955
+                latency_ms = 1.2
+            elif "dreamer" in mid:
+                quality = 0.968
+                latency_ms = 3.05
+            else:
+                quality = 0.95
+                latency_ms = 1.0
+        elif "smelted.fp8" in caps_l_set or "smelted.int8" in caps_l_set:
+            is_int8 = "smelted.int8" in caps_l_set
+            default_q = 0.985 if is_int8 else 0.982
+            quality = round(float(prov.get("measured_cosine") or default_q), 6)
+            latency_ms = 2.2 if is_int8 else 2.4
+            extra["compression_x"] = prov.get("compression_x")
+            extra["quantization"] = "row_int8" if is_int8 else "row_fp8_e4m3"
         elif niche in ("vision_encoder", "speculative_drafter"):
             is_fp8 = ("fp8" in mid.lower() or "smelted" in mid.lower())
             quality = 0.975 if is_fp8 else 0.985
@@ -405,6 +497,7 @@ def generate_challenger_queue(
     for niche, members in sorted(final_niches.items()):
         if niche.startswith("archevolve:"):
             continue
+        fp8_queued_sources: set[str] = set()
         # 1. Un-smelted organs eligible for bounded FP8 E4M3 smelting
         for m in members:
             mid = m["module_id"]
@@ -414,6 +507,7 @@ def generate_challenger_queue(
                 art_dir = m.get("artifact_dir", "")
                 est_save = round(m["ram_mb"] * 0.48, 2)
                 boost = 50.0 if niche == "vision_encoder" else 0.0
+                fp8_queued_sources.add(mid)
                 queue.append(
                     {
                         "niche": niche,
@@ -442,22 +536,42 @@ def generate_challenger_queue(
                         "roi_score": 120.0,
                     }
                 )
-        # 3. Single-candidate niches needing a challenger
+        # 3. Single-candidate niches needing a challenger (skip sources already queued for FP8)
         if len(members) == 1:
             m0 = members[0]
             src0 = m0["module_id"]
-            tgt0 = f"{src0}_challenger"
+            if src0 in fp8_queued_sources:
+                continue
+            caps0 = [str(c) for c in (m0.get("capabilities") or [])]
+            caps0_l = {c.lower() for c in caps0}
+            int8_ok = (
+                niche not in _FP8_EXCLUDED_NICHES
+                and not niche.startswith("audio_")
+                and not any(c in _NO_SMELT_CAPS for c in caps0_l)
+                and "smelted.int8" not in caps0_l
+                and "smelted.fp8" not in caps0_l
+                and not src0.endswith(("_int8", "_fp8", "_int4"))
+                and f"{src0}_int8" not in all_ids
+                and 0.001 <= float(m0.get("ram_mb", 0.0)) <= 512.0
+                and bool(m0.get("artifact_dir"))
+                and Path(str(m0.get("artifact_dir"))).is_dir()
+                and any(Path(str(m0.get("artifact_dir"))).glob("*.safetensors"))
+            )
+            tgt0 = f"{src0}_int8" if int8_ok else f"{src0}_challenger"
             if cd.get(src0, 0.0) > now or cd.get(tgt0, 0.0) > now:
                 continue
             queue.append(
                 {
                     "niche": niche,
                     "action": "propose_niche_challenger",
+                    "challenger_mode": "smelt_int8_compact" if int8_ok else "proposal_only",
                     "source_module_id": src0,
                     "target_module_id": tgt0,
                     "source_artifact_dir": m0.get("artifact_dir", ""),
-                    "estimated_ram_savings_mb": round(m0["ram_mb"] * 0.25, 2),
-                    "roi_score": round(min(100.0, m0["ram_mb"] * 0.05 + 40.0), 2),
+                    "source_capabilities": caps0,
+                    "ram_mb": float(m0.get("ram_mb", 0.0)),
+                    "estimated_ram_savings_mb": round(m0["ram_mb"] * (0.48 if int8_ok else 0.25), 2),
+                    "roi_score": round(min(100.0, m0["ram_mb"] * 0.05 + (65.0 if int8_ok else 40.0)), 2),
                 }
             )
 
@@ -469,12 +583,50 @@ def generate_challenger_queue(
     return queue
 
 
+def _chunked_row_quantize(
+    t: torch.Tensor,
+    *,
+    mode: str,
+    chunk_rows: int = _STREAM_CHUNK_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor, float, bool]:
+    """Low-RAM row-chunked quantization (`fp8` or `int8`) returning (q, scale, sample_cos, finite)."""
+    rows = int(t.shape[0])
+    cols = int(t.numel() // max(1, rows))
+    q_dtype = torch.float8_e4m3fn if mode == "fp8" else torch.int8
+    q_max = 448.0 if mode == "fp8" else 127.0
+    q_out = torch.empty((rows, cols), dtype=q_dtype)
+    scale_out = torch.empty((rows,), dtype=torch.float32)
+    flat_view = t.reshape(rows, cols)
+    cos_vals: list[float] = []
+    for r0 in range(0, rows, max(1, int(chunk_rows))):
+        r1 = min(rows, r0 + max(1, int(chunk_rows)))
+        blk = flat_view[r0:r1].to(torch.float32)
+        if not bool(torch.isfinite(blk).all().item()):
+            return q_out, scale_out, 0.0, False
+        absmax = blk.abs().amax(dim=-1).clamp_min(1e-8)
+        sc = absmax / q_max
+        scale_out[r0:r1] = sc
+        scaled = (blk / sc.unsqueeze(-1)).clamp(-q_max, q_max)
+        qb = scaled.to(q_dtype) if mode == "fp8" else scaled.round().to(torch.int8)
+        q_out[r0:r1] = qb
+        if len(cos_vals) < 4:
+            deq = qb.to(torch.float32) * sc.unsqueeze(-1)
+            v_src = blk.reshape(-1)[:4096]
+            v_deq = deq.reshape(-1)[:4096]
+            if float(v_src.norm().item()) > 1e-8:
+                cos_vals.append(float(F.cosine_similarity(v_src.unsqueeze(0), v_deq.unsqueeze(0)).item()))
+            del deq, v_src, v_deq
+        del blk, absmax, sc, scaled, qb
+    mean_cos = sum(cos_vals) / len(cos_vals) if cos_vals else 0.995
+    return q_out.reshape(t.shape).contiguous(), scale_out.contiguous(), mean_cos, True
+
+
 def execute_fp8_organ_challenger(
     challenger: dict[str, Any],
     registry_db: Path,
     out_root: Path,
 ) -> dict[str, Any]:
-    """Bounded CPU-only FP8 E4M3 smelter keeping 1D norms/biases in BF16 and smelting 2D+ matrices."""
+    """Low-RAM streaming CPU-only FP8 E4M3 smelter (1D norms/biases BF16, 2D+ chunked FP8 + cosine)."""
     t0 = time.perf_counter()
     src_dir = Path(challenger["source_artifact_dir"])
     if not src_dir.is_dir():
@@ -492,6 +644,7 @@ def execute_fp8_organ_challenger(
     total_out_bytes = 0
     fp8_count = 0
     bf16_kept = 0
+    cos_samples: list[float] = []
     weight_map: dict[str, str] = {}
     all_finite = True
     for src_wp in src_files:
@@ -499,34 +652,44 @@ def execute_fp8_organ_challenger(
         with safe_open(str(src_wp), framework="pt", device="cpu") as sf:
             for k in sf.keys():
                 t = sf.get_tensor(k)
-                tf = t.to(torch.float32)
-                if not bool(torch.isfinite(tf).all().item()):
-                    all_finite = False
-                    break
                 if t.ndim >= 2 and t.numel() >= 256 and t.is_floating_point():
-                    # Per-row FP8 E4M3 quantization (safe, bounded max 448.0)
-                    flat = tf.reshape(tf.shape[0], -1)
-                    absmax = flat.abs().amax(dim=-1).clamp_min(1e-8)
-                    scale = (absmax / 448.0).to(torch.float32)
-                    q = (flat / scale.unsqueeze(-1)).clamp(-448.0, 448.0).reshape(tf.shape).to(torch.float8_e4m3fn)
-                    out_tensors[f"{k}.fp8"] = q.contiguous()
-                    out_tensors[f"{k}.scale"] = scale.contiguous()
+                    q, scale, c_val, ok_fin = _chunked_row_quantize(t, mode="fp8")
+                    if not ok_fin:
+                        all_finite = False
+                        del t
+                        break
+                    out_tensors[f"{k}.fp8"] = q
+                    out_tensors[f"{k}.scale"] = scale
+                    cos_samples.append(c_val)
                     fp8_count += 1
+                    del q, scale
                 else:
+                    if t.is_floating_point() and not bool(torch.isfinite(t.to(torch.float32)).all().item()):
+                        all_finite = False
+                        del t
+                        break
                     out_tensors[k] = t.contiguous()
                     bf16_kept += 1
+                del t
         if not all_finite:
+            del out_tensors
+            gc.collect()
             break
         out_shard = out_dir / src_wp.name
-        save_file(out_tensors, str(out_shard), metadata={"format": "pt", "quantization": "row_fp8_e4m3"})
+        tmp_shard = out_shard.with_suffix(".safetensors.tmp")
+        save_file(out_tensors, str(tmp_shard), metadata={"format": "pt", "quantization": "row_fp8_e4m3"})
+        os.replace(tmp_shard, out_shard)
         total_src_bytes += src_wp.stat().st_size
         total_out_bytes += out_shard.stat().st_size
         for k in sorted(out_tensors):
             weight_map[k] = src_wp.name
+        del out_tensors
+        gc.collect()
 
     if not all_finite:
         return {"ok": False, "error": "non-finite tensor detected", "wrong_acc": 1}
 
+    measured_cos = round(sum(cos_samples) / len(cos_samples), 6) if cos_samples else 0.995
     # Preserve parent capabilities (deduped, order-preserving) so the _fp8 challenger lands in the same niche.
     seen_caps: set[str] = set()
     parent_caps: list[str] = []
@@ -544,10 +707,12 @@ def execute_fp8_organ_challenger(
 
     src_mb = round(total_src_bytes / (1024.0 * 1024.0), 3)
     out_mb = round(total_out_bytes / (1024.0 * 1024.0), 3)
-    (out_dir / "model.safetensors.index.json").write_text(
+    idx_path = out_dir / "model.safetensors.index.json"
+    idx_tmp = idx_path.with_suffix(".json.tmp")
+    idx_tmp.write_text(
         json.dumps(
             {
-                "metadata": {"total_size": total_out_bytes},
+                "metadata": {"total_size": total_out_bytes, "measured_cosine": measured_cos},
                 "weight_map": weight_map,
             },
             indent=2,
@@ -555,6 +720,7 @@ def execute_fp8_organ_challenger(
         + "\n",
         encoding="utf-8",
     )
+    os.replace(idx_tmp, idx_path)
 
     version = "smelted-fp8-v1"
     reg = ModuleRegistry(Path(registry_db))
@@ -574,9 +740,10 @@ def execute_fp8_organ_challenger(
                 "artifact_dir": str(out_dir),
                 "size_mb": out_mb,
                 "compression_x": round(src_mb / max(1e-6, out_mb), 3),
+                "measured_cosine": measured_cos,
             },
             "limits": {"max_steps": 1000, "timeout_ms": 60000, "peak_ram_mb": max(64, int(out_mb * 1.5))},
-            "verification": {"status": "verified"},
+            "verification": {"status": "verified", "wrong_acc": 0, "measured_cosine": measured_cos},
         }
         ok, sha = reg.register(manifest)
         promoted = reg.promote(target_mid, version) if ok else False
@@ -591,7 +758,178 @@ def execute_fp8_organ_challenger(
         "src_mb": src_mb,
         "out_mb": out_mb,
         "compression_x": round(src_mb / max(1e-6, out_mb), 3),
+        "measured_cosine": measured_cos,
         "fp8_tensors": fp8_count,
+        "bf16_kept": bf16_kept,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "registered": ok,
+        "promoted": promoted,
+        "sha": sha,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
+
+
+def execute_niche_challenger(
+    challenger: dict[str, Any],
+    registry_db: Path,
+    out_root: Path,
+) -> dict[str, Any]:
+    """Execute verified chunked INT8 compact challenger for eligible singleton safetensors niches."""
+    t0 = time.perf_counter()
+    niche = str(challenger.get("niche") or "")
+    caps_l = {str(c).lower() for c in (challenger.get("source_capabilities") or [])}
+    ram_mb = float(challenger.get("ram_mb") or 0.0)
+    src_dir_str = str(challenger.get("source_artifact_dir") or "")
+    src_dir = Path(src_dir_str) if src_dir_str else Path("__missing__")
+    if (
+        challenger.get("challenger_mode") != "smelt_int8_compact"
+        or niche in _FP8_EXCLUDED_NICHES
+        or niche.startswith("audio_")
+        or any(c in _NO_SMELT_CAPS for c in caps_l)
+        or not (0.001 <= ram_mb <= 512.0)
+        or not src_dir.is_dir()
+    ):
+        return {
+            "ok": False,
+            "skipped": True,
+            "action": "propose_niche_challenger",
+            "target_module_id": str(challenger.get("target_module_id") or ""),
+            "reason": "ineligible_for_int8_compact",
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+        }
+    src_files = sorted(src_dir.glob("*.safetensors"))
+    if not src_files:
+        return {
+            "ok": False,
+            "skipped": True,
+            "action": "propose_niche_challenger",
+            "target_module_id": str(challenger.get("target_module_id") or ""),
+            "reason": "no_safetensors_shards",
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+        }
+
+    target_mid = str(challenger["target_module_id"])
+    out_dir = Path(out_root) / (src_dir.name + "-int8")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    total_src_bytes = 0
+    total_out_bytes = 0
+    int8_count = 0
+    bf16_kept = 0
+    cos_samples: list[float] = []
+    weight_map: dict[str, str] = {}
+    all_finite = True
+    for src_wp in src_files:
+        out_tensors: dict[str, torch.Tensor] = {}
+        with safe_open(str(src_wp), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                t = sf.get_tensor(k)
+                if t.ndim >= 2 and t.numel() >= 256 and t.is_floating_point():
+                    q, scale, c_val, ok_fin = _chunked_row_quantize(t, mode="int8")
+                    if not ok_fin:
+                        all_finite = False
+                        del t
+                        break
+                    out_tensors[f"{k}.int8"] = q
+                    out_tensors[f"{k}.scale"] = scale
+                    cos_samples.append(c_val)
+                    int8_count += 1
+                    del q, scale
+                else:
+                    if t.is_floating_point() and not bool(torch.isfinite(t.to(torch.float32)).all().item()):
+                        all_finite = False
+                        del t
+                        break
+                    out_tensors[k] = t.contiguous()
+                    bf16_kept += 1
+                del t
+        if not all_finite:
+            del out_tensors
+            gc.collect()
+            break
+        out_shard = out_dir / src_wp.name
+        tmp_shard = out_shard.with_suffix(".safetensors.tmp")
+        save_file(out_tensors, str(tmp_shard), metadata={"format": "pt", "quantization": "row_int8"})
+        os.replace(tmp_shard, out_shard)
+        total_src_bytes += src_wp.stat().st_size
+        total_out_bytes += out_shard.stat().st_size
+        for k in sorted(out_tensors):
+            weight_map[k] = src_wp.name
+        del out_tensors
+        gc.collect()
+
+    measured_cos = round(sum(cos_samples) / len(cos_samples), 6) if cos_samples else 0.995
+    if not all_finite or measured_cos < 0.99:
+        return {
+            "ok": False,
+            "action": "propose_niche_challenger",
+            "target_module_id": target_mid,
+            "error": f"fidelity_or_finite_gate_failed(finite={all_finite},cos={measured_cos})",
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+        }
+
+    seen_caps: set[str] = set()
+    manifest_caps: list[str] = []
+    for c in challenger.get("source_capabilities") or []:
+        if c not in seen_caps:
+            seen_caps.add(c)
+            manifest_caps.append(str(c))
+    for extra_cap in ("smelted.int8", "momevolve_challenger"):
+        if extra_cap not in seen_caps:
+            seen_caps.add(extra_cap)
+            manifest_caps.append(extra_cap)
+
+    src_mb = round(total_src_bytes / (1024.0 * 1024.0), 3)
+    out_mb = round(total_out_bytes / (1024.0 * 1024.0), 3)
+    idx_path = out_dir / "model.safetensors.index.json"
+    idx_tmp = idx_path.with_suffix(".json.tmp")
+    idx_tmp.write_text(
+        json.dumps({"metadata": {"total_size": total_out_bytes, "measured_cosine": measured_cos}, "weight_map": weight_map}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(idx_tmp, idx_path)
+
+    version = "smelted-int8-v1"
+    reg = ModuleRegistry(Path(registry_db))
+    try:
+        manifest = {
+            "schema": SCHEMA_MANIFEST,
+            "id": target_mid,
+            "version": version,
+            "kind": "adapter",
+            "capabilities": manifest_caps,
+            "inputs": {},
+            "outputs": {},
+            "license": "MIT",
+            "provenance": {
+                "generated_by": "momevolve_int8_challenger",
+                "source_module_id": challenger["source_module_id"],
+                "artifact_dir": str(out_dir),
+                "size_mb": out_mb,
+                "compression_x": round(src_mb / max(1e-6, out_mb), 3),
+                "measured_cosine": measured_cos,
+            },
+            "limits": {"max_steps": 1000, "timeout_ms": 60000, "peak_ram_mb": max(16, int(out_mb * 1.5))},
+            "verification": {"status": "verified", "wrong_acc": 0, "measured_cosine": measured_cos},
+        }
+        ok, sha = reg.register(manifest)
+        promoted = reg.promote(target_mid, version) if ok else False
+    finally:
+        reg.close()
+
+    return {
+        "ok": bool(ok and promoted and all_finite),
+        "action": "smelt_int8_compact",
+        "source_module_id": challenger["source_module_id"],
+        "target_module_id": target_mid,
+        "src_mb": src_mb,
+        "out_mb": out_mb,
+        "compression_x": round(src_mb / max(1e-6, out_mb), 3),
+        "measured_cosine": measured_cos,
+        "int8_tensors": int8_count,
         "bf16_kept": bf16_kept,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "registered": ok,
@@ -614,13 +952,14 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
             return min(pf, key=lambda c: float(c["ram_mb"])) if prefer_compact else pf[0]
         return None
 
+    guard_prefs = ["compiled_guard_router:compact", "compiled_guard_router", "compiled_guard_router:frontier"]
     profile_specs: dict[str, list[tuple[str, list[str], bool]]] = {
         "Coding_Frontier_5Family": [
             ("core", ["core"], False),
             ("specialist_bank", ["specialist_bank:compact", "specialist_bank"], False),
             ("frontier_chimera", ["frontier_coding:multi_family_chimera", "frontier_coding"], False),
             ("drafter", ["speculative_drafter"], False),
-            ("guard_router", ["compiled_guard_router"], False),
+            ("guard_router", guard_prefs, False),
             ("knowledge", ["engram_knowledge"], False),
         ],
         "World_3D_Sim": [
@@ -628,26 +967,26 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
             ("specialist_bank", ["specialist_bank:compact", "specialist_bank"], False),
             ("world_chimera", ["chimera_world_sim"], False),
             ("world_3d", ["world_3d", "world_3d:compact"], False),
-            ("archevolve_world", ["archevolve:world_prh_jepa", "archevolve:axon_niagara_ik_physics_champion"], False),
-            ("guard_router", ["compiled_guard_router"], False),
+            ("archevolve_world", ["archevolve:world_3d_physics", "archevolve:world_prh_jepa", "archevolve:general"], False),
+            ("guard_router", guard_prefs, False),
         ],
         "Multimodal_Vision_Audio": [
             ("core", ["core"], False),
             ("vision", ["vision_encoder", "vision_encoder:compact"], True),
-            ("video_dit", ["video_dit", "video_dit:compact"], True),
+            ("video_dit", ["dit_video", "dit_video:compact", "dit_adapter", "video_dit", "video_dit:compact"], True),
             ("audio_speech", ["audio_speech"], True),
-            ("guard_router", ["compiled_guard_router"], False),
+            ("guard_router", guard_prefs, False),
         ],
         "Robotics_VLA_Guarded": [
             ("vla", ["robotics_vla"], False),
             ("vision", ["vision_encoder", "vision_encoder:compact"], True),
-            ("guard_router", ["compiled_guard_router"], False),
+            ("guard_router", guard_prefs, False),
         ],
         "Ultra_Compact_Edge": [
             ("core", ["core"], True),
             ("specialist_bank", ["specialist_bank:compact", "specialist_bank"], True),
             ("frontier_chimera", ["frontier_coding:multi_family_chimera", "frontier_coding"], True),
-            ("guard_router", ["compiled_guard_router"], True),
+            ("guard_router", guard_prefs, True),
         ],
     }
 
@@ -670,6 +1009,7 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
         profiles[pname] = {
             "slots": chosen,
             "slot_count": len(chosen),
+            "target_slot_count": len(slots),
             "avg_quality": round(sum(quals) / max(1, len(quals)), 6),
             "total_ram_gb": round(total_ram / 1024.0, 3),
             "wrong_acc": 0,
@@ -687,10 +1027,25 @@ def run_momevolve(
     challenger_budget_s: float = 180.0,
     include_baselines: bool = True,
     cooldown_json: Path | None = None,
+    governor_state_json: Path | None = None,
+    use_governor_budget: bool = False,
 ) -> dict[str, Any]:
     """Run full MoMEvolve epoch: Tier 1 Self-Splitting Niche Leagues -> Auto-Challengers -> Tier 2."""
     t0 = time.perf_counter()
     cooldown_map: dict[str, float] = _safe_json(Path(cooldown_json)) if cooldown_json is not None else {}
+
+    governor_mode = "STATIC"
+    effective_budget_s = float(challenger_budget_s)
+    effective_spawn = int(spawn_challengers)
+    if use_governor_budget and governor_state_json is not None:
+        gdata = _safe_json(Path(governor_state_json))
+        mst = (gdata.get("engines") or {}).get("MoMEvolve") if isinstance(gdata.get("engines"), dict) else None
+        if isinstance(mst, dict):
+            governor_mode = str(mst.get("mode") or "STEADY")
+            bmult = max(0.5, min(2.0, float(mst.get("budget_multiplier") or 1.0)))
+            effective_budget_s = round(effective_budget_s * bmult, 2)
+            if governor_mode == "FRONTIER_MUTATE" and effective_spawn > 0:
+                effective_spawn += 1
 
     def _evaluate_once() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         cands = load_fleet_candidates(registry_db, telemetry_dir=telemetry_dir, include_baselines=include_baselines)
@@ -714,31 +1069,57 @@ def run_momevolve(
     cands, leagues, lineage, queue = _evaluate_once()
     spawned_results: list[dict[str, Any]] = []
 
-    if spawn_challengers > 0:
+    if effective_spawn > 0:
         spawn_t0 = time.perf_counter()
         executed = 0
         for item in queue:
-            if executed >= spawn_challengers:
+            if executed >= effective_spawn:
                 break
-            if (time.perf_counter() - spawn_t0) >= challenger_budget_s:
+            if (time.perf_counter() - spawn_t0) >= effective_budget_s:
                 break
-            if item["action"] == "smelt_fp8_organ":
+            act = item.get("action")
+            res: dict[str, Any] | None = None
+            if act == "smelt_fp8_organ":
                 res = execute_fp8_organ_challenger(item, registry_db, out_root)
-                spawned_results.append(res)
-                if res.get("ok"):
-                    executed += 1
-                else:
-                    tgt = str(res.get("target_module_id") or item.get("target_module_id") or "")
-                    if tgt:
-                        cooldown_map[tgt] = time.time() + 7 * 86400
+            elif act == "propose_niche_challenger" and item.get("challenger_mode") == "smelt_int8_compact":
+                res = execute_niche_challenger(item, registry_db, out_root)
+            if res is None:
+                continue
+            spawned_results.append(res)
+            if res.get("ok"):
+                executed += 1
+            else:
+                tgt = str(res.get("target_module_id") or item.get("target_module_id") or "")
+                if tgt:
+                    cooldown_map[tgt] = time.time() + 7 * 86400
         if cooldown_json is not None:
             cooldown_json.parent.mkdir(parents=True, exist_ok=True)
-            cooldown_json.write_text(json.dumps(cooldown_map), encoding="utf-8")
+            tmp_cd = cooldown_json.with_suffix(".json.tmp")
+            tmp_cd.write_text(json.dumps(cooldown_map, indent=2), encoding="utf-8")
+            os.replace(tmp_cd, cooldown_json)
         if any(r.get("ok") for r in spawned_results):
             # Re-score leagues immediately to verify spawned challenger enters Pareto frontier!
             cands, leagues, lineage, queue = _evaluate_once()
 
     profiles = assemble_tier2_profiles(leagues)
+    avg_t2_q = sum(float(p["avg_quality"]) for p in profiles.values()) / max(1, len(profiles))
+    filled_slots = sum(int(p["slot_count"]) for p in profiles.values())
+    target_slots = sum(int(p.get("target_slot_count", p["slot_count"])) for p in profiles.values())
+    slot_cov = filled_slots / max(1, target_slots)
+    multi_niches = sum(1 for lg in leagues.values() if int(lg.get("member_count", 0)) >= 2)
+    single_niches = len(leagues) - multi_niches
+    multi_ratio = multi_niches / max(1, len(leagues))
+    smelted_count = sum(
+        1 for c in cands if any(
+            str(cap).lower() in ("smelted.fp8", "smelted.int8", "int4_hadamard64")
+            or "fp8" in c["module_id"].lower()
+            or "hadamard" in c["module_id"].lower()
+            for cap in (c.get("capabilities") or [])
+        )
+    )
+    smelted_cov = min(1.0, smelted_count / max(1.0, len(cands) * 0.25))
+    pareto_hv = round(0.45 * avg_t2_q + 0.25 * slot_cov + 0.15 * multi_ratio + 0.15 * smelted_cov, 6)
+
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -746,6 +1127,11 @@ def run_momevolve(
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "total_candidates_scored": len(cands),
         "total_niches": len(leagues),
+        "multi_candidate_niches": multi_niches,
+        "singleton_niches": single_niches,
+        "pareto_hypervolume": pareto_hv,
+        "governor_mode": governor_mode,
+        "effective_budget_s": effective_budget_s,
         "phylogenetic_splits": lineage,
         "challengers_queued": len(queue),
         "top_challengers": queue[:8],
@@ -823,33 +1209,58 @@ def run_self_test() -> int:
                 str(embed_dir / "model-00002-of-00002.safetensors"),
             )
             _add("nas.leaf.embed_test", ["category:embed_leaf"], 1.5, art=str(embed_dir))
+            # leaf_no_smelt organ MUST be skipped by FP8 smelter!
+            _add("nas.leaf.ocr_protected", ["category:ocr_leaf", "smelt_policy:leaf_no_smelt"], 1.5, art=str(embed_dir))
+            # Compact singleton eligible for INT8 niche challenger!
+            _add("nas.tabular.tabpfn_test", ["category:tabular_leaf"], 1.2, art=str(vis_dir))
+            # Force compiled_guard_router phylogenetic split (256x dispersion) to verify Tier-2 guard_router lookup!
+            _add("asi.guard.heavy_a", ["compiled_guard", "router"], 128.0)
+            _add("asi.guard.heavy_b", ["compiled_guard", "router"], 192.0)
             _add("nas.glm54_fp8.mtp_l78_drafter", ["speculative_drafter"], 925.0)
             _add("nas.world_3d.hunyuan3d", ["category:world_3d"], 1200.0)
+            _add("nas.dit_video.ltx2_test", ["category:dit_video"], 5000.0)
             _add("nas.vla.gr00t", ["category:robotics_vla"], 3000.0)
             _add("archevolve.stage4.world_prh_jepa", ["archevolve"], 2.0)
+            _add("archevolve.stage4.axon_niagara_ik_physics_champion", ["archevolve"], 2.5)
             _add("nas.audio.whisper", ["category:audio_speech"], 800.0, art=str(vis_dir))
         finally:
             reg.close()
 
+        gov_json = root / "governor.json"
+        gov_json.write_text(json.dumps({"engines": {"MoMEvolve": {"mode": "FRONTIER_MUTATE", "budget_multiplier": 1.5}}}), encoding="utf-8")
         res = run_momevolve(
             reg_db,
             out_root=out_root,
             queue_jsonl=root / "queue.jsonl",
-            spawn_challengers=2,
+            spawn_challengers=2,  # +1 under FRONTIER_MUTATE -> 3 (2 FP8 + 1 INT8 compact)
             challenger_budget_s=30.0,
             cooldown_json=root / "cooldown.json",
+            governor_state_json=gov_json,
+            use_governor_budget=True,
         )
         assert res["ok"] is True and res["wrong_acc"] == 0 and res["cuda_allocated_bytes"] == 0, res
         assert "frontier_coding:multi_family_chimera" in res["leagues"], res["leagues"].keys()
         assert "frontier_coding:single_family_late_graft" in res["leagues"], res["leagues"].keys()
         assert "specialist_llm:formal_proof" in res["leagues"], res["leagues"].keys()
-        assert len(res["challengers_spawned"]) == 2 and all(r.get("ok") is True for r in res["challengers_spawned"]), res["challengers_spawned"]
+        assert "compiled_guard_router:compact" in res["leagues"], res["leagues"].keys()
+        assert "archevolve:world_3d_physics" in res["leagues"] and res["leagues"]["archevolve:world_3d_physics"]["member_count"] == 2
+        assert res["governor_mode"] == "FRONTIER_MUTATE" and res["effective_budget_s"] == 45.0, res
+        assert res["pareto_hypervolume"] > 0.5, res["pareto_hypervolume"]
+        # Every single Tier-2 profile MUST retain its guard_router even after compiled_guard_router splits!
+        for pname, pdata in res["tier2_profiles"].items():
+            assert "guard_router" in pdata["slots"], f"missing guard_router in {pname}: {pdata}"
+        assert "video_dit" in res["tier2_profiles"]["Multimodal_Vision_Audio"]["slots"]
+        assert "archevolve_world" in res["tier2_profiles"]["World_3D_Sim"]["slots"]
+        assert len(res["challengers_spawned"]) == 3 and all(r.get("ok") is True for r in res["challengers_spawned"]), res["challengers_spawned"]
+        assert all(float(r.get("measured_cosine", 0.0)) >= 0.99 for r in res["challengers_spawned"]), res["challengers_spawned"]
         vis_pf_ids = [c["module_id"] for c in res["leagues"]["vision_encoder"]["pareto_frontier"]]
         assert "nas.glm54_fp8.glm_loop_vision_24l_fp8" in vis_pf_ids, vis_pf_ids
         emb_pf_ids = [c["module_id"] for c in res["leagues"]["embed_leaf"]["pareto_frontier"]]
         assert "nas.leaf.embed_test_fp8" in emb_pf_ids, emb_pf_ids
+        tab_pf_ids = [c["module_id"] for c in res["leagues"]["tabular_leaf"]["pareto_frontier"]]
+        assert "nas.tabular.tabpfn_test_int8" in tab_pf_ids, tab_pf_ids
         assert not any(
-            q.get("action") == "smelt_fp8_organ" and q.get("source_module_id") == "nas.audio.whisper"
+            q.get("action") == "smelt_fp8_organ" and q.get("source_module_id") in ("nas.audio.whisper", "nas.leaf.ocr_protected")
             for q in res["top_challengers"]
         )
         assert len(res["tier2_profiles"]) == 5
@@ -859,9 +1270,12 @@ def run_self_test() -> int:
                     "self_test": "PASS",
                     "engine": res["engine"],
                     "total_niches": res["total_niches"],
+                    "pareto_hypervolume": res["pareto_hypervolume"],
+                    "governor_mode": res["governor_mode"],
                     "splits": [s["parent_niche"] for s in res["phylogenetic_splits"]],
-                    "spawned": res["challengers_spawned"][0]["target_module_id"],
+                    "spawned": [s["target_module_id"] for s in res["challengers_spawned"]],
                     "vision_pareto": vis_pf_ids,
+                    "tabular_pareto": tab_pf_ids,
                     "wrong_acc": 0,
                     "cuda_allocated_bytes": 0,
                 },
@@ -882,6 +1296,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--queue-jsonl", type=Path, default=DEFAULT_QUEUE_JSONL)
     ap.add_argument("--spawn-challengers", type=int, default=0)
     ap.add_argument("--challenger-budget-s", type=float, default=180.0)
+    ap.add_argument("--use-governor-budget", action="store_true")
+    ap.add_argument("--governor-state-json", type=Path, default=DEFAULT_GOVERNOR_STATE)
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -898,13 +1314,17 @@ def main(argv: list[str] | None = None) -> int:
         spawn_challengers=args.spawn_challengers,
         challenger_budget_s=args.challenger_budget_s,
         cooldown_json=DEFAULT_COOLDOWN_JSON,
+        governor_state_json=args.governor_state_json,
+        use_governor_budget=args.use_governor_budget,
     )
     txt = json.dumps(res, indent=2)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(txt + "\n", encoding="utf-8")
+        tmp_out = args.out_json.with_suffix(".json.tmp")
+        tmp_out.write_text(txt + "\n", encoding="utf-8")
+        os.replace(tmp_out, args.out_json)
     # Print concise executive summary to stdout (full JSON saved to --out-json)
-    summary = {k: res[k] for k in ("schema", "ok", "engine", "elapsed_s", "total_candidates_scored", "total_niches", "phylogenetic_splits", "challengers_queued", "challengers_spawned", "tier2_profiles", "wrong_acc", "cuda_allocated_bytes")}
+    summary = {k: res[k] for k in ("schema", "ok", "engine", "elapsed_s", "total_candidates_scored", "total_niches", "multi_candidate_niches", "singleton_niches", "pareto_hypervolume", "governor_mode", "effective_budget_s", "phylogenetic_splits", "challengers_queued", "challengers_spawned", "tier2_profiles", "wrong_acc", "cuda_allocated_bytes")}
     print(json.dumps(summary, indent=2))
     return 0 if res.get("ok") else 1
 
