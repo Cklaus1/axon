@@ -662,6 +662,7 @@ def build_unified_cognitive_catalog(
     # Load existing entries (if any) for idempotent SHA-256 deduplication
     existing_by_sha: dict[str, dict[str, Any]] = {}
     existing_by_cid: dict[str, str] = {}
+    existing_entry_by_cid: dict[str, dict[str, Any]] = {}
     if Path(catalog_json).is_file():
         try:
             prev = json.loads(Path(catalog_json).read_text(encoding="utf-8"))
@@ -669,6 +670,7 @@ def build_unified_cognitive_catalog(
                 if isinstance(row, dict) and row.get("content_sha256") and row.get("canonical_id"):
                     existing_by_sha[str(row["content_sha256"])] = row
                     existing_by_cid[str(row["canonical_id"])] = str(row["content_sha256"])
+                    existing_entry_by_cid[str(row["canonical_id"])] = row
         except Exception:
             pass
 
@@ -689,7 +691,15 @@ def build_unified_cognitive_catalog(
         sha = str(row["content_sha256"])
         prev_sha = existing_by_cid.get(cid)
         if prev_sha == sha:
-            dedup_skipped += 1
+            prev_steps = (existing_entry_by_cid.get(cid) or {}).get('steps') or []
+            new_steps = row.get('steps') or []
+            if len(prev_steps) < 3 and len(new_steps) >= 3:
+                # Upgrade stale low-step stub to the full-precision version
+                merged_by_cid[cid] = row
+                updated_existing += 1
+            else:
+                # Already merged with identical content — dedup
+                dedup_skipped += 1
         elif prev_sha is not None:
             merged_by_cid[cid] = row
             existing_by_cid[cid] = sha
@@ -854,6 +864,41 @@ def run_self_test() -> dict[str, Any]:
             query_live_endpoint=False,
         )
         assert r2["ok"] and r2["added_new"] == 0 and r2["dedup_skipped"] == r1["total_entries"], r2
+
+        # Stale low-step upgrade: pre-existing 1-step entry with same content_sha256
+        # must be upgraded to >= 3 steps on the next run; an already >=3-step entry
+        # stays dedup_skipped cleanly.
+        _doc["entries"][0]["steps"] = ["stale single step"]
+        cat_p.write_text(json.dumps(_doc), encoding="utf-8")
+        r3 = build_unified_cognitive_catalog(
+            catalog_json=cat_p,
+            out_root=out_r,
+            tkg_db=tkg_p,
+            registry_db=reg_p,
+            layer3_ledger=l3,
+            repair_jsonl=rep,
+            model_roots=(mroot,),
+            skill_roots=(sroot,),
+            spec_playbooks=(),
+            query_live_endpoint=False,
+        )
+        assert r3["ok"] and r3["updated_existing"] >= 1, r3
+        _doc3 = json.loads(cat_p.read_text(encoding="utf-8"))
+        assert len(_doc3["entries"][0].get("steps", [])) >= 3
+        r4 = build_unified_cognitive_catalog(
+            catalog_json=cat_p,
+            out_root=out_r,
+            tkg_db=tkg_p,
+            registry_db=reg_p,
+            layer3_ledger=l3,
+            repair_jsonl=rep,
+            model_roots=(mroot,),
+            skill_roots=(sroot,),
+            spec_playbooks=(),
+            query_live_endpoint=False,
+        )
+        assert r4["ok"] and r4["added_new"] == 0 and r4["dedup_skipped"] == r4["total_entries"], r4
+        assert r4["updated_existing"] == 0, r4
 
         # Verify FTS5 search hit inside TKG
         con = sqlite3.connect(str(tkg_p))
