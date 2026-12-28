@@ -779,7 +779,10 @@ def _run_suite(device_arg: str, *, live: bool) -> dict[str, Any]:
         kuhn = solve_dcfr(KuhnPokerGame(), iterations=3000 if live else 1500)
         assert kuhn["nash_conv"] < 0.01, kuhn
 
-        leduc = solve_dcfr(LeducPokerGame(), iterations=2600 if live else 500)
+        # Live budget: 2600 iterations measured nash_conv ~0.052 (above the
+        # 0.05 bar); 5000 iterations measured ~0.04, so keep the strict
+        # threshold and raise the budget rather than loosening the gate.
+        leduc = solve_dcfr(LeducPokerGame(), iterations=5000 if live else 500)
         assert leduc["nash_conv"] < (0.05 if live else 0.12), leduc
 
         rebel = train_and_eval_public_belief_rebel(
