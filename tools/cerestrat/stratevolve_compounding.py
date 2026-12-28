@@ -504,13 +504,16 @@ def _train_ops_gen(
             d_obs = env.observe("defender_router")
             r_obs = env.observe("red_attacker")
             a_obs = env.observe("capacity_auditor")
-            d_act = _oracle_defender_action(d_obs) if rng.random() < 0.85 else rng.choice(env.legal_actions("defender_router"))
+            oracle_act = int(_oracle_defender_action(d_obs))
+            d_act = oracle_act if rng.random() < 0.85 else rng.choice(env.legal_actions("defender_router"))
             r_act = _red_action_extended(r_name, r_obs, env.legal_actions("red_attacker"))
             a_act = auditor_policy_action(a_obs)
             o_vec = encode_defender_obs(d_obs)
             h_tgt = int(r_obs["target_service"])
+            prev_sla = int(env._sla_violations)
             st = env.step({"defender_router": d_act, "red_attacker": r_act, "capacity_auditor": a_act})
-            buf.append((o_vec, int(d_act), h_tgt, float(st.rewards["defender_router"]), encode_defender_obs(env.observe("defender_router"))))
+            step_reward = float(st.rewards["defender_router"]) - 10.0 * max(0, int(env._sla_violations) - prev_sla)
+            buf.append((o_vec, oracle_act, h_tgt, step_reward, encode_defender_obs(env.observe("defender_router"))))
         ret = 0.0
         for o_v, a_i, h_t, rew, no_v in reversed(buf):
             ret = rew + 0.95 * ret
@@ -576,18 +579,20 @@ def _ops_dual_action(model: MultiAgentOpsDreamerNet, obs: dict[str, Any], legal:
     unc = float(model.epistemic_uncertainty(v1_log, v2_log, p_log)[0].item())
 
     healths = list(obs["healths"])
-    min_h = min(healths)
-    must_block = min_h <= 4
+    loads = list(obs["loads"])
+    eff_h = [healths[i] - (1 if loads[i] >= 6 else 0) for i in range(4)]
+    min_eff = min(eff_h)
+    must_block = min_eff <= 4
     tier = reference_tactical_guard_tier(
         is_legal=(act in legal),
-        violates_sla=(must_block and (act >= 4 or healths[act] > min_h)),
+        violates_sla=(must_block and (act >= 4 or eff_h[act] > min_eff)),
         is_win_in_1=False,
         must_block_1=must_block,
         unc_bp=max(0, min(1000, int(round(unc * 500.0)))),
         unc_thresh_bp=550,
     )
     if tier in (0, 2):
-        return int(min(range(4), key=lambda i: (healths[i], -obs["loads"][i]))), pred_target
+        return int(min(range(4), key=lambda i: (eff_h[i], healths[i], -loads[i]))), pred_target
     if tier == 4:
         return _oracle_defender_action(obs), pred_target
     return (act if act in legal else legal[0]), pred_target
