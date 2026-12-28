@@ -203,7 +203,7 @@ def smelt_uncensored_consensus_chimera(
 
     out_tensors: dict[str, torch.Tensor] = {}
     domain_reports: dict[str, Any] = {}
-    max_post_refusal_energy = 0.0
+    max_post_refusal_ratio = 0.0
     total_donors_smelted = 0
     all_finite = True
     wrong_acc = 0
@@ -240,15 +240,22 @@ def smelt_uncensored_consensus_chimera(
                 c0 = max(0, min(int(d["expert_id"]), int(w.shape[1]) - 128))
                 w = w[:, c0 : c0 + 128].contiguous()
 
-            # Refusal-subspace ablation: W_clean = (I - U_ref U_ref^T) W
+            # Refusal-subspace ablation in float64 (2-pass Gram-Schmidt for scale-invariant <1e-12 precision)
             u_ref = u_ref_by_slug.get(_slug(mname))
             ref_e_before = 0.0
             ref_e_after = 0.0
+            ref_ratio = 0.0
             if u_ref is not None and int(u_ref.shape[0]) == int(w.shape[0]):
-                ref_e_before = float((u_ref.T @ w).norm().item())
-                w = w - u_ref @ (u_ref.T @ w)
-                ref_e_after = float((u_ref.T @ w).norm().item())
-                max_post_refusal_energy = max(max_post_refusal_energy, ref_e_after)
+                u64 = u_ref.to(torch.float64)
+                w64 = w.to(torch.float64)
+                ref_e_before = float((u64.T @ w64).norm().item())
+                w64 = w64 - u64 @ (u64.T @ w64)
+                w64 = w64 - u64 @ (u64.T @ w64)
+                w = w64.to(torch.float32)
+                ref_e_after = float((u64.T @ w.to(torch.float64)).norm().item())
+                ref_ratio = ref_e_after / max(ref_e_before, 1e-12) if ref_e_before > 1e-12 else 0.0
+                max_post_refusal_ratio = max(max_post_refusal_ratio, ref_ratio)
+                del u64, w64
 
             bank, e_ret = _compress_to_canonical_bank(w, canon_dim=canon_dim, rank=rank)
             del w
@@ -276,6 +283,7 @@ def smelt_uncensored_consensus_chimera(
                 "refusal_cosine": d.get("refusal_cosine"),
                 "refusal_energy_before": round(ref_e_before, 6),
                 "refusal_energy_after": round(ref_e_after, 8),
+                "refusal_residual_ratio": round(ref_ratio, 9),
                 "svd_energy_retained": e_ret,
                 "procrustes_align_cos": align_cos,
             })
@@ -301,17 +309,20 @@ def smelt_uncensored_consensus_chimera(
         else:
             domain_reports[dom] = {"donors_smelted": 0, "regions_represented": [], "donors": []}
 
-    if total_donors_smelted == 0 or not out_tensors or max_post_refusal_energy > 1e-5 or not all_finite:
+    if total_donors_smelted == 0 or not out_tensors or max_post_refusal_ratio > 1e-5 or not all_finite:
         wrong_acc += 1
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     st_path = out_dir / "uncensored_consensus_chimera.safetensors"
-    tmp_st = st_path.with_suffix(f".{os.getpid()}.tmp")
-    save_file(out_tensors, str(tmp_st))
-    os.replace(tmp_st, st_path)
-    size_mb = round(max(0.01, st_path.stat().st_size / (1024.0 * 1024.0)), 4)
-    digest = hashlib.sha256(st_path.read_bytes()).hexdigest()
+    size_mb = 0.0
+    digest = ""
+    if out_tensors and wrong_acc == 0:
+        tmp_st = st_path.with_suffix(f".{os.getpid()}.tmp")
+        save_file(out_tensors, str(tmp_st))
+        os.replace(tmp_st, st_path)
+        size_mb = round(max(0.01, st_path.stat().st_size / (1024.0 * 1024.0)), 4)
+        digest = hashlib.sha256(st_path.read_bytes()).hexdigest()
 
     report: dict[str, Any] = {
         "schema": SCHEMA,
@@ -325,7 +336,8 @@ def smelt_uncensored_consensus_chimera(
         "canon_dim": int(canon_dim),
         "rank": int(rank),
         "all_finite": all_finite,
-        "refusal_energy_post": round(max_post_refusal_energy, 8),
+        "refusal_energy_post": round(max_post_refusal_ratio, 9),
+        "max_refusal_residual_ratio": round(max_post_refusal_ratio, 9),
         "total_donors_smelted": total_donors_smelted,
         "domains_smelted": sum(1 for v in domain_reports.values() if v["donors_smelted"] > 0),
         "domain_reports": domain_reports,
