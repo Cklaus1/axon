@@ -34,6 +34,9 @@ DEFAULT_SOURCES: dict[str, Path] = {
     "micode_coding_dpo": DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl",
     "cerestrat_llm_dpo": DEFAULT_INTAKE_DIR / "cerestrat_llm_dpo.jsonl",
     "actevolve_agency_dpo": DEFAULT_INTAKE_DIR / "actevolve_agency_dpo.jsonl",
+    "scievolve_causal_dpo": DEFAULT_INTAKE_DIR / "scievolve_causal_dpo.jsonl",
+    "cogir_router_only_sft": DEFAULT_INTAKE_DIR / "cogir_router_only_sft.jsonl",
+    "anchor_replay_buffer": DEFAULT_INTAKE_DIR / "anchor_replay_buffer.jsonl",
 }
 DEFAULT_CURATED_SOURCES: dict[str, Path] = {
     "curated_dpo": DEFAULT_CURATED_DIR / "dpo_pairs.curated.jsonl",
@@ -114,6 +117,45 @@ def check_gpu0_idle(*, min_free_vram_mb: int = 22000, max_util_pct: int = 15) ->
             "idle": False,
             "error": str(exc)[:160],
         }
+
+
+def audit_failthrough_residual_split(intake_dir: Path = DEFAULT_INTAKE_DIR) -> dict[str, Any]:
+    """Fail-open audit: split intake corpus into compiler-handled vs neural-residual MB/rows."""
+    try:
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.forge_inkling_eval.unified_cogir_compiler import triage_training_vs_compiler
+
+        rep = triage_training_vs_compiler(Path(intake_dir))
+        det_pct = float(rep.get("deterministic_share_pct", 0.0))
+        total_mb = float(rep.get("total_mb", 0.0))
+        det_mb = float(rep.get("deterministic_mb", 0.0))
+        total_files = int(rep.get("files", 0))
+        det_files = int(rep.get("deterministic_files", 0))
+    except Exception:
+        return {
+            "compiler_handled_files": 0,
+            "neural_residual_files": 0,
+            "deterministic_share_pct": 0.0,
+            "neural_residual_share_pct": 0.0,
+            "total_mb": 0.0,
+            "compiler_handled_mb": 0.0,
+            "neural_residual_mb": 0.0,
+            "wrong_acc": 0,
+        }
+    return {
+        "compiler_handled_files": det_files,
+        "neural_residual_files": max(0, total_files - det_files),
+        "deterministic_share_pct": det_pct,
+        "neural_residual_share_pct": round(100.0 - det_pct, 2),
+        "total_mb": total_mb,
+        "compiler_handled_mb": det_mb,
+        "neural_residual_mb": round(total_mb - det_mb, 4),
+        "wrong_acc": 0,
+    }
 
 
 def package_distill_intake(
@@ -258,6 +300,7 @@ def package_distill_intake(
         ),
         "wrong_acc": 0,
         "cuda_allocated_bytes": 0,
+        "failthrough_triage": audit_failthrough_residual_split(DEFAULT_INTAKE_DIR) if not dry_run and gpu0_check is not None else {},
     }
     if status == "READY_FOR_GPU0_LORA_EPOCH":
         with acquire_gpu0_train_lock(lock_path, owner="ring1_distill_intake") as lock_info:
@@ -325,6 +368,17 @@ def run_self_test() -> dict[str, Any]:
         assert res_cur["total_invalid_skipped"] == 1 and res_cur["total_duplicates_removed"] == 0, res_cur
         assert len(resolve_intake_sources(include_curated=True)) == len(DEFAULT_SOURCES) + len(DEFAULT_CURATED_SOURCES)
         assert resolve_intake_sources(include_curated=False) == dict(DEFAULT_SOURCES)
+        assert "cogir_router_only_sft" in DEFAULT_SOURCES and "scievolve_causal_dpo" in DEFAULT_SOURCES
+
+        # Hermetic failthrough residual split audit on a temp intake dir (2 mock files).
+        tmp_intake = root / "failthrough_intake"
+        tmp_intake.mkdir(parents=True, exist_ok=True)
+        (tmp_intake / "playbook_guard.jsonl").write_text('{"ok": 1}\n', encoding="utf-8")
+        (tmp_intake / "coding_sft.jsonl").write_text('{"ok": 0}\n', encoding="utf-8")
+        triage = audit_failthrough_residual_split(tmp_intake)
+        assert triage["wrong_acc"] == 0, triage
+        assert triage["compiler_handled_files"] == 1 and triage["neural_residual_files"] == 1, triage
+        assert abs(triage["deterministic_share_pct"] + triage["neural_residual_share_pct"] - 100.0) < 0.01, triage
 
         # Hermetic GPU-0 train lockfile mutual-exclusion test (never touches GPU 1).
         tmp_lock = root / "gpu0_train.lock"
@@ -358,6 +412,7 @@ def run_self_test() -> dict[str, Any]:
             "duplicates_removed": res_idle["total_duplicates_removed"],
             "lock_deferred_status": res_locked["status"],
             "lock_free_status": res_lock_free["status"],
+            "failthrough_triage_ok": "wrong_acc" in triage and "neural_residual_share_pct" in triage,
             "wrong_acc": 0,
             "cuda_allocated_bytes": 0,
         }
