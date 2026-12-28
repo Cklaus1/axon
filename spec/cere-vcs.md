@@ -1,11 +1,13 @@
-# CereVCS Specification (`Option A + Option D`)
+# CereGraph Specification (formerly CereVCS — `Option A + Option D`)
 
-**Proof-Carrying 5-Ring Version Control & Evolutionary Branch-and-Smelt Merge Engine for ASI/RSI**
+**Proof-Carrying 5-Ring Cognitive DAG & Evolutionary Branch-and-Smelt Merge Engine for ASI/RSI**
 
+- **Canonical Name:** **CereGraph** (backwards-compatible schema `axon.cere_vcs.commit/1` and CLI alias `cere_vcs.py`)
 - **Version:** `1.0` (`schema: axon.cere_vcs.commit/1`)
-- **Reference Implementation:** [`tools/forge_inkling_eval/cere_vcs.py`](../tools/forge_inkling_eval/cere_vcs.py)
-- **Live Store:** `/var/lib/axon-forge/cere_vcs/` (content-addressed blobs + immutable commits + atomic refs)
+- **Reference Implementation:** [`tools/forge_inkling_eval/ceregraph.py`](../tools/forge_inkling_eval/ceregraph.py) / [`tools/forge_inkling_eval/cere_vcs.py`](../tools/forge_inkling_eval/cere_vcs.py)
+- **Live Store:** `/var/lib/axon-forge/ceregraph/` → `/var/lib/axon-forge/cere_vcs/` (content-addressed blobs + immutable commits + atomic refs)
 - **Coupled Runtime:** [`tools/forge_inkling_eval/cereworld_v4_unified_runtime.py`](../tools/forge_inkling_eval/cereworld_v4_unified_runtime.py) (`ring_version_manifest`)
+- **Auto-Snapshot Hook:** [`tools/forge_inkling_eval/mom_niche_league_tournament.py`](../tools/forge_inkling_eval/mom_niche_league_tournament.py) (`_maybe_auto_snapshot_ceregraph` on strict Pareto HV gain)
 
 ---
 
