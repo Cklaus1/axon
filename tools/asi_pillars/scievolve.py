@@ -92,10 +92,18 @@ class CompilerCacheSCM:
         return out
 
     @classmethod
-    def interventional_ate(cls, x: str, y: str, seed: int = 101, n: int = 800) -> float:
+    def interventional_ate(cls, x: str, y: str, seed: int = 101, n: int = 800, *, use_native: bool = True) -> float:
         """Empirical do-calculus ATE via paired common-random-numbers do(x=+1) vs do(x=-1)."""
         if x == y:
             return 0.0
+        if use_native:
+            try:
+                from tools.forge_inkling_eval.axon_polyglot_kernels import scm_interventional_ate_native
+
+                ate, _ = scm_interventional_ate_native(x, y, seed=seed, n=n, emit_ptx=False)
+                return float(ate)
+            except Exception:
+                pass
         # Use larger delta for tile_size (scale ~100) so signal-to-noise is high without peeking at EDGE_COEF
         hi_v = 200.0 if x == "tile_size" else 1.0
         lo_v = 0.0 if x == "tile_size" else -1.0

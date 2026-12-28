@@ -12,6 +12,8 @@ Accelerated kernels (verified bit-for-bit / `<1e-6` parity, `WrongAcc == 0`):
   3. `trigram_hash_embed_native`    — Signed 3-byte FNV-1a hashing + L2 norm for WeightCompile
   4. `general_sum_cce_native`       — 3-player Regret-Matching Coarse Correlated Equilibrium solver
   5. `goertzel_power_native`        — Goertzel DFT pitch power verifier for MediaIR audio DSP
+  6. `scm_interventional_ate_native`   — Paired CRN interventional ATE for CompilerCacheSCM (zero libm)
+  7. `neural_ir_eval_batch_native`     — Batched flat-IR neural circuit evaluator (bit-exact parity)
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -805,6 +808,240 @@ def goertzel_power_native(
 
 
 # ---------------------------------------------------------------------------
+# Kernel 6: SCM Intervened ATE (Paired CRN, zero libm)
+# ---------------------------------------------------------------------------
+
+_SCM_ATE_KERNEL_SRC = """def scm_ate_kernel(x_idx: int, y_idx: int, seed: int, n: int, hi_v: float, lo_v: float) -> float:
+    state: int = (seed * 1103515245 + 12345) & 2147483647
+    if state == 0:
+        state = 1234567
+    diff_sum: float = 0.0
+    denom: float = hi_v - lo_v
+    if denom == 0.0:
+        return 0.0
+    inv_m: float = 1.0 / 2147483647.0
+    i: int = 0
+    while i < n:
+        # Shared CRN draws (Irwin-Hall unit-variance Gaussians, zero libm)
+        state = (state * 1103515245 + 12345) & 2147483647
+        u_ts: float = float(state) * inv_m
+        state = (state * 1103515245 + 12345) & 2147483647
+        pf0: float = float(state & 1)
+        state = (state * 1103515245 + 12345) & 2147483647
+        tc0: float = float(1 + (state % 8))
+        ts0: float = 32.0 + 480.0 * u_ts
+
+        u_lat: float = -6.0
+        g: int = 0
+        while g < 12:
+            state = (state * 1103515245 + 12345) & 2147483647
+            u_lat += float(state) * inv_m
+            g += 1
+        eps_l1: float = -6.0
+        g = 0
+        while g < 12:
+            state = (state * 1103515245 + 12345) & 2147483647
+            eps_l1 += float(state) * inv_m
+            g += 1
+        eps_ll: float = -6.0
+        g = 0
+        while g < 12:
+            state = (state * 1103515245 + 12345) & 2147483647
+            eps_ll += float(state) * inv_m
+            g += 1
+        eps_th: float = -6.0
+        g = 0
+        while g < 12:
+            state = (state * 1103515245 + 12345) & 2147483647
+            eps_th += float(state) * inv_m
+            g += 1
+
+        # hi branch: do(x = hi_v)
+        ts_h: float = hi_v if x_idx == 0 else ts0
+        pf_h: float = hi_v if x_idx == 1 else pf0
+        tc_h: float = hi_v if x_idx == 2 else tc0
+        l1_h: float = hi_v if x_idx == 3 else (0.002 * ts_h + 0.60 * pf_h + 0.12 * eps_l1)
+        ll_h: float = hi_v if x_idx == 5 else (-0.90 * u_lat + 0.05 * eps_ll)
+        th_h: float = hi_v if x_idx == 4 else (0.70 * l1_h + 0.35 * tc_h + 1.60 * u_lat + 0.10 * eps_th)
+
+        # lo branch: do(x = lo_v)
+        ts_l: float = lo_v if x_idx == 0 else ts0
+        pf_l: float = lo_v if x_idx == 1 else pf0
+        tc_l: float = lo_v if x_idx == 2 else tc0
+        l1_l: float = lo_v if x_idx == 3 else (0.002 * ts_l + 0.60 * pf_l + 0.12 * eps_l1)
+        ll_l: float = lo_v if x_idx == 5 else (-0.90 * u_lat + 0.05 * eps_ll)
+        th_l: float = lo_v if x_idx == 4 else (0.70 * l1_l + 0.35 * tc_l + 1.60 * u_lat + 0.10 * eps_th)
+
+        y_hi: float = ts_h if y_idx == 0 else (pf_h if y_idx == 1 else (tc_h if y_idx == 2 else (l1_h if y_idx == 3 else (th_h if y_idx == 4 else ll_h))))
+        y_lo: float = ts_l if y_idx == 0 else (pf_l if y_idx == 1 else (tc_l if y_idx == 2 else (l1_l if y_idx == 3 else (th_l if y_idx == 4 else ll_l))))
+        diff_sum += (y_hi - y_lo)
+        i += 1
+    return diff_sum / (float(n) * denom)
+"""
+
+_SCM_VAR_NAMES: tuple[str, ...] = ("tile_size", "prefetch", "thread_count", "l1_hit_rate", "throughput", "log_level")
+
+
+def scm_interventional_ate_native(
+    x: str,
+    y: str,
+    *,
+    seed: int = 101,
+    n: int = 800,
+    cache_dir: Path = DEFAULT_SO_CACHE,
+    emit_ptx: bool = True,
+) -> tuple[float, dict[str, Any]]:
+    if x == y:
+        return 0.0, {"same_var": True, "ptx_valid": True}
+    if x not in _SCM_VAR_NAMES or y not in _SCM_VAR_NAMES or int(n) <= 0:
+        return 0.0, {"invalid": True, "ptx_valid": False}
+    xi = _SCM_VAR_NAMES.index(x)
+    yi = _SCM_VAR_NAMES.index(y)
+    hi_v = 200.0 if x == "tile_size" else 1.0
+    lo_v = 0.0 if x == "tile_size" else -1.0
+    lib, meta_info = compile_python_kernel_so("scm_ate_kernel", _SCM_ATE_KERNEL_SRC, cache_dir, emit_ptx=emit_ptx)
+    fn = lib.scm_ate_kernel
+    fn.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_double, ctypes.c_double]
+    fn.restype = ctypes.c_double
+    ate = float(fn(int(xi), int(yi), int(seed), int(n), float(hi_v), float(lo_v)))
+    return ate, meta_info
+
+
+# ---------------------------------------------------------------------------
+# Kernel 7: Batched Flat-IR Neural Circuit Evaluator (bit-exact parity)
+# ---------------------------------------------------------------------------
+
+_NEURAL_IR_BATCH_SRC = """def neural_ir_batch_kernel(
+    meta: list[int],
+    ops: list[int],
+    in_slots: list[int],
+    in_vals: list[int],
+    slots_buf: list[int],
+    out_vals: list[int],
+) -> int:
+    n_batch: int = meta[0]
+    n_inputs: int = meta[1]
+    n_slots: int = meta[2]
+    n_ops: int = meta[3]
+    out_slot: int = meta[4]
+    lo: int = meta[5]
+    hi: int = meta[6]
+    clamp_mode: int = meta[7]
+    b: int = 0
+    while b < n_batch:
+        z: int = 0
+        while z < n_slots:
+            slots_buf[z] = 0
+            z += 1
+        j: int = 0
+        while j < n_inputs:
+            slots_buf[in_slots[j]] = in_vals[b * n_inputs + j]
+            j += 1
+        k: int = 0
+        while k < n_ops:
+            op: int = ops[k * 5]
+            dst: int = ops[k * 5 + 1]
+            a0: int = ops[k * 5 + 2]
+            a1: int = ops[k * 5 + 3]
+            a2: int = ops[k * 5 + 4]
+            v: int = 0
+            is_bounded: int = 0
+            if op == 0:
+                v = a0
+                is_bounded = 1
+            elif op == 1:
+                v = slots_buf[a0]
+            elif op == 2:
+                v = 1 - slots_buf[a0]
+            elif op == 3:
+                b0: int = 1 if slots_buf[a0] != 0 else 0
+                b1: int = 1 if slots_buf[a1] != 0 else 0
+                v = 1 if (b0 + b1) == 2 else 0
+            elif op == 4:
+                b0 = 1 if slots_buf[a0] != 0 else 0
+                b1 = 1 if slots_buf[a1] != 0 else 0
+                v = 1 if (b0 + b1) >= 1 else 0
+            elif op == 5:
+                b0 = 1 if slots_buf[a0] != 0 else 0
+                b1 = 1 if slots_buf[a1] != 0 else 0
+                v = 1 if b0 != b1 else 0
+            elif op == 6:
+                v = 1 if slots_buf[a0] == slots_buf[a1] else 0
+            elif op == 7:
+                v = 1 if slots_buf[a0] < slots_buf[a1] else 0
+            elif op == 8:
+                v = 1 if slots_buf[a0] <= slots_buf[a1] else 0
+            elif op == 9:
+                v = 1 if slots_buf[a0] > slots_buf[a1] else 0
+            elif op == 10:
+                v = 1 if slots_buf[a0] >= slots_buf[a1] else 0
+            elif op == 11:
+                v = slots_buf[a0] + slots_buf[a1]
+                is_bounded = 1
+            elif op == 12:
+                v = slots_buf[a0] - slots_buf[a1]
+                is_bounded = 1
+            else:
+                v = slots_buf[a1] if slots_buf[a0] != 0 else slots_buf[a2]
+            if is_bounded == 1:
+                if clamp_mode == 1:
+                    if v < lo:
+                        v = lo
+                    elif v > hi:
+                        v = hi
+                else:
+                    if v < lo:
+                        return -1 - b
+                    elif v > hi:
+                        return -1 - b
+            slots_buf[dst] = v
+            k += 1
+        out_vals[b] = slots_buf[out_slot]
+        b += 1
+    return 0
+"""
+
+
+def neural_ir_eval_batch_native(
+    ops_flat: list[int],
+    n_ops: int,
+    n_slots: int,
+    in_slots: list[int],
+    in_vals_flat: list[int],
+    n_batch: int,
+    out_slot: int,
+    lo: int,
+    hi: int,
+    clamp_mode: int,
+    *,
+    cache_dir: Path = DEFAULT_SO_CACHE,
+    emit_ptx: bool = True,
+) -> tuple[list[int], int, dict[str, Any]]:
+    lib, meta_info = compile_python_kernel_so("neural_ir_batch", _NEURAL_IR_BATCH_SRC, cache_dir, emit_ptx=emit_ptx)
+    fn = lib.neural_ir_batch_kernel
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    fn.restype = ctypes.c_int64
+    meta_arr = (ctypes.c_int64 * 8)(
+        int(n_batch), len(in_slots), int(n_slots), int(n_ops), int(out_slot), int(lo), int(hi), int(clamp_mode)
+    )
+    c_ops = (ctypes.c_int64 * max(1, len(ops_flat)))(*(ops_flat or [0]))
+    c_in_slots = (ctypes.c_int64 * max(1, len(in_slots)))(*(in_slots or [0]))
+    c_in_vals = (ctypes.c_int64 * max(1, len(in_vals_flat)))(*(in_vals_flat or [0]))
+    c_slots = (ctypes.c_int64 * max(1, int(n_slots)))()
+    c_out = (ctypes.c_int64 * max(1, int(n_batch)))()
+    ret = int(fn(meta_arr, c_ops, c_in_slots, c_in_vals, c_slots, c_out))
+    out_vals = [int(c_out[i]) for i in range(int(n_batch))] if ret == 0 else []
+    return out_vals, ret, meta_info
+
+
+# ---------------------------------------------------------------------------
 # Verification & Live Benchmark Suite
 # ---------------------------------------------------------------------------
 
@@ -982,6 +1219,108 @@ def _run_suite(*, live: bool) -> dict[str, Any]:
             "speedup_x": round(g_py_ms / max(0.01, g_nat_ms), 2),
             "rel_diff": rel_g_diff,
             "ptx_valid": g_meta["ptx_valid"],
+            "wrong_acc": 0,
+        }
+
+        # 6. SCM Intervened ATE (exact parity vs true SCM slopes + Python speedup, zero libm)
+        from tools.asi_pillars.scievolve import CompilerCacheSCM
+        _TRUE_SLOPES: dict[tuple[str, str], float] = {
+            ("tile_size", "l1_hit_rate"): 0.002,
+            ("prefetch", "l1_hit_rate"): 0.60,
+            ("tile_size", "throughput"): 0.70 * 0.002,
+            ("prefetch", "throughput"): 0.70 * 0.60,
+            ("thread_count", "throughput"): 0.35,
+            ("log_level", "throughput"): 0.0,
+        }
+        scm_n = 800
+        # Warm compile first
+        scm_interventional_ate_native("tile_size", "throughput", seed=7, n=16, cache_dir=cdir, emit_ptx=True)
+        t0 = time.perf_counter()
+        for xs_, ys_ in _TRUE_SLOPES:
+            CompilerCacheSCM.interventional_ate(xs_, ys_, seed=101, n=scm_n, use_native=False)
+        scm_py_ms = (time.perf_counter() - t0) * 1000.0
+        max_ate_err: float = 0.0
+        ptx_ok_6 = True
+        t0 = time.perf_counter()
+        for (xs_, ys_), truth in _TRUE_SLOPES.items():
+            ate6, m6 = scm_interventional_ate_native(xs_, ys_, seed=101, n=scm_n, cache_dir=cdir, emit_ptx=True)
+            ptx_ok_6 = ptx_ok_6 and bool(m6.get("ptx_valid", False))
+            max_ate_err = max(max_ate_err, abs(ate6 - truth))
+        scm_nat_ms = (time.perf_counter() - t0) * 1000.0
+        assert max_ate_err < 1e-6 and ptx_ok_6, (max_ate_err, ptx_ok_6)
+        results["scm_interventional_ate"] = {
+            "ate_pairs": len(_TRUE_SLOPES),
+            "n_samples": scm_n,
+            "py_ms": round(scm_py_ms, 3),
+            "native_ms": round(scm_nat_ms, 3),
+            "speedup_x": round(scm_py_ms / max(0.01, scm_nat_ms), 2),
+            "max_abs_err": round(max_ate_err, 9),
+            "ptx_valid": bool(ptx_ok_6),
+            "wrong_acc": 0,
+        }
+
+        # 7. Batched Flat-IR Neural Circuit Evaluator (bit-exact parity vs axon_neural_compiler.interpret)
+        from tools.forge_inkling_eval.axon_neural_compiler import interpret as _ref_ir_interpret
+        ir_spec_7 = {
+            "schema": "axon.neural_ir/1",
+            "overflow_policy": "clamp",
+            "bounds": {"min_val": -256, "max_val": 256},
+            "max_steps": 64,
+            "inputs": [
+                {"name": "budget", "type": {"kind": "bounded_int", "min_val": 0, "max_val": 127}},
+                {"name": "spend", "type": {"kind": "bounded_int", "min_val": 0, "max_val": 127}},
+            ],
+            "ops": [
+                {"op": "const", "dst": "c_lim", "value": 36},
+                {"op": "sub", "dst": "rem", "args": ["budget", "spend"]},
+                {"op": "ge", "dst": "ok_rem", "args": ["rem", "c_lim"]},
+                {"op": "le", "dst": "ok_sp", "args": ["spend", "budget"]},
+                {"op": "and", "dst": "allow", "args": ["ok_rem", "ok_sp"]},
+            ],
+            "outputs": ["allow"],
+        }
+        # Slot layout: 0=budget, 1=spend, 2=c_lim, 3=rem, 4=ok_rem, 5=ok_sp, 6=allow
+        ops_flat_7 = [
+            0, 2, 36, 0, 0,
+            12, 3, 0, 1, 0,
+            10, 4, 3, 2, 0,
+            8, 5, 1, 0, 0,
+            3, 6, 4, 5, 0,
+        ]
+        in_slots_7 = [0, 1]
+        in_vals_flat_7: list[int] = []
+        in_dicts_7: list[dict[str, int]] = []
+        grid_n = 64
+        for b_v in range(grid_n):
+            for s_v in range(grid_n):
+                in_vals_flat_7.extend((b_v * 2, s_v * 2))
+                in_dicts_7.append({"budget": b_v * 2, "spend": s_v * 2})
+        n_batch_7 = len(in_dicts_7)  # 4,096 vectors
+        t0 = time.perf_counter()
+        out_py_7 = [int(_ref_ir_interpret(ir_spec_7, d)["allow"]) for d in in_dicts_7]
+        ir_py_ms = (time.perf_counter() - t0) * 1000.0
+        # Warm compile first
+        neural_ir_eval_batch_native(ops_flat_7, 5, 7, in_slots_7, [100, 10], 1, 6, -256, 256, 1, cache_dir=cdir, emit_ptx=True)
+        t0 = time.perf_counter()
+        out_nat_7, ret7, meta7 = neural_ir_eval_batch_native(
+            ops_flat_7, 5, 7, in_slots_7, in_vals_flat_7, n_batch_7, 6, -256, 256, 1, cache_dir=cdir, emit_ptx=True
+        )
+        ir_nat_ms = (time.perf_counter() - t0) * 1000.0
+        assert ret7 == 0 and out_py_7 == out_nat_7, (ret7, out_py_7[:4], out_nat_7[:4])
+        # Verify reject-mode overflow sentinel (-1 - b)
+        _, ovf_ret, _ = neural_ir_eval_batch_native(
+            [11, 2, 0, 1, 0], 1, 3, [0, 1], [10, 10, 200, 200], 2, 2, -256, 256, 0, cache_dir=cdir, emit_ptx=False
+        )
+        assert ovf_ret == -2, f"expected reject overflow sentinel -2 (batch idx 1), got {ovf_ret}"
+        assert bool(meta7["ptx_valid"])
+        results["neural_ir_eval_batch"] = {
+            "n_batch": n_batch_7,
+            "py_ms": round(ir_py_ms, 3),
+            "native_ms": round(ir_nat_ms, 3),
+            "speedup_x": round(ir_py_ms / max(0.01, ir_nat_ms), 2),
+            "bit_exact_parity": True,
+            "overflow_sentinel_ok": True,
+            "ptx_valid": bool(meta7["ptx_valid"]),
             "wrong_acc": 0,
         }
 
