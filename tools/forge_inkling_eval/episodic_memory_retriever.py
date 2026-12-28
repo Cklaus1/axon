@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import sys
 import tempfile
@@ -307,16 +308,47 @@ def query_episodic_fixes(
     """
     t0 = time.perf_counter()
     try:
-        mtime = index_path.stat().st_mtime_ns
+        st = index_path.stat()
+        mtime = st.st_mtime_ns
+        size = st.st_size
         path_key = str(index_path)
         cached = _INDEX_CACHE.get(path_key)
-        if cached is not None and cached.get("_mtime_ns") == mtime:
+        if cached is not None and cached.get("_mtime_ns") == mtime and cached.get("_size") == size:
             idx = cached
         else:
-            with open(index_path, encoding="utf-8") as f:
-                idx = json.load(f)
-            idx["_mtime_ns"] = mtime
-            idx = _prepare_engram_index(idx)
+            idx = None
+            cache_path = index_path.with_suffix(index_path.suffix + ".engram_cache.pkl")
+            if cache_path.exists():
+                try:
+                    with open(cache_path, "rb") as cf:
+                        loaded = pickle.load(cf)
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("_mtime_ns") == mtime
+                        and loaded.get("_size") == size
+                        and "_token_postings" in loaded
+                    ):
+                        idx = loaded
+                except Exception:
+                    idx = None
+            if idx is None:
+                with open(index_path, encoding="utf-8") as f:
+                    idx = json.load(f)
+                idx["_mtime_ns"] = mtime
+                idx["_size"] = size
+                idx = _prepare_engram_index(idx)
+                try:
+                    fd, tmp = tempfile.mkstemp(dir=str(cache_path.parent), suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as tf:
+                            pickle.dump(idx, tf)
+                        os.replace(tmp, str(cache_path))
+                    except Exception:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                        raise
+                except OSError:
+                    pass
             _INDEX_CACHE[path_key] = idx  # evicts prior entry for this path
     except (OSError, json.JSONDecodeError):
         return "", 0, 0.0, []
@@ -648,6 +680,45 @@ def _self_test() -> bool:
     # Unrelated chitchat still returns 0 hits on large corpus
     _, h_chat, _, _ = query_episodic_fixes("hello nice weather today", index_path=index_large_path)
     assert h_chat == 0, f"Large corpus: chitchat false-triggered ({h_chat} hits)"
+
+    # --- Sidecar cache: second cold load uses .engram_cache.pkl ----------
+    sidecar = index_large_path.with_suffix(index_large_path.suffix + ".engram_cache.pkl")
+    try:
+        sidecar.unlink()
+    except OSError:
+        pass
+    _INDEX_CACHE.clear()
+    t0 = time.perf_counter()
+    _, hits_cold1, _, eps_cold1 = query_episodic_fixes(
+        "SMB sqlite database lock error", index_path=index_large_path
+    )
+    cold1_ms = (time.perf_counter() - t0) * 1000.0
+    assert sidecar.exists(), "Sidecar .engram_cache.pkl was not written"
+    _INDEX_CACHE.clear()
+    _orig_prepare = _prepare_engram_index
+    prepare_calls = []
+    def _counting_prepare(idx):
+        prepare_calls.append(1)
+        return _orig_prepare(idx)
+    globals()["_prepare_engram_index"] = _counting_prepare
+    try:
+        cold2_ms = float("inf")
+        for _ in range(5):
+            _INDEX_CACHE.clear()
+            t0 = time.perf_counter()
+            _, hits_cold2, _, eps_cold2 = query_episodic_fixes(
+                "SMB sqlite database lock error", index_path=index_large_path
+            )
+            cold2_ms = min(cold2_ms, (time.perf_counter() - t0) * 1000.0)
+    finally:
+        globals()["_prepare_engram_index"] = _orig_prepare
+    assert hits_cold2 == hits_cold1 and eps_cold2 == eps_cold1, (
+        f"Sidecar hits differ: {hits_cold1}/{eps_cold1} vs {hits_cold2}/{eps_cold2}"
+    )
+    assert not prepare_calls, "Sidecar hit still called _prepare_engram_index"
+    assert cold2_ms < cold1_ms, (
+        f"Sidecar cold load {cold2_ms:.3f} ms not faster than rebuild {cold1_ms:.3f} ms"
+    )
 
     for p in Path(tmp_dir).rglob("*"):
         if p.is_file():
