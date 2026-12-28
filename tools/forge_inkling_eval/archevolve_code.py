@@ -1507,30 +1507,45 @@ class MutationOperatorBandit:
         self.exploration_c = exploration_c
 
     def select(self, candidates: List[str], rng: random.Random) -> str:
-        untried = [op for op in candidates if canonicalize_bandit_op(op) not in self.trials]
+        filtered = [op for op in candidates if canonicalize_bandit_op(op) != "noop"]
+        if not filtered:
+            return candidates[0]
+        total = sum(self.trials.values())
+        cj_share = self.trials.get("const_jitter", 0) / max(1, total)
+        non_cj_live = [
+            op for op in filtered
+            if canonicalize_bandit_op(op) != "const_jitter"
+            and (
+                self.trials.get(canonicalize_bandit_op(op), 0) < 15
+                or self.wins.get(canonicalize_bandit_op(op), 0.0) > 0.0
+            )
+        ]
+        pool = non_cj_live if (total >= 50 and cj_share > 0.15 and non_cj_live) else filtered
+
+        untried = [op for op in pool if canonicalize_bandit_op(op) not in self.trials]
         if untried:
             return rng.choice(untried)
 
-        total = sum(self.trials.values())
         # Dead-arm pruning: ops with trials >= 15 and wins <= 0.0 are retired
-        # whenever at least one live arm remains in candidates.
-        live = [op for op in candidates
+        # whenever at least one live arm remains in pool.
+        live = [op for op in pool
                 if self.trials.get(canonicalize_bandit_op(op), 0) < 15
                 or self.wins.get(canonicalize_bandit_op(op), 0.0) > 0.0]
         has_live = bool(live)
         best_score = -1e9
-        best_op = candidates[0]
-        for op in candidates:
+        best_op = pool[0]
+        for op in pool:
             ck = canonicalize_bandit_op(op)
             trials = self.trials.get(ck, 0)
             if trials <= 0:
                 continue
             explore = self.exploration_c * math.sqrt(math.log(total + 1) / trials)
+            frontier_boost = 0.5 if (ck != "const_jitter" and trials < 12) else 0.0
             jitter = 1e-4 * rng.random()
             if has_live and trials >= 15 and self.wins.get(ck, 0.0) <= 0.0:
                 score = -0.5 + explore * 0.05 + jitter
             else:
-                score = self.wins.get(ck, 0.0) / trials + explore + jitter
+                score = self.wins.get(ck, 0.0) / trials + explore + frontier_boost + jitter
             if score > best_score:
                 best_score = score
                 best_op = op
@@ -1538,6 +1553,8 @@ class MutationOperatorBandit:
 
     def record(self, op_name: str, won: bool) -> None:
         key = canonicalize_bandit_op(op_name)
+        if key == "noop":
+            return
         self.trials[key] = self.trials.get(key, 0) + 1
         self.wins[key] = self.wins.get(key, 0.0) + (1.0 if won else 0.0)
 
@@ -2563,7 +2580,12 @@ def eval_prh_alignment(
     return {"prh_align": round(prh_align, 4), "sigreg_iso": round(sigreg_iso, 4)}
 
 
-def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99) -> Dict[str, Dict[str, Any]]:
+def detect_saturated_domains(
+    archive: MapElitesArchive,
+    threshold: float = 0.99,
+    *,
+    governor_mode: str = "STATIC",
+) -> Dict[str, Dict[str, Any]]:
     """Per-domain metric saturation detector.
 
     For each domain's top elite, inspects stage2_optbench or stage1 metrics for
@@ -2603,14 +2625,15 @@ def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99)
 
         if trigger_metric is not None:
             tier2 = (int(getattr(elite, "stage_reached", 1)) >= 2) and (trigger_value is not None and trigger_value >= 0.995)
+            tier3 = tier2 and (str(governor_mode).upper() == "FRONTIER_MUTATE")
             out[domain] = {
                 "saturated": True,
-                "curriculum_tier": 2 if tier2 else 1,
+                "curriculum_tier": 3 if tier3 else (2 if tier2 else 1),
                 "trigger_metric": trigger_metric,
                 "value": trigger_value,
-                "curriculum_d_model": 128 if tier2 else 96,
-                "curriculum_steps_mult": 1.75 if tier2 else 1.5,
-                "curriculum_seq_mult": 2.0 if tier2 else 1.5,
+                "curriculum_d_model": 160 if tier3 else (128 if tier2 else 96),
+                "curriculum_steps_mult": 2.0 if tier3 else (1.75 if tier2 else 1.5),
+                "curriculum_seq_mult": 2.5 if tier3 else (2.0 if tier2 else 1.5),
             }
     return out
 
@@ -2692,8 +2715,23 @@ def run_evolution(
         except Exception:
             pass
 
-    # (C) Per-domain saturation detection + harder-curriculum escalation.
-    saturated_domains = detect_saturated_domains(archive)
+    # (C) Per-domain saturation detection + EvolveGovernor FRONTIER_MUTATE -> Tier 3 escalation.
+    governor_mode = "STATIC"
+    _gov_candidates = [
+        (Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json") if telemetry_dir is not None else None,
+        Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json"),
+    ]
+    for _gp in _gov_candidates:
+        if _gp is not None and _gp.is_file():
+            try:
+                _gd = json.loads(_gp.read_text(encoding="utf-8"))
+                _ae = (_gd.get("engines") or {}).get("ArchEvolve")
+                if isinstance(_ae, dict) and _ae.get("mode"):
+                    governor_mode = str(_ae["mode"])
+                    break
+            except Exception:
+                pass
+    saturated_domains = detect_saturated_domains(archive, governor_mode=governor_mode)
 
     def _escalate_for_domain(domain: str) -> Tuple[int, int, int]:
         """Return (d_model, steps, seq_len) for Stage-1 of this domain, escalated if saturated."""
@@ -3280,6 +3318,7 @@ def run_evolution(
         if k not in prior_niche_best or e.iso_score > prior_niche_best[k]:
             new_niche_wins += 1
 
+    elapsed_s = round(time.perf_counter() - t0, 4)
     report: Dict[str, Any] = {
         "schema": "axon.archevolve.run_report/1",
         "device": str(device),
@@ -3305,7 +3344,9 @@ def run_evolution(
         "bf16_autocast": bool(bf16_autocast),
         "early_prune_ratio": float(early_prune_ratio),
         "early_pruned_count": int(early_pruned_count),
-        "cycle_latency_s": round(time.perf_counter() - t0, 4),
+        "governor_mode": governor_mode,
+        "cycle_latency_s": elapsed_s,
+        "elapsed_s": elapsed_s,
     }
     if prev_domain_champions:
         report["prev_domain_champions"] = prev_domain_champions

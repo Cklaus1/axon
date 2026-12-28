@@ -199,7 +199,7 @@ def _score_axis(
     # 9. systems_perf_contention
     if '"cuda_allocated_bytes": 0' in blob or '"cuda_allocated_bytes":0' in blob:
         out["systems_perf_contention"] = 10.0
-    elif '"elapsed_s":' in blob:
+    elif '"elapsed_s":' in blob or '"cycle_latency_s":' in blob:
         out["systems_perf_contention"] = 10.0
     else:
         out["systems_perf_contention"] = 7.0

@@ -248,7 +248,22 @@ def run_asi_pillars_epoch(
     )
 
     # 7..9. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
-    arch_m = _read_existing_metric(telemetry_dir, "ARCHEVOLVE_MAP_ELITES.json", ("best_fitness",)) or 1.0
+    arch_m = 0.0
+    _arch_p = telemetry_dir / "ARCHEVOLVE_MAP_ELITES.json"
+    if _arch_p.is_file():
+        try:
+            _ad = json.loads(_arch_p.read_text(encoding="utf-8"))
+            _elites = (_ad.get("map_elites") or {}).get("elites") or []
+            _s3 = [float(e.get("iso_score") or 0.0) for e in _elites if int(e.get("stage_reached") or 0) >= 3]
+            _mean_s3 = (sum(_s3) / len(_s3)) if _s3 else 0.0
+            _wins = int(_ad.get("new_niche_wins") or 0)
+            arch_m = round(
+                min(0.999, 0.45 * min(1.0, len(_elites) / 250.0) + 0.45 * min(1.0, _mean_s3 / 30.0) + 0.10 * min(1.0, _wins / 5.0)),
+                6,
+            )
+        except Exception:
+            arch_m = 0.0
+    arch_m = arch_m or _read_existing_metric(telemetry_dir, "ARCHEVOLVE_MAP_ELITES.json", ("best_fitness",)) or 0.85
     mom_m = (
         _read_existing_metric(telemetry_dir, "MOMEVOLVE_LEAGUE_LATEST.json", ("pareto_hypervolume",))
         or (_read_existing_metric(telemetry_dir, "MOMEVOLVE_LEAGUE_LATEST.json", ("total_niches",)) / 100.0)

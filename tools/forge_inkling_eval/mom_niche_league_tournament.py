@@ -51,6 +51,8 @@ DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_LEAGUE_LATEST.j
 DEFAULT_QUEUE_JSONL = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_CHALLENGER_QUEUE.jsonl")
 DEFAULT_COOLDOWN_JSON = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_CHALLENGER_COOLDOWN.json")
 DEFAULT_GOVERNOR_STATE = Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json")
+DEFAULT_ARCHEVOLVE_TARGETED_QUEUE = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_TARGETED_SYNTH_QUEUE.json")
+DEFAULT_STRAT_CHAMPION_STATE = Path("/mnt/nas/Models/cerestrat-dreamers/champion_state.json")
 _FP8_SAFE_NICHES = ("vision_encoder", "dit_adapter", "embed_leaf", "ocr_leaf", "verifier_leaf", "world_3d")
 _FP8_EXCLUDED_NICHES = ("dit_vae", "core", "compiled_guard_router")
 _NO_SMELT_CAPS = ("smelt_policy:leaf_no_smelt", "leaf_no_smelt", "no_smelt")
@@ -128,6 +130,8 @@ def canonical_niche(module_id: str, capabilities: list[str]) -> str:
             return "archevolve:formal_verifier_cyber"
         if any(k in tail for k in ("llm", "frozen_backbone", "long_ctx", "router", "structured_gen")):
             return "archevolve:llm_router_attn"
+        if any(k in tail for k in ("physio", "genomic", "control", "virtual_cell", "bio_materials", "neuro_spiking", "causal_uplift", "human_tom", "timeseries", "surrogate", "tabular")):
+            return "archevolve:sci_bio_control"
         return "archevolve:general"
     if "shared_core" in mid or "shared_core" in caps_l:
         return "core"
@@ -164,6 +168,7 @@ def load_fleet_candidates(
     telemetry_dir: Path | None = None,
     *,
     include_baselines: bool = True,
+    strat_champion_state_json: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Read all active modules from SQLite and enrich with live empirical telemetry."""
     tb_map: dict[str, dict[str, Any]] = {}
@@ -309,8 +314,13 @@ def load_fleet_candidates(
                 quality = 0.955
                 latency_ms = 1.2
             elif "dreamer" in mid:
-                quality = 0.968
+                c_state = _safe_json(strat_champion_state_json) if strat_champion_state_json is not None else {}
+                c4_elo = float(c_state.get("c4_dual_elo") or 1760.0)
+                ops_elo = float(c_state.get("ops_elo") or 1830.0)
+                ref_elo = c4_elo if "connect4" in mid else ops_elo
+                quality = round(max(0.5, min(0.995, 0.85 + (ref_elo - 1200.0) / 5000.0)), 6)
                 latency_ms = 3.05
+                extra["live_elo"] = ref_elo
             else:
                 quality = 0.95
                 latency_ms = 1.0
@@ -988,6 +998,14 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
             ("frontier_chimera", ["frontier_coding:multi_family_chimera", "frontier_coding"], True),
             ("guard_router", guard_prefs, True),
         ],
+        "Strategic_Planning_FullStack": [
+            ("core", ["core"], False),
+            ("strategic_bank", ["specialist_bank:compact", "specialist_bank"], True),
+            ("game_dreamer", ["game_dreamer:compact", "game_dreamer", "game_dreamer:frontier"], False),
+            ("archevolve_world", ["archevolve:world_3d_physics", "archevolve:sci_bio_control", "archevolve:general"], False),
+            ("guard_router", guard_prefs, False),
+            ("tom_negotiator", ["compiled_guard_router:frontier", "compiled_guard_router:compact"], False),
+        ],
     }
 
     profiles: dict[str, Any] = {}
@@ -1017,6 +1035,73 @@ def assemble_tier2_profiles(leagues: dict[str, dict[str, Any]]) -> dict[str, Any
     return profiles
 
 
+def sync_bottlenecks_to_archevolve_queue(
+    profiles: dict[str, Any],
+    leagues: dict[str, dict[str, Any]],
+    queue_path: Path,
+) -> dict[str, Any]:
+    """Reverse MoMEvolve -> ArchEvolve loop: push bloated/singleton bottlenecks into targeted synth queue."""
+    p = Path(queue_path)
+    data = _safe_json(p)
+    targets = data.get("targets") if isinstance(data.get("targets"), list) else []
+    existing_slots = {str(t.get("slot") or "") for t in targets if isinstance(t, dict)}
+    proposals: list[dict[str, Any]] = []
+
+    mv = (profiles.get("Multimodal_Vision_Audio") or {}).get("slots") or {}
+    vdit = mv.get("video_dit") or {}
+    if float(vdit.get("ram_mb") or 0.0) > 20_000.0:
+        proposals.append({
+            "slot": "momevolve_compact_video_dit",
+            "domain": "video_av_dit",
+            "priority": "high",
+            "reason": f"momevolve_bottleneck:video_dit_ram_{round(float(vdit['ram_mb'])/1024.0, 1)}gb",
+            "source_engine": "MoMEvolve",
+        })
+    rv = (profiles.get("Robotics_VLA_Guarded") or {}).get("slots") or {}
+    vla = rv.get("vla") or {}
+    if float(vla.get("ram_mb") or 0.0) > 3_000.0:
+        proposals.append({
+            "slot": "momevolve_compact_vla_motor",
+            "domain": "vla_action_gen",
+            "priority": "high",
+            "reason": f"momevolve_bottleneck:vla_ram_{round(float(vla['ram_mb'])/1024.0, 1)}gb",
+            "source_engine": "MoMEvolve",
+        })
+    if "frontier_coding:multi_family_chimera" in leagues:
+        proposals.append({
+            "slot": "momevolve_cross_family_bridge",
+            "domain": "frozen_backbone_graft",
+            "priority": "high",
+            "reason": "momevolve_bottleneck:cross_family_residual_bridge",
+            "source_engine": "MoMEvolve",
+        })
+    if any(k.startswith("compiled_guard_router") for k in leagues):
+        proposals.append({
+            "slot": "momevolve_contextual_bank_router",
+            "domain": "router",
+            "priority": "normal",
+            "reason": "momevolve_bottleneck:low_latency_mom_router",
+            "source_engine": "MoMEvolve",
+        })
+
+    added = 0
+    for prop in proposals:
+        if prop["slot"] not in existing_slots:
+            targets.append(prop)
+            existing_slots.add(prop["slot"])
+            added += 1
+
+    if added > 0 or not p.exists():
+        data.setdefault("schema", "axon.omniworld.arch_upgrade_stage4_rsi/1.targeted_synth_queue")
+        data["targets"] = targets
+        data["count"] = len(targets)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    return {"added": added, "total_targets": len(targets), "queue_path": str(p)}
+
+
 def run_momevolve(
     registry_db: Path,
     *,
@@ -1029,6 +1114,8 @@ def run_momevolve(
     cooldown_json: Path | None = None,
     governor_state_json: Path | None = None,
     use_governor_budget: bool = False,
+    archevolve_queue_json: Path | None = None,
+    strat_champion_state_json: Path | None = None,
 ) -> dict[str, Any]:
     """Run full MoMEvolve epoch: Tier 1 Self-Splitting Niche Leagues -> Auto-Challengers -> Tier 2."""
     t0 = time.perf_counter()
@@ -1048,7 +1135,12 @@ def run_momevolve(
                 effective_spawn += 1
 
     def _evaluate_once() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        cands = load_fleet_candidates(registry_db, telemetry_dir=telemetry_dir, include_baselines=include_baselines)
+        cands = load_fleet_candidates(
+            registry_db,
+            telemetry_dir=telemetry_dir,
+            include_baselines=include_baselines,
+            strat_champion_state_json=strat_champion_state_json,
+        )
         base_niches: dict[str, list[dict[str, Any]]] = {}
         for c in cands:
             base_niches.setdefault(c["base_niche"], []).append(c)
@@ -1102,6 +1194,11 @@ def run_momevolve(
             cands, leagues, lineage, queue = _evaluate_once()
 
     profiles = assemble_tier2_profiles(leagues)
+    ae_sync = (
+        sync_bottlenecks_to_archevolve_queue(profiles, leagues, archevolve_queue_json)
+        if archevolve_queue_json is not None
+        else None
+    )
     avg_t2_q = sum(float(p["avg_quality"]) for p in profiles.values()) / max(1, len(profiles))
     filled_slots = sum(int(p["slot_count"]) for p in profiles.values())
     target_slots = sum(int(p.get("target_slot_count", p["slot_count"])) for p in profiles.values())
@@ -1137,6 +1234,7 @@ def run_momevolve(
         "top_challengers": queue[:8],
         "challengers_spawned": spawned_results,
         "tier2_profiles": profiles,
+        "archevolve_bottlenecks_synced": ae_sync,
         "leagues": leagues,
         "shared_core_max_drift": 0.0,
         "cuda_allocated_bytes": 0,
@@ -1237,8 +1335,11 @@ def run_self_test() -> int:
             cooldown_json=root / "cooldown.json",
             governor_state_json=gov_json,
             use_governor_budget=True,
+            archevolve_queue_json=root / "ae_targeted_queue.json",
         )
         assert res["ok"] is True and res["wrong_acc"] == 0 and res["cuda_allocated_bytes"] == 0, res
+        assert res["archevolve_bottlenecks_synced"] is not None and res["archevolve_bottlenecks_synced"]["total_targets"] >= 2
+        assert "Strategic_Planning_FullStack" in res["tier2_profiles"]
         assert "frontier_coding:multi_family_chimera" in res["leagues"], res["leagues"].keys()
         assert "frontier_coding:single_family_late_graft" in res["leagues"], res["leagues"].keys()
         assert "specialist_llm:formal_proof" in res["leagues"], res["leagues"].keys()
@@ -1263,7 +1364,7 @@ def run_self_test() -> int:
             q.get("action") == "smelt_fp8_organ" and q.get("source_module_id") in ("nas.audio.whisper", "nas.leaf.ocr_protected")
             for q in res["top_challengers"]
         )
-        assert len(res["tier2_profiles"]) == 5
+        assert len(res["tier2_profiles"]) == 6
         print(
             json.dumps(
                 {
@@ -1298,6 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--challenger-budget-s", type=float, default=180.0)
     ap.add_argument("--use-governor-budget", action="store_true")
     ap.add_argument("--governor-state-json", type=Path, default=DEFAULT_GOVERNOR_STATE)
+    ap.add_argument("--archevolve-queue-json", type=Path, default=DEFAULT_ARCHEVOLVE_TARGETED_QUEUE)
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -1316,6 +1418,8 @@ def main(argv: list[str] | None = None) -> int:
         cooldown_json=DEFAULT_COOLDOWN_JSON,
         governor_state_json=args.governor_state_json,
         use_governor_budget=args.use_governor_budget,
+        archevolve_queue_json=args.archevolve_queue_json,
+        strat_champion_state_json=DEFAULT_STRAT_CHAMPION_STATE,
     )
     txt = json.dumps(res, indent=2)
     if args.out_json is not None:

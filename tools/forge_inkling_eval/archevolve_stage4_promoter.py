@@ -87,6 +87,18 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("diffusion_open_champion", "diffusion", "", "CereWorld Open-Domain Diffusion Flow Champion"),
     ("structured_gen_champion", "structured_gen", "", "CereWorld Open-Domain Structured Generation Grammar Champion"),
     ("long_ctx_sparse_attn_champion", "long_ctx_sparse_attn", "", "CereWorld Long-Context DoSA++ Sparse Attention Champion"),
+    # Option B: complete 40/40 domain Stage-4 promotion coverage
+    ("physio_ode_champion", "physio_ode", "", "CereWorld Physiological ODE Dynamics Champion"),
+    ("genomic_seq_champion", "genomic_seq", "", "CereWorld Genomic Sequence Modeling Champion"),
+    ("control_champion", "control", "", "CereWorld Continuous Control Dynamics Champion"),
+    ("virtual_cell_champion", "virtual_cell", "", "CereWorld Virtual Cell Perturbation Champion"),
+    ("bio_materials_gen_champion", "bio_materials_gen", "", "CereWorld Bio-Materials Generative Champion"),
+    ("neuro_spiking_champion", "neuro_spiking", "", "CereWorld Spiking Neural Dynamics Champion"),
+    ("causal_uplift_champion", "causal_uplift", "", "CereWorld Causal Uplift Estimation Champion"),
+    ("human_tom_champion", "human_tom", "", "CereWorld Human Theory-of-Mind Champion"),
+    ("timeseries_champion", "timeseries", "", "CereWorld Time-Series Forecasting Champion"),
+    ("surrogate_champion", "surrogate", "", "CereWorld Physics Surrogate Modeling Champion"),
+    ("tabular_synth_gen_champion", "tabular_synth_gen", "", "CereWorld Tabular Synthetic Generation Champion"),
 ]
 
 
