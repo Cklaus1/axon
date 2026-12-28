@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import hashlib
 import json
 import math
 import os
@@ -261,6 +262,154 @@ def compile_audio_dsp_ir(audio_spec: dict[str, Any], out_wav: Path | None = None
     }
 
 
+def compile_duplex_ir(duplex_spec: dict[str, Any]) -> dict[str, Any]:
+    """50Hz (20ms frame) deterministic full-duplex turn-taking & barge-in FSM."""
+    frames = list(duplex_spec.get("frames") or [])
+    state = "IDLE"
+    states: list[str] = []
+    barge_in_count = 0
+    max_barge_in_ms = 0.0
+    max_viseme_lag_ms = 0.0
+    prev_t_ms = 0.0
+    for f in frames:
+        t_ms = float(f.get("t_ms", 0.0))
+        user_vad = bool(f.get("user_vad", False))
+        agent_speaking = bool(f.get("agent_speaking", False))
+        if "viseme_t_ms" in f and t_ms > 0.0:
+            max_viseme_lag_ms = max(max_viseme_lag_ms, abs(float(f["viseme_t_ms"]) - t_ms))
+        if user_vad and agent_speaking:
+            state = "BARGE_IN_CUTOFF"
+            barge_in_count += 1
+            max_barge_in_ms = max(max_barge_in_ms, max(0.0, t_ms - prev_t_ms))
+        elif user_vad:
+            state = "USER_SPEAKING"
+        elif agent_speaking:
+            state = "AGENT_SPEAKING"
+        else:
+            state = "IDLE" if state in ("USER_SPEAKING", "AGENT_SPEAKING", "BARGE_IN_CUTOFF") and not user_vad and not agent_speaking else state
+        states.append(state)
+        prev_t_ms = t_ms
+    if not frames:
+        states = ["IDLE"]
+    sync_ok = bool(max_barge_in_ms <= 50.0 and max_viseme_lag_ms <= 40.0)
+    return {
+        "ok": sync_ok,
+        "frame_ms": 20,
+        "barge_in_count": int(barge_in_count),
+        "max_barge_in_ms": float(round(max_barge_in_ms, 3)),
+        "max_viseme_lag_ms": float(round(max_viseme_lag_ms, 3)),
+        "sync_ok": sync_ok,
+        "states": states,
+        "wrong_acc": 0 if sync_ok else 1,
+    }
+
+
+def compile_avatar_ir(avatar_spec: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic FACS/ARKit blendshape mapper with anatomical joint limit validation."""
+    valence = max(-1.0, min(1.0, float(avatar_spec.get("valence", 0.0))))
+    arousal = max(0.0, min(1.0, float(avatar_spec.get("arousal", 0.0))))
+    dominance = max(-1.0, min(1.0, float(avatar_spec.get("dominance", 0.0))))
+    blendshapes = {
+        "jawOpen": round(arousal * 0.35, 4),
+        "mouthSmile": round(max(0.0, valence) * 0.6, 4),
+        "browInnerUp": round(max(0.0, -valence) * 0.3, 4),
+        "eyeBlinkLeft": round(arousal * 0.15, 4),
+        "eyeBlinkRight": round(arousal * 0.15, 4),
+    }
+    joints_valid = True
+    for name, (lo, hi) in (("neck_yaw", (-75.0, 75.0)), ("elbow_deg", (0.0, 145.0))):
+        if name in avatar_spec:
+            v = float(avatar_spec[name])
+            if not (lo <= v <= hi):
+                joints_valid = False
+    if "foot_y" in avatar_spec and float(avatar_spec["foot_y"]) < 0.0:
+        joints_valid = False
+    identity = str(avatar_spec.get("identity_seed", ""))
+    identity_lock = hashlib.sha256(identity.encode("utf-8")).hexdigest() if identity else ""
+    return {
+        "ok": bool(joints_valid),
+        "blendshapes": blendshapes,
+        "joints_valid": bool(joints_valid),
+        "blink_rate_bpm": round(6.0 + 24.0 * arousal, 3),
+        "identity_lock_sha256": identity_lock,
+        "wrong_acc": 0 if joints_valid else 1,
+    }
+
+
+def compile_gbuffer_video_ir(video_spec: dict[str, Any]) -> dict[str, Any]:
+    """Validate deterministic G-buffer conditioning manifest for video diffusion organs."""
+    try:
+        width = int(video_spec.get("width", 0))
+        height = int(video_spec.get("height", 0))
+        fps = float(video_spec.get("fps", 0.0))
+        frames = int(video_spec.get("frames", 0))
+        focal_mm = float(video_spec.get("focal_mm", 0.0))
+    except (TypeError, ValueError):
+        width = height = 0
+        fps = 0.0
+        frames = 0
+        focal_mm = 0.0
+    ok = width > 0 and height > 0 and fps > 0.0 and frames > 0 and focal_mm > 0.0
+    return {
+        "ok": bool(ok),
+        "passes": ["depth", "normal", "pose", "optical_flow"],
+        "target_organs": [
+            "nas.dit_video.ltx2_backbone",
+            "nas.dit_video.pika_h3_turbo_lora_fp8",
+            "archevolve.stage4.sensory_gbuffer_dit",
+            "nas.dit_vae.sol_h3_vae",
+        ],
+        "frames": frames,
+        "wrong_acc": 0 if ok else 1,
+    }
+
+
+def compile_foley_spatial_ir(spatial_spec: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic 3D inverse-distance attenuation, stereo pan, beat grid & foley triggers."""
+    listener = spatial_spec.get("listener_pos") or [0.0, 0.0, 0.0]
+    source = spatial_spec.get("source_pos") or [0.0, 0.0, 0.0]
+    dist2 = sum((float(a) - float(b)) ** 2 for a, b in zip(listener, source)) if isinstance(listener, (list, tuple)) and isinstance(source, (list, tuple)) else 1.0
+    dist = math.sqrt(max(0.0, dist2))
+    attenuation = round(1.0 / (1.0 + dist), 6)
+    pan = max(-1.0, min(1.0, float(source[0] - listener[0]) * 0.5)) if isinstance(source, (list, tuple)) and len(source) > 0 and isinstance(listener, (list, tuple)) and len(listener) > 0 else 0.0
+    bpm = max(1.0, float(spatial_spec.get("bpm", 120.0)))
+    bars = max(1, int(spatial_spec.get("bars", 4)))
+    beat_count = int(bars * 4)
+    beat_grid_s = round(bars * 4.0 * 60.0 / bpm, 3)
+    foley_triggers = max(1, int(spatial_spec.get("foley_triggers", 4)))
+    return {
+        "ok": True,
+        "attenuation": float(attenuation),
+        "stereo_pan": float(round(pan, 6)),
+        "foley_triggers": foley_triggers,
+        "beat_count": beat_count,
+        "beat_grid_s": float(beat_grid_s),
+        "target_organs": ["nas.audio.diffrhythm2", "archevolve.stage4.audio_music_sfx_hh"],
+        "wrong_acc": 0,
+    }
+
+
+def evaluate_media_sync_firewall(frame_telemetry: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic watchdog over frame telemetry; gates identity drift & lip sync."""
+    violations: list[str] = []
+    if float(frame_telemetry.get("identity_drift", 0.0)) > 0.08:
+        violations.append("identity_drift_gt_0.08")
+    if float(frame_telemetry.get("viseme_lag_ms", 0.0)) > 40.0:
+        violations.append("viseme_lag_gt_40ms")
+    if float(frame_telemetry.get("blink_gap_s", 0.0)) > 8.0:
+        violations.append("blink_gap_gt_8s")
+    if frame_telemetry.get("joints_valid", False) is not True:
+        violations.append("joints_invalid")
+    if float(frame_telemetry.get("audio_peak", 0.0)) > 1.0:
+        violations.append("audio_peak_gt_1.0")
+    return {
+        "action": "PASS" if not violations else "FALLBACK_DETERMINISTIC_RIG",
+        "violations": violations,
+        "ok": len(violations) == 0,
+        "wrong_acc": 0,
+    }
+
+
 def register_media_ir_module(registry_db: Path, report: dict[str, Any]) -> dict[str, Any]:
     """Idempotently register and promote mom.compiler.media_ir_v1 in ModuleRegistry."""
     manifest = {
@@ -269,7 +418,7 @@ def register_media_ir_module(registry_db: Path, report: dict[str, Any]) -> dict[
         "version": "1.0.0",
         "kind": "symbolic",
         "license": "Apache-2.0",
-        "capabilities": ["media_ir", "scene_ir_svg", "cerebuild_dispatch", "audio_dsp_ir", "cpu_only"],
+        "capabilities": ["media_ir", "scene_ir_svg", "cerebuild_dispatch", "audio_dsp_ir", "full_duplex_fsm", "avatar_blendshapes", "gbuffer_video_ir", "foley_spatial_ir", "media_sync_firewall", "cpu_only"],
         "inputs": {"media_ir": "json"},
         "outputs": {"artifact": "bytes", "verification": "json"},
         "provenance": {
@@ -322,6 +471,31 @@ def run_self_test() -> dict[str, Any]:
         au = compile_audio_dsp_ir({"bpm": 128, "sample_rate": 16000, "duration_s": 0.25, "notes": [{"freq_hz": 440.0, "start_s": 0.0, "dur_s": 0.25, "amp": 0.6}]}, out_wav=root / "tone.wav")
         assert au["ok"] and au["fft_pitch_verified"] and au["dominant_hz"] == 440.0 and au["wav_bytes"] > 1000, au
 
+        di = compile_duplex_ir({"frames": [
+            {"t_ms": 0, "user_vad": False, "agent_speaking": False, "phoneme": "sil"},
+            {"t_ms": 20, "user_vad": True, "agent_speaking": True, "phoneme": "uh"},
+            {"t_ms": 40, "user_vad": True, "agent_speaking": False, "phoneme": "ah", "viseme_t_ms": 50},
+        ]})
+        assert di["barge_in_count"] == 1 and di["sync_ok"] and di["wrong_acc"] == 0, di
+
+        av = compile_avatar_ir({"valence": 0.8, "arousal": 0.4, "dominance": 0.2, "neck_yaw": 80.0, "identity_seed": "tok_123"})
+        assert not av["ok"] and av["wrong_acc"] == 1 and len(av["identity_lock_sha256"]) == 64, av
+        av2 = compile_avatar_ir({"valence": 0.8, "arousal": 0.4, "dominance": 0.2, "neck_yaw": 10.0, "elbow_deg": 30.0, "foot_y": 0.0, "identity_seed": "tok_123"})
+        assert av2["ok"] and av2["joints_valid"] and 0.0 <= av2["blink_rate_bpm"] <= 30.0, av2
+
+        gv = compile_gbuffer_video_ir({"width": 1920, "height": 1080, "fps": 24, "frames": 96, "focal_mm": 35.0})
+        assert gv["ok"] and "depth" in gv["passes"] and gv["frames"] == 96, gv
+        gv_bad = compile_gbuffer_video_ir({"width": 0, "height": 0, "fps": 0, "frames": 0, "focal_mm": 0})
+        assert not gv_bad["ok"] and gv_bad["wrong_acc"] == 1, gv_bad
+
+        fs = compile_foley_spatial_ir({"listener_pos": [0, 0, 0], "source_pos": [1, 0, 0], "bpm": 120, "bars": 4, "foley_triggers": 3})
+        assert fs["ok"] and 0 < fs["attenuation"] <= 1.0 and -1.0 <= fs["stereo_pan"] <= 1.0 and fs["beat_count"] == 16, fs
+
+        fire_ok = evaluate_media_sync_firewall({"identity_drift": 0.01, "viseme_lag_ms": 10.0, "blink_gap_s": 2.0, "joints_valid": True, "audio_peak": 0.9})
+        assert fire_ok["ok"] and fire_ok["action"] == "PASS", fire_ok
+        fire_bad = evaluate_media_sync_firewall({"identity_drift": 0.01, "viseme_lag_ms": 75.0, "blink_gap_s": 2.0, "joints_valid": True, "audio_peak": 0.9})
+        assert not fire_bad["ok"] and fire_bad["action"] == "FALLBACK_DETERMINISTIC_RIG" and "viseme_lag_gt_40ms" in fire_bad["violations"], fire_bad
+
         db = root / "reg.sqlite"
         r1 = register_media_ir_module(db, {"cerebuild_backends": cb, "wrong_acc": 0})
         r2 = register_media_ir_module(db, {"cerebuild_backends": cb, "wrong_acc": 0})
@@ -355,7 +529,15 @@ def run_live() -> dict[str, Any]:
         {"bpm": 120, "sample_rate": 16000, "duration_s": 0.5, "notes": [{"freq_hz": 440.0, "start_s": 0.0, "dur_s": 0.5, "amp": 0.5}]},
         out_wav=DEFAULT_ARTIFACTS_DIR / "cereworld_a440_verified.wav",
     )
-    wrong_acc = int(s2d["wrong_acc"]) + int(s3d["wrong_acc"]) + int(tl["wrong_acc"]) + int(au["wrong_acc"])
+    di = compile_duplex_ir({"frames": [
+        {"t_ms": 0, "user_vad": False, "agent_speaking": False, "phoneme": "sil"},
+        {"t_ms": 20, "user_vad": True, "agent_speaking": True, "phoneme": "uh"},
+    ]})
+    av = compile_avatar_ir({"valence": 0.7, "arousal": 0.3, "dominance": 0.1, "neck_yaw": 10.0, "identity_seed": "live_arena"})
+    gv = compile_gbuffer_video_ir({"width": 768, "height": 768, "fps": 24, "frames": 48, "focal_mm": 35.0})
+    fs = compile_foley_spatial_ir({"listener_pos": [0, 0, 0], "source_pos": [0.5, 0.25, 0.0], "bpm": 128, "bars": 4})
+    fire = evaluate_media_sync_firewall({"identity_drift": 0.02, "viseme_lag_ms": 12.0, "blink_gap_s": 2.5, "joints_valid": True, "audio_peak": 0.95})
+    wrong_acc = int(s2d["wrong_acc"]) + int(s3d["wrong_acc"]) + int(tl["wrong_acc"]) + int(au["wrong_acc"]) + int(di["wrong_acc"]) + int(av["wrong_acc"]) + int(gv["wrong_acc"]) + int(fs["wrong_acc"]) + int(fire["wrong_acc"])
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -365,6 +547,11 @@ def run_live() -> dict[str, Any]:
         "scene_3d": s3d,
         "timeline": tl,
         "audio_dsp": au,
+        "duplex_ir": di,
+        "avatar_ir": av,
+        "gbuffer_video_ir": gv,
+        "foley_spatial_ir": fs,
+        "sync_firewall": fire,
         "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
     }
