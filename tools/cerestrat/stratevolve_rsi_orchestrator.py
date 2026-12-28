@@ -309,16 +309,29 @@ def run_loop_b_promotion_gate(
 
     c4_h2h = c4.get("h2h_vs_incumbent")
     ops_h2h = ops.get("h2h_vs_incumbent")
-    c4_gate_ok = (
-        (float(c4_h2h["win_rate"]) >= 0.55 or (float(c4_h2h["win_rate"]) >= 0.50 and cand_c4_elo > inc_c4_elo))
-        if isinstance(c4_h2h, dict)
-        else (cand_c4_elo > inc_c4_elo)
-    )
-    ops_gate_ok = (
-        (float(ops_h2h["win_rate"]) >= 0.55 or (float(ops_h2h["win_rate"]) >= 0.50 and cand_ops_elo > inc_ops_elo))
-        if isinstance(ops_h2h, dict)
-        else (cand_ops_elo > inc_ops_elo)
-    )
+    try:
+        from tools.cerestrat.strat_ir_tier_orchestrator import wald_sprt
+    except ImportError:
+        def wald_sprt(w, d, l, *, elo0=0.0, elo1=15.0):
+            return {"decision": "INSUFFICIENT_EVIDENCE", "expected_elo": 0.0}
+    if isinstance(c4_h2h, dict):
+        c4_sprt = wald_sprt(int(c4_h2h.get("wins", 0)), int(c4_h2h.get("draws", c4_h2h.get("ties", 0))), int(c4_h2h.get("losses", 0)), elo0=0.0, elo1=15.0)
+        if inc_c4_elo > 0.0:
+            c4_gate_ok = bool(c4_sprt["decision"] != "H0_REJECT" and cand_c4_elo >= inc_c4_elo - 10.0 and (c4_sprt["decision"] == "H1_ACCEPT" or (float(c4_h2h["win_rate"]) >= 0.55 and cand_c4_elo >= inc_c4_elo)))
+        else:
+            c4_gate_ok = bool(cand_c4_elo > 0.0)
+    else:
+        c4_sprt = {"decision": "INSUFFICIENT_EVIDENCE", "expected_elo": 0.0}
+        c4_gate_ok = (cand_c4_elo > inc_c4_elo)
+    if isinstance(ops_h2h, dict):
+        ops_sprt = wald_sprt(int(ops_h2h.get("wins", 0)), int(ops_h2h.get("draws", ops_h2h.get("ties", 0))), int(ops_h2h.get("losses", 0)), elo0=0.0, elo1=15.0)
+        if inc_ops_elo > 0.0:
+            ops_gate_ok = bool(ops_sprt["decision"] != "H0_REJECT" and cand_ops_elo >= inc_ops_elo - 10.0 and (ops_sprt["decision"] == "H1_ACCEPT" or (float(ops_h2h["win_rate"]) >= 0.55 and cand_ops_elo >= inc_ops_elo)))
+        else:
+            ops_gate_ok = bool(cand_ops_elo > 0.0)
+    else:
+        ops_sprt = {"decision": "INSUFFICIENT_EVIDENCE", "expected_elo": 0.0}
+        ops_gate_ok = (cand_ops_elo > inc_ops_elo)
 
     c4_promoted = False
     ops_promoted = False
@@ -352,6 +365,8 @@ def run_loop_b_promotion_gate(
         "ops_warm_started": bool(ops.get("warm_started")),
         "c4_h2h": c4_h2h,
         "ops_h2h": ops_h2h,
+        "c4_sprt": c4_sprt,
+        "ops_sprt": ops_sprt,
         "c4_promoted": c4_promoted,
         "ops_promoted": ops_promoted,
         "c4_gen_count": int(inc.get("c4_gen_count", 1)),
@@ -379,13 +394,30 @@ def run_loop_c_leagues(work_dir: Path, seed: int = 42, *, run_evalevolve: bool =
         and bool(gtm_nc.get("zero_lift_verified"))
     )
     liars = leduc = {}
+    strat_leduc: dict[str, Any] = {}
     try:
         from tools.cerestrat.openspiel_cfr import solve_cfr_plus
         liars = solve_cfr_plus('liars_dice(numdice=1,dice_sides=3)', iterations=30 + (int(seed) % 25), eval_episodes=40, seed=int(seed))
-        leduc = solve_cfr_plus('leduc_poker', iterations=15 + (int(seed) % 15), eval_episodes=40, seed=int(seed))
     except Exception:
-        liars = leduc = {}
+        liars = {}
+    try:
+        from tools.cerestrat.strat_ir_universal_solvers import LeducPokerGame, solve_dcfr
+        strat_leduc = solve_dcfr(LeducPokerGame(), iterations=500)
+    except Exception:
+        try:
+            from tools.cerestrat.openspiel_cfr import solve_cfr_plus
+            leduc = solve_cfr_plus('leduc_poker', iterations=15 + (int(seed) % 15), eval_episodes=40, seed=int(seed))
+        except Exception:
+            leduc = {}
     wrong_acc = int(tt.get("wrong_acc", 0)) + int(kp.get("wrong_acc", 0)) + int(liars.get("wrong_acc", 0) or 0) + int(leduc.get("wrong_acc", 0) or 0) + (0 if biz_ok else 1)
+    strat_ir_rebel: dict[str, Any] | None = None
+    try:
+        from tools.cerestrat.strat_ir_universal_solvers import train_and_eval_public_belief_rebel
+        strat_ir_rebel = train_and_eval_public_belief_rebel(device="cpu", train_samples=256, epochs=120, eval_episodes=100, seed=int(seed))
+        if not bool(strat_ir_rebel.get("ok", False)):
+            wrong_acc += int(strat_ir_rebel.get("wrong_acc", 1))
+    except Exception:
+        strat_ir_rebel = None
     ev_summary: dict[str, Any] | None = None
     ev_dpo_path: Path | None = None
     if run_evalevolve:
@@ -414,8 +446,12 @@ def run_loop_c_leagues(work_dir: Path, seed: int = 42, *, run_evalevolve: bool =
         "evalevolve_coevolution": ev_summary,
         "liars_dice_cfr_nash_conv": float(liars.get("cfr_nash_conv", 0.0) or 0.0) if liars else 0.0,
         "liars_dice_cfr_uniform_nash_conv": float(liars.get("uniform_nash_conv", 0.0) or 0.0) if liars else 0.0,
-        "leduc_cfr_nash_conv": float(leduc.get("cfr_nash_conv", 0.0) or 0.0) if leduc else 0.0,
         "leduc_cfr_uniform_nash_conv": float(leduc.get("uniform_nash_conv", 0.0) or 0.0) if leduc else 0.0,
+        "strat_ir_leduc_used": bool(strat_leduc),
+        "leduc_cfr_nash_conv": float(strat_leduc.get("nash_conv") or leduc.get("cfr_nash_conv") or 0.0),
+        "strat_ir_rebel_ev": float((strat_ir_rebel or {}).get("believed_eval_ev", 0.0)),
+        "strat_ir_rebel_ev_lift": float((strat_ir_rebel or {}).get("ev_lift", 0.0)),
+        "strat_ir_rebel_breach_rate": float((strat_ir_rebel or {}).get("breach_rate", 0.0)),
         "evalevolve_dpo_path": str(ev_dpo_path) if ev_dpo_path and ev_dpo_path.is_file() else None,
         "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
@@ -508,8 +544,8 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
             return dict(base)
         rows = []
         _lines = path.read_text(encoding="utf-8").splitlines()
-        if int(window) > 0:
-            _lines = _lines[-max(1, int(window)):]
+        filtered_esc = 0
+        parsed: list[dict[str, Any]] = []
         for line in _lines:
             if not line.strip():
                 continue
@@ -518,9 +554,16 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
             except Exception:
                 continue
             if isinstance(r, dict):
-                rows.append(r)
+                parsed.append(r)
+                if r.get("event") in ("escalation_resolved", "escalation_recorded"):
+                    filtered_esc += 1
+        run_rows = [r for r in parsed if r.get("event") not in ("escalation_resolved", "escalation_recorded")]
+        if int(window) > 0 and run_rows:
+            run_rows = run_rows[-max(1, int(window)):]
+        rows = run_rows
         if not rows:
-            return dict(base)
+            return {**base, "filtered_escalation_rows": int(filtered_esc)}
+        base["filtered_escalation_rows"] = int(filtered_esc)
         wins = 0
         per: dict[str, dict[str, list]] = {}
         for r in rows:
@@ -534,7 +577,7 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
             arm = str(r.get("arm") or r.get("task_class") or r.get("recommended_arm") or r.get("strategy") or "default")
             per.setdefault(dom, {}).setdefault(arm, []).append(int(is_win))
         rec = {dom: max(arms, key=lambda a: (sum(arms[a]) / len(arms[a]), sum(arms[a]))) for dom, arms in per.items()}
-        return {**base, "sample_count": len(rows), "local_win_rate": round(wins / len(rows), 6), "recommended_arms_by_domain": rec}
+        return {**base, "sample_count": len(rows), "local_win_rate": round(wins / len(rows), 6), "recommended_arms_by_domain": rec, "filtered_escalation_rows": int(base.get("filtered_escalation_rows", 0))}
     except Exception:
         return dict(base)
 
