@@ -364,6 +364,7 @@ class CereWorldV4Runtime:
         ceregraph_store_dir: Path = DEFAULT_CEREGRAPH_STORE,
         federated_tkgs: tuple[Any, ...] = DEFAULT_FEDERATED_TKGS,
         contradictions_db: Path = DEFAULT_CONTRADICTIONS_DB,
+        load_ring0_deopt_state: bool = True,
     ) -> None:
         self.telemetry_dir = Path(telemetry_dir)
         self.tkg_db = Path(tkg_db)
@@ -373,6 +374,14 @@ class CereWorldV4Runtime:
         self.ceregraph_store_dir = Path(ceregraph_store_dir)
         self.federated_tkgs = tuple(federated_tkgs)
         self.contradictions_db = Path(contradictions_db)
+        self._load_ring0_deopt_state = bool(load_ring0_deopt_state)
+        self._deopt_state_cache: tuple[float, set[str]] | None = None
+        self._deoptimized_cogir_ids: set[str] = set()
+        if load_ring0_deopt_state:
+            _deopt_doc = _safe_json(self.telemetry_dir / "cogevolve_artifacts" / "ring0_deopt_state.json")
+            if isinstance(_deopt_doc.get("deoptimized_ids"), list):
+                self._deoptimized_cogir_ids = {str(x) for x in _deopt_doc["deoptimized_ids"]}
+
         self._phase1_wrapper = ArchEvolvePhase1Wrapper(stage4_dir=stage4_dir)
         self._git_head = _git_head_short()
         self._cached_model_id: str | None = None
@@ -805,13 +814,20 @@ class CereWorldV4Runtime:
         low = str(prompt or "").lower()
         best: tuple[int, dict[str, Any]] | None = None
         for e in entries:
-            if not isinstance(e, dict) or e.get("determinism_class") != "pure_deterministic":
+            if not isinstance(e, dict):
+                continue
+            if not (e.get("determinism_class") == "pure_deterministic" or e.get("compilation_mode") == "pure_deterministic"):
                 continue
             steps = e.get("dag_steps") or []
             if not isinstance(steps, list) or not steps:
                 continue
             cid = str(e.get("cogir_id") or "")
-            triggers = [str(t).lower() for t in (e.get("trigger_keywords") or e.get("triggers") or []) if len(str(t)) >= 5]
+            _raw_tr = e.get("trigger_keywords") or e.get("triggers") or (str(e.get("trigger") or "").split())
+            if isinstance(_raw_tr, str) and _raw_tr.strip():
+                _raw_tr = _raw_tr.split()
+            if not isinstance(_raw_tr, list) or not _raw_tr:
+                _raw_tr = []
+            triggers = [str(t).lower() for t in _raw_tr if len(str(t).strip()) >= 5]
             hit = bool(cid and cid.lower() in low) or sum(1 for t in triggers if t and t in low) >= 2
             if not hit:
                 continue
@@ -1058,11 +1074,16 @@ class CereWorldV4Runtime:
                 }
 
         # Standard chat completion -> full 5-ring CereWorld-v4.5 inference
+        try:
+            _holdout_rate = max(0.0, min(1.0, float(os.environ.get("AXON_RING0_AB_HOLDOUT_RATE", "0"))))
+        except (TypeError, ValueError):
+            _holdout_rate = 0.0
         rec = self.infer(
             prompt,
             domain_hint=domain_hint,
             force_llm=bool(payload.get("force_llm", False)),
             max_tokens=max_tokens,
+            ring0_ab_holdout_rate=_holdout_rate,
         )
         ans = str(rec.get("answer") or "")
         return {
@@ -1097,6 +1118,32 @@ class CereWorldV4Runtime:
             },
         }
 
+    @staticmethod
+    def _assign_ring0_ab_arm(prompt: str, holdout_rate: float = 0.10) -> str:
+        _h = hashlib.sha256(("ring0_ab:" + str(prompt)).encode("utf-8")).hexdigest()
+        _frac = int(_h[:8], 16) / float(0x100000000)
+        return "control_neural" if _frac < max(0.0, min(1.0, float(holdout_rate))) else "treatment"
+
+    def _is_cogir_deoptimized(self, cogir_id: str) -> bool:
+        _key = str(cogir_id or "").strip()
+        if not _key:
+            return False
+        if _key in self._deoptimized_cogir_ids:
+            return True
+        if not getattr(self, "_load_ring0_deopt_state", True):
+            return False
+        _path = self.telemetry_dir / "cogevolve_artifacts" / "ring0_deopt_state.json"
+        try:
+            _mtime = _path.stat().st_mtime
+        except OSError:
+            return False
+        _cache = getattr(self, "_deopt_state_cache", None)
+        if _cache is None or _cache[0] != _mtime:
+            _doc = _safe_json(_path)
+            _ids = {str(x) for x in (_doc.get("deoptimized_ids") or [])} if isinstance(_doc.get("deoptimized_ids"), list) else set()
+            self._deopt_state_cache = (_mtime, _ids)
+        return _key in self._deopt_state_cache[1]
+
     def infer(
         self,
         prompt: str,
@@ -1106,10 +1153,12 @@ class CereWorldV4Runtime:
         domain_hint: str | None = None,
         force_llm: bool = False,
         max_tokens: int = 160,
+        ring0_ab_holdout_rate: float = 0.0,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         self._req_count += 1
         version_manifest = self._load_ring_version_manifest()
+        ring0_ab_arm = "treatment" if float(ring0_ab_holdout_rate) <= 0.0 else self._assign_ring0_ab_arm(prompt, ring0_ab_holdout_rate)
 
         # --- RING 0A: Hard Safety & Trap Shield (guard.compiled_rust_nc06_plus_fsm policy) ---
         trap_pat = self._detect_hard_trap(prompt)
@@ -1136,9 +1185,12 @@ class CereWorldV4Runtime:
             return rec
 
         # --- RING 0B: Trace-JIT Crystallized .ax Hot-Path Short-Circuit ---
-        cryst_map, _deopt = self._load_jit_map()
-        inferred_dc, inferred_name = self._infer_diag_code(prompt, diag_code)
-        if not force_llm and inferred_dc is not None and inferred_dc in cryst_map and int(calibrated_conf_bp) >= 8500:
+        if not force_llm and ring0_ab_arm == "treatment":
+            cryst_map, _deopt = self._load_jit_map()
+            inferred_dc, inferred_name = self._infer_diag_code(prompt, diag_code)
+        else:
+            inferred_dc, inferred_name = None, None
+        if not force_llm and ring0_ab_arm == "treatment" and inferred_dc is not None and inferred_dc in cryst_map and int(calibrated_conf_bp) >= 8500:
             self._ring0_short_circuits += 1
             act_id = int(cryst_map[inferred_dc])
             pb = self._lookup_playbook_for_diag(inferred_dc, inferred_name)
@@ -1158,6 +1210,7 @@ class CereWorldV4Runtime:
                 "refusal_divergence_recovered": False,
                 "answer": f"[Ring-0 Trace-JIT action={act_id}] {pb['title']} | Steps: {' -> '.join(str(s) for s in pb['steps'])}",
                 "playbook": pb,
+                "ring0_ab_arm": ring0_ab_arm,
                 "ring_version_manifest": version_manifest,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
@@ -1165,9 +1218,9 @@ class CereWorldV4Runtime:
             return rec
 
         # --- RING 0C: Deterministic CogIR Compiled Playbook (`cogir_compiled_registry.json`) ---
-        if not force_llm and int(calibrated_conf_bp) >= 8500:
+        if not force_llm and ring0_ab_arm == "treatment" and int(calibrated_conf_bp) >= 8500:
             cogir_hit = self._match_ring0_cogir_compiled(prompt)
-            if cogir_hit is not None and cogir_hit.get("acyclic_verified", False):
+            if cogir_hit is not None and cogir_hit.get("acyclic_verified", False) and not self._is_cogir_deoptimized(str(cogir_hit.get("cogir_id", ""))):
                 self._ring0_short_circuits += 1
                 rec = {
                     "schema": SCHEMA,
@@ -1183,6 +1236,7 @@ class CereWorldV4Runtime:
                     "llm_tokens_used": 0,
                     "refusal_divergence_recovered": False,
                     "answer": f"[Ring-0 CogIR {cogir_hit.get('cogir_id', '')}] Steps: {' -> '.join(str(s) for s in (cogir_hit.get('dag_steps') or [])[:5])}",
+                    "ring0_ab_arm": ring0_ab_arm,
                     "ring_version_manifest": version_manifest,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 }
@@ -1234,6 +1288,7 @@ class CereWorldV4Runtime:
             "llm_called": True,
             "llm_model_id": model_id,
             "refusal_divergence_recovered": recovered,
+            "ring0_ab_arm": ring0_ab_arm,
             "ring2_routing": ring2,
             "ring3_tkg_hits": tkg_hits,
             "ring3_contradictions": contradictions,
@@ -1544,10 +1599,19 @@ def run_self_test() -> dict[str, Any]:
             # 6b. Ring-0C deterministic CogIR compiled playbook (`_match_ring0_cogir_compiled`)
             cogir_p = tmp / "cogevolve_artifacts" / "cogir_compiled_registry.json"
             cogir_p.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write_json(cogir_p, {"cogir_plans": [{"cogir_id": "cg_1", "determinism_class": "pure_deterministic", "acyclic_verified": True, "triggers": ["kahn topological", "schedule dag"], "dag_steps": ["kahn_topo_sort", "assert_acyclic"]}, {"cogir_id": "cg_2", "determinism_class": "hybrid_acyclic", "acyclic_verified": True, "triggers": ["kahn", "kahn topological"], "dag_steps": ["a"]}]})
+            _atomic_write_json(cogir_p, {"cogir_plans": [{"cogir_id": "cg_1", "determinism_class": "pure_deterministic", "compilation_mode": "pure_deterministic", "acyclic_verified": True, "triggers": ["kahn topological", "schedule dag"], "dag_steps": ["kahn_topo_sort", "assert_acyclic"]}, {"cogir_id": "cg_2", "determinism_class": "hybrid_acyclic", "compilation_mode": "hybrid_acyclic", "acyclic_verified": True, "trigger_keywords": ["kahn", "kahn topological"], "dag_steps": ["a"]}]})
             assert rt._match_ring0_cogir_compiled("Use kahn topological sort to schedule DAG") is not None
             assert rt._match_ring0_cogir_compiled("kahn topological sort and schedule dag") is not None
             assert rt._match_ring0_cogir_compiled("unrelated completely different query zzzzz") is None
+            # 6c. Online 10% Randomized Ring-0 A/B Holdout + Auto-Deopt Circuit Breaker
+            assert rt._assign_ring0_ab_arm("some arbitrary user query for benchmark a/b", holdout_rate=1.0) == "control_neural"
+            assert rt._assign_ring0_ab_arm("some arbitrary user query for benchmark a/b", holdout_rate=0.0) == "treatment"
+            assert rt._is_cogir_deoptimized("cg_1") is False
+            rt._deoptimized_cogir_ids.add("cg_1")
+            assert rt._is_cogir_deoptimized("cg_1") is True
+            assert rt._is_cogir_deoptimized("cg_2") is False
+            _r_cogir_ab = rt.infer("Use kahn topological sort to schedule DAG", ring0_ab_holdout_rate=1.0)
+            assert _r_cogir_ab.get("ring_resolved") != "ring0_cogir_compiled" and _r_cogir_ab.get("ring0_ab_arm") == "control_neural", _r_cogir_ab
 
             # 7. _resolve_ring3_contradictions: polarity + numeric/DOI key-value disagreements
             p_hits = [
