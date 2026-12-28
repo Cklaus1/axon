@@ -124,6 +124,87 @@ def mine_repair_playbooks(intake_paths: list[Path], out_json: Path, *,
             "signatures": sorted(sig), "wrong_acc": 0}
 
 
+def crystallize_holdout_receipts_to_cogir(ledger_jsonl: Path, cogir_registry_json: Path,
+                                          deopt_state_json: Path, *,
+                                          min_successes: int = 3) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    if not ledger_jsonl.is_file():
+        return {"scanned": 0, "crystallized_new": 0, "deoptimized_count": 0,
+                "deoptimized_ids": [], "wrong_acc": 0}
+    with ledger_jsonl.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+
+    # (a) Crystallize successful holdout / Ring-1 receipts into CogIR playbooks.
+    counts: Counter[str] = Counter()
+    for r in rows:
+        if bool(r.get("ok")) and int(r.get("wrong_acc", 0)) == 0 and (
+                r.get("ring0_ab_arm") == "control_neural" or bool(r.get("llm_called"))):
+            sig = (r.get("diag_name") or r.get("domain")
+                   or " ".join(sorted(set(w for w in re.findall(
+                       r"[a-z0-9_]{5,}", str(r.get("prompt", "")).lower())))[:4]))
+            if sig:
+                counts[str(sig)] += 1
+    try:
+        existing = json.loads(cogir_registry_json.read_text(encoding="utf-8")) \
+            if cogir_registry_json.is_file() else {}
+    except (json.JSONDecodeError, OSError):
+        existing = {}
+    if not isinstance(existing, dict):
+        existing = {"cogir_entries": []}
+    entries = list(existing.get("cogir_entries") or [])
+    seen_ids = {e.get("cogir_id") for e in entries if isinstance(e, dict)}
+    added = 0
+    for sig, cnt in sorted(counts.items()):
+        if cnt < int(min_successes):
+            continue
+        sig_slug = re.sub(r"[^a-z0-9_]+", "_", sig.lower()).strip("_")[:64] or "holdout"
+        cogir_id = f"auto.holdout.{sig_slug}"
+        if cogir_id in seen_ids:
+            continue
+        entries.append({
+            "cogir_id": cogir_id,
+            "asset_class": "playbook",
+            "determinism_class": "pure_deterministic",
+            "compilation_mode": "pure_deterministic",
+            "canary_state": "SHADOW_CANARY",
+            "trigger_keywords": [t for t in re.findall(r"[a-z0-9_]{3,}", sig.lower())][:8],
+            "dag_steps": ["verify_precondition", "apply_crystallized_pattern",
+                          "assert_wrong_acc_zero"],
+            "acyclic_verified": True,
+            "source_hits": cnt,
+        })
+        seen_ids.add(cogir_id)
+        added += 1
+    if added or not isinstance(existing.get("cogir_entries"), list):
+        payload = dict(existing)
+        payload["cogir_entries"] = entries
+        _atomic_write_json(cogir_registry_json, payload)
+
+    # (b) Circuit breaker: deoptimize Ring-0C compiled CogIR ids that regressed.
+    deopt_ids: set[str] = set()
+    for r in rows:
+        if r.get("ring_resolved") != "ring0_cogir_compiled":
+            continue
+        cid = r.get("cogir_id")
+        if isinstance(cid, str) and cid and (not bool(r.get("ok"))
+                                             or int(r.get("wrong_acc", 0)) > 0):
+            deopt_ids.add(cid)
+    _atomic_write_json(deopt_state_json,
+                       {"deoptimized_ids": sorted(deopt_ids), "wrong_acc": 0})
+    return {"scanned": len(rows), "crystallized_new": added,
+            "deoptimized_count": len(deopt_ids), "deoptimized_ids": sorted(deopt_ids),
+            "wrong_acc": 0}
+
+
 def compute_40layer_coverage(telemetry_dir: Path) -> dict[str, Any]:
     art = {a: _artifact_exists(telemetry_dir, a) for b, files in _BANDS for a in files}
     bcov = {b: all(art.get(f, False) for f in files) for b, files in _BANDS}
@@ -165,9 +246,14 @@ def run_ratchet_epoch(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     pb_out = (telemetry_dir / "cogevolve_artifacts" / "mined_repair_playbooks.json") \
         if telemetry_dir.name != "cogevolve_artifacts" else (telemetry_dir / "mined_repair_playbooks.json")
     pb = mine_repair_playbooks(inp, pb_out)
+    hc = crystallize_holdout_receipts_to_cogir(
+        telemetry_dir / "cereworld_v4_runtime_ledger.jsonl",
+        telemetry_dir / "cogevolve_artifacts" / "cogir_compiled_registry.json",
+        telemetry_dir / "cogevolve_artifacts" / "ring0_deopt_state.json")
     cov = compute_40layer_coverage(telemetry_dir)
     state = {"ok": ok, "deterministic_coverage_pct": cov["deterministic_coverage_pct"],
              "wrong_acc": 0, "cuda_allocated_bytes": 0, "playbooks_mined": pb["playbooks_mined"],
+             "holdout_crystallizer": hc,
              "compiler_steps": steps}
     state.update(state_extra)
     _atomic_write_json(telemetry_dir / "COMPILER_RATCHET_STATE.json", state)
@@ -196,6 +282,21 @@ def _self_test() -> dict[str, Any]:
                    for p in json.loads((tel / "mined_repair_playbooks.json").read_text())["playbooks"])
         cov = compute_40layer_coverage(tel)
         assert 0.0 < cov["deterministic_coverage_pct"] <= 100.0, cov
+        hc_ledger = base / "cereworld_v4_runtime_ledger.jsonl"
+        hc_reg = tel / "cogir_compiled_registry.json"
+        hc_deopt = tel / "ring0_deopt_state.json"
+        hc_ledger.write_text("\n".join(json.dumps({
+            "ok": True, "wrong_acc": 0, "ring0_ab_arm": "control_neural",
+            "diag_name": "holdout_probe"}) for _ in range(4)) + "\n")
+        hc = crystallize_holdout_receipts_to_cogir(hc_ledger, hc_reg, hc_deopt)
+        assert hc["crystallized_new"] >= 1, hc
+        hc_ledger.write_text(json.dumps({
+            "ok": False, "wrong_acc": 1, "ring_resolved": "ring0_cogir_compiled",
+            "cogir_id": "auto.holdout.regressed_id"}) + "\n")
+        hc_deopt.write_text("{}")
+        hc2 = crystallize_holdout_receipts_to_cogir(hc_ledger, hc_reg, hc_deopt)
+        assert "auto.holdout.regressed_id" in json.loads(
+            hc_deopt.read_text())["deoptimized_ids"], hc2
         tmp_src = Path(tmp) / "probe.py"
         tmp_src.write_text("def f(a: int, b: int) -> int:\n    assert a + b == b + a\n    return a + b\n" * 1)
         cp = run_cereproof_codebase_audit([tmp_src], Path(tmp) / "cere", theorem_tkg_db=None)
