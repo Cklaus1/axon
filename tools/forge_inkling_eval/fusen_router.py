@@ -3472,6 +3472,17 @@ class _SingleflightGate:
                 self._inflight.pop(key, None)
 
 
+# --- GPU0 hotswap drain flag ---
+try:
+    from .fusen_adapter_policy import is_gpu0_draining
+except ImportError:
+    try:
+        from fusen_adapter_policy import is_gpu0_draining
+    except ImportError:
+        def is_gpu0_draining(*_args: Any, **_kwargs: Any) -> bool:
+            return False
+
+
 class FleetLoadBalancer:
     """
     #61, #62, #63, #68: Multi-node health & queue-depth load balancer with:
@@ -3594,11 +3605,15 @@ class FleetLoadBalancer:
             return int(self._state.get(name, {}).get("active_streams", 0))
 
     def is_healthy(self, name: str) -> bool:
+        if name == "gpu0_inkling" and is_gpu0_draining():
+            return False
         with self._lock:
             return bool(self._state.get(name, {}).get("healthy", False))
 
     def is_available(self, name: str) -> bool:
         """True when node is healthy (unknown nodes count healthy) and below the overload threshold."""
+        if name == "gpu0_inkling" and is_gpu0_draining():
+            return False
         with self._lock:
             st = self._state.get(name, {})
             if not st.get("healthy", True):
@@ -4116,6 +4131,7 @@ try:
         _ACTIVE_ADAPTER_CACHE,
         _CEREWORLD_ALIASES,
         _read_canary_active_adapter,
+        is_gpu0_draining,
         resolve_gpu0_target_model,
     )
 except ImportError:
@@ -4124,6 +4140,7 @@ except ImportError:
         _ACTIVE_ADAPTER_CACHE,
         _CEREWORLD_ALIASES,
         _read_canary_active_adapter,
+        is_gpu0_draining,
         resolve_gpu0_target_model,
     )
 
