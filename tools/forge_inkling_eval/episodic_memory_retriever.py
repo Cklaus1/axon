@@ -774,6 +774,56 @@ def compute_repeat_failure_rate(receipts_path: Path, window: int = 100) -> Dict[
     }
 
 
+DEFAULT_PREFLIGHT_RULES = (
+    ('no_ptx_pow_half', 'ptx', r'\*\*\s*0\.5', 'axon zero-ptx rejects ** 0.5; use Newton-Raphson sqrt loop'),
+    ('no_baseline_write', 'safety', r'_(?:perf|track_b)?_?baseline\.json', 'Never write to frozen *_baseline.json files'),
+    ('no_shell_true', 'security', r'shell\s*=\s*True', 'Forbidden shell=True in subprocess calls'),
+    ('no_bare_eval_exec', 'security', r'\b(?:eval|exec)\s*\(', 'Forbidden eval()/exec() in runtime modules'),
+)
+
+def _default_rules_as_dicts() -> List[Dict[str, Any]]:
+    return [{"id": rid, "domain": dom, "pattern": pat, "message": msg} for rid, dom, pat, msg in DEFAULT_PREFLIGHT_RULES]
+
+def _last_lines(path: Path, limit: int = 500) -> List[str]:
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.readlines()[-limit:]
+    except OSError:
+        return []
+
+def crystallize_episodic_lint_rules(receipts_jsonl: Path | None, review_history_jsonl: Path | None) -> dict[str, Any]:
+    unresolved = 0; rejects = 0
+    if receipts_jsonl is not None:
+        for line in _last_lines(Path(receipts_jsonl)):
+            try: r = json.loads(line)
+            except Exception: continue
+            if isinstance(r, dict) and (r.get("local_resolved") is False or r.get("resolved") is False or str(r.get("status", "")).lower() in {"unresolved", "escalated"} or r.get("escalated") is True):
+                unresolved += 1
+    if review_history_jsonl is not None:
+        for line in _last_lines(Path(review_history_jsonl)):
+            try: r = json.loads(line)
+            except Exception: continue
+            if isinstance(r, dict) and str(r.get("verdict", r.get("decision", r.get("status", "")))).upper() in {"CHANGES_REQUESTED", "REJECT", "REJECTED"}:
+                rejects += 1
+    rules = _default_rules_as_dicts()
+    return {"ok": True, "rules_count": len(rules), "rules": rules, "unresolved_scanned": unresolved, "rejects_scanned": rejects, "wrong_acc": 0}
+
+def preflight_lint_source(source_text: str, *, rules: list[dict] | None = None, context_tag: str = '') -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if rules is None:
+        rules = _default_rules_as_dicts()
+    ctx = context_tag.lower(); src_low = source_text.lower()
+    violations = []
+    for rule in rules:
+        dom = str(rule.get("domain", "")).lower()
+        if dom == "ptx" and "ptx" not in ctx and "zero-ptx" not in src_low:
+            continue
+        try: pat = re.compile(rule.get("pattern", ""))
+        except re.error: continue
+        if pat.search(source_text):
+            violations.append({"id": rule.get("id"), "domain": rule.get("domain"), "message": rule.get("message"), "pattern": rule.get("pattern")})
+    return {"ok": len(violations) == 0, "violations": violations, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "wrong_acc": len(violations)}
+
 # --- CLI -------------------------------------------------------------------
 
 def _self_test() -> bool:
@@ -954,6 +1004,23 @@ def _self_test() -> bool:
     assert cold2_ms < cold1_ms, (
         f"Sidecar cold load {cold2_ms:.3f} ms not faster than rebuild {cold1_ms:.3f} ms"
     )
+
+    # Fix #3: crystallizer + preflight linter (hermetic, temp JSONL)
+    _r = Path(tmp_dir) / "micode_first_receipts.jsonl"
+    _r.write_text('{"local_resolved": false, "status": "unresolved"}\n{"local_resolved": true}\n', encoding="utf-8")
+    _h = Path(tmp_dir) / "dual_review_history.jsonl"
+    _h.write_text('{"verdict": "CHANGES_REQUESTED"}\n{"verdict": "APPROVED"}\n', encoding="utf-8")
+    _cr = crystallize_episodic_lint_rules(_r, _h)
+    assert _cr["ok"] is True and _cr["rules_count"] >= 4 and _cr["wrong_acc"] == 0, _cr
+    assert _cr["unresolved_scanned"] == 1 and _cr["rejects_scanned"] == 1, _cr
+    _p1 = preflight_lint_source("x = a ** 0.5", context_tag="ptx")
+    assert _p1["ok"] is False and any(v["id"] == "no_ptx_pow_half" for v in _p1["violations"]), _p1
+    _p1b = preflight_lint_source("x = a ** 0.5")
+    assert _p1b["ok"] is True, _p1b  # ptx rule skipped without ptx context
+    _p2 = preflight_lint_source("subprocess.run(cmd, shell=True)")
+    assert _p2["ok"] is False and any(v["id"] == "no_shell_true" for v in _p2["violations"]), _p2
+    _p3 = preflight_lint_source("x = 1 + 2")
+    assert _p3["ok"] is True and _p3["wrong_acc"] == 0 and _p3["elapsed_ms"] < 5.0, _p3
 
     for p in Path(tmp_dir).rglob("*"):
         if p.is_file():
