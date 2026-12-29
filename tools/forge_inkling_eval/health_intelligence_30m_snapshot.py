@@ -75,7 +75,24 @@ def compute_live_tok_per_s(current, prev, *, fallback=None):
         pass
     return fallback
 
-def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path('/home/cklaus/projects/axon')):
+def probe_gpu0_live_tok_s(*, gpu0_util_pct, endpoint='http://127.0.0.1:18309/v1/chat/completions', max_util_pct=70.0):
+    if gpu0_util_pct is None or float(gpu0_util_pct) >= max_util_pct:
+        return None
+    body = json.dumps({'model': 'Qwen4-35B-A3B', 'messages': [{'role': 'user', 'content': 'Reply with OK'}], 'max_tokens': 24, 'temperature': 0.0}).encode()
+    req = urllib.request.Request(endpoint, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            d = json.loads(resp.read())
+        elapsed = time.time() - t0
+        toks = (d.get('usage') or {}).get('completion_tokens')
+        if isinstance(toks, (int, float)) and toks > 0:
+            return round(toks / max(elapsed, 1e-6), 2)
+    except Exception:
+        pass
+    return None
+
+def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path('/home/cklaus/projects/axon'), allow_live_probe: bool = False):
     td = Path(telemetry_dir); repo_dir = Path(repo_dir)
     try: disk_free_gb = round(shutil.disk_usage('/').free / 1e9, 2)
     except Exception: disk_free_gb = None
@@ -90,7 +107,7 @@ def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path(
     seam = _read_json(td / 'WHOLE_SYSTEM_SEAM_AUDIT_REPORT.json')
     rem = _read_json(td / 'AUDIT_AUTO_REMEDIATOR_REPORT.json')
     dpo = _read_json(td / 'QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json')
-    bridge = _read_json(td / 'CERED_INT4_MTP0_BRIDGE_REPORT.json')
+    bridge = _read_json(td / 'CERED_INT4_MTP0_BRIDGE_BENCH.json') or _read_json(td / 'CERED_INT4_MTP0_BRIDGE_REPORT.json')
     snap = {'schema': SCHEMA, 'ts_unix': time.time(), 'disk_free_gb': disk_free_gb, 'gpu_stats': gpu,
             'git_sha': _run(['git', '-C', str(repo_dir), 'rev-parse', '--short', 'HEAD']) or None,
             'adapter_sha256': _adapter_sha(td, repo_dir)}
@@ -112,7 +129,19 @@ def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path(
     snap['dpo_delta_pref_acc'] = pg.get('delta_pref_acc', dpo.get('dpo_delta_pref_acc'))
     snap['dpo_train_pairs'] = dpo.get('train_pairs', dpo.get('dpo_train_pairs'))
     ld = bridge.get('live_decode') if isinstance(bridge.get('live_decode'), dict) else {}
-    snap['live_tok_per_s'] = ld.get('tok_per_s', bridge.get('live_tok_per_s'))
+    snap['live_tok_per_s'] = bridge.get('live_tok_per_s') or ld.get('live_tok_per_s') or ld.get('tok_per_s')
+    if allow_live_probe:
+        g0 = next((g.get('utilization_gpu') for g in gpu if g.get('index') == 0), None)
+        probed = probe_gpu0_live_tok_s(gpu0_util_pct=g0)
+        if probed is not None:
+            snap['live_tok_per_s'] = probed
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:18309/v1/models', timeout=3) as resp:
+                models = json.loads(resp.read())
+            ids = [m.get('id') for m in models.get('data', []) if isinstance(m, dict)]
+            snap['gpu0_lora_slots_used'] = len([i for i in ids if i != 'Qwen4-35B-A3B'])
+        except Exception:
+            snap['gpu0_lora_slots_used'] = None
     return snap
 
 def _arrow(d):
@@ -160,7 +189,7 @@ def bisect_regression_suspects(current, prev, *, repo_dir=None):
     return res
 
 def render_pulse_markdown(snapshot):
-    lines = [f"# Health & Intelligence Pulse", "", f"- schema: `{snapshot.get('schema')}`", f"- ts_unix: `{snapshot.get('ts_unix')}`", f"- git_sha: `{snapshot.get('git_sha')}`", f"- adapter_sha256: `{snapshot.get('adapter_sha256')}`", "", "| metric | value | 30m | 4h | 24h |", "|---|---|---|---|---|"]
+    lines = [f"# Health & Intelligence Pulse", "", f"- schema: `{snapshot.get('schema')}`", f"- ts_unix: `{snapshot.get('ts_unix')}`", f"- git_sha: `{snapshot.get('git_sha')}`", f"- adapter_sha256: `{snapshot.get('adapter_sha256')}`", f"- gpu0_lora_slots_used: `{snapshot.get('gpu0_lora_slots_used')}`", f"- top_voi_root_cause: `{snapshot.get('top_voi_root_cause')}`", "", "| metric | value | 30m | 4h | 24h |", "|---|---|---|---|---|"]
     deltas = snapshot.get('deltas', {})
     for k in KEY_METRICS:
         cells = []
@@ -174,7 +203,7 @@ def render_pulse_markdown(snapshot):
         lines += [f"- suspect: `{c}`" for c in bis.get('suspect_commits', [])] or ["- suspect: (none)"]
     return "\n".join(lines) + "\n"
 
-def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT_JSONL, out_md=DEFAULT_PULSE_MD, repo_dir=Path('/home/cklaus/projects/axon'), dry_run=False):
+def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT_JSONL, out_md=DEFAULT_PULSE_MD, repo_dir=Path('/home/cklaus/projects/axon'), dry_run=False, work_orders_path=DEFAULT_TELEMETRY_DIR / 'UNIFIED_AUDIT_WORK_ORDERS.jsonl', allow_live_probe: bool = False):
     td = Path(telemetry_dir); history = []
     try:
         if Path(out_jsonl).is_file():
@@ -182,7 +211,7 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
                 try: history.append(json.loads(line))
                 except Exception: pass
     except Exception: pass
-    current = collect_pulse_metrics(td, repo_dir=repo_dir)
+    current = collect_pulse_metrics(td, repo_dir=repo_dir, allow_live_probe=allow_live_probe)
     current['live_tok_per_s'] = compute_live_tok_per_s(current, history[-1] if history else None, fallback=current.get('live_tok_per_s'))
     current['deltas'] = compute_window_deltas(current, history, now_ts=current['ts_unix'])
     current['bisector'] = bisect_regression_suspects(current, history[-1] if history else None, repo_dir=repo_dir)
@@ -193,6 +222,13 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
             Path(out_md).parent.mkdir(parents=True, exist_ok=True)
             Path(out_md).write_text(render_pulse_markdown(current))
         except Exception: pass
+        bis = current.get('bisector') or {}
+        if (not dry_run) and bis.get('regression_detected') and bis.get('finding') and work_orders_path is not None:
+            try:
+                Path(work_orders_path).parent.mkdir(parents=True, exist_ok=True)
+                with open(work_orders_path, 'a') as f:
+                    f.write(json.dumps({'schema': SCHEMA, 'type': 'auto_work_order', 'regression': bis['finding']}) + "\n")
+            except Exception: pass
     return current
 
 def _run_self_test():
@@ -230,7 +266,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.self_test: return _run_self_test()
     if a.run_live:
-        r = run_pulse(); print(json.dumps({'schema': SCHEMA, 'ts_unix': r.get('ts_unix'), 'git_sha': r.get('git_sha')})); return 0
+        r = run_pulse(allow_live_probe=True); print(json.dumps({'schema': SCHEMA, 'ts_unix': r.get('ts_unix'), 'git_sha': r.get('git_sha')})); return 0
     ap.print_help(); return 2
 if __name__ == '__main__':
     sys.exit(main())
