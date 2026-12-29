@@ -2149,6 +2149,153 @@ def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', ver
     return ''
 
 
+def _collect_target_names(target: ast.AST | None, out: set[str]) -> None:
+    if target is None:
+        return
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            out.add(sub.id)
+
+
+def _fast_python_semantic_prescreen(src: str) -> tuple[bool, list[str]]:
+    """Instant (<5ms) AST semantic pre-check catching undefined-name/NameError bugs."""
+    import builtins as _builtins
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return (False, [f"SyntaxError: {exc}"])
+
+    module_bounds: set[str] = set(dir(_builtins)) | {
+        "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__",
+    }
+    # Strictly module-level bindings only (no leakage from function bodies)
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_bounds.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for al in stmt.names:
+                module_bounds.add(al.asname or al.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for al in stmt.names:
+                module_bounds.add(al.asname or al.name.split(".")[0])
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                _collect_target_names(tgt, module_bounds)
+        elif isinstance(stmt, ast.AnnAssign):
+            _collect_target_names(stmt.target, module_bounds)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _collect_target_names(stmt.target, module_bounds)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _collect_target_names(item.optional_vars, module_bounds)
+
+    errors: list[str] = []
+    # Check top-level functions only (skip methods inside classes to avoid false positives)
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        local: set[str] = set()
+        for a in list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs):
+            local.add(a.arg)
+        if fn.args.vararg:
+            local.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            local.add(fn.args.kwarg.arg)
+
+        ann_ids: set[int] = set()
+        if fn.returns is not None:
+            for sub in ast.walk(fn.returns):
+                ann_ids.add(id(sub))
+        for a in list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs):
+            if a.annotation is not None:
+                for sub in ast.walk(a.annotation):
+                    ann_ids.add(id(sub))
+        for extra_a in (fn.args.vararg, fn.args.kwarg):
+            if extra_a is not None and extra_a.annotation is not None:
+                for sub in ast.walk(extra_a.annotation):
+                    ann_ids.add(id(sub))
+
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _collect_target_names(tgt, local)
+            elif isinstance(node, ast.AnnAssign):
+                _collect_target_names(node.target, local)
+                if node.annotation is not None:
+                    for sub in ast.walk(node.annotation):
+                        ann_ids.add(id(sub))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    _collect_target_names(item.optional_vars, local)
+            elif isinstance(node, ast.NamedExpr):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, ast.comprehension):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                local.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for al in node.names:
+                    local.add(al.asname or al.name.split(".")[0])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local.add(node.name)
+                for na in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    local.add(na.arg)
+                if node.args.vararg:
+                    local.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    local.add(node.args.kwarg.arg)
+            elif isinstance(node, ast.ClassDef):
+                local.add(node.name)
+            elif isinstance(node, ast.Lambda):
+                for la in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    local.add(la.arg)
+                if node.args.vararg:
+                    local.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    local.add(node.args.kwarg.arg)
+
+        for node in ast.walk(fn):
+            if id(node) in ann_ids:
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id not in module_bounds and node.id not in local:
+                    errors.append(f"UndefinedName:{node.id}:L{node.lineno}")
+    return (len(errors) == 0, errors[:10])
+
+
+def _axon_diag_json_prescreen(ax_path: Path, *, axon_bin: Path = Path('/usr/local/bin/axon')) -> dict[str, Any]:
+    """Fix #9: Structured `axon check --diag-json` diagnostic prescreen for `.ax` targets."""
+    if not ax_path.is_file() or not axon_bin.is_file():
+        return {'ok': True, 'available': False, 'diagnostics': []}
+    try:
+        cp = subprocess.run(
+            [str(axon_bin), 'check', '--diag-json', str(ax_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out_raw = (cp.stdout or '').strip()
+        try:
+            parsed = json.loads(out_raw) if out_raw.startswith('{') else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        return {
+            'ok': cp.returncode == 0,
+            'available': True,
+            'rc': cp.returncode,
+            'diag_json': parsed,
+            'stderr_tail': (cp.stderr or '')[-400:],
+        }
+    except Exception as exc:
+        return {'ok': False, 'available': True, 'error': str(exc)[:200]}
+
+
+
+
+
 def _cereworld_prescreen_diff(
     diff_text: str,
     repo: Path,
@@ -2238,6 +2385,23 @@ def _cereworld_prescreen_diff(
     if graft_pass_prob is not None:
         pass_prob = round(float(graft_pass_prob), 4)
 
+    semantic_ok = True
+    semantic_errors: list[str] = []
+    axon_diag: dict[str, Any] | None = None
+    for rel in (target_files or [])[:8]:
+        fpath = repo / rel
+        if not fpath.is_file():
+            continue
+        if rel.endswith(".py"):
+            s_ok, s_err = _fast_python_semantic_prescreen(fpath.read_text(errors="ignore"))
+            semantic_ok = semantic_ok and s_ok
+            semantic_errors.extend(s_err)
+        elif rel.endswith(".ax"):
+            axon_diag = _axon_diag_json_prescreen(fpath)
+            if not axon_diag.get('ok', True):
+                semantic_ok = False
+                semantic_errors.append(f"AxonCheckFailed:{rel}")
+
     ms = (time.perf_counter() - t0) * 1000.0
     return {
         'ast_ok': ast_ok,
@@ -2249,6 +2413,9 @@ def _cereworld_prescreen_diff(
         'graft_pass_prob': graft_pass_prob,
         'graft_ms': round(graft_ms, 3),
         'graft_zero_collision_drift': round(graft_zero_collision_drift, 6),
+        'semantic_ok': semantic_ok,
+        'semantic_errors': semantic_errors[:5],
+        'axon_diag': axon_diag,
     }
 
 
@@ -6419,6 +6586,44 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         )
         self.assertEqual(flagged, ['CEREWORLD_V5_ALL6_BANKS_SUMMARY.json', '_baseline.json'])
         self.assertNotIn('tools/asi_pillars/new_mod.py', flagged)
+
+    def test_fast_python_semantic_prescreen_catches_undefined_name(self) -> None:
+        ok_bad, errs_bad = _fast_python_semantic_prescreen("def f(x):\n    return x + undefined_helper_xyz\n")
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("undefined_helper_xyz" in e for e in errs_bad))
+
+        # No cross-function scope leakage
+        ok_leak, errs_leak = _fast_python_semantic_prescreen(
+            "def f1():\n    secret_local = 1\n    return secret_local\n"
+            "def f2():\n    return secret_local\n"
+        )
+        self.assertFalse(ok_leak)
+        self.assertTrue(any("secret_local" in e for e in errs_leak))
+
+        # Valid assignments, with blocks, and module-level helper/class calls pass cleanly
+        valid_src = (
+            "import math\n"
+            "class Helper:\n    pass\n"
+            "def helper(v):\n    return v + 1\n"
+            "def f(path, x: int) -> float:\n"
+            "    y = helper(x)\n"
+            "    h = Helper()\n"
+            "    with open(path) as fh:\n"
+            "        _ = (fh, h)\n"
+            "    return math.sqrt(y)\n"
+        )
+        ok_good, errs_good = _fast_python_semantic_prescreen(valid_src)
+        self.assertTrue(ok_good, errs_good)
+        self.assertEqual(errs_good, [])
+
+        # Fix #9: structured axon check --diag-json prescreen on a real .ax file
+        ax_example = Path(__file__).resolve().parents[2] / "examples" / "asi" / "cereworld_canary_gate.ax"
+        if ax_example.is_file() and Path("/usr/local/bin/axon").is_file():
+            diag = _axon_diag_json_prescreen(ax_example)
+            self.assertTrue(diag["ok"], diag)
+            self.assertTrue(diag["available"])
+
+
 
     def test_rust_greenfield_timeout_floor_180s(self) -> None:
         """Rust greenfield_large tasks get effective_timeout_s >= 180s (cargo build starvation fix)."""
