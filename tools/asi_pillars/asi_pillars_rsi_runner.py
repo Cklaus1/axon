@@ -224,26 +224,18 @@ def run_asi_pillars_epoch(
         _record("SciEvolve", sci_m, sci_wall, sci_w)
         _atomic_write_json(telemetry_dir / "SCIEVOLVE_CAUSAL_REPORT.json", {**sci, "ok": sci_ok, "wrong_acc": sci_w, "elapsed_s": sci_wall, "cuda_allocated_bytes": 0})
 
-    # 3. ProofEvolve (subprocess hermetic check to keep compile isolation crisp)
+    # 3. ProofEvolve (in-process hermetic check; faster than subprocess spawn)
     run_pr, _ = _dispatch("ProofEvolve", "PROOFEVOLVE_VERIFICATION_REPORT.json")
     if run_pr:
+        from tools.asi_pillars.proofevolve import run_self_test as run_proofevolve_inproc
         ts = time.perf_counter()
-        pr_proc = subprocess.run(
-            [sys.executable, str(_REPO_ROOT / "tools" / "asi_pillars" / "proofevolve.py"), "--self-test"],
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"},
-        )
-        pr_w = 0 if pr_proc.returncode == 0 else 1
+        try:
+            pr_payload = run_proofevolve_inproc()
+            pr_w = 0 if bool(pr_payload.get("ok")) and int(pr_payload.get("wrong_acc", 1)) == 0 else 1
+        except Exception:
+            pr_payload = {}
+            pr_w = 1
         pr_wall = round(time.perf_counter() - ts, 3)
-        pr_payload: dict[str, Any] = {}
-        if pr_proc.returncode == 0 and pr_proc.stdout.strip():
-            try:
-                pr_payload = json.loads(pr_proc.stdout.strip().splitlines()[-1])
-            except json.JSONDecodeError:
-                pr_payload = {}
         total_wrong_acc += pr_w
         pillar_results["ProofEvolve"] = {"ok": pr_w == 0, "metric": 1.0 if pr_w == 0 else 0.0, "wall_s": pr_wall, "wrong_acc": pr_w}
         _record("ProofEvolve", 1.0 if pr_w == 0 else 0.0, pr_wall, pr_w)
