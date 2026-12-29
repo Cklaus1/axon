@@ -649,6 +649,59 @@ def register_evalevolve_module(registry_db: Path, summary: dict[str, Any]) -> di
     return {"module_id": MODULE_ID, "registered_new": created, "content_sha256": sha}
 
 
+def compute_rsi_pipeline_flamegraph(
+    receipts_jsonl: Path | None, *, window: int = 50
+) -> dict[str, Any]:
+    """Read-only stage wall-time breakdown & resolved-commits/hour KPI over the trailing receipts."""
+    total_ms = 0.0
+    preflight_ms = 0.0
+    oracle_ms = 0.0
+    rows_analyzed = 0
+    n_resolved = 0
+    if receipts_jsonl is not None and receipts_jsonl.is_file():
+        lines = [ln for ln in receipts_jsonl.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        for ln in lines[-max(1, window):]:
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec.get("latency_ms"), (int, float)):
+                continue
+            if rec.get("event") == "escalation_resolved":
+                n_resolved += 1
+            total_ms += float(rec["latency_ms"])
+            if isinstance(rec.get("edit_plan_preflight_ms"), (int, float)):
+                preflight_ms += float(rec["edit_plan_preflight_ms"])
+            for k in (
+                "bucket1_tkg_200k_ms",
+                "coding_super_tkg_ms",
+                "episodic_fix_ms",
+                "prescreen_ms",
+            ):
+                v = rec.get(k)
+                if isinstance(v, (int, float)):
+                    oracle_ms += float(v)
+            rows_analyzed += 1
+    preflight_pct = round(100.0 * preflight_ms / total_ms, 2) if total_ms > 0 else 0.0
+    oracle_pct = round(100.0 * oracle_ms / total_ms, 2) if total_ms > 0 else 0.0
+    codegen_and_review_ms = max(0.0, total_ms - preflight_ms - oracle_ms)
+    codegen_and_review_pct = round(100.0 * codegen_and_review_ms / total_ms, 2) if total_ms > 0 else 0.0
+    top = max(
+        (("preflight", preflight_pct), ("oracle", oracle_pct), ("codegen_and_review", codegen_and_review_pct)),
+        key=lambda kv: kv[1],
+    )
+    return {
+        "ok": True,
+        "rows_analyzed": rows_analyzed,
+        "preflight_pct": preflight_pct,
+        "oracle_pct": oracle_pct,
+        "codegen_and_review_pct": codegen_and_review_pct,
+        "top_bottleneck_stage": top[0],
+        "resolved_commits_per_hour": round(3600000.0 * n_resolved / max(1.0, total_ms), 2),
+        "wrong_acc": 0,
+    }
+
+
 def run_evalevolve_audit(
     *,
     seed: int,
@@ -746,6 +799,23 @@ def run_self_test() -> dict[str, Any]:
             dual_review_jsonl=dual,
             receipts_jsonl=rc,
         )
+        # Hermetic assertion: RSI pipeline flamegraph profiler over a temp 2-row JSONL
+        flj = tmp / "flamegraph_receipts.jsonl"
+        flj.write_text(
+            '{"event": "a", "latency_ms": 10.0, "edit_plan_preflight_ms": 2.0}\n'
+            '{"event": "escalation_resolved", "latency_ms": 30.0, "prescreen_ms": 5.0}\n',
+            encoding="utf-8",
+        )
+        fg = compute_rsi_pipeline_flamegraph(flj, window=10)
+        if not (
+            fg["ok"] is True
+            and fg["rows_analyzed"] == 2
+            and fg["top_bottleneck_stage"] == "codegen_and_review"
+            and fg["resolved_commits_per_hour"] > 0
+            and fg["wrong_acc"] == 0
+        ):
+            res["wrong_acc"] += 1
+            res["ok"] = False
         # Verify Option C canary graduation fires at exactly 5 streaked runs
         cs = tmp / "canary_state.json"
         for _ in range(4):
