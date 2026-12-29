@@ -455,6 +455,13 @@ def main() -> int:
             assert s2["added"] == 0 and s2["skipped_dup"] >= 1
             assert sync_pillar_dpo_to_trainloop(None, master)["added"] == 0
 
+            # Loopgate master DPO sync is idempotent on second call
+            lg_master = tdir / "trainloop-intake" / "cereworld_35b_loopgate_dpo_master.jsonl"
+            lg1 = sync_pillar_dpo_to_trainloop(dpo_dir, lg_master)
+            assert lg1["added"] == 2 and lg1["wrong_acc"] == 0
+            lg2 = sync_pillar_dpo_to_trainloop(dpo_dir, lg_master)
+            assert lg2["added"] == 0 and lg2["skipped_dup"] >= 1 and lg2["wrong_acc"] == 0
+
             # External frontier failures intake
             tel_dir = tdir / "telemetry"
             tel_dir.mkdir()
@@ -491,6 +498,10 @@ def main() -> int:
         master_path = root / "trainloop-intake" / "dataevolve_pillar_synced_dpo.jsonl"
         summary["frontier_teacher_distill"] = export_frontier_teacher_distill_plan(nas_root if nas_root.exists() else None)
         summary["pillar_dpo_sync"] = sync_pillar_dpo_to_trainloop(dpo_dir if dpo_dir.exists() else None, master_path)
+        summary["loopgate_master_dpo_sync"] = sync_pillar_dpo_to_trainloop(
+            dpo_dir if dpo_dir.exists() else None,
+            root / "trainloop-intake" / "cereworld_35b_loopgate_dpo_master.jsonl",
+        )
         telemetry_dir = Path("/var/lib/axon-forge/telemetry")
         summary["external_frontier_intake"] = ingest_external_frontier_failures(telemetry_dir if telemetry_dir.exists() else None)
     except Exception:
