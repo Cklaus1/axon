@@ -1949,6 +1949,8 @@ impl CheckCtx {
                                     | "multistart"
                                     | "tournament"
                                     | "bayesian"
+                                    | "puct"
+                                    | "mcts"
                             );
                             if !known {
                                 bad_strategy = Some(v.to_string());

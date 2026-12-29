@@ -6884,6 +6884,9 @@ impl<'p> Interp<'p> {
                     true,
                 )?;
             }
+            GoalStrategy::Puct => {
+                let _ = self.run_goal_puct(&spec.metric, spec.target, me.max(1), spec.lo, spec.hi)?;
+            }
         }
         let s = if spec.holdout_set.is_empty() {
             self.best_observed(&spec.metric, spec.target, 0)
@@ -8439,6 +8442,8 @@ enum GoalStrategy {
     /// documented as such, never claimed to be a GP.) Maps to a tournament with
     /// a single elite + heavy local refinement.
     Bayesian,
+    /// PUCT/MCTS hierarchical interval tree search. Maps to `run_goal_puct`.
+    Puct,
 }
 
 impl GoalStrategy {
@@ -8449,6 +8454,7 @@ impl GoalStrategy {
             "multistart" => Some(GoalStrategy::Multistart),
             "tournament" => Some(GoalStrategy::Tournament),
             "bayesian" => Some(GoalStrategy::Bayesian),
+            "puct" | "mcts" => Some(GoalStrategy::Puct),
             _ => None,
         }
     }
