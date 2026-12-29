@@ -654,6 +654,13 @@ impl<'a, 'b> BoundsCtx<'a, 'b> {
         if key == LenKey::ArrayLen(arr) {
             return true;
         }
+        if let LenKey::Var(n) = key {
+            if let Some(keys) = self.arr_lens.get(arr) {
+                if keys.iter().any(|k| matches!(k, LenKey::VarPlusConst(n2, c) if *n2 == n && *c >= 0)) {
+                    return true;
+                }
+            }
+        }
         self.arr_lens
             .get(arr)
             .is_some_and(|keys| keys.contains(&key))
@@ -674,6 +681,28 @@ impl<'a, 'b> BoundsCtx<'a, 'b> {
                     self.out.insert(idx_node as *const ast::Expr);
                     return;
                 }
+            }
+        }
+        // 1D stencil proof: `arr[v + off]` / `arr[off + v]` with `0 <= v < n` and `arr.len() == n + c`, `0 <= off <= c`.
+        if let E::BinOp { op: ast::BinOp::Add, left, right } = index {
+            let pair: Option<(&String, &i64)> = match (&**left, &**right) {
+                (E::Ident(v), E::Literal(ast::Literal::Int(off))) => Some((v, off)),
+                (E::Literal(ast::Literal::Int(off)), E::Ident(v)) => Some((v, off)),
+                _ => None,
+            };
+            if let Some((v, off)) = pair {
+            if *off >= 0 {
+                if let Some((_, bound_key)) = self.active_bounds.iter().rev().find(|(bv, _)| *bv == v.as_str()) {
+                    if let LenKey::Var(n) = bound_key {
+                        if let Some(keys) = self.arr_lens.get(arr.as_str()) {
+                            if keys.iter().any(|k| matches!(k, LenKey::VarPlusConst(n2, c) if *n2 == *n && *off <= *c)) {
+                                self.out.insert(idx_node as *const ast::Expr);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             }
         }
         // 2D flattened proof: `arr[i * n + j]` or `arr[row + j]` (with `let row = i * n`)
@@ -1294,6 +1323,18 @@ mod tests {
         // sieve tail pattern: `arr_repeat(true, limit + 1)` with `for k in 0..limit + 1`
         let sieve = "fn f(limit: i64) -> i64 {\n    let flags = arr_repeat(true, limit + 1)\n    let count = 0\n    for k in 0..limit + 1 {\n        if flags[k] { count = count + 1 }\n    }\n    count\n}\n";
         assert_eq!(safe_indices(sieve), (1, 1));
+    }
+
+    #[test]
+    fn stencil_plus_one_elides_bounds() {
+        let src = "fn f(n: i64) -> i64 {\n    let a = arr_repeat(0, n + 1)\n    let s = 0\n    for i in 0..n {\n        s = s + a[i] + a[i + 1]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (2, 2));
+    }
+
+    #[test]
+    fn stencil_offset_exceeding_slack_is_not_elided() {
+        let src = "fn f(n: i64) -> i64 {\n    let a = arr_repeat(0, n + 1)\n    let s = 0\n    for i in 0..n {\n        s = s + a[i + 2]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
     }
 
     #[test]
