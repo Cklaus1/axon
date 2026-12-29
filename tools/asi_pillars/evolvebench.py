@@ -328,6 +328,95 @@ def _score_axis(
     return out
 
 
+def compute_autonomous_horizon_kpi(receipts_jsonl: Path | None, *, window: int = 100) -> Dict[str, Any]:
+    """Read-only KPI over the trailing `window` receipt rows: longest unbroken local
+    resolution streak (min latency), mean seconds per solved task, and solve rate."""
+    out: Dict[str, Any] = {
+        "max_unbroken_local_streak": 0,
+        "current_unbroken_local_streak": 0,
+        "autonomous_horizon_min": 0.0,
+        "mean_latency_per_solved_s": 0.0,
+        "solve_rate_pct": 0.0,
+        "ok": True,
+        "wrong_acc": 0,
+    }
+    if window <= 0 or receipts_jsonl is None or not receipts_jsonl.exists():
+        return out
+    try:
+        lines = receipts_jsonl.read_text(errors="replace").splitlines()[-window:]
+    except OSError:
+        return out
+    rows: List[Dict[str, Any]] = []
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("event") == "escalation_resolved":
+            continue
+        if "local_resolved" not in rec:
+            continue
+        rows.append(rec)
+    if not rows:
+        return out
+    total = len(rows)
+    solved = sum(1 for r in rows if bool(r.get("local_resolved")))
+    cur = best = 0
+    cur_ms = best_ms = 0.0
+    for r in rows:
+        ok = bool(r.get("local_resolved"))
+        ms = float(r.get("latency_ms") or 0.0)
+        if ok:
+            cur += 1
+            cur_ms += ms
+            if cur > best or (cur == best and cur_ms > best_ms):
+                best, best_ms = cur, cur_ms
+        else:
+            cur, cur_ms = 0, 0.0
+    out["max_unbroken_local_streak"] = best
+    out["current_unbroken_local_streak"] = cur
+    out["autonomous_horizon_min"] = round(best_ms / 60000.0, 3)
+    out["mean_latency_per_solved_s"] = round(
+        sum(float(r.get("latency_ms") or 0.0) for r in rows if bool(r.get("local_resolved")))
+        / 1000.0 / max(1, solved),
+        3,
+    )
+    out["solve_rate_pct"] = round(100.0 * solved / max(1, total), 2)
+    return out
+
+
+EXTERNAL_FRONTIER_QUEUE: Tuple[str, ...] = (
+    "swe_external_prs",
+    "blackwell_sm120_kernels",
+    "axon_compiler_passes",
+    "scientific_discovery",
+)
+
+
+def select_frontier_opportunity_pivot(
+    evolve_scores: Dict[str, float], *, saturation_threshold: float = 95.0
+) -> Dict[str, Any]:
+    """Anti-wireheading: when >=80% of internal engines are saturated at the threshold,
+    re-allocate the freed VOI share to the top external frontier opportunity."""
+    total = len(evolve_scores)
+    saturated = sum(1 for v in evolve_scores.values() if float(v) >= saturation_threshold)
+    ratio = (saturated / total) if total else 0.0
+    triggered = ratio >= 0.80
+    return {
+        "ok": True,
+        "pivot_triggered": bool(triggered),
+        "saturated_engines": int(saturated),
+        "total_engines": int(total),
+        "freed_voi_share": round(ratio * 0.5, 4) if triggered else 0.0,
+        "recommended_frontier": EXTERNAL_FRONTIER_QUEUE[0],
+        "queue": list(EXTERNAL_FRONTIER_QUEUE),
+        "wrong_acc": 0,
+    }
+
+
 def score_all_evolve_systems(
     telemetry_dir: Path, registry_db: Path, governor_state_path: Path
 ) -> dict:
@@ -423,6 +512,14 @@ def score_all_evolve_systems(
         "pct_of_max": round(100.0 * total / max_possible_score, 2),
         "placeholder_flags": placeholder_flags,
         "per_engine_scores": scores,
+        "autonomous_horizon_kpi": compute_autonomous_horizon_kpi(
+            telemetry_dir / "micode_first_receipts.jsonl"
+            if telemetry_dir == Path(os.environ.get("AXON_TELEMETRY_DIR", "/var/lib/axon-forge/telemetry"))
+            else None
+        ),
+        "frontier_opportunity_pivot": select_frontier_opportunity_pivot(
+            {e: sum(ax.values()) for e, ax in scores.items()}
+        ),
         "zombie_receipts": zombies,
         "gaps_and_opportunities": gaps[:10],
     }
@@ -597,6 +694,33 @@ def main() -> None:
             s = score_all_evolve_systems(tele, db, govp)
             assert len(s["per_engine_scores"]) == 14
             assert s["max_possible_score"] == 1400.0
+            # Autonomous Horizon KPI over synthetic receipts
+            _rec = t / "rec.jsonl"
+            _rows = [
+                {"event": "attempt", "local_resolved": True, "latency_ms": 60000},
+                {"event": "attempt", "local_resolved": True, "latency_ms": 90000},
+                {"event": "escalation_resolved", "local_resolved": True, "latency_ms": 10},  # skipped dup
+                {"event": "attempt", "local_resolved": False, "latency_ms": 30000},
+                {"event": "attempt", "local_resolved": True, "latency_ms": 30000},
+                {"event": "attempt", "local_resolved": False, "latency_ms": 30000},
+                {"event": "attempt", "local_resolved": True, "latency_ms": 60000},
+                {"event": "attempt", "local_resolved": False, "latency_ms": 30000},
+                {"event": "attempt", "local_resolved": True, "latency_ms": 60000},
+            ]
+            _rec.write_text("\n".join(json.dumps(r) for r in _rows) + "\n")
+            _kpi = compute_autonomous_horizon_kpi(_rec, window=100)
+            assert _kpi["ok"] is True and _kpi["wrong_acc"] == 0
+            assert _kpi["max_unbroken_local_streak"] == 2 and _kpi["solve_rate_pct"] == 62.5
+            assert _kpi["autonomous_horizon_min"] == 2.5 and _kpi["current_unbroken_local_streak"] == 1 and _kpi["mean_latency_per_solved_s"] > 0
+            assert compute_autonomous_horizon_kpi(None)["ok"] is True
+            # Anti-Wireheading Frontier Opportunity Pivot
+            _sat = {e: 97.0 for e, _ in ENGINE_TELEMETRY}
+            assert select_frontier_opportunity_pivot(_sat)["pivot_triggered"] is True
+            _mix = {e: (96.0 if i < len(ENGINE_TELEMETRY) - 1 else 70.0) for i, (e, _) in enumerate(ENGINE_TELEMETRY)}
+            _pivot = select_frontier_opportunity_pivot(_mix)
+            assert _pivot["pivot_triggered"] is True and _pivot["freed_voi_share"] == round((13 / 14) * 0.5, 4)
+            _fresh = {e: 50.0 for e, _ in ENGINE_TELEMETRY}
+            assert select_frontier_opportunity_pivot(_fresh)["pivot_triggered"] is False
             _tiny = t / "tiny_engine.py"
             _tiny.write_text('import json, sys\nprint(json.dumps({"ok": True, "wrong_acc": 0}))\nsys.exit(0)\n')
             _hist = t / "onb.jsonl"
