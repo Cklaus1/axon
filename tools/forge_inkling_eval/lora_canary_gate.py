@@ -13,6 +13,7 @@ Closes RSI Gap #2: after WeightLab trains a candidate LoRA adapter, this gate:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import threading
@@ -75,6 +76,46 @@ def _http_json(
         return 0, {"ok": False, "error": str(exc)[:240]}
 
 
+CANARY_VAULT_CATEGORIES = ("coding", "formal_proof", "human_edge", "non_over_refusal")
+
+
+class CanaryVaultGate:
+    @staticmethod
+    def seal_vault(items: list[dict[str, Any]]) -> str:
+        canon = json.dumps(items, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canon).hexdigest()
+
+    @staticmethod
+    def evaluate(
+        items: list[dict[str, Any]],
+        expected_sha256: str,
+        scores_by_category: dict[str, float],
+        *,
+        min_category_score: float = 0.85,
+        wrong_acc: int = 0,
+    ) -> dict[str, Any]:
+        actual_sha = CanaryVaultGate.seal_vault(items)
+        reasons: list[str] = []
+        tamper_detected = actual_sha != expected_sha256
+        if tamper_detected:
+            reasons.append("canary_vault_tampered")
+        if int(wrong_acc) != 0:
+            reasons.append(f"canary_vault_wrong_acc_nonzero ({int(wrong_acc)} != 0)")
+        for cat in CANARY_VAULT_CATEGORIES:
+            score = float(scores_by_category.get(cat, 0.0))
+            if score < float(min_category_score):
+                reasons.append(f"category_regressed:{cat} ({score:.4f} < {min_category_score:.4f})")
+        passed = len(reasons) == 0
+        return {
+            "passed": passed,
+            "decision": "PROMOTE" if passed else "AUTO_ROLLBACK",
+            "vault_sha256": actual_sha,
+            "tamper_detected": bool(tamper_detected),
+            "reasons": reasons or ["canary_vault_passed"],
+            "wrong_acc": int(wrong_acc),
+        }
+
+
 def evaluate_canary_metrics(
     *,
     baseline_pass_at_1: float,
@@ -86,10 +127,16 @@ def evaluate_canary_metrics(
     weightlab_ok: bool = True,
     max_pass_drop: float = 0.02,
     max_tool_err_increase: float = 0.02,
+    canary_vault_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     reasons: list[str] = []
     if not weightlab_ok:
         reasons.append("weightlab_metrics_unhealthy")
+    if canary_vault_result is not None and not bool(canary_vault_result.get("passed", False)):
+        reasons.append("canary_vault_gate_failed")
+        for vr in canary_vault_result.get("reasons") or []:
+            if isinstance(vr, str):
+                reasons.append(f"canary_vault: {vr}")
     if int(wrong_acc) != 0:
         reasons.append(f"wrong_acc_nonzero ({wrong_acc} != 0)")
     if not tool_canary_ok:
@@ -289,6 +336,45 @@ class _SelfTest(unittest.TestCase):
                 weightlab_ok=False,
             )
             self.assertEqual(v_unhealthy["decision"], "AUTO_ROLLBACK")
+            # 5. Canary vault gate: tamper / regression fail-closed
+            items = [{"id": "c1", "category": "coding", "prompt": "p1", "canonical_answer": "a1"}]
+            sha = CanaryVaultGate.seal_vault(items)
+            ok_scores = {
+                "coding": 0.95,
+                "formal_proof": 0.90,
+                "human_edge": 0.88,
+                "non_over_refusal": 1.0,
+            }
+            res_ok = CanaryVaultGate.evaluate(items, sha, ok_scores)
+            self.assertTrue(res_ok["passed"])
+            self.assertEqual(res_ok["decision"], "PROMOTE")
+            self.assertFalse(res_ok["tamper_detected"])
+
+            tampered = [dict(items[0]), {"id": "c1", "category": "coding", "prompt": "p1", "canonical_answer": "TAMPERED"}]
+            res_tamper = CanaryVaultGate.evaluate(tampered, sha, ok_scores)
+            self.assertTrue(res_tamper["tamper_detected"])
+            self.assertFalse(res_tamper["passed"])
+            self.assertEqual(res_tamper["decision"], "AUTO_ROLLBACK")
+
+            bad_scores = dict(ok_scores)
+            bad_scores["human_edge"] = 0.72
+            res_reg = CanaryVaultGate.evaluate(items, sha, bad_scores)
+            self.assertFalse(res_reg["passed"])
+            self.assertIn("category_regressed:human_edge (0.7200 < 0.8500)", res_reg["reasons"])
+
+            v_fail = evaluate_canary_metrics(
+                baseline_pass_at_1=0.80,
+                candidate_pass_at_1=0.92,
+                baseline_tool_error_rate=0.02,
+                candidate_tool_error_rate=0.01,
+                wrong_acc=0,
+                tool_canary_ok=True,
+                weightlab_ok=True,
+                canary_vault_result=res_reg,
+            )
+            self.assertFalse(v_fail["passed"])
+            self.assertEqual(v_fail["decision"], "AUTO_ROLLBACK")
+            self.assertIn("canary_vault_gate_failed", v_fail["reasons"])
         finally:
             srv.shutdown()
             srv.server_close()
