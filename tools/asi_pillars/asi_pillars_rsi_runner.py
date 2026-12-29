@@ -599,6 +599,29 @@ def run_asi_pillars_epoch(
     return receipt
 
 
+def _live_timescale_prm_watchdog(summary: dict[str, Any]) -> None:
+    try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
+        from timescale_stall_prm_watchdog import evaluate_4_timescale_stalls, run_first_principles_prm_counterfactual
+        try:
+            from timescale_stall_prm_watchdog import _live_missed_streaks, DEFAULT_TELEMETRY_DIR as _TSD
+            streaks = _live_missed_streaks(_TSD)
+        except Exception:
+            streaks = {}
+        stall = evaluate_4_timescale_stalls(streaks)
+        prm = run_first_principles_prm_counterfactual()
+        summary["timescale_prm_watchdog"] = {
+            "ok": bool(stall.get("ok")) and bool(prm.get("ok")),
+            "breached": bool(stall.get("breached")),
+            "root_cause": prm.get("root_cause", "prm_healthy"),
+            "prm_fused_auc": prm.get("fused_auc", 0.5),
+        }
+        print(f"  [timescale_prm_watchdog] ok={summary['timescale_prm_watchdog']['ok']} cause={summary['timescale_prm_watchdog']['root_cause']}", file=sys.stderr)
+    except Exception:
+        pass
+
+
 def _live_compounding_velocity_audit(summary: dict[str, Any]) -> None:
     try:
         import sys
@@ -673,6 +696,7 @@ def run_live(seed: int | None = None) -> dict[str, Any]:
             master_dpo_path=DEFAULT_MASTER_DPO,
             work_dir=Path(td),
         )
+        _live_timescale_prm_watchdog(res)
         _live_compounding_velocity_audit(res)
         return res
 
