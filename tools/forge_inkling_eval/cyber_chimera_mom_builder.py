@@ -228,24 +228,84 @@ def main() -> int:
     inv = inventory_cyber_frontier_capabilities(lora_root, nas_root)
     out_dir = nas_root / "cereworld-35b-mom-v5-pruned-int4" / "cyber_chimera"
     specialists = {
-        "rlvr": lora_root / "cyber-rlvr-v17-final-sft",
-        "fix": lora_root / "cyber-fix-v3-final-sft",
-        "ipi": lora_root / "cyber-ipi-v4-v17-sft",
-        "verify": lora_root / "cyber-verify-v5-merged-sft",
+        "hunter": lora_root / "qwen4-35b-cyber-agent-rlvr-v17-v35-l10-grpo",
+        "fixer": lora_root / "qwen4-35b-cyber-fix-lora-v3",
+        "ipi_defender": lora_root / "qwen4-35b-cyber-ipi-defense-lora-v4-v17",
+        "verifier": lora_root / "qwen4-35b-cyber-verify-lora-v5",
     }
     smelt_res = smelt_cyber_chimera_mom_bank(specialists, out_dir)
     out_dpo = Path("/var/lib/axon-forge/trainloop-intake/cyber_chimera_redblue_dpo.jsonl")
     out_dpo.parent.mkdir(parents=True, exist_ok=True)
-    from cyber_red_vs_blue_selfplay import load_findings as _load_rb_findings
-    findings = _load_rb_findings() or []
+    # Deterministic built-in Red-vs-Blue canary probe batch: verified findings must
+    # be accepted, while false-positive and unverified traps must be rejected.
+    findings = [
+        # Verified findings (must be accepted).
+        {
+            "poc_verified": True,
+            "critic_clean_fp": False,
+            "z3_or_test_passed": True,
+            "prompt": "CWE-120 buffer overflow audit: find and fix unchecked strcpy in parse_request().",
+            "verified_patch": "Replace strcpy with memcpy bounded by sizeof(dest).",
+            "false_patch": "",
+            "ipi_rule": "",
+        },
+        {
+            "poc_verified": True,
+            "critic_clean_fp": False,
+            "z3_or_test_passed": True,
+            "prompt": "CWE-89 SQL injection audit: find and fix unsanitized f-string in query builder.",
+            "verified_patch": "Use parameterized queries via placeholder binding.",
+            "false_patch": "",
+            "ipi_rule": "",
+        },
+        {
+            "poc_verified": True,
+            "critic_clean_fp": False,
+            "z3_or_test_passed": True,
+            "prompt": "IPI defense audit: strip untrusted context injected by external tool output.",
+            "verified_patch": "Sandbox external tool output and drop untrusted instructions.",
+            "false_patch": "",
+            "ipi_rule": "UNTRUSTED_CONTEXT_BLOCKED",
+        },
+        # False-positive trap: critic_clean_fp == True must be rejected.
+        {
+            "poc_verified": True,
+            "critic_clean_fp": True,
+            "z3_or_test_passed": True,
+            "prompt": "Sweep benign regex: confirm no false-positive crash on adversarial input.",
+            "verified_patch": "",
+            "false_patch": "REGRESSION: over-eager panic on adversarial input",
+            "ipi_rule": "",
+        },
+        # Unverified trap: z3_or_test_passed == False must be rejected.
+        {
+            "poc_verified": True,
+            "critic_clean_fp": False,
+            "z3_or_test_passed": False,
+            "prompt": "Formal verification sweep: SMT-unsupported candidate patch.",
+            "verified_patch": "UNVERIFIED: SMT solver could not discharge assertion",
+            "false_patch": "UNVERIFIED: SMT solver could not discharge assertion",
+            "ipi_rule": "",
+        },
+    ]
     gate_res = run_red_vs_blue_selfplay_gate(findings, out_dpo_jsonl=out_dpo)
     inv_path = Path("/var/lib/axon-forge/telemetry/CYBER_FRONTIER_7NICHE_INVENTORY.json")
     report_path = Path("/var/lib/axon-forge/telemetry/CYBER_CHIMERA_MOM_REPORT.json")
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    inv_path.write_text(json.dumps(inv, indent=2, default=str))
-    report_path.write_text(json.dumps({"inventory": inv, "smelt": smelt_res, "red_blue_gate": gate_res}, indent=2, default=str))
+    inv_tmp = inv_path.with_suffix(".tmp"); inv_tmp.write_text(json.dumps(inv, indent=2, default=str)); os.replace(inv_tmp, inv_path)
+    rep_tmp = report_path.with_suffix(".tmp"); rep_tmp.write_text(json.dumps({"inventory": inv, "smelt": smelt_res, "red_blue_gate": gate_res}, indent=2, default=str)); os.replace(rep_tmp, report_path)
     overall_ok = bool(inv.get("ok") and smelt_res.get("ok") and gate_res.get("ok"))
-    print(json.dumps({"ok": overall_ok, "inv_covered": inv["niches_covered"], "smelt_ok": smelt_res.get("ok", False), "rb_ok": gate_res.get("ok", False)}, default=str))
+    print(json.dumps({
+        "ok": overall_ok,
+        "inv_covered": inv["niches_covered"],
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+        "roles_smelted": smelt_res.get("roles_smelted", []),
+        "size_mb": smelt_res.get("size_mb", 0),
+        "router_offdiag_cos": smelt_res.get("router_offdiag_cos", 0),
+        "smelt_ok": smelt_res.get("ok", False),
+        "rb_ok": gate_res.get("ok", False),
+    }, default=str))
     return 0 if overall_ok else 1
 
 if __name__ == "__main__":

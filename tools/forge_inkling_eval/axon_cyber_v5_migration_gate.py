@@ -53,7 +53,9 @@ def build_cyber_v5_hybrid_mom_manifest(
     if lora_root.is_dir():
         loras = sorted([p for p in lora_root.glob("*cyber*") if p.is_dir()])
 
-    decomp_ready = (nas_root / "LLM4Binary--llm4decompile-9b-v2-fp8").is_dir()
+    decomp_ready = (nas_root / "LLM4Binary--llm4decompile-9b-v2-fp8").exists() or (
+        nas_root / "axon-extracted" / "LLM4Binary--llm4decompile-9b-v2-fp8"
+    ).exists()
     v5_core_ready = (v5_root / "hot_logic_code").is_dir() and (v5_root / "shared_core_opt").is_dir()
 
     return {
