@@ -4110,21 +4110,46 @@ def _openai_to_sse(resp_obj: dict[str, Any]) -> bytes:
     return f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
 
 
-def resolve_gpu0_target_model(requested_model: str) -> str:
+DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json")
+_ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
+_CEREWORLD_ALIASES = frozenset({
+    "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
+    "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+    "claude-cereworld-35b",
+    "fusen", "fusen-fast", "fusen-max", "fusen-local",
+    "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
+})
+
+
+def _read_canary_active_adapter(pointer_path: Path | None = None, *, bypass_cache: bool = False) -> str:
+    """Fail-closed read of the canary-approved active adapter pointer (5s TTL cache)."""
+    path = pointer_path or Path(os.environ.get("FUSEN_ACTIVE_ADAPTER_POINTER", str(DEFAULT_ACTIVE_ADAPTER_POINTER)))
+    if not bypass_cache and _ACTIVE_ADAPTER_CACHE["path"] == str(path) and (time.monotonic() - float(_ACTIVE_ADAPTER_CACHE["ts"])) < 5.0:
+        return str(_ACTIVE_ADAPTER_CACHE["adapter"])
+    adapter = ""
+    try:
+        if path.is_file() and not path.is_symlink():
+            d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict) and d.get("ok") is True and int(d.get("wrong_acc", 1)) == 0 and d.get("canary_vault_passed") is True:
+                adapter = str(d.get("adapter", "")).strip()
+    except (OSError, ValueError, TypeError):
+        adapter = ""
+    _ACTIVE_ADAPTER_CACHE["ts"] = time.monotonic()
+    _ACTIVE_ADAPTER_CACHE["path"] = str(path)
+    _ACTIVE_ADAPTER_CACHE["adapter"] = adapter
+    return adapter
+
+
+def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None) -> str:
     """Resolve the GPU-0 inkling target model from the requested model name.
 
-    If the env var FUSEN_GPU0_CEREWORLD_ADAPTER is set and the requested model is one
-    of the cereworld aliases, return the adapter value. Otherwise fall back to the
-    default Qwen4 model.
+    Env var FUSEN_GPU0_CEREWORLD_ADAPTER takes priority; otherwise a fail-closed
+    canary-approved live adapter pointer (CEREWORLD_ACTIVE_ADAPTER.json) is consulted.
+    Falls back to the default Qwen4 model.
     """
     adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
-    _CEREWORLD_ALIASES = frozenset({
-        "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
-        "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
-        "claude-cereworld-35b",
-        "fusen", "fusen-fast", "fusen-max", "fusen-local",
-        "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
-    })
+    if not adapter:
+        adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
     if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
         return adapter
     return "Qwen4-35B-A3B"
