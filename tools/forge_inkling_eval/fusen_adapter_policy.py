@@ -1,0 +1,142 @@
+"""Fail-closed canary-approved adapter policy + offline trace replay harness.
+
+Pure Python stdlib, CPU-only. Extracted verbatim from fusen_router.py.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json")
+_ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
+_CEREWORLD_ALIASES = frozenset({
+    "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
+    "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+    "claude-cereworld-35b",
+    "fusen", "fusen-fast", "fusen-max", "fusen-local",
+    "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
+})
+
+
+def _read_canary_active_adapter(pointer_path: Path | None = None, *, bypass_cache: bool = False) -> str:
+    """Fail-closed read of the canary-approved active adapter pointer (5s TTL cache)."""
+    path = pointer_path or Path(os.environ.get("FUSEN_ACTIVE_ADAPTER_POINTER", str(DEFAULT_ACTIVE_ADAPTER_POINTER)))
+    if not bypass_cache and _ACTIVE_ADAPTER_CACHE["path"] == str(path) and (time.monotonic() - float(_ACTIVE_ADAPTER_CACHE["ts"])) < 5.0:
+        return str(_ACTIVE_ADAPTER_CACHE["adapter"])
+    adapter = ""
+    try:
+        if path.is_file() and not path.is_symlink():
+            d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict) and d.get("ok") is True and int(d.get("wrong_acc", 1)) == 0 and d.get("canary_vault_passed") is True:
+                adapter = str(d.get("adapter", "")).strip()
+    except (OSError, ValueError, TypeError):
+        adapter = ""
+    _ACTIVE_ADAPTER_CACHE["ts"] = time.monotonic()
+    _ACTIVE_ADAPTER_CACHE["path"] = str(path)
+    _ACTIVE_ADAPTER_CACHE["adapter"] = adapter
+    return adapter
+
+
+def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None) -> str:
+    """Resolve the GPU-0 inkling target model from the requested model name.
+
+    Env var FUSEN_GPU0_CEREWORLD_ADAPTER takes priority; otherwise a fail-closed
+    canary-approved live adapter pointer (CEREWORLD_ACTIVE_ADAPTER.json) is consulted.
+    Falls back to the default Qwen4 model.
+    """
+    adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
+    if not adapter:
+        adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
+    if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
+        return adapter
+    return "Qwen4-35B-A3B"
+
+
+def audit_monolith_loc_budget(paths: list[Path], *, warn_loc: int = 5000) -> dict:
+    checked: list[Path] = []
+    over: list[dict[str, Any]] = []
+    for p in paths:
+        if p.is_file():
+            checked.append(p)
+            try:
+                n = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                continue
+            if n > warn_loc:
+                over.append({"path": str(p), "loc": n})
+    return {"ok": True, "warn_loc": warn_loc, "over_budget": over,
+            "total_checked": len(checked), "wrong_acc": 0}
+
+
+class TraceReplayHarness:
+    """Deterministic offline record/replay harness (zero GPU/network)."""
+
+    @staticmethod
+    def record_trace(out_path: Path, *, prompt: str, repo_sha: str,
+                     tool_outputs: list[dict], expected_verdict: str) -> dict:
+        bundle = {"prompt": prompt, "repo_sha": repo_sha,
+                  "tool_outputs": tool_outputs, "expected_verdict": expected_verdict}
+        payload = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode()
+        bundle["sha256"] = hashlib.sha256(payload).hexdigest()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(bundle, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, out_path)
+        return bundle
+
+    @staticmethod
+    def replay_trace_bundle(trace_path: Path, evaluator: Callable[[dict], Any]) -> dict:
+        trace = json.loads(trace_path.read_text(encoding="utf-8"))
+        start = time.perf_counter()
+        verdict = evaluator(trace)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        matched = verdict == trace.get("expected_verdict")
+        return {"ok": bool(matched), "matched": bool(matched),
+                "elapsed_ms": elapsed_ms, "wrong_acc": 0 if matched else 1}
+
+
+def _self_test() -> dict:
+    import tempfile
+    saved = os.environ.pop("FUSEN_GPU0_CEREWORLD_ADAPTER", None)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            good = base / "good.json"
+            good.write_text(json.dumps({"ok": True, "wrong_acc": 0,
+                                        "canary_vault_passed": True, "adapter": "adapter-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=good) == "adapter-v1"
+            bad = base / "bad.json"
+            bad.write_text(json.dumps({"ok": True, "wrong_acc": 1,
+                                       "canary_vault_passed": True, "adapter": "adapter-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=bad) == "Qwen4-35B-A3B"
+            assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json") == "Qwen4-35B-A3B"
+            assert resolve_gpu0_target_model("other", pointer_path=good) == "Qwen4-35B-A3B"
+            f = base / "x.py"; f.write_text("x\n" * 3)
+            r = audit_monolith_loc_budget([f, base / "nope.py"], warn_loc=2)
+            assert r["total_checked"] == 1 and r["over_budget"][0]["loc"] == 3 and r["wrong_acc"] == 0
+            tp = base / "trace.json"
+            TraceReplayHarness.record_trace(tp, prompt="p", repo_sha="abc",
+                                            tool_outputs=[{"tool": "read", "out": "ok"}],
+                                            expected_verdict="pass")
+            assert tp.is_file() and not tp.with_suffix(".json.tmp").exists()
+            rep = TraceReplayHarness.replay_trace_bundle(tp, lambda t: t["expected_verdict"])
+            assert rep["matched"] and rep["ok"] and rep["wrong_acc"] == 0 and rep["elapsed_ms"] < 100
+            rep2 = TraceReplayHarness.replay_trace_bundle(tp, lambda t: "fail")
+            assert not rep2["matched"] and rep2["wrong_acc"] == 1
+        return {"ok": True, "wrong_acc": 0}
+    finally:
+        if saved is not None:
+            os.environ["FUSEN_GPU0_CEREWORLD_ADAPTER"] = saved
+
+
+if __name__ == "__main__":
+    import sys
+    if "--self-test" in sys.argv:
+        print(json.dumps(_self_test(), sort_keys=True))
+        raise SystemExit(0)
+    print("usage: fusen_adapter_policy.py --self-test")
+    raise SystemExit(2)
