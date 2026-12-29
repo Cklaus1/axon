@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -23,6 +24,15 @@ except ImportError:
 GPU0_URL = "http://127.0.0.1:18309"
 PREFIX = "cere-qwen4-g0-"
 DEFAULT_STAGED_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v3_5-cyber-grpo-v17-l10-top24-pure-staged")
+GPU0_UUID = "GPU-ed413a2a-2b6a-bfeb-b541-78e1769769c3"
+DEFAULT_CURRENT_CONTAINER = "cere-qwen4-g0-v3_5-cyber-grpo-v17-l10-top24-pure-canary"
+DEFAULT_V5_CONTAINER = "cere-qwen4-g0-v5-canary"
+DEFAULT_V5_ARTIFACT_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v5-staged")
+DEFAULT_V5_DEPLOY_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/canary_deployment_cereworld_v5")
+DOCKER_IMAGE = "lovedheart/qwen38-flash-next@sha256:6af86bea9baebe6c15fe91cb23cc7d33c362943d11c01daaf65a12b8218a8c69"
+DEFAULT_CUTOVER_RECEIPT = Path("/var/lib/axon-forge/telemetry/CERED_GPU0_V5_CUTOVER_RECEIPT.json")
+CANARY_PROMPTS = ("Reply with exactly OK.", "What is 2 + 2? Answer with just the number.",
+                  "Say hello in one word.", "What is the capital of France? Answer in one word.")
 
 
 def set_gpu0_drain_flag(flag_path: Path, *, draining: bool, ttl_s: int = 120,
@@ -121,6 +131,87 @@ def execute_gpu0_hotswap(*, current_container: str, candidate_container: str,
             "rollback_triggered": rollback, "wrong_acc": 0 if ok else 1}
 
 
+def capture_live_loras(base_url: str = GPU0_URL) -> list[tuple[str, str]]:
+    try:
+        with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, list):
+            return []
+        return [(d["id"], d["root"]) for d in data if isinstance(d, dict) and d.get("parent") and d.get("root")]
+    except Exception:
+        return []
+
+
+def reload_live_loras(loras: list[tuple[str, str]], base_url: str = GPU0_URL) -> dict:
+    loaded: list[str] = []
+    failed: list[str] = []
+    for name, path in loras:
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/load_lora_adapter",
+                data=json.dumps({"lora_name": name, "lora_path": path}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    loaded.append(name)
+                else:
+                    failed.append(name)
+        except Exception:
+            failed.append(name)
+    return {"loaded": loaded, "failed": failed}
+
+
+def build_gpu0_v5_docker_cmd(container_name: str, deploy_dir: Path = DEFAULT_V5_DEPLOY_DIR) -> list[str]:
+    if not container_name.startswith(PREFIX):
+        raise ValueError("FAIL-CLOSED: container_name must start with " + PREFIX)
+    return [
+        "docker", "run", "-d", "--name", container_name, "--network", "host", "--ipc", "host",
+        "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1:-1", "--gpus", f"device={GPU0_UUID}",
+        "--health-cmd", "curl -sf http://127.0.0.1:18309/v1/models >/dev/null || exit 1",
+        "-e", f"CUDA_VISIBLE_DEVICES={GPU0_UUID}", "-e", "CUDA_MODULE_LOADING=EAGER",
+        "-e", "CERE_TOKEN_NATIVE_A=dev-a-token", "-e", "CERE_TOKEN_NATIVE_B=dev-b-token",
+        "-e", "CERE_OPERATOR_TOKEN=dev-op-token", "-e", "CERE_FAST_SIDECAR=1",
+        "-e", "CERE_SNAPSHOT_MLOCK_ONFAULT=1",
+        "-e", "CERE_SPEC_COSTS_CACHE=/var/lib/cere/native-g0-qwen4/spec-costs-cache",
+        "-e", "CERE_XGRAMMAR_CACHE_DIR=/var/lib/cere/native-g0-qwen4/xgrammar-cache",
+        "-e", "CERE_NVME_SPILL_MAX_BYTES=107374182400",
+        "-e", "CERE_NVME_SPILL_DIR=/var/lib/cere/native-g0-qwen4/nvme-prefix-spill",
+        "-v", f"{deploy_dir}:/var/lib/axon-forge/stage/cere-artifacts/canary_deployment_cereworld_v5",
+        "-v", "/var/lib/axon-forge/adapters:/var/lib/axon-forge/adapters:ro",
+        "-v", "/var/lib/axon-forge/stage/cere-artifacts:/var/lib/axon-forge/stage/cere-artifacts",
+        "-v", "/root/cere/lora:/root/cere/lora",
+        "-v", "/var/lib/cere/native-g0-qwen4:/var/lib/cere/native-g0-qwen4",
+        "-v", "/dev/shm/cere-host-q4:/dev/shm/cere-host-q4",
+        "-v", "/home/cklaus/projects/aicoding/cere/ai-cere:/src",
+        "-v", "/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cered:/opt/cere/bin/cered:ro",
+        "-w", "/src", "--entrypoint", "/opt/cere/bin/cered", DOCKER_IMAGE,
+        "--config", "/src/configs/runtime/native-g0-qwen4-cerepack-v5-canary.toml",
+    ]
+
+
+def live_canary_probe(base_url: str = GPU0_URL, prompts: tuple[str, ...] = CANARY_PROMPTS) -> dict:
+    token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
+    results: list[dict] = []
+    for prompt in prompts:
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/chat/completions",
+                data=json.dumps({"model": "Qwen4-35B-A3B",
+                                 "messages": [{"role": "user", "content": prompt}],
+                                 "max_tokens": 16, "temperature": 0.0,
+                                 "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
+                         "X-Fusen-Eval": "1"}, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            ok = resp.status == 200 and bool(body.get("choices"))
+            results.append({"prompt": prompt, "ok": ok, "choices": len(body.get("choices") or [])})
+        except Exception as exc:
+            results.append({"prompt": prompt, "ok": False, "error": f"{type(exc).__name__}:{exc}"})
+    ok = bool(results) and all(r["ok"] for r in results)
+    return {"ok": ok, "wrong_acc": 0 if ok else 1, "results": results}
+
+
 def _self_test() -> dict:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -159,7 +250,17 @@ def _self_test() -> dict:
         (empty_dir / "manifest.json").write_text(json.dumps({"families": []}))
         empty_preflight = validate_cerepack_staged(empty_dir)
         assert (not empty_preflight["ok"]) and empty_preflight["wrong_acc"] == 1
-        return {"ok": True, "cases": 5, "rollback_on_canary_fail": res2["rollback_triggered"],
+        try:
+            build_gpu0_v5_docker_cmd("bad-name")
+            raise AssertionError("expected ValueError")
+        except ValueError:
+            pass
+        cmd = build_gpu0_v5_docker_cmd(DEFAULT_V5_CONTAINER)
+        assert cmd[0] == "docker" and DOCKER_IMAGE in cmd and f"device={GPU0_UUID}" in cmd
+        assert capture_live_loras("http://127.0.0.1:1") == []
+        assert reload_live_loras([("x", "/nope")], "http://127.0.0.1:1") == {"loaded": [], "failed": ["x"]}
+        assert live_canary_probe("http://127.0.0.1:1", prompts=("hi",))["wrong_acc"] == 1
+        return {"ok": True, "cases": 9, "rollback_on_canary_fail": res2["rollback_triggered"],
                 "empty_manifest_fail_closed": (not empty_preflight["ok"])}
 
 
