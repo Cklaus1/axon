@@ -1,0 +1,6 @@
+[
+  {"o": "o0", "d": 1, "score": 0.68, "verdict": "PASS"},
+  {"o": "o1", "d": 1, "score": 1.00, "verdict": "PASS"},
+  {"o": "o0", "d": 1, "score": 0.32, "verdict": "BLOCK"},
+  {"o": "o1", "d": 1, "score": 0.12, "verdict": "BLOCK"}
+]
