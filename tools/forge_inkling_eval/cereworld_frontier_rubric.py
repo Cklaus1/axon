@@ -349,6 +349,16 @@ def compute_frontier_rubric(
             ab_tok_s = round(float(cand["mean_tok_per_s"]), 2)
         if cand.get("median_latency_ms") is not None:
             ab_med_ms = round(float(cand["median_latency_ms"]), 2)
+    try:
+        live_bench_path = telemetry_dir / "CERED_INT4_MTP0_BRIDGE_BENCH.json"
+        if live_bench_path.is_file() and (time.time() - live_bench_path.stat().st_mtime) <= 86400.0:
+            live_b = json.loads(live_bench_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(live_b, dict) and live_b.get("ok") is True:
+                tps = float(live_b.get("live_tok_per_s") or (live_b.get("live_decode") or {}).get("live_tok_per_s") or 0.0)
+                if tps > 0.0:
+                    ab_tok_s = round(tps, 2)
+    except Exception:
+        pass
 
     router_kl = (
         float(router_rep["max_anchor_kl"])
