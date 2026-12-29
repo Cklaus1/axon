@@ -31,6 +31,7 @@ from axon_module_composer import ModuleRegistry  # noqa: E402
 from axon_polyglot_kernels import (  # noqa: E402
     general_sum_cce_native,
     goertzel_power_native,
+    hadamard64_int4_gemv_native,
     paired_bootstrap_means_native,
 )
 
@@ -176,15 +177,82 @@ def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
         "diff_wrong_acc": 0 if (err_b < 0.15 and abs(py_b_mean - emp_mean) < 0.15) else 1,
     })
 
+    # 4. hadamard64_int4_gemv_native (128x256, 4 groups of 64)
+    n_rows, n_cols = 128, 256
+    q_vals = [rng.randint(-8, 7) for _ in range(n_rows * n_cols)]
+    scales = [round(rng.random(), 6) for _ in range(n_rows * (n_cols // 64))]
+    x_vec = [round(rng.uniform(-1.0, 1.0), 6) for _ in range(n_cols)]
+    _, meta_h = hadamard64_int4_gemv_native(q_vals, scales, x_vec, n_rows, n_cols, emit_ptx=False)
+    t0 = time.perf_counter()
+    for _ in range(5):
+        h_nat, _ = hadamard64_int4_gemv_native(q_vals, scales, x_vec, n_rows, n_cols, emit_ptx=False)
+    nat_h_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
+    t0 = time.perf_counter()
+    h_py = [0.0] * n_rows
+    for r in range(n_rows):
+        acc = 0.0
+        for g in range(n_cols // 64):
+            s = scales[r * (n_cols // 64) + g]
+            inner = 0.0
+            for j in range(64):
+                inner += float(q_vals[r * n_cols + g * 64 + j]) * x_vec[g * 64 + j]
+            acc += s * inner
+        h_py[r] = acc
+    py_h_ms = (time.perf_counter() - t0) * 1000.0
+    err_h = max((abs(h_py[i] - h_nat[i]) for i in range(n_rows)), default=0.0)
+    results.append({
+        "kernel": "hadamard64_int4_gemv_native",
+        "backend": f"axon_polyglot_avx512:{meta_h.get('kernel', 'hadamard64_int4_gemv')}",
+        "py_ms": round(py_h_ms, 4),
+        "native_ms": round(nat_h_ms, 4),
+        "speedup_x": round(py_h_ms / max(nat_h_ms, 1e-6), 2),
+        "max_abs_err": round(err_h, 9),
+        "diff_wrong_acc": 0 if err_h < 1e-6 else 1,
+    })
+
     wrong_total = sum(int(r["diff_wrong_acc"]) for r in results)
     geom_speedup = math.exp(sum(math.log(max(0.1, float(r["speedup_x"]))) for r in results) / max(1, len(results)))
     return {
-        "ok": bool(wrong_total == 0 and len(results) == 3 and geom_speedup > 2.0),
+        "ok": bool(wrong_total == 0 and len(results) == 4 and geom_speedup > 2.0),
         "kernels_benchmarked": len(results),
         "geomean_speedup_x": round(geom_speedup, 2),
         "total_wrong_acc": wrong_total,
         "kernels": results,
     }
+
+
+class Level2SelfOptGate:
+    """Fail-closed Level-2 RSI self-optimization gate."""
+
+    ALLOWED_TARGETS = ("axon_polyglot_ir", "micode_context_packer", "dual_reviewer_lint_policy")
+
+    @staticmethod
+    def evaluate_policy_mutation(target_component: str, baseline_metrics: dict, candidate_metrics: dict, canary_vault_passed: bool) -> dict:
+        reasons: list[str] = []
+        if target_component not in Level2SelfOptGate.ALLOWED_TARGETS:
+            reasons.append(f"disallowed_target:{target_component}")
+        if not canary_vault_passed:
+            reasons.append("canary_vault_not_passed")
+        if int(candidate_metrics.get("wrong_acc", 1)) != 0:
+            reasons.append("wrong_acc_nonzero")
+        base_pr = float(baseline_metrics.get("pass_rate", 0.0))
+        cand_pr = float(candidate_metrics.get("pass_rate", 0.0))
+        if cand_pr < base_pr - 1e-9:
+            reasons.append("pass_rate_regression")
+        base_sp = float(baseline_metrics.get("speedup_x", 0.0))
+        cand_sp = float(candidate_metrics.get("speedup_x", 0.0))
+        if not (cand_sp > base_sp or cand_pr > base_pr):
+            reasons.append("no_speedup_or_pass_rate_improvement")
+        if reasons:
+            return {"promoted": False, "decision": "REJECT", "target_component": target_component, "reasons": reasons}
+        return {
+            "promoted": True,
+            "decision": "PROMOTE_LEVEL2",
+            "target_component": target_component,
+            "speedup_gain_x": round(cand_sp / max(1e-6, base_sp), 3),
+            "wrong_acc": 0,
+            "reasons": [],
+        }
 
 
 def scan_hot_python_loops(scan_dirs: list[Path], max_files: int = 40) -> list[dict[str, Any]]:
@@ -283,7 +351,17 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
     hot = scan_hot_python_loops(scan_dirs, max_files=40)
     ratch = update_monotonic_ratchet(ratchet_path, bench["kernels"])
     wrong = int(bench["total_wrong_acc"])
-    ok = bool(bench["ok"] and ratch["monotonic_ok"] and wrong == 0)
+    _base = {"speedup_x": 2.0, "pass_rate": 0.9, "wrong_acc": 0}
+    _cand = {"speedup_x": 4.0, "pass_rate": 0.9, "wrong_acc": 0}
+    _promote = Level2SelfOptGate.evaluate_policy_mutation("axon_polyglot_ir", _base, _cand, True)
+    _reject = Level2SelfOptGate.evaluate_policy_mutation("axon_polyglot_ir", _base, _cand, False)
+    gate_check = {
+        "ok": bool(_promote.get("promoted") is True and _promote.get("decision") == "PROMOTE_LEVEL2"
+                   and _reject.get("promoted") is False and _reject.get("decision") == "REJECT"),
+        "promote": _promote,
+        "reject_no_canary": _reject,
+    }
+    ok = bool(bench["ok"] and ratch["monotonic_ok"] and wrong == 0 and gate_check["ok"])
     return {
         "schema": SCHEMA,
         "pillar": "compileevolve",
@@ -297,6 +375,7 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
         "kernels": bench["kernels"],
         "hot_loop_candidates": hot,
         "ratchet": ratch,
+        "level2_self_opt_gate": gate_check,
     }
 
 
@@ -313,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             tmp = Path(td)
             res = run_compileevolve(tmp / "ratchet.json", [_REPO_ROOT / "tools" / "asi_pillars"], seed=args.seed)
             assert res["ok"] is True and res["wrong_acc"] == 0 and res["geomean_speedup_x"] > 2.0, res
+            assert res["level2_self_opt_gate"]["ok"] is True, res
             db = tmp / "registry.sqlite"
             r1 = register_compileevolve_module(db, res)
             r2 = register_compileevolve_module(db, res)
