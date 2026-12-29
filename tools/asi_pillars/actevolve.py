@@ -428,11 +428,10 @@ def _train_and_eval_evolving_policy(
         except (OSError, ValueError, TypeError):
             prev_best = None
     for ep in range(n_ep):
-        s = random.Random(seed + ep * 91)
-        goal = (s.choice([9, 10]), s.choice([9, 10]))
         for use_shield, weights, is_baseline in ((False, w0, True), (True, w_new, False)):
             env = EmbodiedVLA2DArmEnv()
             obs = env.reset(seed=seed + ep)["vla_arm"]
+            goal = (int(obs["target_x"]), int(obs["target_y"]))
             done = False
             completed = False
             while not done:
