@@ -54,7 +54,25 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 SCHEMA = "axon.omniworld.qwen4_35b_qlora_sft_grpo/1"
-CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
+
+
+def _resolve_active_cerepack_dir() -> Path:
+    """Resolve the active v5 CerePack dir in priority order, requiring a real `tokenizer.json`."""
+    env_dir = os.environ.get("AXON_CEREPACK_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    base = Path("/var/lib/axon-forge/stage/cere-artifacts")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v5-cyber-grpo-v1-l15-top24-pure-staged")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v5-staged")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
+    for p in candidates:
+        if (p / "tokenizer.json").is_file():
+            return p
+    return candidates[-1]
+
+
+CEREPACK_DIR = _resolve_active_cerepack_dir()
 DEFAULT_ZPD_JSONL = Path("/var/lib/axon-forge/trainloop-intake/omniworld_multiview_zpd_master.jsonl")
 DEFAULT_DPO_JSONL = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.jsonl")
 DEFAULT_SFT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl")

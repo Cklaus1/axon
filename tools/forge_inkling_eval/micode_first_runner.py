@@ -2317,6 +2317,55 @@ def _axon_diag_json_prescreen(ax_path: Path, *, axon_bin: Path = Path('/usr/loca
         return {'ok': False, 'available': True, 'error': str(exc)[:200]}
 
 
+def _cargo_check_json_prescreen(repo_root: Path, *, package: str | None = None, timeout_s: int = 20) -> dict[str, Any]:
+    """Run `cargo check --message-format=json` and parse structured compiler errors.
+
+    Fail-open: returns `{ok: True, available: False}` when cargo is unavailable or the
+    repo has no `Cargo.toml`. Never raises.
+    """
+    if not (repo_root / "Cargo.toml").is_file():
+        return {'ok': True, 'available': False, 'error_count': 0, 'diagnostics': []}
+    cmd = ["cargo", "check", "--message-format=json"]
+    if package:
+        cmd.extend(["-p", package])
+    try:
+        cp = subprocess.run(
+            cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=timeout_s, check=False,
+        )
+    except Exception:
+        return {'ok': True, 'available': False, 'error_count': 0, 'diagnostics': []}
+    diags: list[dict[str, Any]] = []
+    for line in (cp.stdout or '').splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message") or {}
+        if msg.get("level") != "error":
+            continue
+        for span in msg.get("spans") or []:
+            if not span.get("is_primary"):
+                continue
+            diags.append({
+                "file": span.get("file_name") or "",
+                "line": span.get("line_start"),
+                "col": span.get("col_start"),
+                "code": (msg.get("code") or {}).get("code"),
+                "message": str(msg.get("message") or "")[:240],
+                "suggestion": str((msg.get("suggestion") or {}).get("msg") or "")[:240],
+            })
+            if len(diags) >= 10:
+                break
+        if len(diags) >= 10:
+            break
+    return {'ok': len(diags) == 0, 'available': True, 'error_count': len(diags), 'diagnostics': diags}
+
+
 
 
 
