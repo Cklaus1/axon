@@ -118,7 +118,8 @@ def quantize_tiered_vocab_tensor(
             rot = blk @ h_mat
             g_max = rot.abs().amax(dim=1, keepdim=True).clamp(min=1e-8)
             g_scale = (g_max / 7.0).to(torch.float16)
-            q = torch.round(rot / g_scale.to(torch.float32)).clamp(-7.0, 7.0).to(torch.int16)
+            g_scale_f32 = g_scale.to(torch.float32).clamp(min=1e-6)
+            q = torch.round(rot / g_scale_f32).clamp(-7.0, 7.0).to(torch.int16)
             q_2d = (q + 8).to(torch.uint8).reshape(end - start, dim)
             q_packed_rows[start:end] = (q_2d[:, 0::2] & 0x0F) | ((q_2d[:, 1::2] & 0x0F) << 4)
             t_scales[start:end] = g_scale.reshape(end - start, n_groups)
@@ -224,6 +225,7 @@ def reorthogonalize_and_calibrate_router(
     """Apply QR orthogonalization to router rows and compute calibrated dead-expert pruning count."""
     before_cos = _mean_abs_offdiag_cos(router_w)
     # QR on router_w.T -> Q has orthonormal columns; Q.T has orthonormal rows (exact 0 off-diag cosine when rows <= cols)
+    assert router_w.ndim == 2 and router_w.shape[0] <= router_w.shape[1]
     q, _ = torch.linalg.qr(router_w.float().T, mode="reduced")
     orth_w = q.T
     after_cos = _mean_abs_offdiag_cos(orth_w)
@@ -297,6 +299,7 @@ def _run_self_test() -> int:
         tmp = Path(td)
         gen = torch.Generator(device="cpu").manual_seed(7)
         w = torch.randn((512, 128), generator=gen, dtype=torch.bfloat16)
+        w[-1] = 0.0  # zero tail row: validates clamp(min=1e-6) on g_scale_f32
         packed, qm = quantize_tiered_vocab_tensor(w, hot_vocab=128, group_size=64)
         assert qm["ok"] and qm["wrong_acc"] == 0 and qm["compression_x"] > 2.5, qm
         _atomic_save_safetensors(tmp / "tiered.safetensors", packed)

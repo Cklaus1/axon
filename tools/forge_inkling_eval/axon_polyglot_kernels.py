@@ -52,6 +52,31 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+_CACHED_CFUNCS: dict[tuple[str, str, bool], tuple[Any, dict[str, Any]]] = {}
+
+
+def _get_cached_cfunc(
+    cache_key: str,
+    src: str,
+    symbol: str,
+    argtypes: list[Any],
+    restype: Any,
+    cache_dir: Path,
+    *,
+    emit_ptx: bool = True,
+) -> tuple[Any, dict[str, Any]]:
+    ck = (str(cache_dir), cache_key, bool(emit_ptx))
+    cached = _CACHED_CFUNCS.get(ck)
+    if cached is None:
+        lib, meta_info = compile_python_kernel_so(cache_key, src, cache_dir, emit_ptx=emit_ptx)
+        fn = getattr(lib, symbol)
+        fn.argtypes = argtypes
+        fn.restype = restype
+        cached = (fn, meta_info)
+        _CACHED_CFUNCS[ck] = cached
+    return cached
+
+
 def compile_python_kernel_so(
     name: str,
     src_py: str,
@@ -798,10 +823,8 @@ def goertzel_power_native(
     cache_dir: Path = DEFAULT_SO_CACHE,
     emit_ptx: bool = True,
 ) -> tuple[float, dict[str, Any]]:
-    lib, meta_info = compile_python_kernel_so("goertzel_power", _GOERTZEL_KERNEL_SRC, cache_dir, emit_ptx=emit_ptx)
-    fn = lib.goertzel_power
-    fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_double]
-    fn.restype = ctypes.c_double
+    fn, meta_info = _get_cached_cfunc("goertzel_power", _GOERTZEL_KERNEL_SRC, "goertzel_power",
+                                    [ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_double], ctypes.c_double, cache_dir, emit_ptx=emit_ptx)
     if isinstance(samples, ctypes.Array) and samples._type_ is ctypes.c_double:
         c_s = samples
     else:
@@ -1079,17 +1102,8 @@ def hadamard64_int4_gemv_native(
     cache_dir: Path = DEFAULT_SO_CACHE,
     emit_ptx: bool = True,
 ) -> tuple[list[float], dict[str, Any]]:
-    lib, meta_info = compile_python_kernel_so("hadamard64_int4_gemv", _HADAMARD64_INT4_GEMV_SRC, cache_dir, emit_ptx=emit_ptx)
-    fn = lib.hadamard64_int4_gemv_kernel
-    fn.argtypes = [
-        ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int64,
-        ctypes.c_int64,
-    ]
-    fn.restype = ctypes.c_int64
+    fn, meta_info = _get_cached_cfunc("hadamard64_int4_gemv", _HADAMARD64_INT4_GEMV_SRC, "hadamard64_int4_gemv_kernel",
+        [ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64], ctypes.c_int64, cache_dir, emit_ptx=emit_ptx)
     if isinstance(q_vals, ctypes.Array) and q_vals._type_ is ctypes.c_int64:
         c_q = q_vals
     else:
