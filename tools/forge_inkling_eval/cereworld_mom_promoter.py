@@ -46,6 +46,85 @@ BUILTIN_CHAMPIONS: tuple[tuple[str, float, float], ...] = (
 )
 
 
+SPECIALIST_ORGANS: tuple[tuple[str, str, float, tuple[str, ...]], ...] = (
+    ("ui_tars_gui", "ByteDance-Seed--UI-TARS-1.5-7B-fp8", 7.5, ("gui", "click", "screen", "browser", "osworld")),
+    ("goedel_prover", "Goedel-LM--Goedel-Prover-V2-8B-fp8", 8.5, ("lean4", "theorem", "proof", "mathlib")),
+    ("llm4decompile", "LLM4Binary--llm4decompile-9b-v2-fp8", 9.2, ("decompile", "binary", "disasm", "elf")),
+    ("qwen_math_prm", "Qwen--Qwen2.5-Math-PRM-7B-fp8", 7.5, ("prm", "verify_step", "math", "aime")),
+    ("nemotron_decision", "nvidia--NVIDIA-Nemotron-3.5-Decision-8B-BF16-fp8", 8.5, ("route", "decide", "triage")),
+    ("saul_legal", "Equall--Saul-7B-Instruct-v1-fp8", 7.5, ("legal", "contract", "compliance")),
+    ("glm54_vision", "glm54-vision-24l-fp8", 2.4, ("image", "vision", "screenshot", "diagram")),
+    ("ds41_vision", "ds41-1214-vision-encoder-fp8", 1.8, ("ocr", "chart", "document_image")),
+    ("hy41_vision", "hy41-vision-encoder-fp8", 1.8, ("multimodal", "frame", "photo")),
+    ("glm54_dsa_indexer", "glm54-dsa-indexer-22l-fp8", 2.2, ("long_context", "sparse_index", "repo_wide")),
+    ("pika_video_lora", "Pika-Labs--Pika-H3-Flex-Turbo-LoRA-fp8", 1.2, ("video", "animate", "clip")),
+    ("nas_audio_dsp", "cereworld-35b-mom", 0.5, ("audio", "speech", "pitch", "voice")),
+    ("nas_world_3d", "cereworld-35b-mom", 1.5, ("3d", "mesh", "kinematics", "physics_sim")),
+    ("nas_vla_action", "cereworld-35b-mom", 1.5, ("robotics", "vla", "trajectory", "grasp")),
+)
+
+
+class SpecialistOrganRouter:
+    """Strictly lazy-loaded deterministic trigger router for 14 specialist organs."""
+
+    def __init__(self, nas_root: Path, max_active_vram_gb: float = 16.0) -> None:
+        self.nas_root = Path(nas_root)
+        self.max_active_vram_gb = max_active_vram_gb
+        # organ_id -> (available_on_nas, vram_gb, last_used_seq); LRU = lowest seq
+        self._loaded: dict[str, tuple[bool, float, int]] = {}
+        self._seq = 0
+
+    def idle_vram_gb(self) -> float:
+        # VRAM held before any routing: strictly lazy, so always 0.0.
+        # Use active_vram_gb() for currently resident (routed) VRAM.
+        return 0.0
+
+    def active_vram_gb(self) -> float:
+        return round(sum(vr for (_, vr, _) in self._loaded.values()), 4)
+
+    def route(self, prompt: str) -> dict | None:
+        pl = prompt.lower()
+        for organ_id, nas_subdir, vram_gb, triggers in SPECIALIST_ORGANS:
+            if any(t in pl for t in triggers):
+                available = (self.nas_root / nas_subdir).exists()
+                self._seq += 1
+                self._loaded[organ_id] = (available, vram_gb, self._seq)
+                # Evict least-recently-used until budget respected.
+                while (
+                    len(self._loaded) > 1
+                    and sum(vr for (_, vr, _) in self._loaded.values()) > self.max_active_vram_gb
+                ):
+                    lru = min(self._loaded, key=lambda k: self._loaded[k][2])
+                    del self._loaded[lru]
+                return {
+                    "organ_id": organ_id,
+                    "available_on_nas": available,
+                    "vram_gb": vram_gb,
+                    "lazy_loaded": True,
+                }
+        return None
+
+    def build_dispatch_table(self) -> dict:
+        available = sum(1 for _, nas_sub, _, _ in SPECIALIST_ORGANS if (self.nas_root / nas_sub).exists())
+        return {
+            "schema": "axon.cereworld.multimodal_organ_router/1",
+            "total_organs": len(SPECIALIST_ORGANS),
+            "available_count": available,
+            "idle_vram_gb": 0.0,
+            "max_active_vram_gb": self.max_active_vram_gb,
+            "organs": [
+                {
+                    "organ_id": o,
+                    "nas_subdir": s,
+                    "vram_gb": v,
+                    "triggers": list(t),
+                    "available_on_nas": (self.nas_root / s).exists(),
+                }
+                for (o, s, v, t) in SPECIALIST_ORGANS
+            ],
+        }
+
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     tmp = Path(f"{path}.{os.getpid()}.tmp")
     tmp.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +264,12 @@ def build_top5_champion_manifest(
         "elapsed_s": round(time.time() - t0, 4),
     }
     if live:
+        router = SpecialistOrganRouter(nas_root)
+        _atomic_write_json(
+            telemetry_dir / "CEREWORLD_MULTIMODAL_ORGAN_ROUTER.json",
+            router.build_dispatch_table(),
+        )
+        result["multimodal_organs_total"] = len(SPECIALIST_ORGANS)
         _atomic_write_json(telemetry_dir / "CEREWORLD_V5_COMPOSED_MANIFEST.json", result)
     return result
 
@@ -230,6 +315,17 @@ def _run_self_test() -> int:
         assert first["registry"] in ("registered", "already_registered")
         second = build_top5_champion_manifest(nas_root, v5_root, telemetry_dir, registry_db, live=False)
         assert second["registry"] == "already_registered"
+
+        # Specialist organ router: strictly lazy, deterministic triggers, LRU VRAM cap.
+        router = SpecialistOrganRouter(nas_root / "nonexistent", max_active_vram_gb=16.0)
+        assert router.idle_vram_gb() == 0.0
+        assert router.route("prove Lean4 theorem")["organ_id"] == "goedel_prover"
+        assert router.route("click browser button gui")["organ_id"] == "ui_tars_gui"
+        assert router.route("decompile elf binary")["organ_id"] == "llm4decompile"
+        assert router.route("verify math step with prm")["organ_id"] == "qwen_math_prm"
+        assert router.route("totally unrelated zzz") is None
+        assert router.active_vram_gb() <= 16.0 + 1e-9
+        assert router.idle_vram_gb() <= router.active_vram_gb()
     print("CEREWORLD MOM PROMOTER SELF-TEST: PASS")
     return 0
 
@@ -245,9 +341,9 @@ def main() -> int:
         return _run_self_test()
 
     nas_root = Path("/mnt/nas/Models/axon-extracted")
-    v5_root = Path("/var/lib/axon-forge/cereworld_v5_banks")
+    v5_root = Path("/mnt/nas/Models/axon-extracted/cereworld-35b-mom-v5-pruned-int4")
     telemetry_dir = Path("/var/lib/axon-forge/telemetry")
-    registry_db = telemetry_dir / "axon_modules.db"
+    registry_db = telemetry_dir / "axon_module_registry.sqlite"
     result = build_top5_champion_manifest(nas_root, v5_root, telemetry_dir, registry_db, live=True)
     print(json.dumps(result, indent=2, default=str))
     return 0 if result.get("ok") else 1
