@@ -599,6 +599,17 @@ def run_asi_pillars_epoch(
     return receipt
 
 
+def _live_audit_auto_remediator(summary: dict[str, Any]) -> None:
+    try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
+        from audit_auto_remediator import run_remediation_cycle
+        rrm = run_remediation_cycle(dry_run=True)
+        summary["audit_auto_remediator"] = {"ok": bool(rrm.get("ok")), "findings_total": int(rrm.get("findings_total", 0)), "tier_counts": dict(rrm.get("tier_counts", {}))}
+    except Exception:
+        pass
+
+
 def _live_timescale_prm_watchdog(summary: dict[str, Any]) -> None:
     try:
         import sys
@@ -697,6 +708,7 @@ def run_live(seed: int | None = None) -> dict[str, Any]:
             work_dir=Path(td),
         )
         _live_timescale_prm_watchdog(res)
+        _live_audit_auto_remediator(res)
         _live_compounding_velocity_audit(res)
         return res
 
