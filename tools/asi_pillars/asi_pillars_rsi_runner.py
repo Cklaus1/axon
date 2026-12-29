@@ -599,6 +599,26 @@ def run_asi_pillars_epoch(
     return receipt
 
 
+def _live_compounding_velocity_audit(summary: dict[str, Any]) -> None:
+    try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
+        from compounding_velocity_auditor import run_all_compounding_audits
+        cv = run_all_compounding_audits()
+        summary["compounding_velocity_audit"] = {
+            "ok": cv.get("ok", True),
+            "absorption_ratio_pct": cv.get("audits", {}).get("consumption_snr", {}).get("absorption_ratio_pct", 0.0),
+            "top_failure_class": cv.get("audits", {}).get("root_causes", {}).get("top_failure_class", "none"),
+            "zero_hit_bloat_count": len(
+                cv.get("audits", {}).get("zero_hit_bloat", {}).get("zero_hit_bloat", [])
+            ),
+            "leak_count": cv.get("audits", {}).get("canary_contamination", {}).get("leak_count", 0),
+        }
+        print(f"  [compounding_velocity] ok={cv.get('ok')} recs={len(cv.get('recommendations', []))}", file=sys.stderr)
+    except Exception:
+        pass
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="asi_pillars_rsi_test_") as td:
         tmp = Path(td)
@@ -646,13 +666,15 @@ def run_self_test() -> dict[str, Any]:
 def run_live(seed: int | None = None) -> dict[str, Any]:
     live_seed = int(seed) if seed is not None else int(time.time()) % 1_000_000
     with tempfile.TemporaryDirectory(prefix="asi_pillars_rsi_live_") as td:
-        return run_asi_pillars_epoch(
+        res = run_asi_pillars_epoch(
             seed=live_seed,
             telemetry_dir=DEFAULT_TELEMETRY_DIR,
             registry_db=DEFAULT_REGISTRY_DB,
             master_dpo_path=DEFAULT_MASTER_DPO,
             work_dir=Path(td),
         )
+        _live_compounding_velocity_audit(res)
+        return res
 
 
 def main(argv: list[str] | None = None) -> int:
