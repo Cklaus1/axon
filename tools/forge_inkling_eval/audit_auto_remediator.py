@@ -20,11 +20,19 @@ SCHEMA = "axon.forge.audit_auto_remediator/1"
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_STATE_PATH = DEFAULT_TELEMETRY_DIR / "AUDIT_AUTO_REMEDIATOR_STATE.json"
 DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "AUDIT_AUTO_REMEDIATOR_REPORT.json"
+DEFAULT_UNIFIED_QUEUE = DEFAULT_TELEMETRY_DIR / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+AUDITOR_SOURCES = (
+    "timescale_stall_prm", "compounding_velocity", "whole_system_seam", "dpo_receipt",
+    "axon_cyber_rsi", "rsi_health_watchdog", "archevolve_perf_audit", "micode_error_hunter",
+    "tkg_hygiene", "rsi_6h_snapshot", "neon_reliance", "cereworld_frontier",
+    "flywheel_autotune", "rlvr_contamination",
+)
 FROZEN_PROTECTED_PATTERNS = ("cere-t4", "_baseline.json", "canary_vault", "tkg_delete", "v1_weights")
 COOLDOWN_SECONDS = 6 * 3600
 MAX_CONSECUTIVE_FAILURES = 2
 TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine"}
-TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break"}
+TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
+         "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal"}
 TIER_2_SEVERITY = {"CRITICAL", "P0", "HIGH", "MEDIUM"}
 
 
@@ -69,11 +77,11 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
     findings = []
     seen = set()
 
-    def _add(root: str, sev: str, tgt: str, det: str):
+    def _add(root: str, sev: str, tgt: str, det: str, source: str = "unknown"):
         if root in seen:
             return
         seen.add(root)
-        findings.append({"root_cause": root, "severity": sev, "target": tgt, "detail": det})
+        findings.append({"root_cause": root, "severity": sev, "target": tgt, "detail": det, "auditor_source": source})
 
     try:
         pmr = telemetry_dir / "FIRST_PRINCIPLES_PRM_WORK_ORDERS.jsonl"
@@ -81,37 +89,115 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
             orders = [json.loads(l) for l in pmr.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()][-20:]
             for o in orders:
                 if isinstance(o, dict) and o.get("action") in ("RECALIBRATE_ECE", "FUSE_REWARD"):
-                    _add("prm_miscalibrated_ece" if o.get("action") == "RECALIBRATE_ECE" else "prm_low_discrimination", "HIGH", "prm", str(o.get("root_cause", ""))[:80])
+                    _add("prm_miscalibrated_ece" if o.get("action") == "RECALIBRATE_ECE" else "prm_low_discrimination", "HIGH", "prm", str(o.get("root_cause", ""))[:80], "timescale_stall_prm")
+                elif isinstance(o, dict) and o.get("triggered") and o.get("root_cause"):
+                    _add(str(o["root_cause"])[:40], "HIGH", "prm", str(o.get("root_cause", ""))[:80], "timescale_stall_prm")
         c = json.loads((telemetry_dir / "COMPOUNDING_VELOCITY_AUDIT_REPORT.json").read_text(encoding="utf-8"))
         a = c.get("audits", {})
         if float(a.get("consumption_snr", {}).get("absorption_ratio_pct", 0.0)) < 10.0:
-            _add("low_absorption", "HIGH", "compounding", "absorption_ratio_pct")
+            _add("low_absorption", "HIGH", "compounding", "absorption_ratio_pct", "compounding_velocity")
         zhb = a.get("zero_hit_bloat", {})
-        if len(zhb.get("zero_hit_bloat", [])) > 500:
-            _add("zero_hit_bloat", "MEDIUM", "corpus", str(len(zhb.get("zero_hit_bloat", []))))
+        if len(zhb.get("zero_hit_bloat", [])) > 0:
+            _add("zero_hit_bloat", "MEDIUM", "corpus", str(len(zhb.get("zero_hit_bloat", []))), "compounding_velocity")
         if int(a.get("canary_contamination", {}).get("leak_count", 0)) > 0:
-            _add("canary_leak_quarantine", "CRITICAL", "corpus", "leak")
+            _add("canary_leak_quarantine", "CRITICAL", "corpus", "leak", "compounding_velocity")
     except Exception:
         pass
     try:
         ws = json.loads((telemetry_dir / "WHOLE_SYSTEM_SEAM_AUDIT_REPORT.json").read_text(encoding="utf-8"))
-        if not ws.get("passed"):
-            wo = ws.get("work_orders", {})
+        if not ws.get("passed", ws.get("ok", True)):
+            wo = ws.get("p0_work_orders") or ws.get("work_orders") or {}
             if isinstance(wo, dict) and wo:
                 for k, v in list(wo.items())[:2]:
-                    _add("seam_invariant_break", "P0", k, str(v)[:80])
+                    _add("seam_invariant_break", "P0", k, str(v)[:80], "whole_system_seam")
             elif isinstance(wo, list) and wo:
-                _add("seam_invariant_break", "P0", "seam_audit", str(wo[0])[:80])
+                _add("seam_invariant_break", "P0", "seam_audit", str(wo[0])[:80], "whole_system_seam")
     except Exception:
         pass
     try:
         dpo = json.loads((telemetry_dir / "QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json").read_text(encoding="utf-8"))
         pg = dpo.get("promotion_gate", {})
         if isinstance(pg, dict) and pg.get("promoted") is False and "live_behavioral_gate_error" in str(pg.get("reasons", [])):
-            _add("dpo_slot_exhausted", "P0", "dpo_master", "gate_error")
+            _add("dpo_slot_exhausted", "P0", "dpo_master", "gate_error", "dpo_receipt")
     except Exception:
         pass
-    return sorted(findings, key=lambda f: (f.get("severity", "LOW"), f.get("root_cause", "")))
+    try:
+        cyber = json.loads((telemetry_dir / "axon_cyber_work_orders.json").read_text(encoding="utf-8"))
+        wos = cyber.get("work_orders", [])
+        if isinstance(wos, list) and wos:
+            for w in wos[:5]:
+                if isinstance(w, dict):
+                    _add("cyber_gap_work_order", "HIGH", str(w.get("work_order_id", w.get("id", "cyber")))[:40], str(w.get("rationale", ""))[:80], "axon_cyber_rsi")
+    except Exception:
+        pass
+    try:
+        watchdog = json.loads((telemetry_dir / "rsi_health_watchdog.json").read_text(encoding="utf-8"))
+        wf = watchdog.get("findings", [])
+        if isinstance(wf, list):
+            for w in wf[:5]:
+                if isinstance(w, dict):
+                    _add("watchdog_finding", str(w.get("severity", "MEDIUM"))[:8], str(w.get("check", "watchdog"))[:40], str(w.get("detail", ""))[:80], "rsi_health_watchdog")
+    except Exception:
+        pass
+    try:
+        ar_lines = (telemetry_dir / "ARCHEVOLVE_RSI_AUDIT_LEDGER.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()
+        if ar_lines:
+            last = json.loads(ar_lines[-1])
+            if isinstance(last, dict) and last.get("ok") is False:
+                _add("archevolve_perf_gap", "MEDIUM", "archevolve", str(last.get("detail", ""))[:80], "archevolve_perf_audit")
+    except Exception:
+        pass
+    try:
+        mcode = json.loads((telemetry_dir / "MICODE_ERROR_AUDIT.json").read_text(encoding="utf-8"))
+        if int(mcode.get("error_count", 0)) > 0 or (isinstance(mcode.get("top_errors"), list) and mcode.get("top_errors")):
+            _add("micode_recurring_error", "HIGH", "micode", str(mcode.get("top_errors", ""))[:80], "micode_error_hunter")
+    except Exception:
+        pass
+    try:
+        tkg = json.loads((telemetry_dir / "TKG_HYGIENE_AUDIT_REPORT.json").read_text(encoding="utf-8"))
+        if int(tkg.get("duplicate_count", 0)) > 0:
+            _add("tkg_consolidate_only", "MEDIUM", "tkg", "consolidate_only_never_delete", "tkg_hygiene")
+    except Exception:
+        pass
+    for fname, src_name in (
+        ("RSI_6H_SNAPSHOTS.jsonl", "rsi_6h_snapshot"),
+        ("NEON_RELIANCE_RSI_LEDGER.jsonl", "neon_reliance"),
+        ("cereworld_frontier_rubric_history.jsonl", "cereworld_frontier"),
+        ("FLYWHEEL_AUTOTUNE_PLAN.json", "flywheel_autotune"),
+    ):
+        try:
+            p = telemetry_dir / fname
+            if not p.exists():
+                continue
+            if fname.endswith(".jsonl"):
+                rows = [json.loads(l) for l in p.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()][-20:]
+                last_row = rows[-1] if rows and isinstance(rows[-1], dict) else {}
+                if last_row.get("ok") is False or str(last_row.get("status", "")).upper() in ("DEGRADED", "CRITICAL", "FAIL"):
+                    _add("fusen_waste_proposal", "MEDIUM", fname, str(last_row.get("status", "degraded"))[:80], src_name)
+            else:
+                plan = json.loads(p.read_text(encoding="utf-8"))
+                props = plan.get("proposals", []) if isinstance(plan, dict) else []
+                if isinstance(props, list) and props:
+                    _add("fusen_waste_proposal", "MEDIUM", fname, str(props[0])[:80], src_name)
+        except Exception:
+            pass
+    try:
+        rc = json.loads((telemetry_dir / "rlvr_contamination_audit.json").read_text(encoding="utf-8"))
+        if rc.get("clean") is False or int(rc.get("contamination_hits", 0)) > 0:
+            _add("canary_leak_quarantine", "CRITICAL", "rlvr", "contamination_hits", "rlvr_contamination")
+    except Exception:
+        pass
+    for f in findings:
+        f["voi_score"] = score_finding_voi(f)
+    return sorted(findings, key=lambda f: (-float(f.get("voi_score", 0.0)), f.get("root_cause", "")))
+
+
+def score_finding_voi(finding: dict) -> float:
+    sev = str(finding.get("severity", "LOW")).upper()
+    base_lift = 1.0 if sev in ("P0", "CRITICAL") else (0.5 if sev == "HIGH" else 0.2 if sev == "MEDIUM" else 0.05)
+    rc = str(finding.get("root_cause", "")).lower()
+    est_gpu_min = 0.5 if rc in TIER_1 else 2.0
+    return round(base_lift / max(0.5, est_gpu_min), 6)
 
 
 def _read_state(path: Path) -> dict:
@@ -138,7 +224,7 @@ def _write_state_atomic(path: Path, state: dict) -> None:
             pass
 
 
-def run_remediation_cycle(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, state_path: Path = DEFAULT_STATE_PATH, report_path: Path = DEFAULT_REPORT_PATH, dry_run: bool = True) -> dict:
+def run_remediation_cycle(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, state_path: Path = DEFAULT_STATE_PATH, report_path: Path = DEFAULT_REPORT_PATH, queue_path: Path = DEFAULT_UNIFIED_QUEUE, dry_run: bool = True) -> dict:
     findings = collect_pending_audit_findings(telemetry_dir)
     state = _read_state(state_path)
     tier_counts: dict[str, int] = {}
@@ -163,12 +249,24 @@ def run_remediation_cycle(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, state_
             entry["consecutive_failures"] = 0
             entry["last_attempt_ts"] = now
             state.setdefault("entries", {})[cls["fingerprint"]] = entry
+        action["voi_score"] = score_finding_voi(f)
+        action["auditor_source"] = str(f.get("auditor_source", "unknown"))
+    actions.sort(key=lambda a: a.get("voi_score", 0.0), reverse=True)
+    top_action = actions[0] if actions else None
+    if (not dry_run) and queue_path is not None:
+        try:
+            queue_path.parent.mkdir(parents=True, exist_ok=True)
+            with queue_path.open("a", encoding="utf-8") as f:
+                for a in actions:
+                    f.write(json.dumps({"schema": SCHEMA, "ts_utc": datetime.now(timezone.utc).isoformat(), "work_order": a}, sort_keys=True) + "\n")
+        except Exception:
+            pass
     if not dry_run:
         state["ts_utc"] = datetime.now(timezone.utc).isoformat()
         _write_state_atomic(state_path, state)
     if report_path is not None:
-        _write_state_atomic(report_path, {"schema": SCHEMA, "ok": True, "dry_run": dry_run, "findings_total": len(findings), "tier_counts": tier_counts, "actions": actions, "wrong_acc": 0})
-    return {"schema": SCHEMA, "ok": True, "dry_run": dry_run, "findings_total": len(findings), "tier_counts": tier_counts, "actions": actions, "wrong_acc": 0}
+        _write_state_atomic(report_path, {"schema": SCHEMA, "ok": True, "dry_run": dry_run, "findings_total": len(findings), "tier_counts": tier_counts, "actions": actions, "wrong_acc": 0, "auditors_configured": len(AUDITOR_SOURCES), "top_voi_action": top_action})
+    return {"schema": SCHEMA, "ok": True, "dry_run": dry_run, "findings_total": len(findings), "tier_counts": tier_counts, "actions": actions, "wrong_acc": 0, "auditors_configured": len(AUDITOR_SOURCES), "top_voi_action": top_action}
 
 
 def _self_test() -> None:
@@ -195,16 +293,21 @@ def _self_test() -> None:
         r2 = evaluate_counterfactual_lift({"wrong_acc": 3, "score": 0.5}, {"wrong_acc": 1, "score": 0.7}, metric_key="score")
         assert not r2["merge_approved"] and r2["log_failed_as_dpo"]
 
-        (td / "COMPOUNDING_VELOCITY_AUDIT_REPORT.json").write_text(json.dumps({"audits": {"consumption_snr": {"absorption_ratio_pct": 5.0}, "zero_hit_bloat": {"zero_hit_bloat": list(range(600))}, "canary_contamination": {"leak_count": 2}}}))
+        (td / "COMPOUNDING_VELOCITY_AUDIT_REPORT.json").write_text(json.dumps({"audits": {"consumption_snr": {"absorption_ratio_pct": 5.0}, "zero_hit_bloat": {"zero_hit_bloat": list(range(2))}, "canary_contamination": {"leak_count": 2}}}))
         (td / "QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json").write_text(json.dumps({"promotion_gate": {"promoted": False, "reasons": ["live_behavioral_gate_error"]}}))
+        (td / "TKG_HYGIENE_AUDIT_REPORT.json").write_text(json.dumps({"duplicate_count": 1, "action": "tkg_consolidate_only"}))
         found = collect_pending_audit_findings(td)
         assert any(f["root_cause"] == "dpo_slot_exhausted" for f in found)
         assert any(f["root_cause"] == "canary_leak_quarantine" for f in found)
-        res = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r.json", dry_run=True)
-        assert res["ok"] and res["wrong_acc"] == 0
+        assert any(f["root_cause"] == "zero_hit_bloat" for f in found)
+        assert all(f["root_cause"] != "tkg_delete" for f in found)
+        assert len(AUDITOR_SOURCES) == 14
+        assert score_finding_voi({"severity": "CRITICAL", "root_cause": "x"}) > score_finding_voi({"severity": "MEDIUM", "root_cause": "y"})
+        res = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r.json", queue_path=td / "q.jsonl", dry_run=True)
+        assert res["ok"] and res["wrong_acc"] == 0 and not (td / "q.jsonl").exists()
         (td / "s.json").write_text(json.dumps({"schema": SCHEMA, "entries": {"x": {"consecutive_failures": 1, "last_attempt_ts": 0.0}}}), encoding="utf-8")
-        res2 = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r2.json", dry_run=True)
-        assert res2["ok"] and res2["wrong_acc"] == 0
+        res2 = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r2.json", queue_path=td / "q.jsonl", dry_run=False)
+        assert res2["ok"] and res2["wrong_acc"] == 0 and (td / "q.jsonl").is_file()
         assert check_cooldown_circuit_breaker("x", {"entries": {"x": {"consecutive_failures": 1, "last_attempt_ts": 0.0}}}, now_ts=10**9)["consecutive_failures"] == 1
     print("PASS: audit_auto_remediator self-test")
 

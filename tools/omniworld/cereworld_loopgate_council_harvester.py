@@ -82,6 +82,9 @@ DEFAULT_LOOPGATE_TURNREFS_DIR = Path("/root/.claude-code-router/training-data")
 DEFAULT_CEREWORLD_URL = "http://127.0.0.1:18496/v1/chat/completions"
 
 
+DEFAULT_PILLAR_SYNCED_DPO = Path('/var/lib/axon-forge/trainloop-intake/dataevolve_pillar_synced_dpo.jsonl')
+DEFAULT_RUST_CHIMERA_DPO = Path('/var/lib/axon-forge/trainloop-intake/rust_compiler_chimera_dpo.jsonl')
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -237,9 +240,13 @@ def harvest_loopgate_master_dataset(
     agy_dapo_path: Path = DEFAULT_AGY_DAPO,
     verifier_dpo_path: Path = DEFAULT_VERIFIER_SUPER_TEACHER,
     micode_dpo_path: Path = DEFAULT_MICODE_DPO,
-    max_dual_review: int = 800,
-    max_verifier_dpo: int = 800,
-    max_micode_dpo: int = 800,
+    rust_chimera_dpo_path: Path = DEFAULT_RUST_CHIMERA_DPO,
+    pillar_synced_dpo_path: Path = DEFAULT_PILLAR_SYNCED_DPO,
+    max_dual_review: int = 2400,
+    max_verifier_dpo: int = 2400,
+    max_micode_dpo: int = 2400,
+    max_rust_chimera_dpo: int = 2000,
+    max_pillar_synced_dpo: int = 1000,
     val_ratio: float = 0.12,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -255,6 +262,8 @@ def harvest_loopgate_master_dataset(
         "agy_dapo_loaded": 0,
         "verifier_dpo_loaded": 0,
         "micode_dpo_loaded": 0,
+        "rust_chimera_dpo_loaded": 0,
+        "pillar_synced_dpo_loaded": 0,
         "skipped_contaminated": 0,
         "skipped_invalid": 0,
     }
@@ -445,6 +454,37 @@ def harvest_loopgate_master_dataset(
             if len(seen) > before:
                 stats["micode_dpo_loaded"] += 1
 
+    # Stream 6: Rust compiler chimera DPO + DataEvolve pillar-synced DPO (fail-soft if missing)
+    for path, cap, cat, teacher, key in (
+        (rust_chimera_dpo_path, max_rust_chimera_dpo, "rust_compiler_chimera_dpo", "rust_chimera_judge", "rust_chimera_dpo_loaded"),
+        (pillar_synced_dpo_path, max_pillar_synced_dpo, "dataevolve_pillar_synced_dpo", "dataevolve_pillar", "pillar_synced_dpo_loaded"),
+    ):
+        if path.is_file():
+            rows: list[dict[str, Any]] = []
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rows.append(json.loads(s))
+                    except json.JSONDecodeError:
+                        continue
+            for obj in rows[:cap]:
+                did = str(obj.get("dedup_id") or _sha256_id(key, str(obj.get("prompt", ""))[:160], str(obj.get("chosen", ""))[:160]))
+                before = len(seen)
+                _add(
+                    str(obj.get("prompt") or ""),
+                    str(obj.get("chosen") or ""),
+                    str(obj.get("rejected") or ""),
+                    category=cat,
+                    teacher=teacher,
+                    source=path.name,
+                    dedup_id=did,
+                )
+                if len(seen) > before:
+                    stats[key] += 1
+
     # Stratified train / val split per category
     all_rows: list[dict[str, Any]] = []
     bucket_counts: dict[str, dict[str, int]] = {}
@@ -591,6 +631,8 @@ def run_self_test() -> dict[str, Any]:
             agy_dapo_path=tmp / "missing.jsonl",
             verifier_dpo_path=tmp / "missing_verifier.jsonl",
             micode_dpo_path=tmp / "missing_micode.jsonl",
+            rust_chimera_dpo_path=tmp / "missing_chimera.jsonl",
+            pillar_synced_dpo_path=tmp / "missing_pillar.jsonl",
         )
         assert m["total_pairs"] == 12, m
         assert m["stats"]["dual_review_loaded"] == 6, m
@@ -613,6 +655,8 @@ def run_self_test() -> dict[str, Any]:
             agy_dapo_path=tmp / "missing.jsonl",
             verifier_dpo_path=tmp / "missing_verifier.jsonl",
             micode_dpo_path=mc_path,
+            rust_chimera_dpo_path=tmp / "missing_chimera.jsonl",
+            pillar_synced_dpo_path=tmp / "missing_pillar.jsonl",
         )
         assert m2["stats"]["micode_dpo_loaded"] == 2, m2
         assert "real_repo_micode_dpo" in m2["buckets"], m2
