@@ -215,10 +215,18 @@ def wait_for_gpu0_ready(base_url: str = GPU0_URL, wait_s: int = 120) -> bool:
     return False
 
 
-def live_canary_probe(base_url: str = GPU0_URL, prompts: tuple[str, ...] = CANARY_PROMPTS) -> dict:
+def live_canary_probe(base_url: str = GPU0_URL, wait_s: int = 120) -> dict:
+    if not wait_for_gpu0_ready(base_url, wait_s=wait_s):
+        return {"ok": False, "wrong_acc": 1, "error": "gpu0_not_ready", "results": []}
     token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
+    checks = [
+        ("What is 17 * 23? Reply with only the integer.", "391"),
+        ("Solve 3x + 7 = 22 for x. Reply with only the integer.", "5"),
+        ("What is the derivative of x^2? Reply with only the derivative.", "2x"),
+        ("Return JSON with key ok set to true. Reply with only JSON.", "true"),
+    ]
     results: list[dict] = []
-    for prompt in prompts:
+    for prompt, expected in checks:
         try:
             req = urllib.request.Request(
                 f"{base_url}/v1/chat/completions",
@@ -230,12 +238,16 @@ def live_canary_probe(base_url: str = GPU0_URL, prompts: tuple[str, ...] = CANAR
                          "X-Fusen-Eval": "1"}, method="POST")
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-            ok = resp.status == 200 and bool(body.get("choices"))
-            results.append({"prompt": prompt, "ok": ok, "choices": len(body.get("choices") or [])})
+                status = resp.status
+            content = str((body.get("choices") or [{}])[0].get("message", {}).get("content", "")).lower()
+            ok = (status == 200 and expected in content)
+            results.append({"prompt": prompt, "expected": expected, "ok": ok, "content": content})
         except Exception as exc:
-            results.append({"prompt": prompt, "ok": False, "error": f"{type(exc).__name__}:{exc}"})
-    ok = bool(results) and all(r["ok"] for r in results)
-    return {"ok": ok, "wrong_acc": 0 if ok else 1, "results": results}
+            results.append({"prompt": prompt, "expected": expected, "ok": False,
+                            "error": f"{type(exc).__name__}:{exc}"})
+    passed = sum(1 for r in results if r["ok"])
+    return {"ok": passed == len(results), "passed": passed, "total": len(results),
+            "wrong_acc": len(results) - passed, "results": results}
 
 
 def _self_test() -> dict:
@@ -285,7 +297,7 @@ def _self_test() -> dict:
         assert cmd[0] == "docker" and DOCKER_IMAGE in cmd and f"device={GPU0_UUID}" in cmd
         assert capture_live_loras("http://127.0.0.1:1") == []
         assert reload_live_loras([("x", "/nope")], "http://127.0.0.1:1") == {"loaded": [], "failed": ["x"]}
-        assert live_canary_probe("http://127.0.0.1:1", prompts=("hi",))["wrong_acc"] == 1
+        assert live_canary_probe("http://127.0.0.1:1", wait_s=1)["wrong_acc"] == 1
         return {"ok": True, "cases": 9, "rollback_on_canary_fail": res2["rollback_triggered"],
                 "empty_manifest_fail_closed": (not empty_preflight["ok"])}
 
@@ -296,10 +308,44 @@ def main() -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--self-test", action="store_true")
     g.add_argument("--dry-run-live", action="store_true")
+    g.add_argument("--execute-live", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         print(json.dumps(_self_test(), indent=2))
         return 0
+    if args.execute_live:
+        import subprocess
+
+        saved_loras = capture_live_loras(GPU0_URL)
+
+        def stop_fn(c):
+            subprocess.run(["docker", "stop", "-t", "25", c], check=False, capture_output=True)
+
+        def start_fn(c):
+            if c == DEFAULT_V5_CONTAINER:
+                subprocess.run(["docker", "rm", "-f", c], check=False, capture_output=True)
+                subprocess.run(build_gpu0_v5_docker_cmd(c), check=True, capture_output=True)
+            else:
+                subprocess.run(["docker", "start", c], check=True, capture_output=True)
+
+        res = execute_gpu0_hotswap(
+            current_container=DEFAULT_CURRENT_CONTAINER,
+            candidate_container=DEFAULT_V5_CONTAINER,
+            candidate_artifact_dir=DEFAULT_V5_ARTIFACT_DIR,
+            stop_fn=stop_fn, start_fn=start_fn,
+            canary_fn=lambda: live_canary_probe(GPU0_URL, wait_s=120), dry_run=False)
+        wait_for_gpu0_ready(GPU0_URL, wait_s=90)
+        res["lora_reload"] = reload_live_loras(saved_loras, GPU0_URL)
+        res["generated_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            DEFAULT_CUTOVER_RECEIPT.parent.mkdir(parents=True, exist_ok=True)
+            tmp = DEFAULT_CUTOVER_RECEIPT.with_suffix(".tmp")
+            tmp.write_text(json.dumps(res, indent=2), encoding="utf-8")
+            os.replace(tmp, DEFAULT_CUTOVER_RECEIPT)
+        except OSError:
+            pass
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
     artifact = Path(os.environ.get("CERED_ACTIVE_ARTIFACT_DIR", str(DEFAULT_STAGED_CEREPACK_DIR)))
     preflight = validate_cerepack_staged(artifact)
     report = {"url": GPU0_URL, "gpu0_draining": is_gpu0_draining(DEFAULT_GPU0_DRAIN_FLAG),
