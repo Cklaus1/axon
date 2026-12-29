@@ -213,6 +213,33 @@ impl BuildTuning {
         }
     }
 
+    /// Like [`Self::cpu`], but for a *hosted* O2/O3 build with no explicit
+    /// `AXON_TARGET_CPU` override it defaults to the host CPU (so native
+    /// releases automatically use the host's SIMD features). Explicit
+    /// overrides (`native` or a named CPU) and the default `generic` at
+    /// O0/O1 fall back to [`Self::cpu`].
+    pub(crate) fn hosted_cpu(&self, opt: OptLevel) -> String {
+        if self.target_cpu.is_none() && matches!(opt, OptLevel::O2 | OptLevel::O3) {
+            return TargetMachine::get_host_cpu_name()
+                .to_str()
+                .unwrap_or("generic")
+                .to_string();
+        }
+        self.cpu()
+    }
+
+    /// Like [`Self::features`], but for a *hosted* O2/O3 build with no explicit
+    /// `AXON_TARGET_CPU` override it defaults to the host's feature string.
+    pub(crate) fn hosted_features(&self, opt: OptLevel) -> String {
+        if self.target_cpu.is_none() && matches!(opt, OptLevel::O2 | OptLevel::O3) {
+            return TargetMachine::get_host_cpu_features()
+                .to_str()
+                .unwrap_or("")
+                .to_string();
+        }
+        self.features()
+    }
+
     /// The feature string matching [`Self::cpu`]: the host's features for
     /// `native`, none otherwise.
     pub(crate) fn features(&self) -> String {
@@ -834,8 +861,8 @@ fn hosted_target_machine(
         let machine = target
             .create_target_machine(
                 &triple,
-                &tuning.cpu(),
-                &tuning.features(),
+                &tuning.hosted_cpu(opt),
+                &tuning.hosted_features(opt),
                 opt.backend(),
                 RelocMode::Default,
                 CodeModel::Default,
@@ -2655,6 +2682,37 @@ mod tuning_tests {
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| v.to_string())
         })
+    }
+
+    #[test]
+    fn hosted_o3_defaults_to_native_cpu_and_respects_generic_override() {
+        Target::initialize_native(&InitializationConfig::default()).unwrap();
+        let host = TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic").to_string();
+        let host_features = TargetMachine::get_host_cpu_features()
+            .to_str()
+            .unwrap_or("")
+            .to_string();
+        let t = tuning(&[]);
+        // O2 and O3 default to the host; O0/O1 (and size levels) stay generic.
+        assert_eq!(t.hosted_cpu(OptLevel::O2), host);
+        assert_eq!(t.hosted_cpu(OptLevel::O3), host);
+        assert_eq!(t.hosted_cpu(OptLevel::O0), "generic");
+        assert_eq!(t.hosted_cpu(OptLevel::O1), "generic");
+        assert_eq!(t.hosted_cpu(OptLevel::Os), "generic");
+        assert_eq!(t.hosted_cpu(OptLevel::Oz), "generic");
+        assert_eq!(t.hosted_features(OptLevel::O2), host_features);
+        assert_eq!(t.hosted_features(OptLevel::O3), host_features);
+        assert_eq!(t.hosted_features(OptLevel::O0), "");
+        assert_eq!(t.hosted_features(OptLevel::O1), "");
+        // Explicit overrides win at every level.
+        let g = tuning(&[("AXON_TARGET_CPU", "generic")]);
+        assert_eq!(g.hosted_cpu(OptLevel::O2), "generic");
+        assert_eq!(g.hosted_cpu(OptLevel::O3), "generic");
+        assert_eq!(g.hosted_features(OptLevel::O2), "");
+        assert_eq!(g.hosted_features(OptLevel::O3), "");
+        let named = tuning(&[("AXON_TARGET_CPU", "znver4")]);
+        assert_eq!(named.hosted_cpu(OptLevel::O3), "znver4");
+        assert_eq!(named.hosted_features(OptLevel::O3), "");
     }
 
     #[test]
