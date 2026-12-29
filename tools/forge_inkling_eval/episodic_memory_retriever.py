@@ -824,6 +824,25 @@ def preflight_lint_source(source_text: str, *, rules: list[dict] | None = None, 
             violations.append({"id": rule.get("id"), "domain": rule.get("domain"), "message": rule.get("message"), "pattern": rule.get("pattern")})
     return {"ok": len(violations) == 0, "violations": violations, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "wrong_acc": len(violations)}
 
+def audit_spec_redteam(spec_text: str) -> dict[str, Any]:
+    """Fast (<5 ms) deterministic red-team adversarial audit of an edit plan/spec.
+
+    Flags 4 high-frequency pre-code failure hazards before codegen starts.
+    """
+    t0 = time.perf_counter()
+    s = spec_text.strip()
+    s_low = s.lower()
+    findings: list[dict[str, Any]] = []
+    if re.search(r"(?:write|modify|overwrite|update)\s+\S*_baseline\.json", s_low):
+        findings.append({"kind": "baseline_mutation_risk", "detail": "spec writes/modifies a *_baseline.json (determinism hazard)"})
+    if re.search(r"fail open|default ok=true|default ok: true", s_low) and not re.search(r"fail closed|fail-closed|default ok=false", s_low):
+        findings.append({"kind": "fail_open_fallback_risk", "detail": "spec specifies a fail-open/default-ok=True fallback without fail-closed guard"})
+    if "--self-test" in s_low and not re.search(r"print|stdout|json", s_low):
+        findings.append({"kind": "silent_selftest_risk", "detail": "spec mentions --self-test without stdout/print/json output assertion"})
+    if re.search(r"\b(?:train|load)\b", s_low) and re.search(r"(\d+\s*(?:gb|mb))|weights|checkpoint", s_low) and not re.search(r"vram|cpu-only|cpu only|device\s*=", s_low):
+        findings.append({"kind": "unbounded_vram_risk", "detail": "spec trains/loads large weights without VRAM guard or CPU-only/device flag"})
+    return {"ok": len(findings) == 0, "findings": findings, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4), "wrong_acc": len(findings)}
+
 # --- CLI -------------------------------------------------------------------
 
 def _self_test() -> bool:
@@ -1026,6 +1045,21 @@ def _self_test() -> bool:
         if p.is_file():
             p.unlink()
     Path(tmp_dir).rmdir()
+    _p4 = preflight_lint_source("import subprocess; subprocess.run(cmd, shell=True)", context_tag="security")
+    assert _p4["ok"] is False
+
+    # --- Red-team spec audit (pre-code blueprint hazard check) ---
+    _bad_spec = "Step 2: Fail open and modify metrics_eval/_baseline.json to update expected values."
+    _bad_audit = audit_spec_redteam(_bad_spec)
+    assert _bad_audit["ok"] is False and len(_bad_audit["findings"]) >= 2, f"Bad spec should be flagged, got {_bad_audit}"
+    _clean_spec = "The `--self-test` prints a JSON report to stdout; runs on CPU-only device=cpu within VRAM budget."
+    _clean_audit = audit_spec_redteam(_clean_spec)
+    assert _clean_audit["ok"] is True and _clean_audit["wrong_acc"] == 0 and _clean_audit["elapsed_ms"] < 5.0
+    _ok_true_audit = audit_spec_redteam("fallback returns default ok=True on error")
+    assert _ok_true_audit["ok"] is False and any(f["kind"] == "fail_open_fallback_risk" for f in _ok_true_audit["findings"]), _ok_true_audit
+    _ok_false_audit = audit_spec_redteam("fallback returns default ok=False on error")
+    assert _ok_false_audit["ok"] is True and _ok_false_audit["wrong_acc"] == 0, _ok_false_audit
+
     return True
 
 
