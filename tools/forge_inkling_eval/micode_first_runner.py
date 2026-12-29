@@ -1525,7 +1525,7 @@ def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float 
     """Attempt-1 0-edit stall cut. High GPU-0 util means active decoding, not a stall,
     so never shrink below base on gpu0_util_pct."""
     _ = gpu0_util_pct
-    return min(120, max(75, int(effective_timeout_s) // 2))
+    return min(75, max(45, int(effective_timeout_s) // 3))
 
 
 def harvest_muse_tier15_win_dpo(
@@ -7109,10 +7109,10 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
 
     def test_attempt1_stall_cut_tightens_on_saturated_gpu0(self) -> None:
-        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 120)
-        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 120)
-        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 120)
-        self.assertEqual(compute_attempt1_stall_cut_s(120, 99.0), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(120, 99.0), 45)
 
     def test_infer_target_files_and_anchor_context(self) -> None:
         with tempfile.TemporaryDirectory() as td:
