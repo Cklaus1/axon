@@ -49,6 +49,8 @@ class MoMRuntime:
     BANK_AXON = "mom.qwen--qwen4-35b-a3b.bank.axon_blueprint"
     BANK_PHYS = "mom.qwen--qwen4-35b-a3b.bank.six_primitive_world_sim"
     BANK_HUMAN = "mom.qwen--qwen4-35b-a3b.bank.human_edge"
+    BANK_CYBER_CHIMERA = "mom.cyber.chimera_superbank_v2"
+    BANK_CYBER_V1 = "mom.cyber.chimera_red_blue_v1"
 
     def __init__(
         self,
@@ -220,6 +222,14 @@ class MoMRuntime:
 
     def route_domain_to_bank(self, domain: str) -> str:
         d = domain.lower()
+        if any(k in d for k in ("cyber", "security", "cwe", "cve", "vuln", "secbench",
+                                 "ipi", "decompile", "exploit", "redblue", "audit",
+                                 "triage", "patch_synthesis", "fp_critic")):
+            if self.registry.active_version(self.BANK_CYBER_CHIMERA) is not None:
+                return self.BANK_CYBER_CHIMERA
+            if self.registry.active_version(self.BANK_CYBER_V1) is not None:
+                return self.BANK_CYBER_V1
+            return self.BANK_HOT
         if any(k in d for k in ("code", "coding", "python", "rust", "c++")):
             return self.BANK_HOT
         if any(k in d for k in ("proof", "math", "theorem", "lean")):

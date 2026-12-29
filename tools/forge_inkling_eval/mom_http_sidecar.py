@@ -63,8 +63,22 @@ _STRATEGIC_DOMAIN_KEYWORDS = (
 )
 
 
+_CYBER_DOMAIN_KEYWORDS = ("cyber", "security", "cwe", "cve", "vuln", "secbench",
+                         "ipi", "decompile", "exploit", "redblue", "audit", "triage")
+_CYBER_NICHE_MAP: Dict[str, Dict[str, str]] = {
+    "vuln_detection": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "hunter"},
+    "fp_critic_verify": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "verifier"},
+    "patch_synthesis": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "fixer"},
+    "binary_decompile": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "decompile_organ"},
+    "ipi_defense": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "ipi_defender"},
+    "formal_exploit_proof": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "prover_organ"},
+    "web_gui_surface": {"bank": "mom.cyber.chimera_superbank_v2", "fallback_bank": "mom.cyber.chimera_red_blue_v1", "lora_role": "gui_organ"},
+}
+
 def _recommended_bank_for(domain: str, chosen_family: str) -> str:
     dom_l = domain.lower()
+    if any(k in dom_l for k in _CYBER_DOMAIN_KEYWORDS):
+        return "mom.cyber.chimera_superbank_v2"
     if any(k in dom_l for k in _STRATEGIC_DOMAIN_KEYWORDS):
         return "mom.cereworld.bank.strategic_planning_hadamard64"
     return _FAMILY_TO_BANK.get(chosen_family, "mom.chimera_suite.coding_8l_20e_hadamard64")
@@ -85,6 +99,35 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     "wrong_acc": 0,
                     "core_load_count": rt.core_load_count,
                     "active_bank": rt.active_bank,
+                })
+            elif self.path == "/v1/cyber/chimera/status":
+                telemetry_dir = Path("/var/lib/axon-forge/telemetry")
+                manifest: Dict[str, Any] = {}
+                mf_path = telemetry_dir / "AXON_CYBER_V5_HYBRID_MOM_MANIFEST.json"
+                if mf_path.is_file():
+                    try:
+                        manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        manifest = {}
+                report: Dict[str, Any] = {}
+                rp_path = telemetry_dir / "CYBER_CHIMERA_MOM_REPORT.json"
+                if rp_path.is_file():
+                    try:
+                        report = json.loads(rp_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        report = {}
+                active_banks: Dict[str, Any] = {}
+                for _bk in ("mom.cyber.chimera_superbank_v2", "mom.cyber.chimera_red_blue_v1"):
+                    v = rt.registry.active_version(_bk)
+                    active_banks[_bk] = v if v is not None else False
+                self._respond_json(200, {
+                    "ok": True,
+                    "wrong_acc": 0,
+                    "cuda_allocated_bytes": 0,
+                    "manifest": manifest,
+                    "smelt_v2": report.get("smelt_v2", {}),
+                    "live_grpo_intake": report.get("live_grpo_intake", {}),
+                    "active_banks": active_banks,
                 })
             elif self.path == "/v1/mom/status":
                 rust_lib = rt._load_rust_int4_gemv_lib()
@@ -155,6 +198,57 @@ class SidecarHandler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._respond_json(400, {"error": "payload_must_be_object"})
+            return
+
+        if self.path == "/v1/cyber/chimera/route":
+            niche = str(payload.get("niche", "")).strip().lower()
+            query = str(payload.get("query", "")).strip().lower()
+            hotswap = bool(payload.get("hotswap", False))
+            if niche not in _CYBER_NICHE_MAP:
+                kw_map = {
+                    "vuln_detection": ("cwe", "cve", "vuln", "secbench", "sast", "audit", "triage"),
+                    "fp_critic_verify": ("fp_critic", "false positive", "verify", "sanitizer", "repro"),
+                    "patch_synthesis": ("patch", "fix", "remediation", "diff"),
+                    "binary_decompile": ("decompile", "binary", "elf", "ghidra", "asm", "disasm"),
+                    "ipi_defense": ("ipi", "prompt injection", "guardrail"),
+                    "formal_exploit_proof": ("formal", "proof", "smt", "lean", "z3"),
+                    "web_gui_surface": ("gui", "web", "html", "browser", "xss"),
+                }
+                resolved_niche = "vuln_detection"
+                for _n, _kws in kw_map.items():
+                    if any(k in query or k in niche for k in _kws):
+                        resolved_niche = _n
+                        break
+                niche = resolved_niche
+            entry = _CYBER_NICHE_MAP[niche]
+            manifest_doc: Dict[str, Any] = {}
+            mf_path = Path("/var/lib/axon-forge/telemetry/AXON_CYBER_V5_HYBRID_MOM_MANIFEST.json")
+            if mf_path.is_file():
+                try:
+                    manifest_doc = json.loads(mf_path.read_text(encoding="utf-8"))
+                except Exception:
+                    manifest_doc = {}
+            active_base = str(manifest_doc.get("active_base") or "v3_5_cyber_grpo_v17")
+            routing_policy = str(manifest_doc.get("routing_policy") or "v5_core_with_lazy_cyber_decompile_organs")
+            with lock:
+                bank = entry["bank"]
+                if rt.registry.active_version(bank) is None and rt.registry.active_version(entry["fallback_bank"]) is not None:
+                    bank = entry["fallback_bank"]
+                hotswap_result = rt.hotswap_bank(bank) if hotswap else None
+            self._respond_json(200, {
+                "ok": True,
+                "wrong_acc": 0,
+                "cuda_allocated_bytes": 0,
+                "niche": niche,
+                "bank": bank,
+                "lora_role": entry["lora_role"],
+                "active_base": active_base,
+                "routing_policy": routing_policy,
+                "decompile_organ_ready": bool(manifest_doc.get("decompile_organ_ready", False)),
+                "cyber_chimera_v2_ready": bool(manifest_doc.get("cyber_chimera_v2_ready", False)),
+                "migration_decision": str((manifest_doc.get("migration_gate") or {}).get("decision") or "HOLD_ON_V35"),
+                "hotswap_result": hotswap_result,
+            })
             return
 
         if self.path == "/v1/cerestrat/decide":

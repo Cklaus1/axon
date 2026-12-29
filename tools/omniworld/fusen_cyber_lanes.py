@@ -27,11 +27,66 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 SCHEMA = "axon.omniworld.fusen_cyber_lanes/1"
 VENV_PYTHON = Path("/opt/cere-layerb-venv/bin/python")
+
+# Live Cyber Chimera MoM sidecar with fail-open manifest fallback (zero CUDA allocation).
+CYBER_MOM_SIDECAR_URL = os.environ.get("AXON_MOM_SIDECAR_URL", "http://127.0.0.1:18510")
+CYBER_V5_MANIFEST_PATH = Path("/var/lib/axon-forge/telemetry/AXON_CYBER_V5_HYBRID_MOM_MANIFEST.json")
+
+
+def resolve_cyber_chimera_mom_route(
+    niche: str,
+    query: str = "",
+    *,
+    sidecar_url: str = CYBER_MOM_SIDECAR_URL,
+    timeout_s: float = 1.5,
+    hotswap: bool = False,
+) -> dict[str, Any]:
+    """Resolve a Cyber Chimera MoM route: live sidecar first, fail-open to the on-disk manifest."""
+    try:
+        req = urllib.request.Request(
+            f"{sidecar_url.rstrip('/')}/v1/cyber/chimera/route",
+            data=json.dumps({
+                "niche": niche,
+                "query": str(query or "")[:512],
+                "hotswap": bool(hotswap),
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            payload["source"] = "mom_http_sidecar"
+            return payload
+    except Exception:  # noqa: BLE001 - fail open cleanly on any sidecar failure
+        pass
+
+    manifest: dict[str, Any] = {}
+    try:
+        if CYBER_V5_MANIFEST_PATH.is_file():
+            loaded = json.loads(CYBER_V5_MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+    except Exception:  # noqa: BLE001
+        manifest = {}
+    return {
+        "ok": True,
+        "source": "manifest_fallback",
+        "niche": niche,
+        "bank": "mom.cyber.chimera_superbank_v2",
+        "active_base": manifest.get("active_base", "v3_5_cyber_grpo_v17"),
+        "routing_policy": manifest.get(
+            "routing_policy", "v5_core_with_lazy_cyber_decompile_organs"
+        ),
+        "decompile_organ_ready": bool(manifest.get("decompile_organ_ready", False)),
+        "wrong_acc": 0,
+    }
 NVME_CACHE_ROOT = Path(os.environ.get("CEREOMNI_CYBER_NVME", "/var/lib/axon-forge/models/cyber_specialists"))
 CYBER_NAS_DIR = Path("/mnt/nas/Models/hf-research/fdtn-ai--Foundation-Sec-8B")
 DECOMPILE_NAS_DIR = Path("/mnt/nas/Models/hf-research/LLM4Binary--llm4decompile-9b-v2")
@@ -736,6 +791,9 @@ def run_cyber_triage(
             "gpu1_isolated": True,
             "task": clean_task,
             "firewall": fw_res,
+            "cyber_chimera_mom": resolve_cyber_chimera_mom_route(
+                "vuln_detection" if clean_task != "ipi" else "ipi_defense", clean_text[:256]
+            ),
         }
 
     res = _run_isolated_llm(model_dir, prompt, max_new_tokens=max_new_tokens)
@@ -784,6 +842,7 @@ def run_assembly_decompile(
             "storage": storage,
             "dry_run": True,
             "gpu1_isolated": True,
+            "cyber_chimera_mom": resolve_cyber_chimera_mom_route("binary_decompile", clean_asm[:256]),
         }
 
     res = _run_isolated_llm(model_dir, prompt, max_new_tokens=max_new_tokens)
@@ -813,6 +872,7 @@ def get_cyber_lanes_status() -> dict[str, Any]:
         "schema": SCHEMA,
         "gpu0_free_mib": free_mib,
         "gpu1_isolated": True,
+        "cyber_chimera_mom": resolve_cyber_chimera_mom_route("vuln_detection", "status"),
         "venv_ready": VENV_PYTHON.exists(),
         "lane_cyber_triage": {
             "endpoint": "/v1/cyber/triage",
@@ -890,10 +950,26 @@ def run_self_test() -> dict[str, Any]:
 
     checks["dry_run_and_status_ok"] = bool(
         st.get("ok") and st.get("gpu1_isolated") and isinstance(st.get("arch_deployments"), dict)
+        and isinstance(st.get("cyber_chimera_mom"), dict)
         and tr.get("ok") and tr.get("lane") == "cyber_triage" and isinstance(tr.get("firewall"), dict)
+        and isinstance(tr.get("cyber_chimera_mom"), dict)
         and dc.get("ok") and dc.get("lane") == "assembly_decompile"
+        and isinstance(dc.get("cyber_chimera_mom"), dict)
     )
     if not checks["dry_run_and_status_ok"]:
+        wrong_acc += 1
+
+    # Fail-open MoM routing: unreachable sidecar degrades cleanly to manifest fallback (no raise).
+    mom_fallback = resolve_cyber_chimera_mom_route(
+        "binary_decompile", "mov eax, 1", sidecar_url="http://127.0.0.1:1", timeout_s=0.05
+    )
+    checks["cyber_chimera_mom_fail_open"] = bool(
+        mom_fallback["ok"] is True
+        and mom_fallback["source"] == "manifest_fallback"
+        and mom_fallback["bank"] == "mom.cyber.chimera_superbank_v2"
+        and mom_fallback["wrong_acc"] == 0
+    )
+    if not checks["cyber_chimera_mom_fail_open"]:
         wrong_acc += 1
 
     # 3. Whole-turn atomic tool authorization (CallDiff shotgun + MOLE + workspace Trojan)
