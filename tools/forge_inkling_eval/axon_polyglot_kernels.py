@@ -1041,6 +1041,61 @@ def neural_ir_eval_batch_native(
     return out_vals, ret, meta_info
 
 
+_HADAMARD64_INT4_GEMV_SRC = """
+def hadamard64_int4_gemv_kernel(q_vals: list[int], scales: list[float], x_vec: list[float], out_y: list[float], n_rows: int, n_cols: int) -> int:
+    if n_cols % 64 != 0:
+        return -1
+    n_groups = n_cols // 64
+    r: int = 0
+    while r < n_rows:
+        acc = 0.0
+        g = 0
+        while g < n_groups:
+            s = scales[r * n_groups + g]
+            inner = 0.0
+            j = 0
+            while j < 64:
+                idx = r * n_cols + g * 64 + j
+                inner = inner + float(q_vals[idx]) * x_vec[g * 64 + j]
+                j = j + 1
+            acc = acc + s * inner
+            g = g + 1
+        out_y[r] = acc
+        r = r + 1
+    return 0
+"""
+
+
+def hadamard64_int4_gemv_native(
+    q_vals: list[int],
+    scales: list[float],
+    x_vec: list[float],
+    n_rows: int,
+    n_cols: int,
+    *,
+    cache_dir: Path = DEFAULT_SO_CACHE,
+    emit_ptx: bool = True,
+) -> tuple[list[float], dict[str, Any]]:
+    lib, meta_info = compile_python_kernel_so("hadamard64_int4_gemv", _HADAMARD64_INT4_GEMV_SRC, cache_dir, emit_ptx=emit_ptx)
+    fn = lib.hadamard64_int4_gemv_kernel
+    fn.argtypes = [
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int64,
+        ctypes.c_int64,
+    ]
+    fn.restype = ctypes.c_int64
+    c_q = (ctypes.c_int64 * max(1, len(q_vals)))(*(q_vals or [0]))
+    c_s = (ctypes.c_double * max(1, len(scales)))(*(scales or [0.0]))
+    c_x = (ctypes.c_double * max(1, len(x_vec)))(*(x_vec or [0.0]))
+    c_out = (ctypes.c_double * max(1, int(n_rows)))()
+    ret = int(fn(c_q, c_s, c_x, c_out, int(n_rows), int(n_cols)))
+    out_y = [float(c_out[i]) for i in range(int(n_rows))] if ret == 0 else []
+    return out_y, meta_info
+
+
 # ---------------------------------------------------------------------------
 # Verification & Live Benchmark Suite
 # ---------------------------------------------------------------------------
@@ -1321,6 +1376,37 @@ def _run_suite(*, live: bool) -> dict[str, Any]:
             "bit_exact_parity": True,
             "overflow_sentinel_ok": True,
             "ptx_valid": bool(meta7["ptx_valid"]),
+            "wrong_acc": 0,
+        }
+
+        # 8. Hadamard-64 INT4 Group-Dequant GEMV (CereWorld v5 banks, AVX-512 + Blackwell sm_120)
+        import random as _rnd8
+        _rng8 = _rnd8.Random(86633)
+        n_rows_8, n_cols_8 = 64, 256
+        q_vals_8 = [_rng8.randint(-8, 7) for _ in range(n_rows_8 * n_cols_8)]
+        scales_8 = [round(_rng8.random(), 6) for _ in range(n_rows_8 * (n_cols_8 // 64))]
+        x_vec_8 = [round(_rng8.uniform(-1.0, 1.0), 6) for _ in range(n_cols_8)]
+        out_py_8 = [0.0] * n_rows_8
+        for r in range(n_rows_8):
+            acc = 0.0
+            for g in range(n_cols_8 // 64):
+                s = scales_8[r * (n_cols_8 // 64) + g]
+                inner = 0.0
+                for j in range(64):
+                    inner += float(q_vals_8[r * n_cols_8 + g * 64 + j]) * x_vec_8[g * 64 + j]
+                acc += s * inner
+            out_py_8[r] = acc
+        # Warm-compile then bench native
+        hadamard64_int4_gemv_native(q_vals_8, scales_8, x_vec_8, n_rows_8, n_cols_8, cache_dir=cdir, emit_ptx=True)
+        out_nat_8, meta_8 = hadamard64_int4_gemv_native(q_vals_8, scales_8, x_vec_8, n_rows_8, n_cols_8, cache_dir=cdir, emit_ptx=True)
+        max_err_8 = max(abs(out_py_8[i] - out_nat_8[i]) for i in range(n_rows_8)) if n_rows_8 else 0.0
+        assert max_err_8 < 1e-6, f"hadamard64_int4_gemv max abs err {max_err_8}"
+        assert bool(meta_8.get("ptx_valid", False))
+        results["hadamard64_int4_gemv"] = {
+            "n_rows": n_rows_8,
+            "n_cols": n_cols_8,
+            "max_abs_err": round(max_err_8, 9),
+            "ptx_valid": bool(meta_8.get("ptx_valid", False)),
             "wrong_acc": 0,
         }
 
