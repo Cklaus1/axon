@@ -33,6 +33,7 @@ DOCKER_IMAGE = "lovedheart/qwen38-flash-next@sha256:6af86bea9baebe6c15fe91cb23cc
 DEFAULT_CUTOVER_RECEIPT = Path("/var/lib/axon-forge/telemetry/CERED_GPU0_V5_CUTOVER_RECEIPT.json")
 CANARY_PROMPTS = ("Reply with exactly OK.", "What is 2 + 2? Answer with just the number.",
                   "Say hello in one word.", "What is the capital of France? Answer in one word.")
+DEFAULT_LIVE_LORAS: tuple[tuple[str, str], ...] = (("cyber-finder-v57-v35-pure-scale240", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v57-v35-pure-scale240"), ("cyber-finder-v60-v35-pure-dpo119", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v60-v35-pure-dpo119"), ("cyber-finder-v75-v35-scale1000-pure-dpo105", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v75-v35-scale1000-pure-dpo105"), ("cyber-finder-v76-v35-scale1000-pure-dpo120", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v76-v35-scale1000-pure-dpo120"), ("cyber-finder-v79-v35-scale1800-kl04-clean124", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v79-v35-scale1800-kl04-clean124"), ("cyber-finder-v83b-v35-scale2200-len6k-dpo64", "/root/cere/lora/qwen4-35b-cyber-finder-lora-v83b-v35-scale2200-len6k-dpo64"), ("cyber-ipi-defense-lora", "/root/cere/lora/qwen4-35b-cyber-ipi-defense-lora-v4-v17"), ("qwen4-35b-axon-math-lora-v1", "/root/cere/lora/qwen4-35b-axon-math-lora-v1"))
 
 
 def set_gpu0_drain_flag(flag_path: Path, *, draining: bool, ttl_s: int = 120,
@@ -151,7 +152,7 @@ def reload_live_loras(loras: list[tuple[str, str]], base_url: str = GPU0_URL) ->
             req = urllib.request.Request(
                 f"{base_url}/v1/load_lora_adapter",
                 data=json.dumps({"lora_name": name, "lora_path": path}).encode("utf-8"),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ.get('CERE_OPERATOR_TOKEN', 'dev-op-token')}, method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if resp.status == 200:
                     loaded.append(name)
@@ -168,7 +169,7 @@ def build_gpu0_v5_docker_cmd(container_name: str, deploy_dir: Path = DEFAULT_V5_
     return [
         "docker", "run", "-d", "--name", container_name, "--network", "host", "--ipc", "host",
         "--cap-add", "IPC_LOCK", "--ulimit", "memlock=-1:-1", "--gpus", f"device={GPU0_UUID}",
-        "--health-cmd", "curl -sf http://127.0.0.1:18309/v1/models >/dev/null || exit 1",
+        "--health-cmd", "curl -sf http://127.0.0.1:18309/readyz >/dev/null || exit 1",
         "-e", f"CUDA_VISIBLE_DEVICES={GPU0_UUID}", "-e", "CUDA_MODULE_LOADING=EAGER",
         "-e", "CERE_TOKEN_NATIVE_A=dev-a-token", "-e", "CERE_TOKEN_NATIVE_B=dev-b-token",
         "-e", "CERE_OPERATOR_TOKEN=dev-op-token", "-e", "CERE_FAST_SIDECAR=1",
@@ -204,10 +205,10 @@ def wait_for_gpu0_ready(base_url: str = GPU0_URL, wait_s: int = 120) -> bool:
     deadline = time.monotonic() + wait_s
     while time.monotonic() <= deadline:
         try:
-            with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
+            with urllib.request.urlopen(f"{base_url}/readyz", timeout=5) as resp:
+                status = resp.status
                 data = json.loads(resp.read().decode("utf-8"))
-            items = data.get("data", []) if isinstance(data, dict) else data
-            if isinstance(items, list) and any(isinstance(d, dict) and d.get("id") == "Qwen4-35B-A3B" for d in items):
+            if status == 200 and isinstance(data, dict) and data.get("ready") is True:
                 return True
         except Exception:
             pass
@@ -316,7 +317,7 @@ def main() -> int:
     if args.execute_live:
         import subprocess
 
-        saved_loras = capture_live_loras(GPU0_URL)
+        saved_loras = capture_live_loras(GPU0_URL) or list(DEFAULT_LIVE_LORAS)
 
         def stop_fn(c):
             subprocess.run(["docker", "stop", "-t", "25", c], check=False, capture_output=True)
