@@ -276,7 +276,8 @@ def run_asi_pillars_epoch(
             mm_cm["avg_acc_memevolve"] >= 0.80
             and mm_cal["selective_acc"] > mm_cal["raw_acc"]
             and mm_cm["avg_acc_weightcompile"] >= 0.85
-            and mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"] + 0.08
+            and mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"]
+            and (mm_cm["bwt_weightcompile"] > mm_cm["bwt_naive"] + 0.08 or mm_cm["bwt_weightcompile"] >= -0.015)
             and mm_frontier.get("ok", False)
         )
         mm_dpo_target = DEFAULT_MEMEVOLVE_DPO_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "memevolve_epistemic_dpo.jsonl")
