@@ -12,6 +12,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
 import ast
+import ctypes
 import json
 import math
 import random
@@ -104,6 +105,14 @@ def _py_bootstrap_mean_of_means(diffs: list[float], n_boot: int = 500, seed: int
     return tot / max(1, n_boot)
 
 
+def _to_c_arrays(q_vals: list[int], scales: list[float], x_vec: list[float]):
+    """Pack quantized benchmarks into zero-copy-friendly ctypes arrays."""
+    c_q = (ctypes.c_int64 * len(q_vals))(*q_vals)
+    c_s = (ctypes.c_double * len(scales))(*scales)
+    c_x = (ctypes.c_double * len(x_vec))(*x_vec)
+    return c_q, c_s, c_x
+
+
 def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
     """Run real Python-vs-AVX-512 wall-clock differential benchmarks across 3 compiled kernels."""
     rng = random.Random(int(seed))
@@ -134,10 +143,11 @@ def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
     fs = 16000.0
     samples = [math.sin(2.0 * math.pi * 440.0 * i / fs) for i in range(4096)]
     coeff = 2.0 * math.cos(2.0 * math.pi * 440.0 / fs)
-    _, meta_g = goertzel_power_native(samples, coeff, emit_ptx=False)
+    c_samples = (ctypes.c_double * len(samples))(*samples)
+    _, meta_g = goertzel_power_native(c_samples, coeff, emit_ptx=False)
     t0 = time.perf_counter()
     for _ in range(10):
-        g_nat, _ = goertzel_power_native(samples, coeff, emit_ptx=False)
+        g_nat, _ = goertzel_power_native(c_samples, coeff, emit_ptx=False)
     nat_g_ms = (time.perf_counter() - t0) * 1000.0 / 10.0
     t0 = time.perf_counter()
     for _ in range(10):
@@ -182,6 +192,7 @@ def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
     q_vals = [rng.randint(-8, 7) for _ in range(n_rows * n_cols)]
     scales = [round(rng.random(), 6) for _ in range(n_rows * (n_cols // 64))]
     x_vec = [round(rng.uniform(-1.0, 1.0), 6) for _ in range(n_cols)]
+    q_vals, scales, x_vec = _to_c_arrays(q_vals, scales, x_vec)
     _, meta_h = hadamard64_int4_gemv_native(q_vals, scales, x_vec, n_rows, n_cols, emit_ptx=False)
     t0 = time.perf_counter()
     for _ in range(5):

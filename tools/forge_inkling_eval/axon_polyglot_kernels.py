@@ -802,9 +802,12 @@ def goertzel_power_native(
     fn = lib.goertzel_power
     fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_double]
     fn.restype = ctypes.c_double
-    n = len(samples)
-    c_s = (ctypes.c_double * n)(*samples)
-    return float(fn(c_s, n, float(coeff))), meta_info
+    if isinstance(samples, ctypes.Array) and samples._type_ is ctypes.c_double:
+        c_s = samples
+    else:
+        n = len(samples)
+        c_s = (ctypes.c_double * n)(*samples)
+    return float(fn(c_s, len(samples) if not isinstance(samples, ctypes.Array) else len(samples), float(coeff))), meta_info
 
 
 # ---------------------------------------------------------------------------
@@ -1087,9 +1090,18 @@ def hadamard64_int4_gemv_native(
         ctypes.c_int64,
     ]
     fn.restype = ctypes.c_int64
-    c_q = (ctypes.c_int64 * max(1, len(q_vals)))(*(q_vals or [0]))
-    c_s = (ctypes.c_double * max(1, len(scales)))(*(scales or [0.0]))
-    c_x = (ctypes.c_double * max(1, len(x_vec)))(*(x_vec or [0.0]))
+    if isinstance(q_vals, ctypes.Array) and q_vals._type_ is ctypes.c_int64:
+        c_q = q_vals
+    else:
+        c_q = (ctypes.c_int64 * max(1, len(q_vals)))(*(q_vals or [0]))
+    if isinstance(scales, ctypes.Array) and scales._type_ is ctypes.c_double:
+        c_s = scales
+    else:
+        c_s = (ctypes.c_double * max(1, len(scales)))(*(scales or [0.0]))
+    if isinstance(x_vec, ctypes.Array) and x_vec._type_ is ctypes.c_double:
+        c_x = x_vec
+    else:
+        c_x = (ctypes.c_double * max(1, len(x_vec)))(*(x_vec or [0.0]))
     c_out = (ctypes.c_double * max(1, int(n_rows)))()
     ret = int(fn(c_q, c_s, c_x, c_out, int(n_rows), int(n_cols)))
     out_y = [float(c_out[i]) for i in range(int(n_rows))] if ret == 0 else []
