@@ -293,11 +293,11 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
 
     id_tr_x, id_tr_y = gen_id(400, seed)
     id_val_x, id_val_y = gen_id(120, seed + 1)
-    test_id_x, test_id_y = gen_id(80, seed + 2)
-    test_ood_x, test_ood_y = gen_ood(80, seed + 3)
+    test_id_x, test_id_y = gen_id(400, seed + 2)
+    test_ood_x, test_ood_y = gen_ood(400, seed + 3)
     # Disjoint calibration validation set: mixed ID (new seed) + OOD, never overlapping train/test.
-    cal_val_x, cal_val_y = gen_id(400, seed + 7)
-    cal_ood_x, cal_ood_y = gen_ood(400, seed + 11)
+    cal_val_x, cal_val_y = gen_id(600, seed + 7)
+    cal_ood_x, cal_ood_y = gen_ood(600, seed + 11)
     cal_val_x = cal_val_x + cal_ood_x
     cal_val_y = cal_val_y + cal_ood_y
 
@@ -755,6 +755,9 @@ def register_memevolve_module(registry_db: Path, summary: dict[str, Any]) -> Non
 def run_self_test() -> Dict[str, Any]:
     """Run CPU-only hermetic self-test over continual memory bench + epistemic calibration + registry."""
     assert not torch.cuda.is_available(), "Self-test requires CPU-only device"
+    for _s in (42, 137, 999, 54321):
+        _c = run_epistemic_calibration_bench(_s)
+        assert _c["calibration_validated"] is True, f"Calibration bench failed at seed {_s}"
     with tempfile.TemporaryDirectory() as td:
         db_path = Path(td) / "reg.sqlite"
         b1 = run_continual_memory_bench(seed=42)
