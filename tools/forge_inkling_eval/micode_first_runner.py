@@ -2114,12 +2114,20 @@ def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', ver
                 'Keep modules focused, avoid .unwrap() in non-test code, '
                 'and run cargo check/test after edits.'
             )
-        return (
+        base_hint = (
             '[CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT] '
             '1) Write interface + safety-guard skeleton (<=120 LOC) and run py_compile. '
             '2) Add verified functional blocks (<=150 LOC each) and run py_compile. '
             '3) Run --self-test before exiting.'
         )
+        try:
+            from cereworld_runtime_stack_opt import PlanDecomposer
+            steps = PlanDecomposer.decompose(prompt)
+            if steps and any(s.get('target_file', 'primary_module.py') != 'primary_module.py' for s in steps):
+                base_hint += ' [PLAN] ' + ' -> '.join(f"{s['step_idx'] + 1}:{s['target_file']}" for s in steps)
+        except Exception:
+            pass
+        return base_hint
     return ''
 
 
@@ -6371,6 +6379,20 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         # Backward compat: calling without domain/verify_cmd still returns Python hint
         hint4 = _greenfield_bounded_hint('greenfield_large', 'Build a new module')
         self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint4)
+
+    def test_greenfield_plan_decomposer_and_best_of_2(self) -> None:
+        """PlanDecomposer wiring in _greenfield_bounded_hint and DualLaneBestOf2Selector."""
+        hint = _greenfield_bounded_hint('greenfield_large', 'Update tools/foo.py and tools/bar.py')
+        self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint)
+        self.assertIn('[PLAN]', hint)
+        self.assertIn('tools/foo.py', hint)
+        self.assertIn('tools/bar.py', hint)
+        cand_a = {'id': 'a', 'lane': 'gpu0', 'ast_ok': False, 'verify_ok': False, 'wrong_acc': 1, 'l39_critic_prob': 0.99}
+        cand_b = {'id': 'b', 'lane': 'gpu1', 'ast_ok': True, 'verify_ok': True, 'wrong_acc': 0, 'l39_critic_prob': 0.85}
+        result = decompose_and_select_best_of_2('Edit tools/foo.py and tools/bar.py', None, cand_a, cand_b)
+        self.assertEqual(len(result['plan_steps']), 2)
+        self.assertEqual(result['selection']['winner_id'], 'b')
+        self.assertTrue(result['selection']['hard_gate_passed'])
 
     def test_rust_greenfield_timeout_floor_180s(self) -> None:
         """Rust greenfield_large tasks get effective_timeout_s >= 180s (cargo build starvation fix)."""
