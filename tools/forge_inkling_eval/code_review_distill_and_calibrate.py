@@ -99,11 +99,23 @@ def _load_window(history_path: Path, window: int) -> list[dict[str, Any]]:
         p, l39 = _extract_prob(rec)
         if p is None:
             continue
+        meta = rec.get("archevolve_prm_meta")
+        arch_p = (
+            min(1.0, max(0.0, float(meta["prob"])))
+            if isinstance(meta, dict) and _is_float(meta.get("prob"))
+            else None
+        )
+        l39_live = bool(isinstance(meta, dict) and meta.get("l39_hidden_source") == "live_l39_hidden")
+        lv = rec.get("local_verdict")
+        local_s = 1.0 if lv == "APPROVE" else (0.4 if lv == "WARN" else (0.0 if lv == "CHANGES_REQUESTED" else None))
         rows.append(
             {
                 "label": 1 if rec["neon_verdict"] == "APPROVE" else 0,
                 "p": p,
                 "l39": l39,
+                "l39_live": l39_live,
+                "arch_p": arch_p,
+                "local_s": local_s,
                 "rec": rec,
             }
         )
@@ -195,16 +207,43 @@ def recalibrate_small_reviewer(
         }
     raw_pairs = [(r["p"], r["label"]) for r in rows]
     raw_auc, raw_ece = _roc_auc(raw_pairs), _ece(raw_pairs)
-    best: tuple[float, float, float, float] | None = None
+    live_l39_pairs = [(r["l39"], r["label"]) for r in rows if r["l39"] is not None and r.get("l39_live")]
+    l39_live_auc: float | None = None
+    if len(live_l39_pairs) >= 10 and len({y for _, y in live_l39_pairs}) == 2:
+        l39_live_auc = round(_roc_auc(live_l39_pairs), 6)
+    l39_shift_detected = bool(l39_live_auc is not None and l39_live_auc < 0.58)
+    l39_grid = (0.0,) if l39_shift_detected else L39_WEIGHTS
+    signal_grids = (
+        (1.0, 0.0, 0.0),
+        (0.5, 0.5, 0.0),
+        (0.4, 0.3, 0.3),
+        (0.2, 0.4, 0.4),
+        (0.0, 0.5, 0.5),
+    )
+
+    def _blend_row(r: dict[str, Any], sw: tuple[float, float, float]) -> float:
+        wp, wa, wl = sw
+        num = wp * r["p"]
+        den = wp
+        if wa > 0.0 and r.get("arch_p") is not None:
+            num += wa * float(r["arch_p"])
+            den += wa
+        if wl > 0.0 and r.get("local_s") is not None:
+            num += wl * float(r["local_s"])
+            den += wl
+        return num / den if den > 0.0 else r["p"]
+
+    best: tuple[float, float, float, float, tuple[float, float, float]] | None = None
     best_pairs = raw_pairs
-    for temp in TEMPERATURES:
-        for w in L39_WEIGHTS:
-            pairs = [(_apply_temp(_fuse(r["p"], r["l39"], w), temp), r["label"]) for r in rows]
-            key = (_roc_auc(pairs), -_ece(pairs), temp, w)
-            if best is None or key[:2] > best[:2]:
-                best, best_pairs = key, pairs
+    for sw in signal_grids:
+        for temp in TEMPERATURES:
+            for w in l39_grid:
+                pairs = [(_apply_temp(_fuse(_blend_row(r, sw), r["l39"], w), temp), r["label"]) for r in rows]
+                key = (_roc_auc(pairs), -_ece(pairs), temp, w, sw)
+                if best is None or key[:2] > best[:2]:
+                    best, best_pairs = key, pairs
     assert best is not None
-    fused_auc, neg_ece, best_temp, best_w = best
+    fused_auc, neg_ece, best_temp, best_w, best_sw = best
     safe_thr = _safe_threshold(best_pairs)
     negatives = [p for p, y in best_pairs if y == 0]
     catch = (sum(1 for p in negatives if p < safe_thr) / len(negatives) * 100.0) if negatives else 0.0
@@ -215,6 +254,9 @@ def recalibrate_small_reviewer(
         "fused_auc": round(fused_auc, 6),
         "best_temp": best_temp,
         "best_l39_weight": best_w,
+        "best_signal_weights": list(best_sw),
+        "l39_live_auc": l39_live_auc,
+        "l39_shift_detected": l39_shift_detected,
         "raw_ece": round(raw_ece, 6),
         "cal_ece": round(-neg_ece, 6),
         "raw_brier": round(_brier(raw_pairs), 6),

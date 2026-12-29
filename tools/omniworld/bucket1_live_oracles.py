@@ -40,6 +40,7 @@ from cere_formal_proof_verifier import (  # noqa: E402
 
 SCHEMA = "axon.omniworld.bucket1_live_oracles/1"
 DEFAULT_TKG_200K_DB = Path("/mnt/nas/Models/cere-intelligence-library/knowledge_graph/cere_tkg_v2_200k_balanced.sqlite")
+LOCAL_TKG_200K_CACHE = Path("/var/lib/axon-forge/cache/cere_tkg_v2_200k_balanced.sqlite")
 DEFAULT_ATLAS_PATH = Path("/var/lib/axon-forge/telemetry/FRONTIER_CAPABILITY_ATLAS.json")
 DEFAULT_Z3_CACHE_DB = Path("/var/lib/axon-forge/telemetry/bucket1_z3_cache.sqlite")
 DEFAULT_TOOL_RLVR_OUT = Path("/var/lib/axon-forge/trainloop-intake/bucket1_tool_native_dpo.jsonl")
@@ -175,31 +176,37 @@ def query_cere_tkg_200k(
     budget_s = max(10.0, float(max_ms)) / 1000.0
 
     def _do_query() -> tuple[str, int, float]:
-        path = Path(db_path) if db_path is not None else DEFAULT_TKG_200K_DB
+        if db_path is not None:
+            path = Path(db_path)
+        else:
+            path = LOCAL_TKG_200K_CACHE if LOCAL_TKG_200K_CACHE.is_file() else DEFAULT_TKG_200K_DB
         if not path.is_file():
             return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
         terms = _extract_fts_terms(query_text, max_terms=6)
         if len(terms) < 2:
             return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
-        fts_expr = " AND ".join(f'"{t}"' for t in terms[:3])
+        quoted = [f'"{t}"' for t in terms[:2]]
+        fts_and = " AND ".join(quoted)
+        fts_or = " OR ".join(quoted)
         rows: list[tuple[Any, ...]] = []
         con: sqlite3.Connection | None = None
-        try:
-            uri = f"file:{path}?mode=ro&immutable=1"
-            con = sqlite3.connect(uri, uri=True, timeout=0.5)
-            deadline = t0 + budget_s
-            con.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 200)
-            rows = con.execute(
-                """
+        sql = """
                 SELECT ka.domain, ka.subject, ka.predicate, ka.object, ka.confidence
                 FROM claims_fts
                 JOIN knowledge_assets ka ON ka.rowid = claims_fts.rowid
                 WHERE claims_fts MATCH ? AND ka.confidence >= ?
                 ORDER BY bm25(claims_fts)
                 LIMIT ?
-                """,
-                (fts_expr, float(min_confidence), max(1, min(8, int(limit)))),
-            ).fetchall()
+                """
+        lim = max(1, min(8, int(limit)))
+        try:
+            uri = f"file:{path}?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            deadline = t0 + budget_s
+            con.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 200)
+            rows = con.execute(sql, (fts_and, float(min_confidence), lim)).fetchall()
+            if not rows and time.perf_counter() < deadline:
+                rows = con.execute(sql, (fts_or, float(min_confidence), lim)).fetchall()
         except Exception:
             return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
         finally:

@@ -671,6 +671,46 @@ def merge_lora_ema_soup(prev_dir: Path, new_dir: Path, alpha: float = 0.7) -> di
         return {"applied": False, "reason": f"{type(e).__name__}: {e}"}
 
 
+def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8) -> dict[str, Any]:
+    """Fail-soft slot guard: evict 1 superseded v1/v35 adapter if GPU 0 is at max_adapters."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        adapters = [
+            str(m.get("id", ""))
+            for m in payload.get("data", [])
+            if isinstance(m, dict) and str(m.get("id", "")) not in ("", "Qwen4-35B-A3B")
+        ]
+        if len(adapters) < max_slots:
+            return {"evicted": None, "slots_before": len(adapters)}
+        victim = None
+        if "qwen4-35b-axon-math-lora-v1" in adapters:
+            victim = "qwen4-35b-axon-math-lora-v1"
+        else:
+            candidates = sorted(
+                a for a in adapters
+                if a.startswith("cyber-finder-v")
+                and "v83b" not in a
+                and "ipi-defense" not in a
+                and "chimera" not in a
+            )
+            if candidates:
+                victim = candidates[0]
+        if not victim:
+            return {"evicted": None, "slots_before": len(adapters)}
+        req = urllib.request.Request(
+            f"{base_url}/v1/unload_lora_adapter",
+            data=json.dumps({"lora_name": victim}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as ul:
+            ok = ul.status == 200
+        return {"evicted": victim if ok else None, "slots_before": len(adapters)}
+    except Exception as exc:
+        return {"evicted": None, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def train_35b_gpu0(
     *,
     dataset_path: Path = DEFAULT_MASTER_DPO,
@@ -783,6 +823,7 @@ def train_35b_gpu0(
         canary_loaded = False
         try:
             _atomic_mirror_adapter_dir(adapter_dir, canary_dir)
+            _ensure_free_gpu0_lora_slot(base_url)
             load_req = urllib.request.Request(
                 f"{base_url}/v1/load_lora_adapter",
                 data=json.dumps({"lora_name": canary_name, "lora_path": str(canary_dir)}).encode("utf-8"),
