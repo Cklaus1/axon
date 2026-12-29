@@ -371,13 +371,26 @@ def run_asi_pillars_epoch(
     run_cog, cog_seed = _dispatch("CogEvolve", "COGEVOLVE_COGNITIVE_REPORT.json")
     if run_cog:
         ts = time.perf_counter()
-        cog_rep = run_cogevolve(
-            catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
-            report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
-            artifact_dir=(telemetry_dir / "cogevolve_artifacts") if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "cogevolve_artifacts"),
-            registry_db=registry_db,
-            seed=cog_seed,
-        )
+        # axon-polyglot compile occasionally exceeds its 60s subprocess timeout
+        # under host load (standalone compile of the same kernel is <1s); the
+        # compile is idempotent (SHA-keyed cache, atomic os.replace only on
+        # success), so retry once before failing the epoch.
+        cog_rep = None
+        for _cog_attempt in range(2):
+            try:
+                cog_rep = run_cogevolve(
+                    catalog_json=telemetry_dir / "UNIFIED_COGNITIVE_CATALOG.json",
+                    report_json=telemetry_dir / "COGEVOLVE_COGNITIVE_REPORT.json",
+                    artifact_dir=(telemetry_dir / "cogevolve_artifacts") if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "cogevolve_artifacts"),
+                    registry_db=registry_db,
+                    seed=cog_seed,
+                )
+                break
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+                if _cog_attempt == 1:
+                    raise
+                time.sleep(1.0)
+        assert cog_rep is not None
         cog_ok = bool(cog_rep.get("ok") and int(cog_rep.get("wrong_acc", 1)) == 0)
         cog_w = 0 if cog_ok else 1
         cog_wall = round(time.perf_counter() - ts, 3)
@@ -392,28 +405,41 @@ def run_asi_pillars_epoch(
         ts = time.perf_counter()
         de_rec = DEFAULT_MICODE_RECEIPTS_JSONL if telemetry_dir == DEFAULT_TELEMETRY_DIR and DEFAULT_MICODE_RECEIPTS_JSONL.is_file() else None
         de_diag = analyze_receipts_curriculum(de_rec)
-        de_hyg = audit_dpo_hygiene(None)
+        de_intake = Path("/var/lib/axon-forge/trainloop-intake")
+        de_hyg = audit_dpo_hygiene(de_intake if telemetry_dir == DEFAULT_TELEMETRY_DIR and de_intake.is_dir() else None)
         de_cur = synthesize_active_curriculum(de_diag, de_hyg)
         de_ok = bool(de_cur.get("ok", True))
         de_w = 0 if de_ok else 1
         de_wall = round(time.perf_counter() - ts, 3)
         total_wrong_acc += de_w
-        de_m = float(de_cur.get("active_curriculum_count", 0))
+        if not de_ok:
+            de_m = 0.0
+        elif int(de_hyg.get("total_rows", 0)) > 0 and int(de_diag.get("total_receipts", 0)) > 0:
+            de_m = round(
+                min(0.999, 0.5 * float(de_hyg.get("clean_rate", 0.0)) + 0.5 * float(de_diag.get("overall_resolved_rate", 0.0))),
+                4,
+            )
+        elif int(de_hyg.get("total_rows", 0)) > 0:
+            de_m = round(min(0.999, float(de_hyg.get("clean_rate", 0.0))), 4)
+        elif int(de_diag.get("total_receipts", 0)) > 0:
+            de_m = round(min(0.999, float(de_diag.get("overall_resolved_rate", 0.0))), 4)
+        else:
+            de_m = 0.0
         pillar_results["DataEvolve"] = {"ok": de_ok, "metric": round(de_m, 4), "wall_s": de_wall, "wrong_acc": de_w}
         _record("DataEvolve", de_m, de_wall, de_w)
-        _atomic_write_json(telemetry_dir / "DATAEVOLVE_CURRICULUM_REPORT.json", {**de_cur, "receipt_diag": de_diag, "ok": de_ok, "wrong_acc": de_w, "cuda_allocated_bytes": 0, "elapsed_s": de_wall})
+        _atomic_write_json(telemetry_dir / "DATAEVOLVE_CURRICULUM_REPORT.json", {**de_cur, "receipt_diag": de_diag, "dpo_hygiene": de_hyg, "ok": de_ok, "wrong_acc": de_w, "cuda_allocated_bytes": 0, "elapsed_s": de_wall})
 
     # 9. CompileEvolve (verified AX kernel ratchet)
     run_ce, ce_seed = _dispatch("CompileEvolve", "COMPILEEVOLVE_KERNEL_REPORT.json")
     if run_ce:
         ts = time.perf_counter()
         ce_ratchet = DEFAULT_RATCHET_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "compileevolve_ratchet.json")
-        ce_rep = run_compileevolve(ce_ratchet, [_REPO_ROOT], seed=ce_seed)
+        ce_rep = run_compileevolve(ce_ratchet, [_REPO_ROOT / "tools" / "asi_pillars"], seed=ce_seed)
         ce_ok = bool(ce_rep.get("ok", True)) and int(ce_rep.get("wrong_acc", 0)) == 0
         ce_w = 0 if ce_ok else 1
         ce_wall = round(time.perf_counter() - ts, 3)
         total_wrong_acc += ce_w
-        ce_m = float(ce_rep.get("newly_verified_kernels", ce_rep.get("verified_kernels", 0)))
+        ce_m = round(min(0.999, float(ce_rep.get("geomean_speedup_x", 0.0)) / 10.0), 4) if ce_ok else 0.0
         pillar_results["CompileEvolve"] = {"ok": ce_ok, "metric": round(ce_m, 4), "wall_s": ce_wall, "wrong_acc": ce_w}
         _record("CompileEvolve", ce_m, ce_wall, ce_w)
         _atomic_write_json(telemetry_dir / "COMPILEEVOLVE_KERNEL_REPORT.json", {**ce_rep, "ok": ce_ok, "wrong_acc": ce_w, "cuda_allocated_bytes": 0, "elapsed_s": ce_wall})
@@ -427,7 +453,9 @@ def run_asi_pillars_epoch(
         we_w = 0 if we_ok else 1
         we_wall = round(time.perf_counter() - ts, 3)
         total_wrong_acc += we_w
-        we_m = float(we_rep.get("sim_pass_rate", we_rep.get("verified_cases", 0)))
+        _we_checks = ("physics_conservation", "rollout_stability", "media_avatar_sync", "vla_sim2real")
+        _we_passed = sum(1 for _k in _we_checks if bool((we_rep.get(_k) or {}).get("ok")))
+        we_m = round(_we_passed / float(len(_we_checks)), 4) if we_ok else round(_we_passed / float(len(_we_checks)) * 0.5, 4)
         pillar_results["WorldEvolve"] = {"ok": we_ok, "metric": round(we_m, 4), "wall_s": we_wall, "wrong_acc": we_w}
         _record("WorldEvolve", we_m, we_wall, we_w)
         _atomic_write_json(telemetry_dir / "WORLDEVOLVE_SIM_REPORT.json", {**we_rep, "ok": we_ok, "wrong_acc": we_w, "cuda_allocated_bytes": 0, "elapsed_s": we_wall})
@@ -442,7 +470,14 @@ def run_asi_pillars_epoch(
         dce_w = 0 if dce_ok else 1
         dce_wall = round(time.perf_counter() - ts, 3)
         total_wrong_acc += dce_w
-        dce_m = float(dce_rep.get("verdict_parity_rate", dce_rep.get("total_verdicts", 0)))
+        _dce_audit = dce_rep.get("audit") or {}
+        _dce_sc = dce_rep.get("shadow_canary") or {}
+        _dce_cand = int(_dce_audit.get("candidate_count", 0))
+        _dce_promo = int(_dce_sc.get("promotion_count", 0))
+        _dce_layers = int(_dce_audit.get("phase2_verified_layers", 0))
+        _dce_promo_rate = (_dce_promo / float(_dce_cand)) if _dce_cand > 0 else (1.0 if bool(_dce_sc.get("auto_deopt_verified")) else 0.0)
+        _dce_layer_rate = min(1.0, _dce_layers / 40.0) if _dce_layers > 0 else _dce_promo_rate
+        dce_m = round(min(0.999, 0.5 * _dce_promo_rate + 0.5 * _dce_layer_rate), 4) if dce_ok else 0.0
         pillar_results["DistillCompileEvolve"] = {"ok": dce_ok, "metric": round(dce_m, 4), "wall_s": dce_wall, "wrong_acc": dce_w}
         _record("DistillCompileEvolve", dce_m, dce_wall, dce_w)
         _atomic_write_json(telemetry_dir / "DISTILLCOMPILEEVOLVE_REPORT.json", {**dce_rep, "ok": dce_ok, "wrong_acc": dce_w, "cuda_allocated_bytes": 0, "elapsed_s": dce_wall})
