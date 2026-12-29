@@ -58,6 +58,7 @@ struct PtxFnCtx {
     next_r: usize,
     next_fd: usize,
     next_p: usize,
+    next_f32: usize,
     next_lbl: usize,
     locals: HashMap<String, (String, PolyType)>,
 }
@@ -70,6 +71,7 @@ impl PtxFnCtx {
             next_r: 1,
             next_fd: 1,
             next_p: 1,
+            next_f32: 1,
             next_lbl: 1,
             locals: HashMap::new(),
         }
@@ -97,6 +99,12 @@ impl PtxFnCtx {
         let n = self.next_p;
         self.next_p += 1;
         format!("%p{n}")
+    }
+
+    fn alloc_f32(&mut self) -> String {
+        let n = self.next_f32;
+        self.next_f32 += 1;
+        format!("%f{n}")
     }
 
     fn alloc_lbl(&mut self, prefix: &str) -> String {
@@ -366,11 +374,36 @@ impl PtxFnCtx {
                         let _ = writeln!(self.body, "    cvt.s64.s32 {r}, {g32};");
                         return Ok((r, PolyType::I64));
                     }
-                    "sqrt" if args.len() == 1 => {
+                    "sqrt" | "math.sqrt" if args.len() == 1 => {
                         let (a, t) = self.emit_expr(&args[0])?;
                         let af = self.coerce_to_new(&a, t, PolyType::F64);
                         let out = self.alloc_fd();
                         let _ = writeln!(self.body, "    sqrt.rn.f64 {out}, {af};");
+                        return Ok((out, PolyType::F64));
+                    }
+                    "abs" | "fabs" | "math.fabs" if args.len() == 1 => {
+                        let (a, t) = self.emit_expr(&args[0])?;
+                        if t.is_float() {
+                            let out = self.alloc_fd();
+                            let _ = writeln!(self.body, "    abs.f64 {out}, {a};");
+                            return Ok((out, PolyType::F64));
+                        }
+                        let out = self.alloc_rd();
+                        let _ = writeln!(self.body, "    abs.s64 {out}, {a};");
+                        return Ok((out, PolyType::I64));
+                    }
+                    "exp" | "math.exp" if args.len() == 1 => {
+                        let (a, t) = self.emit_expr(&args[0])?;
+                        let af = self.coerce_to_new(&a, t, PolyType::F64);
+                        let fa = self.alloc_f32();
+                        let flog2e = self.alloc_f32();
+                        let fb = self.alloc_f32();
+                        let out = self.alloc_fd();
+                        let _ = writeln!(self.body, "    cvt.rn.f32.f64 {fa}, {af};");
+                        let _ = writeln!(self.body, "    mov.f32 {flog2e}, 0f3FB8AA3B;");
+                        let _ = writeln!(self.body, "    mul.f32 {fb}, {fa}, {flog2e};");
+                        let _ = writeln!(self.body, "    ex2.approx.f32 {fa}, {fb};");
+                        let _ = writeln!(self.body, "    cvt.f64.f32 {out}, {fa};");
                         return Ok((out, PolyType::F64));
                     }
                     _ => Err(PolyglotError::CodegenError(format!(
@@ -622,6 +655,7 @@ fn emit_ptx_kernel(out: &mut String, func: &PolyFunction) -> Result<()> {
     let _ = writeln!(out, "    .reg .b64 %rd<{}>;", ctx.next_rd + 1);
     let _ = writeln!(out, "    .reg .b32 %r<{}>;", ctx.next_r + 1);
     let _ = writeln!(out, "    .reg .f64 %fd<{}>;", ctx.next_fd + 1);
+    let _ = writeln!(out, "    .reg .f32 %f<{}>;", ctx.next_f32 + 1);
     let _ = writeln!(out, "    .reg .pred %p<{}>;", ctx.next_p + 1);
     out.push_str(&ctx.body);
     let _ = writeln!(out, "}}\n");
@@ -762,5 +796,23 @@ def dcfr_step(regret: list[float], strat_sum: list[float], strat: list[float], n
         assert!(art.ptx_text.contains(".target sm_120"));
         assert!(art.ptx_text.contains("selp.f64"));
         assert!(art.ptx_text.contains("cvt.rn.f64.s64"));
+    }
+
+    #[test]
+    fn test_ptx_math_sqrt_abs_and_exp() {
+        let py_src = "\
+def f(x: float) -> float:
+    a: float = abs(x)
+    b: float = exp(x)
+    c: float = sqrt(x)
+    return a + b + c
+";
+        let m = crate::frontend_python::parse_python("ptx_math_kern", py_src)
+            .expect("parse python math fn");
+        let art = emit_direct_ptx(&m, "sm_120").expect("emit sm_120 PTX for math fn");
+        assert!(art.ptx_text.contains(".target sm_120"));
+        assert!(art.ptx_text.contains("sqrt.rn.f64"));
+        assert!(art.ptx_text.contains("abs.f64"));
+        assert!(art.ptx_text.contains("ex2.approx.f32"));
     }
 }
