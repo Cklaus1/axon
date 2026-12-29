@@ -28,13 +28,15 @@ AUDITOR_SOURCES = (
     "flywheel_autotune", "rlvr_contamination",
     "compounding_blindspot", "dpo_length_bias", "crash_coredump_storm",
     "repeat_error_retention", "prm_calibration", "adapter_staleness",
+    "hollow_commit_guard", "tmpfs_sandbox_leaks", "speculative_roofline", "training_diversity_entropy", "failed_rsi_services",
 )
 FROZEN_PROTECTED_PATTERNS = ("cere-t4", "_baseline.json", "canary_vault", "tkg_delete", "v1_weights")
 COOLDOWN_SECONDS = 6 * 3600
 MAX_CONSECUTIVE_FAILURES = 2
-TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine"}
+TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine", "tmpfs_sandbox_leaks"}
 TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
-         "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal"}
+         "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
+         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service"}
 TIER_2_SEVERITY = {"CRITICAL", "P0", "HIGH", "MEDIUM"}
 
 
@@ -103,6 +105,21 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
             _add("zero_hit_bloat", "MEDIUM", "corpus", str(len(zhb.get("zero_hit_bloat", []))), "compounding_velocity")
         if int(a.get("canary_contamination", {}).get("leak_count", 0)) > 0:
             _add("canary_leak_quarantine", "CRITICAL", "corpus", "leak", "compounding_velocity")
+    except Exception:
+        pass
+    try:
+        mc = json.loads((telemetry_dir / "META_COMPOUNDING_AUDIT_REPORT.json").read_text(encoding="utf-8"))
+        hg = mc.get("hollow_guard", {})
+        if hg.get("hollow_or_weakened"):
+            _add("hollow_commit_detected", "HIGH", "diff_guard", str(hg.get("missing_symbols", ""))[:80], "hollow_commit_guard")
+        if mc.get("tmpfs_sandbox", {}).get("tmpfs_alert"):
+            _add("tmpfs_sandbox_leaks", "HIGH", "tmpfs", "tmp_or_shm_pressure", "tmpfs_sandbox_leaks")
+        if mc.get("speculative_roofline", {}).get("drafter_drift"):
+            _add("drafter_tau_drift", "MEDIUM", "mtp", str(mc["speculative_roofline"].get("tau_spec_top1", "")), "speculative_roofline")
+        if mc.get("training_diversity", {}).get("echo_chamber_alert"):
+            _add("echo_chamber_diversity_low", "MEDIUM", "dpo_corpus", "entropy_or_external_pct", "training_diversity_entropy")
+        if mc.get("failed_rsi", {}).get("failed_rsi_alert"):
+            _add("failed_rsi_service", "HIGH", "systemd", str(mc["failed_rsi"].get("failed_rsi_units", [])[0] if mc["failed_rsi"].get("failed_rsi_units") else ""), "failed_rsi_services")
     except Exception:
         pass
     try:
@@ -303,7 +320,7 @@ def _self_test() -> None:
         assert any(f["root_cause"] == "canary_leak_quarantine" for f in found)
         assert any(f["root_cause"] == "zero_hit_bloat" for f in found)
         assert all(f["root_cause"] != "tkg_delete" for f in found)
-        assert len(AUDITOR_SOURCES) == 20
+        assert len(AUDITOR_SOURCES) == 25
         assert score_finding_voi({"severity": "CRITICAL", "root_cause": "x"}) > score_finding_voi({"severity": "MEDIUM", "root_cause": "y"})
         res = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r.json", queue_path=td / "q.jsonl", dry_run=True)
         assert res["ok"] and res["wrong_acc"] == 0 and not (td / "q.jsonl").exists()
