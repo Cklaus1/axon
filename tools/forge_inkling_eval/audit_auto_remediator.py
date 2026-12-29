@@ -26,6 +26,8 @@ AUDITOR_SOURCES = (
     "axon_cyber_rsi", "rsi_health_watchdog", "archevolve_perf_audit", "micode_error_hunter",
     "tkg_hygiene", "rsi_6h_snapshot", "neon_reliance", "cereworld_frontier",
     "flywheel_autotune", "rlvr_contamination",
+    "compounding_blindspot", "dpo_length_bias", "crash_coredump_storm",
+    "repeat_error_retention", "prm_calibration", "adapter_staleness",
 )
 FROZEN_PROTECTED_PATTERNS = ("cere-t4", "_baseline.json", "canary_vault", "tkg_delete", "v1_weights")
 COOLDOWN_SECONDS = 6 * 3600
@@ -301,7 +303,7 @@ def _self_test() -> None:
         assert any(f["root_cause"] == "canary_leak_quarantine" for f in found)
         assert any(f["root_cause"] == "zero_hit_bloat" for f in found)
         assert all(f["root_cause"] != "tkg_delete" for f in found)
-        assert len(AUDITOR_SOURCES) == 14
+        assert len(AUDITOR_SOURCES) == 20
         assert score_finding_voi({"severity": "CRITICAL", "root_cause": "x"}) > score_finding_voi({"severity": "MEDIUM", "root_cause": "y"})
         res = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r.json", queue_path=td / "q.jsonl", dry_run=True)
         assert res["ok"] and res["wrong_acc"] == 0 and not (td / "q.jsonl").exists()

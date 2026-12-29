@@ -432,6 +432,12 @@ def run_onpolicy_grpo_phase(
     }
 
 
+def simpo_margin_loss(chosen_lp: torch.Tensor, rejected_lp: torch.Tensor, chosen_len: torch.Tensor, rejected_len: torch.Tensor, *, beta: float = 0.1, gamma: float = 0.5) -> torch.Tensor:
+    """SimPO anti-verbosity margin: length-normalized log-probs, chosen must beat rejected by gamma."""
+    c = chosen_lp / chosen_len.clamp(min=1.0)
+    r = rejected_lp / rejected_len.clamp(min=1.0)
+    return torch.nn.functional.softplus(-beta * (c - r - gamma)).mean()
+
 def evaluate_dpo_preference(
     model: Qwen4BackboneQLoRA,
     tok: Qwen4Tokenizer,

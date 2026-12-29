@@ -64,6 +64,17 @@ def _adapter_sha(telemetry_dir, repo_dir):
         except Exception: pass
     return None
 
+def compute_live_tok_per_s(current, prev, *, fallback=None):
+    """live_tok_per_s from delta total_tokens / wall-time; fallback to reported value."""
+    try:
+        if prev and isinstance(current.get('total_tokens'), (int, float)) and isinstance(prev.get('total_tokens'), (int, float)):
+            dt = float(current.get('ts_unix', 0)) - float(prev.get('ts_unix', 0))
+            if dt > 0:
+                return round((float(current['total_tokens']) - float(prev['total_tokens'])) / dt, 4)
+    except Exception:
+        pass
+    return fallback
+
 def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path('/home/cklaus/projects/axon')):
     td = Path(telemetry_dir); repo_dir = Path(repo_dir)
     try: disk_free_gb = round(shutil.disk_usage('/').free / 1e9, 2)
@@ -172,6 +183,7 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
                 except Exception: pass
     except Exception: pass
     current = collect_pulse_metrics(td, repo_dir=repo_dir)
+    current['live_tok_per_s'] = compute_live_tok_per_s(current, history[-1] if history else None, fallback=current.get('live_tok_per_s'))
     current['deltas'] = compute_window_deltas(current, history, now_ts=current['ts_unix'])
     current['bisector'] = bisect_regression_suspects(current, history[-1] if history else None, repo_dir=repo_dir)
     if not dry_run:
