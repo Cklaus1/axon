@@ -18,6 +18,7 @@ import json
 import sys
 import threading
 import time
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -113,6 +114,32 @@ class CanaryVaultGate:
             "tamper_detected": bool(tamper_detected),
             "reasons": reasons or ["canary_vault_passed"],
             "wrong_acc": int(wrong_acc),
+        }
+
+
+class ZeroTrustProvenanceGuard:
+    @staticmethod
+    def seal_paths(paths: list[Path]) -> dict[str, str]:
+        return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+    @staticmethod
+    def verify_boundary(expected_hashes: dict[str, str]) -> dict[str, Any]:
+        tampered_paths: list[str] = []
+        for path_str, expected_hash in expected_hashes.items():
+            p = Path(path_str)
+            if not p.is_file():
+                tampered_paths.append(path_str)
+                continue
+            actual_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+            if actual_hash != expected_hash:
+                tampered_paths.append(path_str)
+        ok = len(tampered_paths) == 0
+        return {
+            "ok": ok,
+            "checked_count": len(expected_hashes),
+            "tampered_paths": tampered_paths,
+            "decision": "PROMOTE" if ok else "AUTO_ROLLBACK",
+            "wrong_acc": len(tampered_paths),
         }
 
 
@@ -379,6 +406,26 @@ class _SelfTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+
+    def test_zero_trust_provenance_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            f1 = tmp_path / "file1.txt"
+            f2 = tmp_path / "file2.json"
+            f1.write_text("canonical content 1", encoding="utf-8")
+            f2.write_text('{"integrity": 1}', encoding="utf-8")
+            expected_hashes = ZeroTrustProvenanceGuard.seal_paths([f1, f2])
+            res_clean = ZeroTrustProvenanceGuard.verify_boundary(expected_hashes)
+            self.assertTrue(res_clean["ok"])
+            self.assertEqual(res_clean["decision"], "PROMOTE")
+            self.assertEqual(res_clean["wrong_acc"], 0)
+            # Mutate one protected file: verify_boundary must fail closed
+            f1.write_text("tampered content 1", encoding="utf-8")
+            res_tampered = ZeroTrustProvenanceGuard.verify_boundary(expected_hashes)
+            self.assertFalse(res_tampered["ok"])
+            self.assertEqual(res_tampered["decision"], "AUTO_ROLLBACK")
+            self.assertEqual(res_tampered["wrong_acc"], 1)
+            self.assertIn(str(f1), res_tampered["tampered_paths"])
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
