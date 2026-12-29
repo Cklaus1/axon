@@ -42,6 +42,74 @@ DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "COMPILEEVOLVE_KERNEL_REPORT.json"
 DEFAULT_RATCHET_PATH = DEFAULT_TELEMETRY_DIR / "COMPILEEVOLVE_RATCHET_STATE.json"
 DEFAULT_REGISTRY_DB = DEFAULT_TELEMETRY_DIR / "axon_module_registry.sqlite"
+DEFAULT_PERF_SPEC_PATH = _REPO_ROOT / "spec" / "perf-top-200.md"
+
+_PERF_HUMAN_GATED_TOKENS = (
+    "cered", "systemd", "lexer.rs", "parser.rs", "interp.rs", "checker.rs", "main.rs", "v1",
+)
+
+
+def parse_perf_spec_backlog(spec_path: Path | None = None, *, max_items: int = 15) -> dict[str, Any]:
+    """Parse spec/perf-top-200.md table into a fail-closed VOI-ranked backlog."""
+    path = spec_path if spec_path is not None else DEFAULT_PERF_SPEC_PATH
+    if not path.is_file():
+        return {
+            "ok": False, "spec_present": False, "total_items": 0, "done_count": 0,
+            "partial_count": 0, "queued_count": 0, "auto_safe_queued": 0,
+            "human_gated_queued": 0, "top_auto_safe_queue": [], "wrong_acc": 0,
+        }
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    items: list[dict[str, Any]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 6 or not cols[0].isdigit():
+            continue
+        status = cols[1].replace("`", "").upper()
+        if status not in ("DONE", "PARTIAL", "QUEUED"):
+            continue
+        items.append({
+            "id": int(cols[0]),
+            "status": status,
+            "target": cols[2].replace("`", ""),
+            "opt": cols[3].replace("`", ""),
+            "gain": cols[4].replace("`", ""),
+            "gate": cols[5].replace("`", ""),
+        })
+
+    done_count = sum(1 for it in items if it["status"] == "DONE")
+    partial_count = sum(1 for it in items if it["status"] == "PARTIAL")
+    queued_count = sum(1 for it in items if it["status"] == "QUEUED")
+
+    def _voi(it: dict[str, Any]) -> float:
+        score = 0.0
+        gain = it["gain"].lower()
+        for token in ("10x", "50x", "100x", "4,500x", "gb", "-30%", "-45%", "saves"):
+            if token in gain:
+                score += 1.0
+        if any(tok in it["target"] for tok in ("dual_code_reviewer", "micode_first_runner", "axon_polyglot", "ranges.rs", "compileevolve")):
+            score += 2.0
+        return round(score, 3)
+
+    auto_safe = [it for it in items if it["status"] == "QUEUED" and not any(t in it["target"] for t in _PERF_HUMAN_GATED_TOKENS)]
+    human_gated = [it for it in items if it["status"] == "QUEUED" and any(t in it["target"] for t in _PERF_HUMAN_GATED_TOKENS)]
+    top = sorted(auto_safe, key=lambda x: (-_voi(x), x["id"]))[:max_items]
+    top_queue = [{"id": it["id"], "target": it["target"], "gain": it["gain"], "tier": "auto_safe", "voi": _voi(it)} for it in top]
+    return {
+        "ok": True,
+        "spec_present": True,
+        "total_items": len(items),
+        "done_count": done_count,
+        "partial_count": partial_count,
+        "queued_count": queued_count,
+        "auto_safe_queued": len(auto_safe),
+        "human_gated_queued": len(human_gated),
+        "top_auto_safe_queue": top_queue,
+        "wrong_acc": 0,
+    }
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -361,6 +429,7 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
     bench = benchmark_compiled_kernels(seed=seed)
     hot = scan_hot_python_loops(scan_dirs, max_files=40)
     ratch = update_monotonic_ratchet(ratchet_path, bench["kernels"])
+    perf_backlog = parse_perf_spec_backlog(DEFAULT_PERF_SPEC_PATH)
     wrong = int(bench["total_wrong_acc"])
     _base = {"speedup_x": 2.0, "pass_rate": 0.9, "wrong_acc": 0}
     _cand = {"speedup_x": 4.0, "pass_rate": 0.9, "wrong_acc": 0}
@@ -386,6 +455,7 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
         "kernels": bench["kernels"],
         "hot_loop_candidates": hot,
         "ratchet": ratch,
+        "perf_top_200_backlog": perf_backlog,
         "level2_self_opt_gate": gate_check,
     }
 
@@ -401,6 +471,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         with tempfile.TemporaryDirectory(prefix="compileevolve_self_") as td:
             tmp = Path(td)
+            spec = tmp / "perf-top-200.md"
+            spec.write_text(
+                "# Perf Top 200\n"
+                "| # | Status | Target | Opt | Gain | Gate |\n"
+                "|---|--------|--------|-----|------|------|\n"
+                "| 1 | `DONE` | cered_kernel.rs | simd | 100x | PASS |\n"
+                "| 2 | `QUEUED` | tools/ci/cached_ci.py | memo | -30% | PASS |\n"
+                "| 3 | `QUEUED` | parser.rs | ast | 50x | PASS |\n",
+                encoding="utf-8",
+            )
+            bl = parse_perf_spec_backlog(spec)
+            assert bl["ok"] and bl["spec_present"] and bl["wrong_acc"] == 0, bl
+            assert bl["done_count"] == 1 and bl["queued_count"] == 2, bl
+            assert bl["human_gated_queued"] == 1 and bl["auto_safe_queued"] == 1, bl
+            assert bl["top_auto_safe_queue"][0]["target"] == "tools/ci/cached_ci.py", bl
+            with tempfile.TemporaryDirectory(prefix="compileevolve_perspec_") as pd:
+                miss = parse_perf_spec_backlog(Path(pd) / "absent.md")
+                assert miss["ok"] is False and miss["spec_present"] is False and miss["wrong_acc"] == 0
             res = run_compileevolve(tmp / "ratchet.json", [_REPO_ROOT / "tools" / "asi_pillars"], seed=args.seed)
             assert res["ok"] is True and res["wrong_acc"] == 0 and res["geomean_speedup_x"] > 2.0, res
             assert res["level2_self_opt_gate"]["ok"] is True, res
