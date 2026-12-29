@@ -23,7 +23,7 @@ except ImportError:
 
 GPU0_URL = "http://127.0.0.1:18309"
 PREFIX = "cere-qwen4-g0-"
-DEFAULT_STAGED_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v3_5-cyber-grpo-v17-l10-top24-pure-staged")
+DEFAULT_STAGED_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v5-staged")
 GPU0_UUID = "GPU-ed413a2a-2b6a-bfeb-b541-78e1769769c3"
 DEFAULT_CURRENT_CONTAINER = "cere-qwen4-g0-v3_5-cyber-grpo-v17-l10-top24-pure-canary"
 DEFAULT_V5_CONTAINER = "cere-qwen4-g0-v5-canary"
@@ -152,7 +152,9 @@ def reload_live_loras(loras: list[tuple[str, str]], base_url: str = GPU0_URL) ->
             req = urllib.request.Request(
                 f"{base_url}/v1/load_lora_adapter",
                 data=json.dumps({"lora_name": name, "lora_path": path}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ.get('CERE_OPERATOR_TOKEN', 'dev-op-token')}, method="POST")
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + os.environ.get("CERE_OPERATOR_TOKEN", "dev-op-token")},
+                method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if resp.status == 200:
                     loaded.append(name)
@@ -299,7 +301,26 @@ def _self_test() -> dict:
         assert capture_live_loras("http://127.0.0.1:1") == []
         assert reload_live_loras([("x", "/nope")], "http://127.0.0.1:1") == {"loaded": [], "failed": ["x"]}
         assert live_canary_probe("http://127.0.0.1:1", wait_s=1)["wrong_acc"] == 1
-        return {"ok": True, "cases": 9, "rollback_on_canary_fail": res2["rollback_triggered"],
+        # reload_live_loras must send Authorization (cered rejects unauthenticated
+        # /v1/load_lora_adapter with 401; failures are swallowed into `failed`).
+        captured: dict = {}
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def _fake_urlopen(req, timeout=None):
+            captured["headers"] = dict(req.header_items())
+            return _FakeResp()
+        _orig_urlopen = urllib.request.urlopen
+        urllib.request.urlopen = _fake_urlopen  # type: ignore[assignment]
+        try:
+            _r = reload_live_loras([("adapter-a", "/tmp/a.safetensors")], base_url="http://test")
+        finally:
+            urllib.request.urlopen = _orig_urlopen  # type: ignore[assignment]
+        _auth = captured.get("headers", {}).get("Authorization", "")
+        assert _r.get("loaded") == ["adapter-a"] and _auth.startswith("Bearer "), \
+            f"reload_live_loras missing Authorization header: {_auth!r}"
+        return {"ok": True, "cases": 10, "rollback_on_canary_fail": res2["rollback_triggered"],
                 "empty_manifest_fail_closed": (not empty_preflight["ok"])}
 
 
