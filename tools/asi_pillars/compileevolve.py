@@ -16,6 +16,7 @@ import ctypes
 import json
 import math
 import random
+import re
 import sys
 import tempfile
 import time
@@ -61,23 +62,21 @@ def parse_perf_spec_backlog(spec_path: Path | None = None, *, max_items: int = 1
 
     text = path.read_text(encoding="utf-8", errors="replace")
     items: list[dict[str, Any]] = []
+    re_pattern = re.compile(
+        r"^\|\s*(\d+)\s*\|\s*`?\[?(DONE|PARTIAL|QUEUED)\]?`?\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|"
+    )
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("|"):
+        m = re_pattern.match(raw.strip())
+        if not m:
             continue
-        cols = [c.strip() for c in line.strip("|").split("|")]
-        if len(cols) < 6 or not cols[0].isdigit():
-            continue
-        status = cols[1].replace("`", "").upper()
-        if status not in ("DONE", "PARTIAL", "QUEUED"):
-            continue
+        st = m.group(2).upper()
         items.append({
-            "id": int(cols[0]),
-            "status": status,
-            "target": cols[2].replace("`", ""),
-            "opt": cols[3].replace("`", ""),
-            "gain": cols[4].replace("`", ""),
-            "gate": cols[5].replace("`", ""),
+            "id": int(m.group(1)),
+            "status": st,
+            "target": m.group(3).replace("`", ""),
+            "opt": m.group(4).replace("`", ""),
+            "gain": m.group(5).replace("`", ""),
+            "gate": (m.group(6) or "").replace("`", ""),
         })
 
     done_count = sum(1 for it in items if it["status"] == "DONE")
@@ -486,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
             assert bl["done_count"] == 1 and bl["queued_count"] == 2, bl
             assert bl["human_gated_queued"] == 1 and bl["auto_safe_queued"] == 1, bl
             assert bl["top_auto_safe_queue"][0]["target"] == "tools/ci/cached_ci.py", bl
+            if DEFAULT_PERF_SPEC_PATH.is_file():
+                spec_backlog = parse_perf_spec_backlog(DEFAULT_PERF_SPEC_PATH)
+                assert spec_backlog["total_items"] == 200, (spec_backlog.get("total_items"), DEFAULT_PERF_SPEC_PATH)
             with tempfile.TemporaryDirectory(prefix="compileevolve_perspec_") as pd:
                 miss = parse_perf_spec_backlog(Path(pd) / "absent.md")
                 assert miss["ok"] is False and miss["spec_present"] is False and miss["wrong_acc"] == 0

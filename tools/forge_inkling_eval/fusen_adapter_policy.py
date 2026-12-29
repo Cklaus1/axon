@@ -7,11 +7,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json")
+DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
+DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
 _ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
 _CEREWORLD_ALIASES = frozenset({
     "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
@@ -39,6 +42,32 @@ def _read_canary_active_adapter(pointer_path: Path | None = None, *, bypass_cach
     _ACTIVE_ADAPTER_CACHE["path"] = str(path)
     _ACTIVE_ADAPTER_CACHE["adapter"] = adapter
     return adapter
+
+
+def is_gpu0_draining(flag_path: Path | None = None) -> bool:
+    """Fail-safe GPU-0 hot-swap drain check: `True` only when a valid, non-symlink
+    flag file exists with `draining is True` and an unexpired `expires_unix`."""
+    path = Path(os.environ.get("FUSEN_GPU0_DRAIN_FLAG", str(flag_path or DEFAULT_GPU0_DRAIN_FLAG)))
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(d, dict) or d.get("draining") is not True:
+            return False
+        exp = int(d.get("expires_unix", 0))
+        return exp > time.time()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[^\s]*")
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def normalize_prefix_for_radix_kv(system_prompt: str) -> str:
+    """Deterministically canonicalize volatile ISO-8601 timestamps (`<TS>`) and UUIDs
+    (`<UUID>`) so `cered` Radix KV prefix caching hits across turns."""
+    return _UUID_RE.sub("<UUID>", _TS_RE.sub("<TS>", system_prompt))
 
 
 def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None) -> str:
@@ -91,6 +120,15 @@ class TraceReplayHarness:
     @staticmethod
     def replay_trace_bundle(trace_path: Path, evaluator: Callable[[dict], Any]) -> dict:
         trace = json.loads(trace_path.read_text(encoding="utf-8"))
+        stored_sha = trace.get("sha256")
+        if isinstance(stored_sha, str) and stored_sha:
+            payload = json.dumps(
+                {k: v for k, v in trace.items() if k != "sha256"},
+                sort_keys=True, separators=(",", ":"),
+            ).encode()
+            if hashlib.sha256(payload).hexdigest() != stored_sha:
+                return {"ok": False, "matched": False, "elapsed_ms": 0.0,
+                        "error": "sha256_mismatch", "wrong_acc": 1}
         start = time.perf_counter()
         verdict = evaluator(trace)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
@@ -127,6 +165,19 @@ def _self_test() -> dict:
             assert rep["matched"] and rep["ok"] and rep["wrong_acc"] == 0 and rep["elapsed_ms"] < 100
             rep2 = TraceReplayHarness.replay_trace_bundle(tp, lambda t: "fail")
             assert not rep2["matched"] and rep2["wrong_acc"] == 1
+            tampered = tp.with_name("tampered.json")
+            tampered.write_text(json.dumps({**json.loads(tp.read_text()), "expected_verdict": "fail"}))
+            rep3 = TraceReplayHarness.replay_trace_bundle(tampered, lambda t: "pass")
+            assert rep3["ok"] is False and rep3.get("error") == "sha256_mismatch" and rep3["wrong_acc"] == 1
+            drain = base / "drain.json"
+            assert is_gpu0_draining(flag_path=drain) is False
+            drain.write_text(json.dumps({"draining": True, "expires_unix": int(time.time()) + 60}))
+            assert is_gpu0_draining(flag_path=drain) is True
+            drain.write_text(json.dumps({"draining": True, "expires_unix": int(time.time()) - 60}))
+            assert is_gpu0_draining(flag_path=drain) is False
+            assert normalize_prefix_for_radix_kv(
+                "on 2025-01-01T12:34:56Z id=123e4567-e12b-4c2a-8b1a-23f5c6d7e8f9"
+            ) == "on <TS> id=<UUID>"
         return {"ok": True, "wrong_acc": 0}
     finally:
         if saved is not None:
