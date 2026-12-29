@@ -1361,6 +1361,30 @@ def _build_local_execution_guardrail(context_files: list[str] | None, verify_cmd
     return "\n".join(lines)
 
 
+def detect_stray_untracked_files(
+    before_untracked: set[str],
+    after_untracked: set[str],
+    target_files: Sequence[str] | None = None,
+) -> list[str]:
+    """Return sorted newly-created untracked files that are not declared targets or allowed scratch.
+
+    Stray root scratch artifacts (`_baseline.json`, `*.bak`, root `fusen_router.py`) are always
+    flagged. When `target_files` is non-empty, files outside it are also flagged as stray.
+    """
+    targets = set(target_files or [])
+    strays: list[str] = []
+    for path in sorted(after_untracked - before_untracked):
+        if targets and path not in targets:
+            strays.append(path)
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if base == "_baseline.json" or base.endswith(".bak"):
+            strays.append(path)
+        elif "/" not in path and path == "fusen_router.py":
+            strays.append(path)
+    return strays
+
+
 _ERROR_SIG_NORM_RX = re.compile(r"([0-9a-fA-F]{8,}|/tmp/\S+|\b\d+\b)", re.IGNORECASE)
 
 
@@ -3756,7 +3780,7 @@ def run_micode_first(
         try:
             from episodic_memory_retriever import query_episodic_fixes
 
-            ep_block, ep_hits, ep_ms, _ = query_episodic_fixes(prompt, domain=domain, top_k=2, min_sim=0.30)
+            ep_block, ep_hits, ep_ms, _ = query_episodic_fixes(prompt, domain=domain, top_k=2, min_sim=0.14)
             episodic_fix_hits = int(ep_hits)
             episodic_fix_ms = round(float(ep_ms), 3)
         except Exception:
@@ -7182,6 +7206,19 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         multi = _build_local_execution_guardrail(["a.py", "b.py"], "pytest -q")
         self.assertIn("one file at a time", multi)
         self.assertIn("pytest -q", multi)
+
+    def test_detect_stray_untracked_files(self) -> None:
+        before = {"a.py", "_baseline.json", "fusen_router.py"}
+        after = {"a.py", "_baseline.json", "fusen_router.py", "new_file.py", "sub/_baseline.json"}
+        detected = detect_stray_untracked_files(before, after)
+        self.assertEqual(detected, ["sub/_baseline.json"])
+        # Declared targets are allowed even when they fall outside the stray set
+        declared = detect_stray_untracked_files(before, after, target_files=["new_file.py"])
+        self.assertEqual(declared, ["sub/_baseline.json"])
+        # Root `fusen_router.py` is flagged only when it appears newly as a stray
+        before2 = {"_baseline.json", "other.py"}
+        after2 = {"_baseline.json", "other.py", "fusen_router.py"}
+        self.assertEqual(detect_stray_untracked_files(before2, after2), ["fusen_router.py"])
 
     def test_repeated_error_early_abort_and_escalation_task_class(self) -> None:
         self.assertEqual(

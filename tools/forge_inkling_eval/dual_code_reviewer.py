@@ -1487,7 +1487,23 @@ def run_dual_review(
         return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
 
     smallmodel_fastpath_applied = False
-    if fastpath_eval["applied"]:
+    # Perf: live VERIFY_FAILED short-circuit — skip both reviewers when verification already failed
+    # and no injected local/neon callable (keeps mock-based selftests unchanged).
+    if verify_report is not None and not verify_report.get("ok") and local_fn is None and neon_fn is None:
+        local_res = {
+            "ok": True,
+            "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+            "response_text": "VERIFY_FAILED_SHORT_CIRCUIT",
+            "latency_ms": 0.0,
+            "local_backend": "verify_short_circuit",
+        }
+        neon_res = {
+            "ok": True,
+            "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+            "response_text": "VERIFY_FAILED_SHORT_CIRCUIT",
+            "latency_ms": 0.0,
+        }
+    elif fastpath_eval["applied"]:
         # Run local reviewer first; skip Neon ONLY if local reviewer ALSO approves cleanly.
         local_res = _run_local()
         raw_lv_pre = str(local_res.get("verdict") or ndv.VERDICT_WARN)
