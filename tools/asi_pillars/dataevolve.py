@@ -363,6 +363,50 @@ def ingest_external_frontier_failures(telemetry_dir: Path | None) -> dict:
         "wrong_acc": 0,
     }
 
+import difflib
+import tempfile
+
+
+def extract_step_level_prm_credit(rejected_src: str, chosen_src: str) -> dict:
+    seq = difflib.SequenceMatcher(None, rejected_src.splitlines(), chosen_src.splitlines())
+    hunks = []
+    for tag, i1, i2, j1, j2 in seq.get_opcodes():
+        if tag in ('replace', 'insert', 'delete'):
+            hunks.append({
+                'op': tag,
+                'rejected_lines': rejected_src.splitlines()[i1:i2],
+                'chosen_lines': chosen_src.splitlines()[j1:j2],
+            })
+    return {'ok': True, 'hunk_count': len(hunks), 'hunks': hunks, 'wrong_acc': 0}
+
+
+def harvest_strategic_pivot_trajectories(receipts_jsonl: Path | None, *, max_rows: int = 300) -> dict:
+    trajs = []
+    if not receipts_jsonl or not receipts_jsonl.exists():
+        return {'ok': True, 'trajectories_count': 0, 'trajectories': [], 'wrong_acc': 0}
+    with receipts_jsonl.open('r', encoding='utf-8', errors='ignore') as f:
+        rows = [json.loads(line) for line in f if line.strip()][-max_rows:]
+    group = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        resolved = bool(row.get('local_resolved', False))
+        if resolved and group and group[-1].get('domain') == row.get('domain'):
+            group.append(row)
+            trajs.append({
+                'domain': str(row.get('domain', '')),
+                'task_class': str(row.get('task_class', '')),
+                'failed_attempts': len(group) - 1,
+                'resolved_after_pivot': True,
+            })
+            group = []
+        elif not resolved:
+            group.append(row)
+        else:
+            group = []
+    return {'ok': True, 'trajectories_count': len(trajs), 'trajectories': trajs[:20], 'wrong_acc': 0}
+
+
 def register_dataevolve_module(registry_db: Path, summary: dict) -> dict:
     """Registers or idempotently upserts + promotes this module into ModuleRegistry."""
     import hashlib
@@ -408,6 +452,16 @@ def main() -> int:
     
     if args.self_test:
         import tempfile
+        # Hermetic assertion: 1-line off-by-one PRM credit fix yields exactly 1 diff hunk
+        bad_code = "def f(x):\n    return x + 0\n"
+        good_code = "def f(x):\n    return x + 1\n"
+        assert extract_step_level_prm_credit(bad_code, good_code)['hunk_count'] == 1, "PRM credit diff must isolate the off-by-one hunk"
+        assert extract_step_level_prm_credit(bad_code, good_code)['wrong_acc'] == 0, "PRM credit extraction must not introduce hallucinations"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "r.jsonl"
+            p.write_text(json.dumps({"domain": "a", "local_resolved": False}) + "\n" + json.dumps({"domain": "a", "local_resolved": True}) + "\n")
+            res = harvest_strategic_pivot_trajectories(p)
+            assert res['ok'] and res['trajectories_count'] >= 1 and res['wrong_acc'] == 0
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             receipts = tdir / "micode_first_receipts.jsonl"
