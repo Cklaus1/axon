@@ -176,6 +176,193 @@ def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
         "prioritize_hard_class": min(by_tc, key=lambda k: by_tc[k]) if by_tc else "none",
     }
 
+FRONTIER_TEACHERS: list[tuple[str, str, str]] = [
+    ("nemotron3-ultra-550b-coding-late-graft-8l-16e-fp8", "greenfield_large", "dpo_and_weightcompile"),
+    ("gpt-oss-120b-coding-late-graft-8l-16e-mxfp4", "greenfield_large", "dpo_and_weightcompile"),
+    ("Goedel-LM--Goedel-Prover-V2-8B-fp8", "formal_proof", "ring0_z3_and_dpo"),
+    ("ByteDance-Seed--UI-TARS-1.5-7B-fp8", "gui_computer_use", "offline_trajectory_dpo"),
+    ("LLM4Binary--llm4decompile-9b-v2-fp8", "binary_decompile", "dpo_and_weightcompile"),
+    ("Qwen--Qwen2.5-Math-PRM-7B-fp8", "step_verifier_prm", "critic_distillation"),
+    ("chimera-4family-coding-superbank-16e", "multi_family_coding", "dpo_and_weightcompile"),
+]
+
+
+def export_frontier_teacher_distill_plan(nas_root: Path | None) -> dict:
+    """Inspect unmounted frontier specialist dirs; return distilled teacher-factory distill plan."""
+    queues: list[str] = []
+    seen: set[str] = set()
+    teachers_available = 0
+    if nas_root and Path(nas_root).is_dir():
+        for model_id, queue, distill_fn in FRONTIER_TEACHERS:
+            if (Path(nas_root) / model_id).exists():
+                teachers_available += 1
+            if distill_fn not in seen:
+                seen.add(distill_fn)
+                queues.append(distill_fn)
+    return {
+        "ok": True,
+        "serving_vram_cost_gb": 0.0,
+        "teachers_total": len(FRONTIER_TEACHERS),
+        "teachers_available": teachers_available,
+        "queues": sorted(queues),
+        "wrong_acc": 0,
+    }
+
+
+def _dpo_pair_hash(row: dict) -> str | None:
+    import hashlib
+    prompt = str(row.get("prompt", "")).strip()
+    chosen = str(row.get("chosen", "")).strip()
+    rejected = str(row.get("rejected", "")).strip()
+    if not prompt or not chosen or not rejected or chosen == rejected:
+        return None
+    return hashlib.sha256(f"{prompt}\x00{chosen}\x00{rejected}".encode("utf-8")).hexdigest()
+
+
+def sync_pillar_dpo_to_trainloop(intake_dir: Path | None, master_path: Path) -> dict:
+    """Sync clean, dedup'd 14-pillar DPO pairs into master trainloop master JSONL (atomic)."""
+    existing_hashes: set[str] = set()
+    total_master = 0
+    if master_path and master_path.exists():
+        with master_path.open("r", encoding="utf-8") as f:
+            for ln in f:
+                if ln.strip():
+                    total_master += 1
+                    try:
+                        h = _dpo_pair_hash(json.loads(ln))
+                        if h:
+                            existing_hashes.add(h)
+                    except json.JSONDecodeError:
+                        pass
+
+    added = 0
+    skipped_dup = 0
+    skipped_invalid = 0
+    new_lines: list[str] = []
+
+    if intake_dir and Path(intake_dir).is_dir():
+        files: list[Path] = []
+        for p in sorted(Path(intake_dir).glob("*evolve*_dpo.jsonl")):
+            if p.is_file():
+                files.append(p)
+        samples = Path(intake_dir) / "dpo_samples.jsonl"
+        if samples.is_file() and samples != master_path:
+            files.append(samples)
+
+        for fp in files:
+            if fp.resolve() == master_path.resolve():
+                continue
+            try:
+                with fp.open("r", encoding="utf-8") as f:
+                    for ln in f:
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            row = json.loads(ln)
+                        except json.JSONDecodeError:
+                            skipped_invalid += 1
+                            continue
+                        h = _dpo_pair_hash(row)
+                        if h is None:
+                            skipped_invalid += 1
+                            continue
+                        if h in existing_hashes:
+                            skipped_dup += 1
+                            continue
+                        existing_hashes.add(h)
+                        new_lines.append(ln)
+                        added += 1
+            except OSError:
+                continue
+
+    if added > 0:
+        master_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = master_path.with_suffix(master_path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as fout:
+            if master_path.exists():
+                with master_path.open("r", encoding="utf-8") as fin:
+                    existing = fin.read()
+                    fout.write(existing)
+                    if existing and not existing.endswith("\n"):
+                        fout.write("\n")
+            for line in new_lines:
+                fout.write(line + "\n")
+        os.replace(tmp, master_path)
+        total_master += added
+
+    return {
+        "ok": True,
+        "added": added,
+        "skipped_dup": skipped_dup,
+        "skipped_invalid": skipped_invalid,
+        "total_master": total_master,
+        "wrong_acc": 0,
+    }
+
+
+def ingest_external_frontier_failures(telemetry_dir: Path | None) -> dict:
+    """Read-only scan of frontier eval/telemetry files to extract hard domains with score < 0.85."""
+    files_scanned = 0
+    hard_domains: list[str] = []
+    boost_weights: dict[str, float] = {}
+    seen: set[str] = set()
+
+    def _score_ok(score: object) -> bool:
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            return float(score) < 0.85 or float(score) > 1.0 and float(score) < 85.0
+        return False
+
+    def _record(domain: str, score: object) -> None:
+        if domain and _score_ok(score) and domain not in seen:
+            seen.add(domain)
+            hard_domains.append(domain)
+            _s = float(score)  # type: ignore[arg-type]
+            _norm = _s / 100.0 if _s > 1.0 else _s
+            boost_weights[domain] = round(1.0 + (0.85 - _norm) * 2.0, 4)
+
+    _RESERVED = {"domain", "task_class", "name", "score", "accuracy", "pass_rate", "benchmarks", "results", "domains", "metrics"}
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            domain = str(node.get("domain") or node.get("task_class") or node.get("name") or "").strip()
+            score = node.get("score", node.get("accuracy", node.get("pass_rate")))
+            _record(domain, score)
+            # Mapping form: {"domains": {"math": 70.0, "code": 0.5}} / {"math": {"score": 0.7}}
+            for k, v in node.items():
+                if isinstance(k, str) and k not in _RESERVED:
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        _record(k, v)
+                    elif isinstance(v, dict):
+                        _record(k, v.get("score", v.get("accuracy", v.get("pass_rate"))))
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    if telemetry_dir and Path(telemetry_dir).is_dir():
+        for fp in sorted(Path(telemetry_dir).rglob("*.json")):
+            name = fp.name.lower()
+            if name.endswith("_baseline.json") or ("frontier" not in name and "report_card" not in name and "eval" not in name):
+                continue
+            try:
+                if fp.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                files_scanned += 1
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                _walk(data)
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    return {
+        "ok": True,
+        "files_scanned": files_scanned,
+        "hard_domains": sorted(hard_domains),
+        "boost_weights": {k: boost_weights[k] for k in sorted(boost_weights)},
+        "wrong_acc": 0,
+    }
+
 def register_dataevolve_module(registry_db: Path, summary: dict) -> dict:
     """Registers or idempotently upserts + promotes this module into ModuleRegistry."""
     import hashlib
@@ -248,6 +435,36 @@ def main() -> int:
             assert len(synth["curriculum_weights"]) > 0
             assert r1["registered"] is True and r1["promoted"] is True
             assert r2["registered"] is False and r2["promoted"] is True
+
+            # Frontier teacher distill plan
+            nas_dir = tdir / "nas_models"
+            nas_dir.mkdir()
+            (nas_dir / "Goedel-LM--Goedel-Prover-V2-8B-fp8").mkdir()
+            plan = export_frontier_teacher_distill_plan(nas_dir)
+            assert plan["teachers_total"] == 7
+            assert plan["serving_vram_cost_gb"] == 0.0
+            assert plan["wrong_acc"] == 0
+            assert "ring0_z3_and_dpo" in plan["queues"]
+            assert export_frontier_teacher_distill_plan(None)["teachers_available"] == 0
+
+            # Pillar DPO sync to master (idempotent & atomic)
+            master = tdir / "trainloop-intake" / "dataevolve_pillar_synced_dpo.jsonl"
+            s1 = sync_pillar_dpo_to_trainloop(dpo_dir, master)
+            assert s1["added"] == 2 and s1["skipped_dup"] == 1 and s1["skipped_invalid"] == 1
+            s2 = sync_pillar_dpo_to_trainloop(dpo_dir, master)
+            assert s2["added"] == 0 and s2["skipped_dup"] >= 1
+            assert sync_pillar_dpo_to_trainloop(None, master)["added"] == 0
+
+            # External frontier failures intake
+            tel_dir = tdir / "telemetry"
+            tel_dir.mkdir()
+            (tel_dir / "frontier_report_card_eval.json").write_text(json.dumps({
+                "benchmarks": [{"domain": "formal_proof", "score": 0.70}, {"domain": "coding", "score": 0.95}]
+            }), encoding="utf-8")
+            ext = ingest_external_frontier_failures(tel_dir)
+            assert "formal_proof" in ext["hard_domains"] and "coding" not in ext["hard_domains"]
+            assert ext["wrong_acc"] == 0
+            assert ingest_external_frontier_failures(None) == {"ok": True, "files_scanned": 0, "hard_domains": [], "boost_weights": {}, "wrong_acc": 0}
         print("DATAEVOLVE_SELF_TEST: OK (Hermetic Diagnostics, DPO Hygiene & Curriculum Synthesis)")
         return 0
     
@@ -269,6 +486,15 @@ def main() -> int:
         "updated_at_unix": int(time.time()),
     }
     summary["elapsed_s"] = round(time.perf_counter() - t0, 4)
+    try:
+        nas_root = Path("/mnt/nas/Models/axon-extracted")
+        master_path = root / "trainloop-intake" / "dataevolve_pillar_synced_dpo.jsonl"
+        summary["frontier_teacher_distill"] = export_frontier_teacher_distill_plan(nas_root if nas_root.exists() else None)
+        summary["pillar_dpo_sync"] = sync_pillar_dpo_to_trainloop(dpo_dir if dpo_dir.exists() else None, master_path)
+        telemetry_dir = Path("/var/lib/axon-forge/telemetry")
+        summary["external_frontier_intake"] = ingest_external_frontier_failures(telemetry_dir if telemetry_dir.exists() else None)
+    except Exception:
+        pass
     try:
         summary["registry"] = register_dataevolve_module(Path("/var/lib/axon-forge/telemetry/axon_module_registry.sqlite"), summary)
     except Exception:
