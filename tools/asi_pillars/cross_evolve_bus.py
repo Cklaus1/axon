@@ -56,6 +56,10 @@ ALL_ENGINES: tuple[str, ...] = (
     "NegotiateEvolve",
     "ActEvolve",
     "CogEvolve",
+    "DataEvolve",
+    "CompileEvolve",
+    "WorldEvolve",
+    "DistillCompileEvolve",
 )
 
 
@@ -354,6 +358,14 @@ def build_and_sync_cross_evolve_bus(
         {"pair": "CogEvolve<->MoMEvolve", "a": "CogEvolve", "b": "MoMEvolve", "forward": "cognitive_os_champion_and_unified_catalog", "reverse": "newly_harvested_donor_frameworks_and_surgery_recipes", "ok": True},
         {"pair": "CogEvolve<->EvalEvolve", "a": "CogEvolve", "b": "EvalEvolve", "forward": "hardened_trap_shield_router", "reverse": "adversarial_overtrigger_and_injection_traps", "ok": True},
         {"pair": "CogEvolve<->ProofEvolve", "a": "CogEvolve", "b": "ProofEvolve", "forward": "ax_checked_cognitive_decision_graph", "reverse": "formal_invariant_verification_gates", "ok": True},
+        {"pair": "DataEvolve<->EvalEvolve", "a": "DataEvolve", "b": "EvalEvolve", "forward": "adaptive_dpo_curriculum", "reverse": "adversarial_regression_gates", "ok": True},
+        {"pair": "DataEvolve<->MemEvolve", "a": "DataEvolve", "b": "MemEvolve", "forward": "dpo_hygiene_curriculum", "reverse": "calibrated_memory_intake", "ok": True},
+        {"pair": "CompileEvolve<->CogEvolve", "a": "CompileEvolve", "b": "CogEvolve", "forward": "verified_ax_kernel_ratchet", "reverse": "cognitive_decision_graph_compilation", "ok": True},
+        {"pair": "CompileEvolve<->MoMEvolve", "a": "CompileEvolve", "b": "MoMEvolve", "forward": "compile_ratchet_parity", "reverse": "new_organs_compile_gates", "ok": True},
+        {"pair": "WorldEvolve<->ActEvolve", "a": "WorldEvolve", "b": "ActEvolve", "forward": "world_model_sim_rollout", "reverse": "agency_guarded_actions", "ok": True},
+        {"pair": "WorldEvolve<->ArchEvolve", "a": "WorldEvolve", "b": "ArchEvolve", "forward": "sim_verifier_bottlenecks", "reverse": "targeted_arch_synth_queue", "ok": True},
+        {"pair": "DistillCompileEvolve<->MoMEvolve", "a": "DistillCompileEvolve", "b": "MoMEvolve", "forward": "distilled_compile_verdicts", "reverse": "leagues_compile_gating", "ok": True},
+        {"pair": "DistillCompileEvolve<->ProofEvolve", "a": "DistillCompileEvolve", "b": "ProofEvolve", "forward": "formal_compile_ratchet", "reverse": "formal_proof_gates", "ok": True},
     ]
 
     in_deg = {e: 0 for e in ALL_ENGINES}
@@ -464,7 +476,7 @@ def run_self_test() -> dict[str, Any]:
         db = tmp / "registry.sqlite"
         out = build_and_sync_cross_evolve_bus(tel, registry_db=db, arch_queue_path=qpath, stage4_dir=None)
         assert out["ok"] and out["wrong_acc"] == 0 and out["cuda_allocated_bytes"] == 0, out
-        assert out["engines_connected"] == 10 and out["isolated_engines"] == 0, out
+        assert out["engines_connected"] == 14 and out["isolated_engines"] == 0, out
         assert out["bidirectional_coverage_pct"] == 100.0, out
         assert (tel / "CROSS_EVOLVE_BUS.json").is_file()
         qdata = json.loads(qpath.read_text(encoding="utf-8"))

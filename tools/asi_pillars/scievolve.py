@@ -333,15 +333,18 @@ def _run_tier6_confounded_ode(seed: int = 42) -> dict[str, Any]:
         ate_x2_sum += (y_hi - y_lo) / 6.0
     do_x2_ate = ate_x2_sum / 24.0
 
-    # Active interventional queries on do(x1) (zero-mean averaged replicates) to falsify distractors
+    # Active interventional queries on do(x1): antithetic paired variates (u_c, -u_c; eps, -eps)
+    # over 16 pairs (32 trajectories) so zero-mean confounder variance cancels cleanly
     x1_grid = [0.5, 1.5, 3.0, 6.0, 12.0, 20.0]
     y_means: list[float] = []
     for x1_v in x1_grid:
         rep_sum = 0.0
         for _ in range(16):
             u_c = rng.gauss(0.0, 1.0)
-            rep_sum += _simulate_confounded_mm_ode(x1_v, 0.0, u_conf=u_c) + rng.gauss(0.0, sigma)
-        y_means.append(rep_sum / 16.0)
+            eps = rng.gauss(0.0, sigma)
+            rep_sum += _simulate_confounded_mm_ode(x1_v, 0.0, u_conf=u_c) + eps
+            rep_sum += _simulate_confounded_mm_ode(x1_v, 0.0, u_conf=-u_c) - eps
+        y_means.append(rep_sum / 32.0)
 
     candidates: dict[str, Callable[[float], float]] = {
         "confounded_mm_ode": lambda z: (1.8 * z / (1.0 + 0.5 * z)) * (1.0 - math.exp(-0.6 * 4.0)) / 0.6,

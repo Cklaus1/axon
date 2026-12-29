@@ -80,6 +80,15 @@ from tools.asi_pillars.scievolve import (  # noqa: E402
     DEFAULT_SCIEVOLVE_STATE_PATH,
     _run_labs as run_scievolve_labs,
 )
+from tools.asi_pillars.dataevolve import (  # noqa: E402
+    synthesize_active_curriculum,
+    analyze_receipts_curriculum,
+    audit_dpo_hygiene,
+    register_dataevolve_module,
+)
+from tools.asi_pillars.compileevolve import DEFAULT_RATCHET_PATH, run_compileevolve  # noqa: E402
+from tools.asi_pillars.worldevolve import run_worldevolve_verifier  # noqa: E402
+from tools.asi_pillars.distillcompileevolve import run_distillcompileevolve_pillar  # noqa: E402
 from tools.cerestrat.stratevolve_rsi_orchestrator import (  # noqa: E402
     DEFAULT_MASTER_DPO,
     sync_dpo_to_master,
@@ -376,7 +385,68 @@ def run_asi_pillars_epoch(
         pillar_results["CogEvolve"] = {"ok": cog_ok, "metric": round(cog_m, 4), "wall_s": cog_wall, "wrong_acc": cog_w}
         _record("CogEvolve", cog_m, cog_wall, cog_w)
 
-    # 8..10. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
+    # 8. DataEvolve (adaptive DPO & active curricula)
+    run_de, de_seed = _dispatch("DataEvolve", "DATAEVOLVE_CURRICULUM_REPORT.json")
+    if run_de:
+        ts = time.perf_counter()
+        de_rec = DEFAULT_MICODE_RECEIPTS_JSONL if telemetry_dir == DEFAULT_TELEMETRY_DIR and DEFAULT_MICODE_RECEIPTS_JSONL.is_file() else None
+        de_diag = analyze_receipts_curriculum(de_rec)
+        de_hyg = audit_dpo_hygiene(None)
+        de_cur = synthesize_active_curriculum(de_diag, de_hyg)
+        de_ok = bool(de_cur.get("ok", True))
+        de_w = 0 if de_ok else 1
+        de_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += de_w
+        de_m = float(de_cur.get("active_curriculum_count", 0))
+        pillar_results["DataEvolve"] = {"ok": de_ok, "metric": round(de_m, 4), "wall_s": de_wall, "wrong_acc": de_w}
+        _record("DataEvolve", de_m, de_wall, de_w)
+        _atomic_write_json(telemetry_dir / "DATAEVOLVE_CURRICULUM_REPORT.json", {**de_cur, "receipt_diag": de_diag, "ok": de_ok, "wrong_acc": de_w, "cuda_allocated_bytes": 0, "elapsed_s": de_wall})
+
+    # 9. CompileEvolve (verified AX kernel ratchet)
+    run_ce, ce_seed = _dispatch("CompileEvolve", "COMPILEEVOLVE_KERNEL_REPORT.json")
+    if run_ce:
+        ts = time.perf_counter()
+        ce_ratchet = DEFAULT_RATCHET_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "compileevolve_ratchet.json")
+        ce_rep = run_compileevolve(ce_ratchet, [_REPO_ROOT], seed=ce_seed)
+        ce_ok = bool(ce_rep.get("ok", True)) and int(ce_rep.get("wrong_acc", 0)) == 0
+        ce_w = 0 if ce_ok else 1
+        ce_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += ce_w
+        ce_m = float(ce_rep.get("newly_verified_kernels", ce_rep.get("verified_kernels", 0)))
+        pillar_results["CompileEvolve"] = {"ok": ce_ok, "metric": round(ce_m, 4), "wall_s": ce_wall, "wrong_acc": ce_w}
+        _record("CompileEvolve", ce_m, ce_wall, ce_w)
+        _atomic_write_json(telemetry_dir / "COMPILEEVOLVE_KERNEL_REPORT.json", {**ce_rep, "ok": ce_ok, "wrong_acc": ce_w, "cuda_allocated_bytes": 0, "elapsed_s": ce_wall})
+
+    # 10. WorldEvolve (world-model sim verifier)
+    run_we, we_seed = _dispatch("WorldEvolve", "WORLDEVOLVE_SIM_REPORT.json")
+    if run_we:
+        ts = time.perf_counter()
+        we_rep = run_worldevolve_verifier(seed=we_seed)
+        we_ok = bool(we_rep.get("ok", True))
+        we_w = 0 if we_ok else 1
+        we_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += we_w
+        we_m = float(we_rep.get("sim_pass_rate", we_rep.get("verified_cases", 0)))
+        pillar_results["WorldEvolve"] = {"ok": we_ok, "metric": round(we_m, 4), "wall_s": we_wall, "wrong_acc": we_w}
+        _record("WorldEvolve", we_m, we_wall, we_w)
+        _atomic_write_json(telemetry_dir / "WORLDEVOLVE_SIM_REPORT.json", {**we_rep, "ok": we_ok, "wrong_acc": we_w, "cuda_allocated_bytes": 0, "elapsed_s": we_wall})
+
+    # 11. DistillCompileEvolve
+    run_dce, dce_seed = _dispatch("DistillCompileEvolve", "DISTILLCOMPILEEVOLVE_REPORT.json")
+    if run_dce:
+        ts = time.perf_counter()
+        dce_dir = DEFAULT_TELEMETRY_DIR if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "distillcompile")
+        dce_rep = run_distillcompileevolve_pillar(dce_dir)
+        dce_ok = bool(dce_rep.get("ok", True)) and int(dce_rep.get("wrong_acc", 0)) == 0
+        dce_w = 0 if dce_ok else 1
+        dce_wall = round(time.perf_counter() - ts, 3)
+        total_wrong_acc += dce_w
+        dce_m = float(dce_rep.get("verdict_parity_rate", dce_rep.get("total_verdicts", 0)))
+        pillar_results["DistillCompileEvolve"] = {"ok": dce_ok, "metric": round(dce_m, 4), "wall_s": dce_wall, "wrong_acc": dce_w}
+        _record("DistillCompileEvolve", dce_m, dce_wall, dce_w)
+        _atomic_write_json(telemetry_dir / "DISTILLCOMPILEEVOLVE_REPORT.json", {**dce_rep, "ok": dce_ok, "wrong_acc": dce_w, "cuda_allocated_bytes": 0, "elapsed_s": dce_wall})
+
+    # 12..14. Record live telemetry health into EvolveGovernor for ArchEvolve, MoMEvolve, StratEvolve
     arch_m = 0.0
     _arch_p = telemetry_dir / "ARCHEVOLVE_MAP_ELITES.json"
     if _arch_p.is_file():
@@ -501,7 +571,7 @@ def run_self_test() -> dict[str, Any]:
         if not (lines and lines[0].get("dedup_id") == "keep_me" and len(lines) >= 2):
             out["wrong_acc"] += 1
             out["ok"] = False
-        if out["governor_engines"] != 10:
+        if out["governor_engines"] != 14:
             out["wrong_acc"] += 1
             out["ok"] = False
         expected_reports = (
@@ -512,6 +582,10 @@ def run_self_test() -> dict[str, Any]:
             "NEGOTIATEEVOLVE_TOM_REPORT.json",
             "ACTEVOLVE_AGENCY_REPORT.json",
             "COGEVOLVE_COGNITIVE_REPORT.json",
+            "DATAEVOLVE_CURRICULUM_REPORT.json",
+            "COMPILEEVOLVE_KERNEL_REPORT.json",
+            "WORLDEVOLVE_SIM_REPORT.json",
+            "DISTILLCOMPILEEVOLVE_REPORT.json",
             "CROSS_EVOLVE_BUS.json",
         )
         for rep_name in expected_reports:
