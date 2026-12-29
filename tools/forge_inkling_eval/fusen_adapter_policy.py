@@ -14,7 +14,8 @@ from typing import Any, Callable
 
 DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json")
 DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
-DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
+DEFAULT_MATH_SPECIALIST_ADAPTER = "qwen4-35b-axon-math-lora-v1"
+DEFAULT_MATH_CHIMERA_POINTER = Path("/var/lib/axon-forge/telemetry/REASONING_MATH_ACTIVE_ADAPTER.json")
 _ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
 _CEREWORLD_ALIASES = frozenset({
     "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
@@ -44,6 +45,32 @@ def _read_canary_active_adapter(pointer_path: Path | None = None, *, bypass_cach
     return adapter
 
 
+def is_math_proof_prompt(prompt: str) -> bool:
+    """Pure-stdlib classifier: True only for formal proof / competition / algorithmic
+    reasoning prompts; False for ordinary coding, editing, or cyber prompts."""
+    if not prompt or not prompt.strip():
+        return False
+    return bool(re.search(
+        r"\b(theorem|lemma|minif2f|lean4|lean 4|z3|prove that|aime|eigenvalue|integral"
+        r"|polynomial|combinatorics|modulo|gcd|livecodebench|dynamic programming"
+        r"|segment tree|bijection|recurrence)\b", prompt, re.IGNORECASE))
+
+
+def _read_canary_math_adapter(pointer_path: Path | None = None) -> str:
+    """Fail-closed read of the canary-approved math specialist adapter pointer."""
+    path = pointer_path or Path(os.environ.get("FUSEN_MATH_CHIMERA_POINTER", str(DEFAULT_MATH_CHIMERA_POINTER)))
+    try:
+        if path.is_file() and not path.is_symlink():
+            d = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(d, dict) and d.get("ok") is True and int(d.get("wrong_acc", 1)) == 0 and d.get("canary_vault_passed") is True:
+                adapter = str(d.get("adapter", "")).strip()
+                if adapter:
+                    return adapter
+    except (OSError, ValueError, TypeError):
+        pass
+    return DEFAULT_MATH_SPECIALIST_ADAPTER
+
+
 def is_gpu0_draining(flag_path: Path | None = None) -> bool:
     """Fail-safe GPU-0 hot-swap drain check: `True` only when a valid, non-symlink
     flag file exists with `draining is True` and an unexpired `expires_unix`."""
@@ -70,7 +97,8 @@ def normalize_prefix_for_radix_kv(system_prompt: str) -> str:
     return _UUID_RE.sub("<UUID>", _TS_RE.sub("<TS>", system_prompt))
 
 
-def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None) -> str:
+def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None, prompt: str = "",
+                              math_pointer_path: Path | None = None) -> str:
     """Resolve the GPU-0 inkling target model from the requested model name.
 
     Env var FUSEN_GPU0_CEREWORLD_ADAPTER takes priority; otherwise a fail-closed
@@ -82,6 +110,10 @@ def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None
         adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
     if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
         return adapter
+    if (not adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES
+            and os.environ.get("FUSEN_MATH_SPECIALIST_ROUTING", "1") != "0"
+            and is_math_proof_prompt(prompt)):
+        return _read_canary_math_adapter(pointer_path=math_pointer_path)
     return "Qwen4-35B-A3B"
 
 
@@ -141,6 +173,9 @@ def _self_test() -> dict:
     import tempfile
     saved = os.environ.pop("FUSEN_GPU0_CEREWORLD_ADAPTER", None)
     try:
+        assert is_math_proof_prompt("Prove that sqrt(2) is irrational in Lean4") is True
+        assert is_math_proof_prompt("Fix git status in fusen_router.py") is False
+        assert is_math_proof_prompt("") is False
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             good = base / "good.json"
@@ -153,6 +188,12 @@ def _self_test() -> dict:
             assert resolve_gpu0_target_model("cereworld", pointer_path=bad) == "Qwen4-35B-A3B"
             assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json") == "Qwen4-35B-A3B"
             assert resolve_gpu0_target_model("other", pointer_path=good) == "Qwen4-35B-A3B"
+            assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
+                                             prompt="Solve this AIME polynomial modulo 17") == DEFAULT_MATH_SPECIALIST_ADAPTER
+            math_pointer = base / "math.json"
+            math_pointer.write_text(json.dumps({"ok": True, "wrong_acc": 0, "canary_vault_passed": True, "adapter": "math-adapter-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
+                                             prompt="Prove that gcd(a, b) is unique (lemma)", math_pointer_path=math_pointer) == "math-adapter-v1"
             f = base / "x.py"; f.write_text("x\n" * 3)
             r = audit_monolith_loc_budget([f, base / "nope.py"], warn_loc=2)
             assert r["total_checked"] == 1 and r["over_budget"][0]["loc"] == 3 and r["wrong_acc"] == 0

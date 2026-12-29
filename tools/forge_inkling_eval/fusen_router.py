@@ -7489,7 +7489,21 @@ class FusenRouterEngine:
         response_headers: dict[str, str] | None = None,
         semantic_key: str = "",
     ) -> tuple[int, str, bytes, bool]:
-        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        user_prompt = ""
+        try:
+            _msgs = clean_body.get("messages")
+            if isinstance(_msgs, list):
+                for _m in reversed(_msgs):
+                    if isinstance(_m, dict) and _m.get("role") == "user":
+                        _c = _m.get("content")
+                        if isinstance(_c, str):
+                            user_prompt = _c
+                        elif isinstance(_c, list):
+                            user_prompt = " ".join(str(p.get("text", "")) for p in _c if isinstance(p, dict))
+                        break
+        except Exception:
+            pass
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""), prompt=user_prompt)
         up_payload = sanitize_qwen4_payload(clean_body, target_model=target_model, api_shape=api_shape)
         if api_shape != "anthropic" and bool(up_payload.get("stream", False)):
             so = up_payload.get("stream_options")
