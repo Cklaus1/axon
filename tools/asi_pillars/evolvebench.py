@@ -156,17 +156,24 @@ class EvolveGovernor:
             st["flat_streak"] += 1
             st["surge_streak"] = 0
             if st["flat_streak"] >= 2:
-                st["cadence_multiplier"] = min(4.0, float(st["cadence_multiplier"]) * 2.0)
-                st["budget_multiplier"] = max(0.5, float(st["budget_multiplier"]) * 0.75)
-                if st["flat_streak"] >= 3:
-                    if st.get("last_metric") is not None and float(st["last_metric"]) >= 0.99:
-                        st["mode"] = "SATURATED_HOLD"
-                        st["trigger_frontier_discovery"] = False
-                    else:
-                        st["mode"] = "FRONTIER_MUTATE"
-                        st["trigger_frontier_discovery"] = True
+                if st.get("last_metric") is not None and float(st["last_metric"]) < 0.85:
+                    # Unsaturated stalled engine: never throttle it into BACKOFF
+                    st["mode"] = "FRONTIER_MUTATE"
+                    st["trigger_frontier_discovery"] = True
+                    st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"])), 4)
+                    st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
                 else:
-                    st["mode"] = "BACKOFF"
+                    st["cadence_multiplier"] = min(4.0, float(st["cadence_multiplier"]) * 2.0)
+                    st["budget_multiplier"] = max(0.5, float(st["budget_multiplier"]) * 0.75)
+                    if st["flat_streak"] >= 3:
+                        if st.get("last_metric") is not None and float(st["last_metric"]) >= 0.99:
+                            st["mode"] = "SATURATED_HOLD"
+                            st["trigger_frontier_discovery"] = False
+                        else:
+                            st["mode"] = "FRONTIER_MUTATE"
+                            st["trigger_frontier_discovery"] = True
+                    else:
+                        st["mode"] = "BACKOFF"
         else:  # steady band (1e-4 < delta <= 0.01)
             st["mode"] = "STEADY"
             st["flat_streak"] = 0
@@ -244,6 +251,13 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
         s = gov.record_epoch("e", 0.0, 2.0, last_metric=0.995)
     assert s["ceiling_status"] == "SATURATED_AT_CEILING"
     assert s["mode"] == "SATURATED_HOLD" and s["trigger_frontier_discovery"] is False
+    # unsaturated stalled engine is never throttled into BACKOFF
+    for _ in range(3):
+        s = gov.record_epoch("u", 0.0, 2.0, last_metric=0.48)
+    assert s["mode"] == "FRONTIER_MUTATE" and s["trigger_frontier_discovery"] is True
+    assert s["cadence_multiplier"] <= 1.0 and s["budget_multiplier"] >= 1.25
+    if state_path.exists():
+        state_path.unlink()  # discard throwaway state used by this verification pass
     # Heartbeat floor over 20 consecutive ticks at ceiling: never > max_skip_ticks consecutive skips
     consec = max_consec = 0
     for t in range(20):
