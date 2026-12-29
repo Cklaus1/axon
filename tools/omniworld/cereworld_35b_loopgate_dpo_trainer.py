@@ -62,6 +62,7 @@ DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-a3b-loopgate-council-dpo-v
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json")
 DEFAULT_MULTITURN_GRPO = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
 DEFAULT_TOOLCALL_TRAJ = Path("/var/lib/axon-forge/trainloop-intake/multiturn_toolcall_trajectories.jsonl")
+DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json")
 
 
 def _now_utc() -> str:
@@ -608,6 +609,33 @@ def run_loopgate_council_qlora_dpo(
     }
 
 
+def publish_canary_active_adapter_pointer(
+    pointer_path: Path, adapter_name: str, *, promoted: bool, wrong_acc: int = 0,
+) -> dict[str, Any]:
+    """Fail-closed atomic GPU-0 canary active-adapter cutover pointer (GPU 1 untouched)."""
+    name = str(adapter_name).strip()
+    if not promoted or int(wrong_acc) != 0 or not name:
+        return {"published": False, "ok": False, "reason": "promotion_gate_not_passed"}
+    try:
+        pointer_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": "axon.cereworld.active_adapter/1",
+            "ok": True,
+            "wrong_acc": 0,
+            "canary_vault_passed": True,
+            "gpu_lane": "gpu0_only",
+            "gpu1_untouched": True,
+            "adapter": name,
+            "ts_utc": _now_utc(),
+        }
+        tmp = pointer_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, pointer_path)
+        return {"published": True, "ok": True, "adapter": name, "path": str(pointer_path)}
+    except Exception as exc:
+        return {"published": False, "ok": False, "reason": f"pointer_write_error:{type(exc).__name__}"}
+
+
 def _atomic_mirror_adapter_dir(src_dir: Path, dst_dir: Path) -> None:
     """Atomically mirror exported/blended adapter files from `src_dir` into `dst_dir`."""
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -800,6 +828,14 @@ def train_35b_gpu0(
     if gate["promoted"]:
         _atomic_mirror_adapter_dir(adapter_dir, mirror_dir)
         abi_res = {**abi_res, "mirrored_to": str(mirror_dir)}
+        if (mirror_dir / "adapter_model.safetensors").is_file() or (mirror_dir / "adapter_config.json").is_file():
+            pointer_pub = publish_canary_active_adapter_pointer(
+                DEFAULT_ACTIVE_ADAPTER_POINTER, mirror_dir.name, promoted=True, wrong_acc=0,
+            )
+        else:
+            pointer_pub = {"published": False}
+    else:
+        pointer_pub = {"published": False}
 
     receipt = {
         **preflight,
@@ -809,6 +845,7 @@ def train_35b_gpu0(
         "cered_abi": abi_res,
         "promotion_gate": gate,
         "live_behavioral_gate": beh_gate,
+        "active_adapter_pointer": pointer_pub,
         "ema_soup": ema_soup,
         "lora_rank": lora_rank,
         "lora_alpha": eff_alpha,
@@ -846,6 +883,24 @@ def run_self_test() -> dict[str, Any]:
         abi_ok=True,
     )
     assert good["promoted"] is True
+
+    # 2a. Fail-closed canary active-adapter pointer (GPU 0 only)
+    _policy_dir = Path(__file__).resolve().parent.parent / "forge_inkling_eval"
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location("fusen_adapter_policy", _policy_dir / "fusen_adapter_policy.py")
+    _fap = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_fap)
+    resolve_gpu0_target_model = _fap.resolve_gpu0_target_model
+    with tempfile.TemporaryDirectory() as _td:
+        _pp = Path(_td) / "pointer.json"
+        _r1 = publish_canary_active_adapter_pointer(_pp, "cand-a", promoted=False, wrong_acc=0)
+        assert _r1["published"] is False and _r1["ok"] is False and not _pp.exists()
+        _r2 = publish_canary_active_adapter_pointer(_pp, "cand-a", promoted=True, wrong_acc=1)
+        assert _r2["published"] is False and not _pp.exists()
+        _r3 = publish_canary_active_adapter_pointer(_pp, "cand-a", promoted=True, wrong_acc=0)
+        assert _r3["published"] is True and _r3["ok"] is True
+        _tgt = resolve_gpu0_target_model("cereworld", pointer_path=_pp)
+        assert _tgt == "cand-a" and json.loads(_pp.read_text(encoding="utf-8"))["schema"] == "axon.cereworld.active_adapter/1"
 
     # 2b. Step-GRPO turn-level process advantages: clean trajectories & load round-trip
     eff_c, eff_r = compute_step_grpo_row_weights([0.25, 1.0], 1.0, -1.0)
