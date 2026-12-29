@@ -81,11 +81,12 @@ def safetensors_header_meta(path: Path) -> dict[str, Any]:
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"Truncated safetensors header length in {path}")
-        header_bytes = struct.unpack("<Q", raw_len)[0]
-        hdr_raw = fh.read(header_bytes)
-        if len(hdr_raw) != header_bytes:
+        n = struct.unpack("<Q", raw_len)[0]
+        hdr_raw = fh.read(n)
+        if len(hdr_raw) != n:
             raise ValueError(f"Truncated safetensors header body in {path}")
-    header_sha256 = hashlib.sha256(hdr_raw).hexdigest()
+    header_bytes = 8 + n
+    header_sha256 = hashlib.sha256(raw_len + hdr_raw).hexdigest()
     parsed = json.loads(hdr_raw.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError(f"Invalid safetensors header JSON in {path}")

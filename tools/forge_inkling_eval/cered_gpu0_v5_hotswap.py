@@ -135,9 +135,10 @@ def capture_live_loras(base_url: str = GPU0_URL) -> list[tuple[str, str]]:
     try:
         with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, list):
+        items = data.get("data", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
             return []
-        return [(d["id"], d["root"]) for d in data if isinstance(d, dict) and d.get("parent") and d.get("root")]
+        return [(d["id"], d["root"]) for d in items if isinstance(d, dict) and d.get("parent") and d.get("root")]
     except Exception:
         return []
 
@@ -176,7 +177,16 @@ def build_gpu0_v5_docker_cmd(container_name: str, deploy_dir: Path = DEFAULT_V5_
         "-e", "CERE_XGRAMMAR_CACHE_DIR=/var/lib/cere/native-g0-qwen4/xgrammar-cache",
         "-e", "CERE_NVME_SPILL_MAX_BYTES=107374182400",
         "-e", "CERE_NVME_SPILL_DIR=/var/lib/cere/native-g0-qwen4/nvme-prefix-spill",
+        "-e", "CERE_KV_DTYPE=nvfp4",
+        "-e", "CERE_CEREV6_SURGERY=/var/lib/axon-forge/adapters/cerev6_v3_1_coconut_zeroskip_healed.safetensors",
+        "-e", "CERE_CEREV6_BRIDGE=/var/lib/axon-forge/adapters/cereworld_v12_l39_bridge_v2_canary.safetensors",
         "-v", f"{deploy_dir}:/var/lib/axon-forge/stage/cere-artifacts/canary_deployment_cereworld_v5",
+        "-v", "/var/lib/axon-forge/arch_deployments:/var/lib/axon-forge/arch_deployments:ro",
+        "-v", "/var/lib/axon-forge/stage/libcere_executor_cerev6_qwen4_l39bridge_v2_nvfp4kv.so:/opt/cere/libcere_executor.so:ro",
+        "-v", f"{deploy_dir}/native-g0-qwen4-cerepack-v5-canary.toml:/src/configs/runtime/native-g0-qwen4-cerepack-v5-canary.toml:ro",
+        "-v", f"{deploy_dir}/qwen4-35b-a3b-native-cerepack-v5-canary.capabilities.json:/src/configs/deployments/qwen4-35b-a3b-native-cerepack-v5-canary.capabilities.json:ro",
+        "-v", f"{deploy_dir}/qwen4-35b-a3b-native-cerepack-v5-canary.recipe.json:/src/configs/deployments/qwen4-35b-a3b-native-cerepack-v5-canary.recipe.json:ro",
+        "-v", f"{deploy_dir}/qwen4-35b-a3b-native-cerepack-v5-canary.lock.json:/src/configs/deployments/qwen4-35b-a3b-native-cerepack-v5-canary.lock.json:ro",
         "-v", "/var/lib/axon-forge/adapters:/var/lib/axon-forge/adapters:ro",
         "-v", "/var/lib/axon-forge/stage/cere-artifacts:/var/lib/axon-forge/stage/cere-artifacts",
         "-v", "/root/cere/lora:/root/cere/lora",
@@ -187,6 +197,22 @@ def build_gpu0_v5_docker_cmd(container_name: str, deploy_dir: Path = DEFAULT_V5_
         "-w", "/src", "--entrypoint", "/opt/cere/bin/cered", DOCKER_IMAGE,
         "--config", "/src/configs/runtime/native-g0-qwen4-cerepack-v5-canary.toml",
     ]
+
+
+def wait_for_gpu0_ready(base_url: str = GPU0_URL, wait_s: int = 120) -> bool:
+    import time
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() <= deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            items = data.get("data", []) if isinstance(data, dict) else data
+            if isinstance(items, list) and any(isinstance(d, dict) and d.get("id") == "Qwen4-35B-A3B" for d in items):
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
 
 
 def live_canary_probe(base_url: str = GPU0_URL, prompts: tuple[str, ...] = CANARY_PROMPTS) -> dict:
