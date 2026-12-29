@@ -645,6 +645,7 @@ def resolve_smallmodel_fastpath_enabled(
     *,
     env_value: str | None = None,
     lora_primary_ready: bool | None = None,
+    l39_calibrated_ready: bool = False,
 ) -> bool:
     """Resolve whether selective fast-path should be active.
 
@@ -664,6 +665,8 @@ def resolve_smallmodel_fastpath_enabled(
     if raw in ("1", "true", "yes", "on"):
         return True
     # "auto" or unrecognized -> defer to primary-readiness
+    if l39_calibrated_ready:
+        return True
     if lora_primary_ready is not None:
         return bool(lora_primary_ready)
     return _is_lora_reviewer_primary_ready(calibrated_tau_enforced=True)
@@ -1433,9 +1436,25 @@ def run_dual_review(
         except Exception:
             smallmodel_shadow = None
 
+    archevolve_prm_meta: dict[str, Any] | None = None
+    if local_fn is None:
+        archevolve_prm_meta = _score_archevolve_prm_meta(
+            diff_text,
+            static_ok=bool(static_report.get("ok")),
+            verify_ok=bool(verify_report and verify_report.get("ok")),
+            base_prob=float(((smallmodel_shadow or {}).get("probs") or {}).get(ndv.VERDICT_APPROVE, 0.5) or 0.5),
+        )
+    _l39_ready = bool(
+        isinstance(archevolve_prm_meta, dict)
+        and archevolve_prm_meta.get("available") is True
+        and archevolve_prm_meta.get("hidden_source", archevolve_prm_meta.get("l39_hidden_source")) == "live_l39_hidden"
+        and float(archevolve_prm_meta.get("l39_val_auc") or 0.0) >= 0.90
+        and float(archevolve_prm_meta.get("l39_val_ece") if archevolve_prm_meta.get("l39_val_ece") is not None else 1.0) <= 0.08
+    )
     fastpath_enabled = resolve_smallmodel_fastpath_enabled(
         allow_smallmodel_fastpath,
         lora_primary_ready=(False if local_fn is not None else None),
+        l39_calibrated_ready=_l39_ready,
     )
     cal_report: dict[str, Any] | None = None
     eff_cal_path = calibration_report_path
@@ -1447,14 +1466,6 @@ def run_dual_review(
         except Exception:
             cal_report = None
 
-    archevolve_prm_meta: dict[str, Any] | None = None
-    if local_fn is None:
-        archevolve_prm_meta = _score_archevolve_prm_meta(
-            diff_text,
-            static_ok=bool(static_report.get("ok")),
-            verify_ok=bool(verify_report and verify_report.get("ok")),
-            base_prob=float(((smallmodel_shadow or {}).get("probs") or {}).get(ndv.VERDICT_APPROVE, 0.5) or 0.5),
-        )
     fastpath_eval = evaluate_smallmodel_fastpath(
         diff_text=diff_text,
         static_report=static_report,
