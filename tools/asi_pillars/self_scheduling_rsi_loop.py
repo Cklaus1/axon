@@ -14,6 +14,8 @@ from axon_module_composer import ModuleRegistry
 from tools.asi_pillars.compileevolve import benchmark_compiled_kernels, scan_hot_python_loops
 from tools.asi_pillars.dataevolve import analyze_receipts_curriculum, audit_dpo_hygiene, synthesize_active_curriculum
 
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+
 def audit_hotpath_ablation(receipts_jsonl: Path | None, *, window: int = 200) -> dict:
     rows: list[dict] = []
     if receipts_jsonl is not None and Path(receipts_jsonl).is_file():
@@ -24,24 +26,56 @@ def audit_hotpath_ablation(receipts_jsonl: Path | None, *, window: int = 200) ->
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if rec.get("event") == "escalation_resolved" or not (rec.get("causal_ab") or rec.get("local_resolved")):
+            if rec.get("event") == "escalation_resolved":
                 continue
-            rows.append(rec)
+            if rec.get("causal_ab") or rec.get("local_resolved") or rec.get("arm"):
+                rows.append(rec)
     trailing = rows[-int(window):] if window > 0 else rows
     def _solve_rate(arm: str) -> tuple[float, int]:
         total = solved = 0
         for r in trailing:
-            rec_arm = r.get("arm") or r.get("intervention")
+            ab = r.get("causal_ab")
+            if isinstance(ab, dict) and ab.get("tkg_arm") == arm:
+                rec_arm = "tkg_arm"
+            elif isinstance(ab, dict) and ab.get("prescreen_arm") == arm:
+                rec_arm = "prescreen_arm"
+            else:
+                rec_arm = r.get("arm") or r.get("intervention")
             if rec_arm != arm:
                 continue
             total += 1
-            solved += 1 if r.get("solved") else 0
+            solved += 1 if bool(r.get("local_resolved")) or bool(r.get("solved")) else 0
         return ((solved / total) if total else 0.0, total)
     tkg_t, _tkg_n = _solve_rate("tkg_arm")
     ps_t, _ps_n = _solve_rate("prescreen_arm")
     holdout_t, _holdout_n = _solve_rate("control_holdout")
     return {"ok": True, "rows_analyzed": len(trailing), "tkg_ate": round(tkg_t - holdout_t, 6),
             "prescreen_ate": round(ps_t - holdout_t, 6), "deleted_count": 0, "wrong_acc": 0}
+
+def track_small_reviewer_graduation(review_history_jsonl: Path | None, *, target_samples: int = 100) -> dict:
+    calibration_samples = 0
+    false_approve_count = 0
+    if review_history_jsonl is not None and Path(review_history_jsonl).is_file():
+        lines = Path(review_history_jsonl).read_text(encoding="utf-8", errors="ignore").splitlines()
+        for line in lines[-500:]:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            shadow = rec.get("smallmodel_shadow") or {}
+            if isinstance(shadow, dict) and shadow.get("available") is True and rec.get("smallmodel_fastpath_eligible") is True:
+                calibration_samples += 1
+                if shadow.get("decision") == "APPROVE" and rec.get("neon_verdict") == "CHANGES_REQUESTED":
+                    false_approve_count += 1
+    false_approve_rate = round(false_approve_count / max(1, calibration_samples), 4)
+    ready_for_fastpath = bool(calibration_samples >= int(target_samples) and false_approve_count == 0)
+    return {"ok": True, "calibration_samples": int(calibration_samples), "target_samples": int(target_samples),
+            "false_approve_count": int(false_approve_count), "false_approve_rate": float(false_approve_rate),
+            "ready_for_fastpath": bool(ready_for_fastpath), "wrong_acc": 0}
 
 def run_e2e_soak_readiness(telemetry_dir: Path) -> dict:
     present = checked = 0
@@ -50,7 +84,7 @@ def run_e2e_soak_readiness(telemetry_dir: Path) -> dict:
         if p.is_file():
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and d.get("ok") is True and int(d.get("wrong_acc", 0)) == 0:
+                if isinstance(d, dict) and d.get("ok") is not False and "wrong_acc" in d and int(d.get("wrong_acc", 1)) == 0:
                     present += 1
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
@@ -123,7 +157,7 @@ def run_self_scheduling_cycle(cycle_idx: int, *, telemetry_dir: Path, registry_d
         else:
             _receipts_path = telemetry_dir / "micode_first_receipts.jsonl"
             receipts = _receipts_path if _receipts_path.is_file() else None
-            intake = telemetry_dir / "intake" if (telemetry_dir / "intake").is_dir() else None
+            intake = (telemetry_dir / "intake") if (telemetry_dir / "intake").is_dir() else (DEFAULT_INTAKE_DIR if DEFAULT_INTAKE_DIR.is_dir() else None)
             curriculum = _dataevolve(receipts, intake)
     else:
         # Hermetic self-test fixtures, gated behind live=False.
@@ -157,7 +191,9 @@ def run_self_scheduling_cycle(cycle_idx: int, *, telemetry_dir: Path, registry_d
     _receipts_path = telemetry_dir / "micode_first_receipts.jsonl"
     ab = audit_hotpath_ablation(_receipts_path if _receipts_path.is_file() else None)
     soak = run_e2e_soak_readiness(telemetry_dir)
-    moat = audit_proprietary_execution_moat(telemetry_dir, telemetry_dir / "intake" if (telemetry_dir / "intake").is_dir() else None)
+    _intake_dir = (telemetry_dir / "intake") if (telemetry_dir / "intake").is_dir() else (DEFAULT_INTAKE_DIR if (live and DEFAULT_INTAKE_DIR.is_dir()) else None)
+    moat = audit_proprietary_execution_moat(telemetry_dir, _intake_dir)
+    result["small_reviewer_graduation"] = track_small_reviewer_graduation((telemetry_dir / "dual_review_history.jsonl") if live else None)
     result["hotpath_ablation"] = ab
     result["e2e_soak_readiness"] = soak
     result["proprietary_moat"] = moat
@@ -185,6 +221,16 @@ if __name__ == "__main__":
             assert r2["hotpath_ablation"]["ok"] is True and r2["hotpath_ablation"]["wrong_acc"] == 0
             assert r2["e2e_soak_readiness"]["ok"] is True and r2["e2e_soak_readiness"]["wrong_acc"] == 0
             assert r2["proprietary_moat"]["ok"] is True and r2["proprietary_moat"]["wrong_acc"] == 0
+            assert track_small_reviewer_graduation(None)["ok"] is True and not track_small_reviewer_graduation(None)["ready_for_fastpath"]
+            rh = Path(tmp) / "dual_review_history.jsonl"
+            rh.write_text(json.dumps({"smallmodel_shadow": {"available": True, "decision": "APPROVE"}, "smallmodel_fastpath_eligible": True, "neon_verdict": "APPROVE"}) + "\n" + json.dumps({"smallmodel_shadow": {"available": True, "decision": "APPROVE"}, "smallmodel_fastpath_eligible": True, "neon_verdict": "CHANGES_REQUESTED"}) + "\n", encoding="utf-8")
+            gr = track_small_reviewer_graduation(rh, target_samples=1)
+            assert gr["ok"] and gr["calibration_samples"] == 2 and gr["false_approve_count"] == 1 and gr["ready_for_fastpath"] is False
+            assert track_small_reviewer_graduation(rh, target_samples=1)["false_approve_rate"] == 0.5
+            ab_file = Path(tmp) / "receipts.jsonl"
+            ab_file.write_text('{"event":"escalation_resolved","arm":"tkg_arm","solved":true}\n{"causal_ab":{"tkg_arm":"tkg_arm","prescreen_arm":"prescreen_arm"},"local_resolved":true}\n{"arm":"control_holdout","solved":false}\n', encoding="utf-8")
+            abr = audit_hotpath_ablation(ab_file)
+            assert abr["ok"] and abr["rows_analyzed"] == 2 and abr["tkg_ate"] == 1.0 and abr["prescreen_ate"] == 1.0
         print("self_test=PASS")
     else:
         print(json.dumps(run_self_scheduling_cycle(a.cycle_idx, telemetry_dir=Path(os.getenv("TELEMETRY_DIR", "/var/lib/axon-forge/telemetry")), registry_db=Path(os.getenv("TELEMETRY_DB", "/var/lib/axon-forge/telemetry/axon_module_registry.sqlite")), target_score=a.target_score, live=True)))
