@@ -2029,6 +2029,46 @@ fn is_capability_code(code: &str) -> bool {
 
 // ── check ─────────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "smt")]
+fn compute_discharged_for_check(
+    program: &axon_core::ast::Program,
+    emit_summary: bool,
+) -> axon_core::verify::Discharged {
+    let mut refinements: std::collections::HashMap<String, axon_core::ast::Expr> =
+        std::collections::HashMap::new();
+    for item in &program.items {
+        if let axon_core::ast::Item::RefineDef(r) = item {
+            refinements.insert(r.name.clone(), (*r.predicate).clone());
+        }
+    }
+    if let Err((code, msg)) = axon_core::smt::check_mint_tcb_obligation() {
+        let line = format!("{code}: {msg}");
+        eprintln!("{line}");
+        outcome::exit_with_outcome(outcome::Kind::Compile, "tcb", 2, &line);
+    }
+    if let Err((code, msg)) = axon_core::smt::check_tcb_attestation() {
+        let line = format!("{code}: {msg}");
+        eprintln!("{line}");
+        outcome::exit_with_outcome(outcome::Kind::Compile, "tcb", 2, &line);
+    }
+    let d = axon_core::smt::discharge(program, &refinements);
+    if emit_summary && d.total() > 0 {
+        eprintln!(
+            "axon: SMT discharged {} runtime obligation(s) statically (checks elided)",
+            d.total()
+        );
+    }
+    d
+}
+
+#[cfg(not(feature = "smt"))]
+fn compute_discharged_for_check(
+    _program: &axon_core::ast::Program,
+    _emit_summary: bool,
+) -> axon_core::verify::Discharged {
+    axon_core::verify::Discharged::default()
+}
+
 fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool, diag_json: bool) {
     use axon_core::time_passes;
     // AX-36: `--time-passes` reports after the diagnostics, on every exit path.
@@ -2161,6 +2201,7 @@ fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool,
         // Wave C1 (Option A): when `--diag-json` is set, discharge every
         // `requires`/`ensures` contract statically and print the `axon.diag/1`
         // report to stdout. Otherwise print nothing on success (Unix convention).
+        let _discharged = compute_discharged_for_check(&program, diag_json);
         if diag_json {
             let report = axon_core::verify::discharge_requires_ensures(&program);
             println!("{}", report.to_diag_json());
