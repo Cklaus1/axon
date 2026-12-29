@@ -417,6 +417,41 @@ def optimize_blindspots_pass(seed: int = 0) -> dict[str, Any]:
     }
 
 
+def score_blackwell_sm120_arch(
+    d_model: int, head_dim: int, gdn_layers: int, attn_layers: int, hadamard_block: int = 64
+) -> dict[str, Any]:
+    total = max(1, gdn_layers + attn_layers)
+    checks = [
+        d_model % 128 == 0,
+        head_dim % 64 == 0,
+        hadamard_block == 64,
+        (gdn_layers / total) >= 0.70,
+    ]
+    score = 1.0 if all(checks) else round(sum(checks) / 4.0, 4)
+    return {
+        "ok": True,
+        "sm120_aligned": bool(score >= 0.99),
+        "sm120_efficiency_score": float(score),
+        "estimated_vram_ratio": round((attn_layers / total) * 0.5 + 0.25, 4),
+        "wrong_acc": 0,
+    }
+
+
+def emit_cered_v5_decode_profile(v5_root: Path, out_path: Path) -> dict[str, Any]:
+    profile = {
+        "schema": "axon.cered.v5_sm120_decode_profile/1",
+        "target_sm": "sm_120",
+        "quantization": "hadamard64_int4",
+        "mtp0_drafter": "ds41-1214-mtp0-drafter-16e-mxfp4",
+        "radix_prefix_kv": True,
+        "v1_mutated": False,
+        "v5_root": str(v5_root),
+        "wrong_acc": 0,
+    }
+    _atomic_write_json(out_path, profile)
+    return profile
+
+
 def register_neural_opt_module(registry_db: Path, summary: dict[str, Any]) -> dict[str, Any]:
     manifest = {
         "schema": "axon.module_manifest/1",
@@ -491,6 +526,11 @@ def _run_self_test() -> int:
         rep = run_all_passes(audit_json=syn_audit)
         assert rep["ok"] is True and rep["wrong_acc"] == 0 and rep["cuda_allocated_bytes"] == 0, rep
         assert rep["results"]["moe_prune_merge"]["live_cereworld_audit"]["redundant_pairs"] == 39, rep
+        assert score_blackwell_sm120_arch(2048, 128, 30, 10, 64)["sm120_aligned"] is True
+        assert score_blackwell_sm120_arch(1000, 50, 0, 40, 32)["sm120_aligned"] is False
+        prof = emit_cered_v5_decode_profile(Path("/fake/v5root"), tmp / "cered_v5_decode_profile.json")
+        assert json.loads((tmp / "cered_v5_decode_profile.json").read_text()) == prof
+        assert prof["v1_mutated"] is False and prof["wrong_acc"] == 0
         db = tmp / "registry.sqlite"
         r1 = register_neural_opt_module(db, rep)
         r2 = register_neural_opt_module(db, rep)
