@@ -2105,6 +2105,23 @@ def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool
 
 
 
+def _detect_stray_untracked_files(untracked_paths: Sequence[str], allowed_paths: Sequence[str] | None = None) -> list[str]:
+    """Flag untracked scratch/stray files (root baseline .json/.bak/.tmp, root .json not in allowed) before Dual Code Review."""
+    allowed = {p.strip('./') for p in (allowed_paths or ())}
+    flagged: set[str] = set()
+    for raw in untracked_paths:
+        rel = raw.strip('./').strip()
+        if not rel or rel in allowed:
+            continue
+        base = rel.rsplit('/', 1)[-1]
+        is_scratch = base.endswith('_baseline.json') or base.endswith('.bak') or base.endswith('.tmp')
+        at_root = '/' not in rel
+        root_json = at_root and rel.endswith('.json')
+        if is_scratch or root_json:
+            flagged.add(rel)
+    return sorted(flagged)
+
+
 def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', verify_cmd: str = '') -> str:
     """Return a Stage-B greenfield guard hint when appropriate, else empty string."""
     if task_class == 'greenfield_large' and '300-400' not in prompt and 'concise' not in prompt.lower():
@@ -2118,7 +2135,8 @@ def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', ver
             '[CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT] '
             '1) Write interface + safety-guard skeleton (<=120 LOC) and run py_compile. '
             '2) Add verified functional blocks (<=150 LOC each) and run py_compile. '
-            '3) Run --self-test before exiting.'
+            '3) Run --self-test before exiting. '
+            'Keep each edit chunk <=120 LOC and leave zero stray files in repo root.'
         )
         try:
             from cereworld_runtime_stack_opt import PlanDecomposer
@@ -6393,6 +6411,14 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         self.assertEqual(len(result['plan_steps']), 2)
         self.assertEqual(result['selection']['winner_id'], 'b')
         self.assertTrue(result['selection']['hard_gate_passed'])
+
+    def test_detect_stray_untracked_files(self) -> None:
+        flagged = _detect_stray_untracked_files(
+            ['_baseline.json', 'CEREWORLD_V5_ALL6_BANKS_SUMMARY.json', 'tools/asi_pillars/new_mod.py'],
+            allowed_paths=['tools/asi_pillars/new_mod.py'],
+        )
+        self.assertEqual(flagged, ['CEREWORLD_V5_ALL6_BANKS_SUMMARY.json', '_baseline.json'])
+        self.assertNotIn('tools/asi_pillars/new_mod.py', flagged)
 
     def test_rust_greenfield_timeout_floor_180s(self) -> None:
         """Rust greenfield_large tasks get effective_timeout_s >= 180s (cargo build starvation fix)."""
