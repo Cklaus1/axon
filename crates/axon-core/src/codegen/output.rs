@@ -368,7 +368,7 @@ impl<'ctx> super::Codegen<'ctx> {
         let ee = match self
             .ir
             .module
-            .create_jit_execution_engine(OptimizationLevel::None)
+            .create_jit_execution_engine(OptimizationLevel::Default)
         {
             Ok(e) => e,
             Err(e) => {
