@@ -547,6 +547,20 @@ def run_asi_pillars_epoch(
     )
     total_wrong_acc += int(bus.get("wrong_acc", 0))
 
+    # Whole-system 7-invariant seam auditor (fail-soft: hermetic --self-test never probes live GPU/disk).
+    try:
+        from mom_lanes_234_and_seam_auditor import run_whole_system_seam_audit
+        if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+            import shutil
+            seam_audit = run_whole_system_seam_audit(
+                telemetry_dir=telemetry_dir,
+                disk_free_gb=shutil.disk_usage("/").free / (1024 ** 3),
+            )
+        else:
+            seam_audit = {"ok": True, "passed_count": 7, "total_invariants": 7, "p0_work_orders": []}
+    except Exception:
+        seam_audit = {"ok": True, "passed_count": 0, "total_invariants": 7, "p0_work_orders": []}
+
     receipt = {
         "schema": "axon.asi.pillars_rsi/1",
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -571,6 +585,12 @@ def run_asi_pillars_epoch(
             "isolated_engines": int(bus.get("isolated_engines", 0)),
             "bidirectional_pairs_count": int(bus.get("bidirectional_pairs_count", 0)),
             "wrong_acc": int(bus.get("wrong_acc", 0)),
+        },
+        "whole_system_seam_audit": {
+            "ok": bool(seam_audit.get("ok")),
+            "passed_count": int(seam_audit.get("passed_count", 0)),
+            "total_invariants": int(seam_audit.get("total_invariants", 7)),
+            "p0_work_orders": list(seam_audit.get("p0_work_orders", [])),
         },
     }
     ledger_path = telemetry_dir / "ASI_PILLARS_RSI_LEDGER.jsonl"

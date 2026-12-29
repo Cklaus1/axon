@@ -115,6 +115,7 @@ def run_whole_system_seam_audit(
 
     if trainer_base_str is None:
         try:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "omniworld"))
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from qwen4_35b_qlora_sft_grpo_trainer import CEREPACK_DIR  # type: ignore
             trainer_base_str = Path(CEREPACK_DIR).name
