@@ -444,6 +444,66 @@ impl PtxFnCtx {
                 }
             }
             Expr::BinOp { op, lhs, rhs } => {
+                // Algebraic superopt: fuse float `a * b + c` or `c + a * b` into hardware `fma.rn.f64`.
+                // Strictly preserve exact 64-bit integer semantics when all operands are integer!
+                if *op == BinOp::Add {
+                    let fma_parts = match (&**lhs, &**rhs) {
+                        (
+                            Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: a,
+                                rhs: b,
+                            },
+                            c,
+                        ) => Some((a, b, c)),
+                        (
+                            c,
+                            Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: a,
+                                rhs: b,
+                            },
+                        ) => Some((a, b, c)),
+                        _ => None,
+                    };
+                    if let Some((a, b, c)) = fma_parts {
+                        let (ar, at) = self.emit_expr(a)?;
+                        let (br, bt) = self.emit_expr(b)?;
+                        let (cr, ct) = self.emit_expr(c)?;
+                        if at.is_float() || bt.is_float() || ct.is_float() {
+                            let af = self.coerce_to_new(&ar, at, PolyType::F64);
+                            let bf = self.coerce_to_new(&br, bt, PolyType::F64);
+                            let cf = self.coerce_to_new(&cr, ct, PolyType::F64);
+                            let d = self.alloc_fd();
+                            let _ = writeln!(self.body, "    fma.rn.f64 {d}, {af}, {bf}, {cf};");
+                            return Ok((d, PolyType::F64));
+                        }
+                        // All-integer `a * b + c`: apply power-of-2 shift strength reduction + add.s64.
+                        let prod = match &**b {
+                            Expr::IntLit { value: k } if *k > 1 && (k & (k - 1)) == 0 => {
+                                let p = self.alloc_rd();
+                                let _ = writeln!(
+                                    self.body,
+                                    "    shl.b64 {p}, {ar}, {};",
+                                    k.trailing_zeros()
+                                );
+                                p
+                            }
+                            Expr::IntLit { value: 1 } => ar,
+                            _ => {
+                                let p = self.alloc_rd();
+                                let _ = writeln!(self.body, "    mul.lo.s64 {p}, {ar}, {br};");
+                                p
+                            }
+                        };
+                        if matches!(c, Expr::IntLit { value: 0 }) {
+                            return Ok((prod, PolyType::I64));
+                        }
+                        let d = self.alloc_rd();
+                        let _ = writeln!(self.body, "    add.s64 {d}, {prod}, {cr};");
+                        return Ok((d, PolyType::I64));
+                    }
+                }
                 let (lr, lt) = self.emit_expr(lhs)?;
                 let (rr, rt) = self.emit_expr(rhs)?;
                 if lt.is_float() || rt.is_float() {
@@ -503,9 +563,25 @@ impl PtxFnCtx {
                         let _ = writeln!(self.body, "    selp.s64 {d}, 1, 0, {p};");
                         return Ok((d, PolyType::Bool));
                     }
+                    // Integer strength reduction: `a * k` where k > 1 and k is a power of 2 -> `shl.b64`.
+                    if *op == BinOp::Mul {
+                        if let Expr::IntLit { value: k } = &**rhs {
+                            if *k > 1 && (k & (k - 1)) == 0 {
+                                let d = self.alloc_rd();
+                                let _ = writeln!(self.body, "    shl.b64 {d}, {lr}, {};", k.trailing_zeros());
+                                return Ok((d, PolyType::I64));
+                            }
+                            if *k == 1 {
+                                return Ok((lr, PolyType::I64));
+                            }
+                        }
+                    }
                     let d = self.alloc_rd();
                     match op {
                         BinOp::Add => {
+                            if matches!(&**rhs, Expr::IntLit { value: 0 }) {
+                                return Ok((lr, PolyType::I64));
+                            }
                             let _ = writeln!(self.body, "    add.s64 {d}, {lr}, {rr};");
                         }
                         BinOp::Sub => {
@@ -814,5 +890,74 @@ def f(x: float) -> float:
         assert!(art.ptx_text.contains("sqrt.rn.f64"));
         assert!(art.ptx_text.contains("abs.f64"));
         assert!(art.ptx_text.contains("ex2.approx.f32"));
+    }
+
+    #[test]
+    fn test_ptx_superopt_fma_and_strength_reduce() {
+        let py_src = "\
+def superopt_kern(a: list[float], b: list[float], c: list[float], out: list[float], n: int) -> int:
+    i: int = 0
+    while i < n:
+        idx: int = i * 64 + 0
+        out[idx] = a[i] * b[i] + c[i]
+        i += 1
+    return 0
+";
+        let m = crate::frontend_python::parse_python("ptx_superopt_kern", py_src)
+            .expect("parse python superopt fn");
+        let art = emit_direct_ptx(&m, "sm_120").expect("emit sm_120 PTX for superopt fn");
+        assert!(
+            art.ptx_text.contains("fma.rn.f64"),
+            "missing fma.rn.f64 in:\n{}",
+            art.ptx_text
+        );
+        assert!(
+            art.ptx_text.contains("shl.b64"),
+            "missing shl.b64 in:\n{}",
+            art.ptx_text
+        );
+        // `i * 64` must be strength-reduced to `shl.b64 ..., 6`, not `mul.lo.s64`
+        assert!(
+            !art.ptx_text.contains("mul.lo.s64"),
+            "unexpected mul.lo.s64 in:\n{}",
+            art.ptx_text
+        );
+
+        if let Some(ptxas) = std::env::var("AXON_PTXAS")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                ["/usr/local/cuda/bin/ptxas", "/usr/bin/ptxas"]
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .find(|p| p.is_file())
+            })
+        {
+            let ptx_path =
+                std::env::temp_dir().join(format!("axon_superopt_ptx_{}.ptx", std::process::id()));
+            let cubin_path =
+                std::env::temp_dir().join(format!("axon_superopt_ptx_{}.cubin", std::process::id()));
+            std::fs::write(&ptx_path, &art.ptx_text).unwrap();
+            let out = Command::new(ptxas)
+                .args([
+                    "--gpu-name",
+                    "sm_120",
+                    "-O3",
+                    ptx_path.to_str().unwrap(),
+                    "-o",
+                    cubin_path.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&ptx_path);
+            let _ = std::fs::remove_file(&cubin_path);
+            assert!(
+                out.status.success(),
+                "ptxas rejected superopt PTX:\n{}\nPTX:\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                art.ptx_text
+            );
+        }
     }
 }
