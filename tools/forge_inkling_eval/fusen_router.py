@@ -4132,6 +4132,7 @@ try:
         _CEREWORLD_ALIASES,
         _read_canary_active_adapter,
         is_gpu0_draining,
+        normalize_prefix_for_radix_kv,
         resolve_gpu0_target_model,
     )
 except ImportError:
@@ -4141,6 +4142,7 @@ except ImportError:
         _CEREWORLD_ALIASES,
         _read_canary_active_adapter,
         is_gpu0_draining,
+        normalize_prefix_for_radix_kv,
         resolve_gpu0_target_model,
     )
 
@@ -7504,7 +7506,19 @@ class FusenRouterEngine:
         except Exception:
             pass
         target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""), prompt=user_prompt)
-        up_payload = sanitize_qwen4_payload(clean_body, target_model=target_model, api_shape=api_shape)
+        if os.environ.get("FUSEN_RADIX_KV_NORM", "1") != "0" and isinstance(clean_body.get("messages"), list):
+            try:
+                _norm_body = dict(clean_body)
+                _norm_msgs = [dict(m) if isinstance(m, dict) else m for m in clean_body["messages"]]
+                for _m in _norm_msgs:
+                    if isinstance(_m, dict) and _m.get("role") == "system" and isinstance(_m.get("content"), str):
+                        _m["content"] = normalize_prefix_for_radix_kv(_m["content"])
+                _norm_body["messages"] = _norm_msgs
+                up_payload = sanitize_qwen4_payload(_norm_body, target_model=target_model, api_shape=api_shape)
+            except Exception:
+                up_payload = sanitize_qwen4_payload(clean_body, target_model=target_model, api_shape=api_shape)
+        else:
+            up_payload = sanitize_qwen4_payload(clean_body, target_model=target_model, api_shape=api_shape)
         if api_shape != "anthropic" and bool(up_payload.get("stream", False)):
             so = up_payload.get("stream_options")
             if not isinstance(so, dict):

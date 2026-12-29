@@ -68,7 +68,7 @@ def _read_canary_math_adapter(pointer_path: Path | None = None) -> str:
                     return adapter
     except (OSError, ValueError, TypeError):
         pass
-    return DEFAULT_MATH_SPECIALIST_ADAPTER
+    return ""
 
 
 def is_gpu0_draining(flag_path: Path | None = None) -> bool:
@@ -113,7 +113,9 @@ def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None
     if (not adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES
             and os.environ.get("FUSEN_MATH_SPECIALIST_ROUTING", "1") != "0"
             and is_math_proof_prompt(prompt)):
-        return _read_canary_math_adapter(pointer_path=math_pointer_path)
+        math_adapter = _read_canary_math_adapter(pointer_path=math_pointer_path)
+        if math_adapter:
+            return math_adapter
     return "Qwen4-35B-A3B"
 
 
@@ -189,7 +191,8 @@ def _self_test() -> dict:
             assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json") == "Qwen4-35B-A3B"
             assert resolve_gpu0_target_model("other", pointer_path=good) == "Qwen4-35B-A3B"
             assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
-                                             prompt="Solve this AIME polynomial modulo 17") == DEFAULT_MATH_SPECIALIST_ADAPTER
+                                             prompt="Solve this AIME polynomial modulo 17",
+                                             math_pointer_path=base / "missing_math.json") == "Qwen4-35B-A3B"
             math_pointer = base / "math.json"
             math_pointer.write_text(json.dumps({"ok": True, "wrong_acc": 0, "canary_vault_passed": True, "adapter": "math-adapter-v1"}))
             assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
