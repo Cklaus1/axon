@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """30-minute health & intelligence pulse + regression bisector (CPU-only, stdlib)."""
-import argparse, hashlib, json, os, shutil, subprocess, sys, time
+import argparse, hashlib, json, os, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 SCHEMA = 'axon.forge.health_intelligence_30m_pulse/1'
