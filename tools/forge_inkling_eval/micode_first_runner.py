@@ -590,14 +590,20 @@ def assign_strategy_ab_arm(
 ) -> dict[str, Any]:
     """Deterministically assign strategy A/B arm for holdout-gated verify retry budget.
 
+    ``orch_persistent_hybrid`` is graduated to the 80% treatment arm
+    (``strategy='causal'``, ``max_verify_retries=4``); ``seq_k1_fast_control``
+    is the 20% holdout arm (``strategy='holdout'``, ``max_verify_retries=2``).
+    With the default ``holdout_rate=0.20``, ``u < rate`` selects the 20%
+    holdout and the ``else`` branch selects the 80% graduated treatment.
+
     Clamps ``holdout_rate`` to ``[0.0, 0.5]`` to prevent full-holdout scenarios.
     Raises ``ValueError`` for ``holdout_rate < 0.0``.
 
     Returns a dict with keys:
       - ``strategy``: "holdout" or "causal"
       - ``ab_arm``: "holdout" or "causal"
-      - ``arm``: "orch_persistent_hybrid" (treatment), "seq_k1_fast_control" (control), or "unrandomized"
-      - ``max_verify_retries``: 4 for treatment, 2 for control/unrandomized
+      - ``arm``: "orch_persistent_hybrid" (80% treatment), "seq_k1_fast_control" (20% holdout), or "unrandomized"
+      - ``max_verify_retries``: 4 for treatment, 2 for holdout/unrandomized
       - ``assigned_holdout_rate``: the clamped holdout rate (rounded to 4 decimals)
       - ``assignment_key_sha256``: SHA-256 hash of the assignment key
       - ``assignment_basis``: the hash input string used for assignment
@@ -623,12 +629,12 @@ def assign_strategy_ab_arm(
         max_retries = 2
     elif u < rate:
         strategy = "holdout"
-        arm = "orch_persistent_hybrid"
-        max_retries = 4
-    else:
-        strategy = "causal"
         arm = "seq_k1_fast_control"
         max_retries = 2
+    else:
+        strategy = "causal"
+        arm = "orch_persistent_hybrid"
+        max_retries = 4
 
     return {
         "strategy": strategy,

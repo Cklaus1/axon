@@ -35,6 +35,9 @@ FRONTIER_SOURCES = [
     "axon_lang_dpo.jsonl",
     "actevolve_agency_dpo.jsonl",
     "scievolve_causal_dpo.jsonl",
+    "cerestrat_llm_dpo.jsonl",
+    "cerestrat_evalevolve_dpo.jsonl",
+    "cerestrat_mined_dpo.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"
@@ -56,6 +59,42 @@ def _read_dataevolve_curriculum_hint(telemetry_dir: Path | None = None) -> dict:
         return {"loaded": True, "ok": bool(d.get("ok")), "schema": d.get("schema")}
     except Exception:
         return {"loaded": False}
+
+
+_EVOLVE_PILLAR_REPORTS = {
+    "PROOFEVOLVE_VERIFICATION_REPORT.json": "proofevolve",
+    "MEMEVOLVE_CALIBRATION_REPORT.json": "memevolve",
+    "COMPILEEVOLVE_KERNEL_REPORT.json": "compileevolve",
+    "DISTILLCOMPILEEVOLVE_REPORT.json": "distillcompileevolve",
+    "EVALEVOLVE_ADVERSARIAL_REPORT.json": "evalevolve",
+}
+
+
+def _read_evolve_pillar_signals(telemetry_dir: Path | None = None) -> dict:
+    try:
+        if telemetry_dir is not None:
+            candidates = [Path(telemetry_dir)]
+        else:
+            candidates = [OUT_REPORT.parent, Path(__file__).resolve().parents[2]]
+        out: dict = {}
+        for fname, name in _EVOLVE_PILLAR_REPORTS.items():
+            p = next((c / fname for c in candidates if (c / fname).is_file()), None)
+            if p is None:
+                continue
+            try:
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            try:
+                wrong_acc = int(d.get("wrong_acc", 0))
+            except Exception:
+                wrong_acc = 0
+            out[name] = {"loaded": True, "ok": bool(d.get("ok")), "wrong_acc": wrong_acc}
+        return out
+    except Exception:
+        return {}
 
 
 def _read_valid_dpo_rows_with_source(
@@ -331,6 +370,15 @@ def self_test() -> bool:
         assert "cogevolve_router_dpo.jsonl" in ANCHOR_SOURCES
         assert "actevolve_agency_dpo.jsonl" in FRONTIER_SOURCES
         assert "scievolve_causal_dpo.jsonl" in FRONTIER_SOURCES
+        assert "cerestrat_evalevolve_dpo.jsonl" in FRONTIER_SOURCES
+        assert "cerestrat_llm_dpo.jsonl" in FRONTIER_SOURCES
+        assert "cerestrat_mined_dpo.jsonl" in FRONTIER_SOURCES
+        assert _read_evolve_pillar_signals(d) == {}
+        (d / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0}), encoding="utf-8")
+        (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text(json.dumps({"ok": False, "wrong_acc": 0}), encoding="utf-8")
+        (d / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text("{invalid", encoding="utf-8")
+        sig = _read_evolve_pillar_signals(d)
+        assert sig == {"proofevolve": {"loaded": True, "ok": True, "wrong_acc": 0}, "evalevolve": {"loaded": True, "ok": False, "wrong_acc": 0}}, sig
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": False}
         (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1"}), encoding="utf-8")
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": True, "ok": True, "schema": "test/1"}
@@ -345,6 +393,7 @@ def run_live(max_total: int = 4000) -> int:
     out = INTAKE / OUT_JSONL
     rep = build_dual_anchor_dpo(anchor_sources, frontier_sources, out, max_total=max_total)
     rep["dataevolve_curriculum"] = _read_dataevolve_curriculum_hint(OUT_REPORT.parent)
+    rep["evolve_pillar_signals"] = _read_evolve_pillar_signals(OUT_REPORT.parent)
     _atomic_write_json(OUT_REPORT, rep)
     print(json.dumps(rep, ensure_ascii=False))
     return 0 if (rep["ok"] and rep["wrong_acc"] == 0) else 1
