@@ -370,18 +370,33 @@ def evaluate_stage_gate(engine: str, entry: dict, *, mode: str = "STABLE",
     No-op when matched/consumed > 0 or epochs < N. Clamp only in FRONTIER_MUTATE
     with budget >= 1.5, raising cadence to >= 0.5 (never lowering/raising otherwise).
     """
-    matched_total = int(entry.get("matched_total", 0)) if isinstance(entry, dict) else 0
-    consumed_total = int(entry.get("consumed_total", 0)) if isinstance(entry, dict) else 0
-    n_epochs = int(entry.get("epochs", 0)) if epochs is None and isinstance(entry, dict) else int(epochs or 0)
+    def _safe_int(v: Any) -> int:
+        try:
+            return int(v) if v is not None else 0
+        except (TypeError, ValueError):
+            return 0
+    matched_total = _safe_int(entry.get("matched_total", 0)) if isinstance(entry, dict) else 0
+    consumed_total = _safe_int(entry.get("consumed_total", 0)) if isinstance(entry, dict) else 0
+    n_epochs = _safe_int(entry.get("epochs", 0)) if epochs is None and isinstance(entry, dict) else _safe_int(epochs)
     re_anchored = matched_total == 0 and consumed_total == 0 and n_epochs >= ZERO_CONSUMPTION_REANCHOR_EPOCHS
     if mode == FRONTIER_MUTATE and budget_multiplier >= 1.5:
         cadence_multiplier = max(cadence_multiplier, 0.5)
+    # Hollow S4_LIVE floor: stage 4 requires real live traffic. Zero/None/missing
+    # consumed_total or matched_total demotes the effective stage to S3 (shadow/canary);
+    # stages <=3 are unaffected.
+    raw_stage = _safe_int(entry.get("stage", 0)) if isinstance(entry, dict) else 0
+    demoted = raw_stage == 4 and (consumed_total <= 0 or matched_total <= 0)
+    effective_stage = 3 if demoted else raw_stage
     return {
         "engine": engine, "matched_total": matched_total, "consumed_total": consumed_total,
         "epochs": 0 if re_anchored else n_epochs,
         "anchor_epoch": 0 if re_anchored else n_epochs,
         "re_anchored": re_anchored, "mode": mode,
         "cadence_multiplier": cadence_multiplier, "budget_multiplier": budget_multiplier,
+        "stage": effective_stage, "effective_stage": effective_stage,
+        "stage_name": STAGE_NAMES.get(effective_stage, "S0_OFF"),
+        "effective_stage_name": STAGE_NAMES.get(effective_stage, "S0_OFF"),
+        "demoted": demoted, "demoted_to": 3 if demoted else None,
         "wrong_acc": 0,
     }
 
@@ -615,6 +630,17 @@ def _self_test() -> None:
         assert g["cadence_multiplier"] == 0.2, g
         g = evaluate_stage_gate("E", {}, mode="STABLE", cadence_multiplier=0.2, budget_multiplier=2.0)
         assert g["cadence_multiplier"] == 0.2, g
+        # Hollow S4_LIVE (0,0 / None / missing) demotes to S3; positive passes; S3 unaffected.
+        g = evaluate_stage_gate("E", {"stage": 4, "matched_total": 0, "consumed_total": 0})
+        assert g["effective_stage"] == 3 and g["demoted"], g
+        g = evaluate_stage_gate("E", {"stage": 4, "matched_total": None, "consumed_total": None})
+        assert g["effective_stage"] == 3 and g["demoted"], g
+        g = evaluate_stage_gate("E", {"stage": 4})
+        assert g["effective_stage"] == 3 and g["demoted"], g
+        g = evaluate_stage_gate("E", {"stage": 4, "matched_total": 1, "consumed_total": 1})
+        assert g["effective_stage"] == 4 and not g["demoted"], g
+        g = evaluate_stage_gate("E", {"stage": 3, "matched_total": 0, "consumed_total": 0})
+        assert g["effective_stage"] == 3 and not g["demoted"], g
     print("self_test: PASS (13/13)")
 
 
