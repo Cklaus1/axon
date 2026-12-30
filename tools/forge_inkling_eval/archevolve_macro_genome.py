@@ -72,6 +72,7 @@ def roofline_prefilter(
     seq_len: int = 4096,
     vram_budget_gb: float = 24.0,
     host_ram_budget_gb: float = 64.0,
+    max_kv_bytes_per_token: int | None = None,
 ) -> dict[str, Any]:
     """Sub-millisecond analytical cross-tier roofline & memory pre-filter (GPU VRAM + CPU RAM + KV/tok)."""
     t0 = time.perf_counter()
@@ -168,6 +169,15 @@ def roofline_prefilter(
         return {
             "admitted": False,
             "reason": f"oversized_host_ram: {host_ram_mb:.2f} MB exceeds host RAM budget {host_ram_budget_gb:.2f} GB",
+            "vram_mb": round(vram_mb, 3),
+            "host_ram_mb": round(host_ram_mb, 3),
+            "kv_bytes_per_token": int(round(kv_bytes_per_token)),
+            "prefilter_ms": round(elapsed_ms, 4),
+        }
+    if max_kv_bytes_per_token is not None and kv_bytes_per_token > float(max_kv_bytes_per_token):
+        return {
+            "admitted": False,
+            "reason": f"oversized_kv: {int(round(kv_bytes_per_token))} B/tok exceeds max_kv_bytes_per_token {int(max_kv_bytes_per_token)}",
             "vram_mb": round(vram_mb, 3),
             "host_ram_mb": round(host_ram_mb, 3),
             "kv_bytes_per_token": int(round(kv_bytes_per_token)),
@@ -375,7 +385,7 @@ def _pareto_macro_score(val_loss: float, tokens_per_s: float, kv_bytes_per_token
     """Balanced Pareto score combining quality (val_loss), speed (log tok/s), and KV compactness."""
     quality_term = 10.0 / (1.0 + max(1e-4, float(val_loss)))
     speed_term = 0.25 * math.log1p(max(0.0, float(tokens_per_s)) / 1000.0)
-    kv_term = 0.50 / (1.0 + max(0.0, float(kv_bytes_per_token)) / 4096.0)
+    kv_term = 1.0 / (1.0 + max(0.0, float(kv_bytes_per_token)) / 1024.0)
     return float(quality_term + speed_term + kv_term)
 
 
@@ -441,16 +451,21 @@ def _eval_single_genome(
     )
     val_loss = float(res.get("final_val_loss") or 9.9)
     tok_s = float(res.get("tokens_per_s") or 1.0)
+    roofline_tok_s = float(pre.get("roofline_tok_s_proxy") or tok_s)
     kv_b = int(pre["kv_bytes_per_token"])
+    # On CPU smoke runs, score with the GPU roofline throughput proxy so low-KV GDN/hybrid
+    # winners aren't penalized by CPU-only eager overhead.
+    score_tok_s = roofline_tok_s if str(device).lower().startswith("cpu") else tok_s
     row = {
         "name": g.name,
         "val_loss": round(val_loss, 5),
         "val_bpb": round(float(res.get("val_bpb") or (val_loss / math.log(2.0))), 5),
         "tokens_per_s": round(tok_s, 1),
+        "roofline_tok_s_proxy": round(roofline_tok_s, 2),
         "vram_mb": pre["vram_mb"],
         "host_ram_mb": pre["host_ram_mb"],
         "kv_bytes_per_token": kv_b,
-        "macro_score": round(_pareto_macro_score(val_loss, tok_s, kv_b), 5),
+        "macro_score": round(_pareto_macro_score(val_loss, score_tok_s, kv_b), 5),
         "genome": asdict(g),
     }
     eval_cache[key] = row
@@ -847,6 +862,11 @@ def run_self_test() -> dict[str, Any]:
         assert 1 <= rep["rungs"]["rung3_d256"]["evals"] <= 1
         assert set(rep["map_elites"].keys()) == {"max_speed_tok_s", "lowest_val_bpb", "ultra_low_kv"}
         assert rep["registry_promotion"] and rep["registry_promotion"]["ok"] is True
+        # Verify KV prefilter cap + GPU-roofline CPU scoring preference
+        heavy_kv = MacroArchGenome(name="heavy_kv", n_layer=8, n_embd=256, n_head=4, use_gated_deltanet=False)
+        rej_kv = roofline_prefilter(heavy_kv, max_kv_bytes_per_token=1024)
+        assert rej_kv["admitted"] is False and "oversized_kv" in str(rej_kv.get("reason", "")), rej_kv
+        assert _pareto_macro_score(2.3, 100000.0, 518) > _pareto_macro_score(2.3, 100000.0, 1044)
 
     cuda_alloc_bytes = int(torch.cuda.memory_allocated()) if torch.cuda.is_initialized() else 0
     assert cuda_alloc_bytes == 0, f"unexpected CUDA allocation: {cuda_alloc_bytes}"

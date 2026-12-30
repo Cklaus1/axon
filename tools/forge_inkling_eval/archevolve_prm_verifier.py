@@ -504,27 +504,49 @@ def train_and_evaluate(
 
     torch.manual_seed(seed)
     model = ArchEvolvePRMVerifier(in_dim=FEATURE_DIM, d_model=48)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-2)
-    model.train()
+    model.log_temp.requires_grad_(False)
+    model.platt_bias.requires_grad_(False)
+    backbone_params = [p for n, p in model.named_parameters() if n not in ("log_temp", "platt_bias")]
+    opt = torch.optim.AdamW(backbone_params, lr=2e-3, weight_decay=5e-2)
+    best_cal_nll = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
     for _ in range(epochs):
+        model.train()
         opt.zero_grad()
-        logits = model(x_tr)[:, -1]
+        x_in = F.dropout(x_tr, p=0.15, training=True)
+        logits = model(x_in)[:, -1]
         loss = F.binary_cross_entropy_with_logits(logits, y_tr)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(backbone_params, 1.0)
         opt.step()
+        model.eval()
+        with torch.no_grad():
+            cal_logits = model.head(model.block(model.in_proj(x_cal))).squeeze(-1)[:, -1]
+            cal_nll = float(F.binary_cross_entropy_with_logits(cal_logits, y_cal).item())
+            if math.isfinite(cal_nll) and cal_nll < best_cal_nll:
+                best_cal_nll = cal_nll
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
-    # Temperature calibration strictly on dedicated calibration split (out-of-sample val_ece)
+    # Joint temperature + Platt bias calibration strictly on dedicated calibration split
     model.eval()
     with torch.no_grad():
-        raw_cal = (model(x_cal)[:, -1] * torch.exp(model.log_temp).clamp(0.25, 4.0)).detach()
-    best_t, best_nll = 1.0, float("inf")
-    for t_cand in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5]:
-        nll = float(F.binary_cross_entropy_with_logits(raw_cal / t_cand, y_cal).item())
-        if nll < best_nll:
-            best_nll, best_t = nll, t_cand
+        raw_cal = model.head(model.block(model.in_proj(x_cal))).squeeze(-1)[:, -1].detach()
+    log_t = torch.zeros(1, requires_grad=True)
+    bias = torch.zeros(1, requires_grad=True)
+    opt_c = torch.optim.Adam([log_t, bias], lr=0.05)
+    for _ in range(80):
+        opt_c.zero_grad()
+        cald = (raw_cal + bias.clamp(-3.0, 3.0)) / torch.exp(log_t).clamp(0.25, 5.0)
+        c_loss = F.binary_cross_entropy_with_logits(cald, y_cal) + 1e-3 * (log_t.pow(2) + bias.pow(2))
+        c_loss.backward()
+        opt_c.step()
     with torch.no_grad():
-        model.log_temp.fill_(math.log(best_t))
+        model.log_temp.data.copy_(log_t.detach().clamp(-1.386, 1.609))
+        model.platt_bias.data.copy_(bias.detach().clamp(-3.0, 3.0))
+        best_t = float(torch.exp(model.log_temp).clamp(0.25, 5.0).item())
+        best_b = float(model.platt_bias.clamp(-3.0, 3.0).item())
         va_probs = torch.sigmoid(model(x_va)[:, -1]).tolist()
         tr_probs = torch.sigmoid(model(x_tr)[:, -1]).tolist()
 
@@ -544,7 +566,7 @@ def train_and_evaluate(
     if promoted:
         out_pt.parent.mkdir(parents=True, exist_ok=True)
         tmp_pt = out_pt.with_suffix(".pt.tmp")
-        torch.save({"schema": SCHEMA, "source_arch": "ext_llm_synth_verifier_2c0bdaa4", "in_dim": FEATURE_DIM, "d_model": 48, "seq_len": seq_len, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t}, tmp_pt)
+        torch.save({"schema": SCHEMA, "source_arch": "ext_llm_synth_verifier_2c0bdaa4", "in_dim": FEATURE_DIM, "d_model": 48, "seq_len": seq_len, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": round(best_t, 4), "platt_bias": round(best_b, 4)}, tmp_pt)
         os.replace(tmp_pt, out_pt)
 
     report = {
@@ -559,7 +581,8 @@ def train_and_evaluate(
         "train_ece": tr_ece,
         "val_auc": va_auc,
         "val_ece": va_ece,
-        "temperature": best_t,
+        "temperature": round(best_t, 4),
+        "platt_bias": round(best_b, 4),
         "checkpoint": str(out_pt),
         "promoted": promoted,
         "prev_val_auc": prev_val_auc,

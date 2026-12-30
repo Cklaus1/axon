@@ -493,7 +493,8 @@ def detect_sentinel_coverage_gaps(
     return out
 
 
-def detect_frontier_cadence_budget_inversion(telemetry_dir: Path, *, min_epochs: int = 10, max_cadence: float = 0.5, min_budget: float = 1.5) -> list[dict[str, Any]]:
+def detect_frontier_cadence_budget_inversion(telemetry_dir: Path, *, min_epochs: int = 10, min_cadence: float = 2.0, min_budget: float = 1.5) -> list[dict[str, Any]]:
+    """Flag FRONTIER_MUTATE/STALLED_BELOW_CEILING engines with high budget yet slow skip-interval cadence (>= min_cadence)."""
     td = Path(telemetry_dir)
     findings: list[dict[str, Any]] = []
     gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
@@ -508,9 +509,9 @@ def detect_frontier_cadence_budget_inversion(telemetry_dir: Path, *, min_epochs:
             continue
         if (str(e.get("mode", "")).upper() == "FRONTIER_MUTATE"
             and str(e.get("ceiling_status", "")).upper() == "STALLED_BELOW_CEILING"
-            and epochs >= min_epochs and cad <= max_cadence and bud >= min_budget):
+            and epochs >= min_epochs and cad >= min_cadence and bud >= min_budget):
             findings.append(_finding("frontier_cadence_budget_inversion", "HIGH", name,
-                f"FRONTIER_MUTATE/STALLED_BELOW_CEILING epochs={epochs:g} cadence_multiplier={cad:g}<= {max_cadence} budget_multiplier={bud:g}>= {min_budget}"))
+                f"FRONTIER_MUTATE/STALLED_BELOW_CEILING epochs={epochs:g} cadence_multiplier={cad:g}>= {min_cadence} budget_multiplier={bud:g}>= {min_budget}"))
     reg = _load_json(td / "EVOLVE_STAGE_REGISTRY.json")
     for name, e in _engines(reg).items():
         if isinstance(e, dict) and e.get("stage") == 4 and ("consumed_total" not in e or "error_total" not in e):
@@ -1011,16 +1012,30 @@ def _self_test() -> dict[str, Any]:
         f8 = detect_sentinel_coverage_gaps(td, max_gap_h=48.0, known_sentinels={"known_rc"}, now_ts=1000.0 + 50 * 3600.0)
         assert len(f8) == 1 and f8[0]["root_cause"] == "sentinel_coverage_gap", f8
 
-        # 10. Frontier cadence/budget inversion + S4 missing counters
+        # 10. Frontier cadence/budget inversion + S4 missing counters (contract-coupled to real EvolveGovernor semantics)
+        asi_dir = str(Path(__file__).resolve().parents[1] / "asi_pillars")
+        if asi_dir not in sys.path:
+            sys.path.insert(0, asi_dir)
+        from evolvebench import EvolveGovernor  # type: ignore
+        gov_probe = EvolveGovernor(state_path=td / "gov_contract_probe.json")
+        gov_probe.record_epoch("BoostProbe", 0.20, 1.0, last_metric=0.50)
+        st_boost = gov_probe.record_epoch("BoostProbe", 0.20, 1.0, last_metric=0.70)
+        st_back = gov_probe.record_epoch("BackProbe", 0.0, 1.0, wrong_acc=1)
+        assert float(st_boost["cadence_multiplier"]) < float(st_back["cadence_multiplier"]), (st_boost, st_back)
         (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {
-            "BadFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 0.4, "budget_multiplier": 2.0},
-            "OkFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 0.9, "budget_multiplier": 2.0},
+            "BadFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 2.0, "budget_multiplier": 2.0},
+            "OkFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 0.3125, "budget_multiplier": 1.8},
         }}), encoding="utf-8")
         raw = json.loads(reg_p.read_text(encoding="utf-8"))
         raw["engines"]["ArchEvolve"].pop("consumed_total", None); raw["engines"]["ArchEvolve"].pop("error_total", None)
         reg_p.write_text(json.dumps(raw), encoding="utf-8")
         f10 = detect_frontier_cadence_budget_inversion(td)
         assert {f["target"] for f in f10} == {"BadFrontier", "ArchEvolve"} and all(f["root_cause"] == "frontier_cadence_budget_inversion" and f["severity"] == "HIGH" for f in f10), f10
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {
+            "MemEvolve": {"epochs": 31, "flat_streak": 2, "mode": "BACKOFF"},
+            "WorldEvolve": {"epochs": 12, "flat_streak": 7, "mode": "SATURATED_HOLD"},
+            "ArchEvolve": {"epochs": 32, "flat_streak": 0, "mode": "ACTIVE"},
+        }}), encoding="utf-8")
         # 11. Write-only work-order queue: stale order (>24h) with 0 receipts fires; fresh receipt clears.
         _now = 1000.0 + 50 * 3600.0
         (td / "UNIFIED_AUDIT_WORK_ORDERS.jsonl").write_text(
