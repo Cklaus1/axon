@@ -24,6 +24,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+try:
+    from axon_lean4_warm_pool import get_shared_warm_pool as _get_shared_warm_pool
+except ImportError:
+    _get_shared_warm_pool = None  # type: ignore[assignment]
+
 ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.math.lean4_crosscheck/1"
 
@@ -145,12 +150,13 @@ def _build_lean_batch_source(files: list[Path], use_mathlib: bool) -> str:
     seen_imports: set[str] = set()
     if use_mathlib:
         for default_imp in (
-            "import Mathlib.Data.Real.Basic",
+            "import Mathlib.Basic.Real.Basic",
             "import Mathlib.Data.Finset.Basic",
             "import Mathlib.Tactic.Linarith",
             "import Mathlib.Tactic.Ring",
             "import Mathlib.Tactic.Positivity",
             "import Mathlib.Tactic.NormNum",
+            "import Mathlib.Analysis.SpecialFunctions.Log.Basic",
         ):
             imports.append(default_imp)
             seen_imports.add(default_imp)
@@ -183,8 +189,9 @@ def batch_verify_lean_files(
     *,
     mathlib_workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
     timeout_s: int = 45,
+    use_warm_pool: bool = True,
 ) -> dict[str, Any]:
-    """Verify `.lean` files in ONE batched `-j1` narrow-import Lean invocation with per-file fallback."""
+    """Verify `.lean` files via persistent Mathlib-warm Lean 4.34.1 worker pool (with `-j1` fallback)."""
     lean_bin = find_lean_binary()
     if lean_bin is None or not files:
         return {
@@ -192,6 +199,7 @@ def batch_verify_lean_files(
             "passed": 0,
             "failed": 0,
             "batch_fastpath": False,
+            "warm_pool_used": False,
             "mathlib_used": False,
             "wall_ms": 0.0,
             "ms_per_file": 0.0,
@@ -205,6 +213,26 @@ def batch_verify_lean_files(
         for f in files
     )
     use_mathlib = bool(needs_mathlib and lake_bin is not None and (mathlib_workspace / ".lake").is_dir())
+
+    # Wave 1 Fast Path: persistent Mathlib-warm Lean 4.34.1 pool (eliminates ~1.2s/file cold reload!)
+    if use_warm_pool and use_mathlib and _get_shared_warm_pool is not None:
+        try:
+            pool = _get_shared_warm_pool(num_workers=2, mathlib_workspace=mathlib_workspace)
+            if pool is not None:
+                wres = pool.verify_files(files, timeout_s=float(max(15, min(30, timeout_s))))
+                return {
+                    "checked": int(wres["checked"]),
+                    "passed": int(wres["passed"]),
+                    "failed": int(wres["failed"]),
+                    "batch_fastpath": True,
+                    "warm_pool_used": True,
+                    "mathlib_used": True,
+                    "wall_ms": float(wres["wall_ms"]),
+                    "ms_per_file": float(wres["ms_per_file"]),
+                    "failed_details": list(wres["failed_details"]),
+                }
+        except Exception:
+            pass
 
     def _run_one(src_text: str, run_timeout: int) -> tuple[bool, str]:
         with tempfile.TemporaryDirectory(prefix="axon_lean_batch_") as td:
@@ -378,6 +406,7 @@ def crosscheck_lean4_exports(
         "mathlib_workspace_available": mathlib_ws_ok,
         "p2m_universe_gate_available": lean_bin is not None,
         "batch_fastpath": bool(lean_batch["batch_fastpath"]),
+        "warm_pool_used": bool(lean_batch.get("warm_pool_used", False)),
         "lean_bin_checked": lean_bin_checked,
         "lean_bin_passed": lean_bin_passed,
         "lean_bin_ms_per_file": lean_batch["ms_per_file"],

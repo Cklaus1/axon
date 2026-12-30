@@ -436,28 +436,45 @@ def run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | No
         olean_count = 0
     lean_bin = find_lean_binary()
     lean4_ok = False
+    lean4_warm_used = False
+    lean4_verify_ms = 0.0
     if lean_bin is not None:
         lean_file = work_dir / "axon_safety_margin.lean"
-        lean_file.write_text(
+        lean_src = (
             "-- Exported from axon-proof-kernel (cert=kernel_direct)\n"
-            "theorem axon_safety_margin (b s : Nat) (h : b >= s + 20) : b >= s := by exact Nat.le_trans (Nat.le_add_right s 20) h\n",
-            encoding="utf-8",
+            "theorem axon_safety_margin (b s : Nat) (h : b >= s + 20) : b >= s := by exact Nat.le_trans (Nat.le_add_right s 20) h\n"
         )
+        lean_file.write_text(lean_src, encoding="utf-8")
         try:
             audit_ok = bool(audit_lean_file(lean_file).get("ok"))
         except Exception:
             audit_ok = False
+        _t_lean = time.perf_counter()
+        # Wave 1: Prefer persistent Mathlib-warm Lean 4.34.1 worker pool (fail-soft fallback to direct lean -j1)
         try:
-            proc = subprocess.run(
-                [str(lean_bin), str(lean_file)],
-                timeout=30,
-                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-                capture_output=True,
-                text=True,
-            )
-            lean4_ok = audit_ok and proc.returncode == 0
+            from tools.omniworld.axon_lean4_warm_pool import get_shared_warm_pool as _get_warm_pool
+            _wpool = _get_warm_pool(num_workers=1)
+            if _wpool is not None:
+                _wres = _wpool.verify_source(lean_src, req_id="axon_safety_margin", timeout_s=20.0)
+                lean4_ok = bool(audit_ok and _wres.get("ok"))
+                lean4_warm_used = bool(_wres.get("warm_used"))
+                lean4_verify_ms = round(float(_wres.get("wall_ms", (time.perf_counter() - _t_lean) * 1000.0)), 2)
         except Exception:
-            lean4_ok = False
+            lean4_warm_used = False
+        if not lean4_warm_used:
+            try:
+                proc = subprocess.run(
+                    [str(lean_bin), "-j1", str(lean_file)],
+                    timeout=30,
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                    capture_output=True,
+                    text=True,
+                )
+                lean4_ok = audit_ok and proc.returncode == 0
+                lean4_verify_ms = round((time.perf_counter() - _t_lean) * 1000.0, 2)
+            except Exception:
+                lean4_ok = False
+                lean4_verify_ms = round((time.perf_counter() - _t_lean) * 1000.0, 2)
     z3_ok = False
     try:
         with CereFormalProofVerifier(cache_db=work_dir / "z3_cache.sqlite") as verifier:
@@ -498,6 +515,8 @@ def run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | No
         "ok": overall,
         "lean4_available": lean_bin is not None,
         "lean4_verified": bool(lean4_ok),
+        "lean4_warm_used": bool(lean4_warm_used),
+        "lean4_verify_ms": float(lean4_verify_ms),
         "mathlib_olean_count": int(olean_count),
         "z3_warm_verified": bool(z3_ok),
         "theorem_tkg_count": int(tkg_count),
