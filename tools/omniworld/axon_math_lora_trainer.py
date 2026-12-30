@@ -758,6 +758,31 @@ def _verify_rlvr_bv_candidate(obligation: dict[str, Any], axon_proof_bin: Path =
         tmp.unlink(missing_ok=True)
 
 
+def _verify_rlvr_lean4_candidate(lean_source: str) -> float:
+    """Verify a Lean 4.34.1 Mathlib theorem candidate via the persistent warm pool.
+
+    Returns +1.0 only if the kernel check passes and `wrong_acc == 0`; otherwise -1.0.
+    Returns 0.0 if the Lean binary is unavailable (not evaluated).
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from axon_lean4_warm_pool import find_lean_binary, get_shared_warm_pool
+    except Exception:
+        return 0.0
+    if find_lean_binary() is None:
+        return 0.0
+    try:
+        pool = get_shared_warm_pool(num_workers=1)
+        if pool is None:
+            return 0.0
+        res = pool.verify_source(lean_source, timeout_s=30.0)
+        if bool(res.get("ok")) and int(res.get("wrong_acc", 0)) == 0:
+            return 1.0
+        return -1.0
+    except Exception:
+        return -1.0
+
+
 def _run_dpo_and_rlvr_steps(
     model: Any,
     tok: Any,
@@ -814,6 +839,33 @@ def _run_dpo_and_rlvr_steps(
         torch.optim.Optimizer._accelerator_graph_capture_health_check = _prev_hc
 
     # Online Layer-0 RLVR (GRPO-style verifier-gated advantage on live BV-SAT safety probes)
+    lean4_rlvr_rewards: list[float] = []
+    if run_live_rlvr:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            from axon_lean4_warm_pool import find_lean_binary
+            lean4_avail = find_lean_binary() is not None
+        except Exception:
+            lean4_avail = False
+        lean4_probes = [
+            ("theorem rlvr_sq_nonneg (x y : Real) : x ^ 2 + y ^ 2 >= 2 * x * y := by nlinarith [sq_nonneg (x - y)]"),
+            ("theorem rlvr_bad_sorry (x : Real) : x ^ 2 < 0 := by sorry"),
+        ]
+        if lean4_avail:
+            scored4 = [_verify_rlvr_lean4_candidate(s) for s in lean4_probes]
+            mean4 = sum(scored4) / max(1, len(scored4))
+            for src, r in zip(lean4_probes, scored4):
+                lean4_rlvr_rewards.append(r)
+                adv = r - mean4
+                if abs(adv) < 1e-6:
+                    continue
+                bx, px = _pack_batch(tok, [{"prompt": "prove:", "response": src}], max_len=max_len, device=dev)
+                _, lp, _ = model.sequence_logprob_and_loss(bx, px)
+                rlvr_loss = -(adv * lp[0].clamp(-20.0, 0.0)) * 0.1 + 1e-4 * model.lora_l2_anchor()
+                opt.zero_grad(set_to_none=True)
+                rlvr_loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+                opt.step()
     rlvr_rewards: list[float] = []
     if run_live_rlvr and AXON_PROOF_BIN.is_file():
         x = {"op": "var", "name": "x"}
@@ -864,6 +916,8 @@ def _run_dpo_and_rlvr_steps(
         "dpo_loss_end": round(dpo_losses[-1], 4) if dpo_losses else 0.0,
         "rlvr_probes": len(rlvr_rewards),
         "rlvr_rewards": rlvr_rewards,
+        "lean4_rlvr_probes": len(lean4_rlvr_rewards),
+        "lean4_rlvr_rewards": lean4_rlvr_rewards,
     }
 
 
@@ -1451,6 +1505,12 @@ def self_test() -> int:
         assert abi.get("abi_ok") is True, abi
         assert (root / "sft_out.jsonl").exists() and (root / "dpo_out.jsonl").exists()
         assert (root / "receipt.json").exists()
+        assert _verify_rlvr_lean4_candidate(
+            "theorem rlvr_sq_nonneg (x y : Real) : x ^ 2 + y ^ 2 >= 2 * x * y := by nlinarith [sq_nonneg (x - y)]"
+        ) == 1.0, "valid Lean SOS theorem must be rewarded +1.0"
+        assert _verify_rlvr_lean4_candidate(
+            "theorem rlvr_bad_sorry (x : Real) : x ^ 2 < 0 := by sorry"
+        ) == -1.0, "forged/sorry Lean theorem must be penalized -1.0"
         print(json.dumps({"self_test": "PASS", "curriculum_70_30": ds_70, "rlvr": rlvr_rep, "abi_ok": abi["abi_ok"]}, indent=2))
     return 0
 
