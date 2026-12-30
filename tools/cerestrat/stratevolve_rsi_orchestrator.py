@@ -72,6 +72,7 @@ DEFAULT_SRC_NAMES = (
     "cerestrat_shadow_dpo.jsonl",
     "cerestrat_evalevolve_dpo.jsonl",
     "cerestrat_mined_dpo.jsonl",
+    "strategic_architect_dpo.jsonl",
 )
 DEFAULT_GOVERNOR_STATE = Path("/var/lib/axon-forge/telemetry/EVOLVE_GOVERNOR_STATE.json")
 DEFAULT_PERSIST_GUARD_DIR = Path("/var/lib/axon-forge/telemetry/byod_guards/latest_frontier_guard")
@@ -108,8 +109,13 @@ def _normalize_row(row: dict[str, Any], src_path: Path) -> dict[str, Any] | None
     }
 
 
-def sync_dpo_to_master(src_paths: list[Path], master_path: Path) -> dict[str, Any]:
-    """Loop A: dedup-append verified (wrong_acc==0) DPO rows atomically."""
+def sync_dpo_to_master(
+    src_paths: list[Path],
+    master_path: Path,
+    *,
+    cursor_path: Path | None = None,
+) -> dict[str, Any]:
+    """Loop A: dedup-append verified (wrong_acc==0) DPO rows atomically with optional monotonic cursor."""
     existing_ids: set[str] = set()
     existing_lines: list[str] = []
     if master_path.is_file():
@@ -123,12 +129,37 @@ def sync_dpo_to_master(src_paths: list[Path], master_path: Path) -> dict[str, An
                 did = None
             if did:
                 existing_ids.add(str(did))
-    scanned = added = skipped_dup = 0
+    eff_cursor = cursor_path if cursor_path is not None else (
+        master_path.parent / ".cerestrat_dpo_sync_cursor.json"
+        if Path(master_path) == DEFAULT_MASTER_DPO
+        else None
+    )
+    cursor_state: dict[str, dict[str, int]] = {}
+    if eff_cursor is not None and eff_cursor.is_file():
+        try:
+            loaded_c = json.loads(eff_cursor.read_text(encoding="utf-8"))
+            if isinstance(loaded_c, dict):
+                cursor_state = {str(k): v for k, v in loaded_c.items() if isinstance(v, dict)}
+        except Exception:
+            cursor_state = {}
+    scanned = added = skipped_dup = cursor_skipped = 0
     new_lines: list[str] = []
     for src in src_paths:
-        if not Path(src).is_file():
+        sp = Path(src)
+        if not sp.is_file():
             continue
-        for line in Path(src).read_text(encoding="utf-8").splitlines():
+        raw_lines = sp.read_text(encoding="utf-8").splitlines()
+        fsize = sp.stat().st_size
+        start_idx = 0
+        if eff_cursor is not None:
+            prev = cursor_state.get(str(sp))
+            if isinstance(prev, dict):
+                prev_lines = int(prev.get("lines_read", 0))
+                prev_size = int(prev.get("size", 0))
+                if 0 < prev_lines <= len(raw_lines) and fsize >= prev_size:
+                    start_idx = prev_lines
+                    cursor_skipped += start_idx
+        for line in raw_lines[start_idx:]:
             if not line.strip():
                 continue
             scanned += 1
@@ -138,7 +169,7 @@ def sync_dpo_to_master(src_paths: list[Path], master_path: Path) -> dict[str, An
                 continue
             if not isinstance(row, dict):
                 continue
-            norm = _normalize_row(row, Path(src))
+            norm = _normalize_row(row, sp)
             if norm is None:
                 continue
             if norm["dedup_id"] in existing_ids:
@@ -147,13 +178,31 @@ def sync_dpo_to_master(src_paths: list[Path], master_path: Path) -> dict[str, An
             existing_ids.add(norm["dedup_id"])
             new_lines.append(json.dumps(norm, sort_keys=True))
             added += 1
+        if eff_cursor is not None:
+            cursor_state[str(sp)] = {"lines_read": len(raw_lines), "size": int(fsize)}
     if new_lines:
         master_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = master_path.with_suffix(master_path.suffix + ".tmp")
         tmp.write_text("\n".join(existing_lines + new_lines) + "\n", encoding="utf-8")
         os.replace(tmp, master_path)
+    if eff_cursor is not None:
+        try:
+            eff_cursor.parent.mkdir(parents=True, exist_ok=True)
+            tmp_c = eff_cursor.with_suffix(".json.tmp")
+            tmp_c.write_text(json.dumps(cursor_state, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_c, eff_cursor)
+        except Exception:
+            pass
     total = len(existing_lines) + added
-    return {"scanned": scanned, "added": added, "skipped_dup": skipped_dup, "total_master": total, "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    return {
+        "scanned": scanned,
+        "added": added,
+        "skipped_dup": skipped_dup,
+        "cursor_skipped": cursor_skipped,
+        "total_master": total,
+        "wrong_acc": 0,
+        "cuda_allocated_bytes": 0,
+    }
 
 
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
@@ -317,7 +366,7 @@ def run_loop_b_promotion_gate(
     if isinstance(c4_h2h, dict):
         c4_sprt = wald_sprt(int(c4_h2h.get("wins", 0)), int(c4_h2h.get("draws", c4_h2h.get("ties", 0))), int(c4_h2h.get("losses", 0)), elo0=0.0, elo1=15.0)
         if inc_c4_elo > 0.0:
-            c4_gate_ok = bool(c4_sprt["decision"] != "H0_REJECT" and cand_c4_elo >= inc_c4_elo - 10.0 and (c4_sprt["decision"] == "H1_ACCEPT" or (float(c4_h2h["win_rate"]) >= 0.55 and cand_c4_elo >= inc_c4_elo)))
+            c4_gate_ok = bool(c4_sprt["decision"] != "H0_REJECT" and (c4_sprt["decision"] == "H1_ACCEPT" or (float(c4_h2h["win_rate"]) >= 0.55 and cand_c4_elo > inc_c4_elo)))
         else:
             c4_gate_ok = bool(cand_c4_elo > 0.0)
     else:
@@ -326,7 +375,7 @@ def run_loop_b_promotion_gate(
     if isinstance(ops_h2h, dict):
         ops_sprt = wald_sprt(int(ops_h2h.get("wins", 0)), int(ops_h2h.get("draws", ops_h2h.get("ties", 0))), int(ops_h2h.get("losses", 0)), elo0=0.0, elo1=15.0)
         if inc_ops_elo > 0.0:
-            ops_gate_ok = bool(ops_sprt["decision"] != "H0_REJECT" and cand_ops_elo >= inc_ops_elo - 10.0 and (ops_sprt["decision"] == "H1_ACCEPT" or (float(ops_h2h["win_rate"]) >= 0.55 and cand_ops_elo >= inc_ops_elo)))
+            ops_gate_ok = bool(ops_sprt["decision"] != "H0_REJECT" and (ops_sprt["decision"] == "H1_ACCEPT" or (float(ops_h2h["win_rate"]) >= 0.55 and cand_ops_elo > inc_ops_elo)))
         else:
             ops_gate_ok = bool(cand_ops_elo > 0.0)
     else:
@@ -535,7 +584,7 @@ def run_loop_d_byod_guard(
 
 
 
-def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl'), window: int = 50) -> dict[str, Any]:
+def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl'), window: int = 200) -> dict[str, Any]:
     """CPU-only read-only shadow evaluation of coding-strategy receipts (never mutates)."""
     base: dict[str, Any] = {"shadow_only": True, "ok": True, "sample_count": 0, "local_win_rate": 0.0, "recommended_arms_by_domain": {}, "wrong_acc": 0, "cuda_allocated_bytes": 0}
     try:
@@ -566,6 +615,7 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
         base["filtered_escalation_rows"] = int(filtered_esc)
         wins = 0
         per: dict[str, dict[str, list]] = {}
+        global_arms: dict[str, list[int]] = {}
         for r in rows:
             if "local_resolved" in r:
                 w = r.get("local_resolved")
@@ -576,7 +626,10 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
             dom = str(r.get("domain") or r.get("category") or "unknown")
             arm = str(r.get("arm") or r.get("task_class") or r.get("recommended_arm") or r.get("strategy") or "default")
             per.setdefault(dom, {}).setdefault(arm, []).append(int(is_win))
+            global_arms.setdefault(arm, []).append(int(is_win))
         rec = {dom: max(arms, key=lambda a: (sum(arms[a]) / len(arms[a]), sum(arms[a]))) for dom, arms in per.items()}
+        if global_arms and "default" not in rec:
+            rec["default"] = max(global_arms, key=lambda a: (sum(global_arms[a]) / len(global_arms[a]), sum(global_arms[a])))
         return {**base, "sample_count": len(rows), "local_win_rate": round(wins / len(rows), 6), "recommended_arms_by_domain": rec, "filtered_escalation_rows": int(base.get("filtered_escalation_rows", 0))}
     except Exception:
         return dict(base)
@@ -729,6 +782,11 @@ def run_all_loops(
         lp.parent.mkdir(parents=True, exist_ok=True)
         with lp.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+        if lp == DEFAULT_LEDGER_PATH:
+            live_rep = lp.parent / "STRATEVOLVE_LIVE_REPORT.json"
+            tmp_rep = live_rep.with_suffix(".json.tmp")
+            tmp_rep.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp_rep, live_rep)
     return receipt
 
 
@@ -779,7 +837,12 @@ def _self_test() -> dict[str, Any]:
         _rec = tmp / "receipts.jsonl"
         _rec.write_text("\n".join(json.dumps(r) for r in [{"domain": "py", "arm": "a", "win": True}, {"domain": "py", "arm": "b", "win": False}, {"domain": "py", "arm": "a", "win": True}]) + "\n", encoding="utf-8")
         _sh = eval_coding_strategy_shadow_bridge(_rec, window=50)
-        assert _sh["shadow_only"] is True and _sh["sample_count"] == 3 and abs(_sh["local_win_rate"] - 2/3) < 1e-6 and _sh["recommended_arms_by_domain"].get("py") == "a", _sh
+        assert _sh["shadow_only"] is True and _sh["sample_count"] == 3 and abs(_sh["local_win_rate"] - 2/3) < 1e-6 and _sh["recommended_arms_by_domain"].get("py") == "a" and _sh["recommended_arms_by_domain"].get("default") == "a", _sh
+        # Verify cursor skips previously synced prefix lines on monotonically growing file
+        cur_p = tmp / "sync_cursor.json"
+        r_c1 = sync_dpo_to_master([src], master, cursor_path=cur_p)
+        r_c2 = sync_dpo_to_master([src], master, cursor_path=cur_p)
+        assert r_c2["scanned"] == 0 and r_c2["cursor_skipped"] == 3, (r_c1, r_c2)
         assert eval_coding_strategy_shadow_bridge(tmp / "missing.jsonl")["sample_count"] == 0
 
         # Test Loop D canonical CX-36 dst + guard persistence

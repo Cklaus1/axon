@@ -1410,6 +1410,7 @@ def _consult_stratevolve_shadow_arm_hint(
     """Return a read-only advisory (str, meta) from the last JSON line of the
     StratEvolve RSI orchestrator ledger. Fail-closed: missing/invalid file or
     non-dict shadow -> ("", None)."""
+    _t0_se = time.perf_counter()
     path = ledger_path or (DEFAULT_FORGE_DIR / "telemetry" / "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
     try:
         lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
@@ -1429,21 +1430,40 @@ def _consult_stratevolve_shadow_arm_hint(
     sc = int(shadow.get("sample_count", 0))
     if sc < int(min_samples):
         return ("", None)
-    rec_arm = (shadow.get("recommended_arms_by_domain") or {}).get(domain)
+    arms_map = shadow.get("recommended_arms_by_domain") or {}
+    if not isinstance(arms_map, dict):
+        return ("", None)
+    used_fallback = domain not in arms_map
+    rec_arm = arms_map.get(domain) or arms_map.get("default")
     if not isinstance(rec_arm, str) or not rec_arm.strip():
         return ("", None)
     try:
         win_rate = float(shadow.get("local_win_rate", 0.0))
     except (TypeError, ValueError):
         win_rate = 0.0
+    # Option D: deterministic 80/20 randomized holdout so causal ATE can be audited
+    _ab_byte = hashlib.sha256(f"stratevolve_ab:{domain}:{sc}".encode("utf-8")).digest()[0]
+    strat_ab_arm = "control" if _ab_byte < 51 else "treatment"
+    if ledger_path is None:
+        try:
+            import evolve_stage_gate as _esg_se  # type: ignore
+            _esg_se.record_stage_consumption(
+                "StratEvolve",
+                matched=(strat_ab_arm == "treatment"),
+                latency_ms=round((time.perf_counter() - _t0_se) * 1000.0, 2),
+            )
+        except Exception:
+            pass
     hint = (
         f"[STRATEVOLVE ADVISORY HINT] For domain {domain!r} (n={sc}, "
         f"local_win_rate={win_rate:.2f}), StratEvolve recommends arm {rec_arm.strip()!r}. "
         f"Keep edits tightly scoped to match this arm."
-    )
+    ) if strat_ab_arm == "treatment" else ""
     meta = {
         "domain": domain,
         "recommended_arm": rec_arm.strip(),
+        "used_default_fallback": used_fallback,
+        "evolve_holdout_arm": strat_ab_arm,
         "sample_count": sc,
         "local_win_rate": round(win_rate, 4),
         "advisory_only": True,

@@ -108,6 +108,7 @@ _ENGINE_AUX_REPORTS: dict[str, tuple[str, ...]] = {
     "memevolve": ("MEMORY_BENCH_REPORT.json", "MEMEVOLVE_WEIGHTCOMPILE_HEAD.json", "MEMEVOLVE_LIVE_CALIBRATOR.json"),
     "momevolve": ("MOM_CAUSAL_ABLATION_MARKET_REPORT.json", "MOM_DECOMPILE_SCAN_REPORT.json"),
     "proofevolve": ("AXON_MATH_HELD_OUT_BENCH.json", "AXON_MATH_IMPACT_SUMMARY.json"),
+    "stratevolve": ("STRATEVOLVE_LIVE_REPORT.json", "STRATEVOLVE_LEAGUE_LATEST.json", "CERESTRAT_COMPOUNDING_REPORT.json"),
 }
 
 _ENGINE_SOURCE_FILES: dict[str, list[str]] = {
@@ -133,7 +134,12 @@ _ENGINE_SOURCE_FILES: dict[str, list[str]] = {
     "NegotiateEvolve": ["tools/asi_pillars/negotiateevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
     "ProofEvolve": ["tools/asi_pillars/proofevolve.py", "tools/forge_inkling_eval/dual_code_reviewer.py"],
     "SciEvolve": ["tools/asi_pillars/scievolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
-    "StratEvolve": ["tools/forge_inkling_eval/evolve_stage_gate.py", "tools/forge_inkling_eval/dual_rsi_strategist.py"],
+    "StratEvolve": [
+        "tools/cerestrat/stratevolve_rsi_orchestrator.py",
+        "tools/forge_inkling_eval/micode_first_runner.py",
+        "tools/forge_inkling_eval/evolve_stage_gate.py",
+        "tools/forge_inkling_eval/dual_rsi_strategist.py",
+    ],
     "WorldEvolve": ["tools/asi_pillars/worldevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
     "MetaEvolveGovernor": [
         "tools/asi_pillars/asi_pillars_rsi_runner.py",
