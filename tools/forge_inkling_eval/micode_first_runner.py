@@ -1270,6 +1270,8 @@ def _build_micode_cereworld_env(
 
 DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
 DEFAULT_MUSE_ROUTER_MODEL = "muse-1.5"
+DEFAULT_MUSE_CLI_MODEL = "claude-fusen-muse"
+_MICODE_MODELS_CACHE: set[str] | None = None
 MUSE_GRADUATE_MIN_SAMPLES = 20
 MUSE_GRADUATE_OFF_RATE = 0.85
 MUSE_GRADUATE_REARM_RATE = 0.75
@@ -1317,6 +1319,62 @@ def _resolve_edit_plan_preflight_model(muse_graduated: bool) -> str:
     if override:
         return override
     return "cereworld-35b" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+
+def _list_micode_models() -> set[str]:
+    """List available micode model IDs from `micode models` (cached, fail-open)."""
+    global _MICODE_MODELS_CACHE
+    if _MICODE_MODELS_CACHE is not None:
+        return _MICODE_MODELS_CACHE
+    models: set[str] = set()
+    try:
+        cp = subprocess.run(
+            ["micode", "models"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        for line in (cp.stdout or "").splitlines():
+            if "│" in line:
+                parts = [x.strip() for x in line.split("│") if x.strip()]
+                if parts and parts[0].lower() != "model":
+                    models.add(parts[0])
+    except Exception:
+        return set()
+    _MICODE_MODELS_CACHE = models
+    return models
+
+
+def resolve_valid_micode_cli_model(
+    preferred: str,
+    *,
+    fallback: str | None = "claude-fusen-cereworld",
+    micode_bin: str = "micode",
+    available_models: set[str] | None = None,
+) -> str | None:
+    """Resolve to a model the micode CLI actually has; None => let micode use its default."""
+    if available_models is None:
+        if micode_bin != "micode":
+            try:
+                cp = subprocess.run(
+                    [micode_bin, "models"],
+                    capture_output=True, text=True, timeout=3.0, check=False,
+                )
+                available_models = set()
+                for line in (cp.stdout or "").splitlines():
+                    if "│" in line:
+                        parts = [x.strip() for x in line.split("│") if x.strip()]
+                        if parts and parts[0].lower() != "model":
+                            available_models.add(parts[0])
+            except Exception:
+                return preferred
+        else:
+            available_models = _list_micode_models()
+    if preferred in available_models:
+        return preferred
+    if fallback and fallback in available_models:
+        return fallback
+    return None
 
 
 _SAFE_OUTPUT_EXT: tuple[str, ...] = (
@@ -1497,15 +1555,27 @@ def _build_stall_cut_recovery_prompt(
             if _d not in sys.path:
                 sys.path.insert(0, _d)
             from cogevolve_live_bridge import lookup_cogevolve_repair_playbook, record_live_consumption
+        _t0_cog = time.perf_counter()
         _res = lookup_cogevolve_repair_playbook(last_error or "", max_chars=400)
-        if isinstance(_res, dict) and _res.get("matched") and str(_res.get("hint") or "").strip():
-            parts.append(f"[COGEVOLVE PLAYBOOK {_res.get('playbook_id') or ''}] {_res['hint']}".strip())
-            _receipt = os.environ.get("AXON_COGEVOLVE_LIVE_RECEIPT", "").strip()
-            if _receipt:
+        if isinstance(_res, dict):
+            if os.environ.get("AXON_UNIT_TEST") != "1" and (last_error or "").strip():
                 try:
-                    record_live_consumption(Path(_receipt), "stall_cut_recovery", True)
+                    import evolve_stage_gate as _esg_cog  # type: ignore
+                    _esg_cog.record_stage_consumption(
+                        "CogEvolve",
+                        matched=bool(_res.get("matched")),
+                        latency_ms=round((time.perf_counter() - _t0_cog) * 1000.0, 2),
+                    )
                 except Exception:
                     pass
+            if _res.get("matched") and str(_res.get("hint") or "").strip():
+                parts.append(f"[COGEVOLVE PLAYBOOK {_res.get('playbook_id') or ''}] {_res['hint']}".strip())
+                _receipt = os.environ.get("AXON_COGEVOLVE_LIVE_RECEIPT", "").strip()
+                if _receipt:
+                    try:
+                        record_live_consumption(Path(_receipt), "stall_cut_recovery", True)
+                    except Exception:
+                        pass
     except Exception:
         pass
     parts.append((prompt or "").strip()[:2000])
@@ -4151,7 +4221,8 @@ def run_micode_first(
                     repo,
                     remaining,
                     micode_bin=micode_bin,
-                    model=DEFAULT_MUSE_ROUTER_MODEL,
+                    model=resolve_valid_micode_cli_model(
+                        DEFAULT_MUSE_CLI_MODEL, micode_bin=micode_bin),
                     verify_cmd=verify_cmd,
                     files=files,
                     trajectory_path=traj_out,
@@ -7260,6 +7331,20 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             anchors = _build_target_anchor_context(repo, found, "Fix helper")
             self.assertIn("[TARGET_ANCHORS]", anchors)
             self.assertIn("mod.py:1: def helper():", anchors)
+
+    def test_resolve_valid_micode_cli_model_avoids_invalid_alias(self) -> None:
+        avail = {"claude-fusen-muse", "claude-fusen-cereworld", "claude-fusen"}
+        self.assertEqual(
+            resolve_valid_micode_cli_model("muse-1.5", fallback="claude-fusen-cereworld", available_models=avail),
+            "claude-fusen-cereworld",
+        )
+        self.assertEqual(
+            resolve_valid_micode_cli_model(DEFAULT_MUSE_CLI_MODEL, available_models=avail),
+            "claude-fusen-muse",
+        )
+        self.assertIsNone(
+            resolve_valid_micode_cli_model("missing", fallback="also-missing", available_models=avail)
+        )
 
     def test_muse_tier15_win_auto_harvests_dpo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
