@@ -140,8 +140,19 @@ def run_bank_rlvr_recovery(
 ) -> dict[str, Any]:
     torch.manual_seed(seed)
     dev = torch.device(device)
+    device_fallback = ""
     if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
+        if not torch.cuda.is_available():
+            dev = torch.device("cpu")
+            device_fallback = "cpu"
+        else:
+            dev = torch.device(f"cuda:{dev.index or 0}")
+            torch.cuda.set_device(dev)
+            try:
+                torch.cuda.reset_peak_memory_stats(dev)
+            except RuntimeError:
+                dev = torch.device("cpu")
+                device_fallback = "cpu"
 
     bank_meta: dict[str, Any] = {"loaded_from_bank": False}
     init_gate: torch.Tensor | None = None
@@ -249,17 +260,25 @@ def run_bank_rlvr_recovery(
     )
     promoted = any(c["name"] == cand_rec["name"] for c in pf["pareto_set"])
 
-    cuda_bytes = (
-        int(torch.cuda.max_memory_allocated(dev))
-        if dev.type == "cuda"
-        else 0
-    )
+    cuda_bytes = 0
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            dev = torch.device("cpu")
+            device_fallback = "cpu"
+        else:
+            try:
+                cuda_bytes = int(torch.cuda.max_memory_allocated(dev))
+            except RuntimeError:
+                dev = torch.device("cpu")
+                device_fallback = "cpu"
+                cuda_bytes = 0
 
     return {
         "schema": "axon.mom_bank_rlvr_recovery/1",
         "ok": True,
         "bank_name": bank_name,
         "device": str(dev),
+        "device_fallback": device_fallback,
         "n_experts": n_experts,
         "trainable_params": trainable_count,
         "frozen_params": frozen_count,
@@ -289,6 +308,10 @@ def run_self_test() -> dict[str, Any]:
     assert res["promoted_by_pareto"] is True, res
     assert res["wrong_acc"] == 0
     assert res["cuda_allocated_bytes"] == 0
+    # Regression: explicit cuda:0 request when CUDA unavailable must fall back to CPU, not raise
+    if not torch.cuda.is_available():
+        res2 = run_bank_rlvr_recovery(steps=2, device="cuda:0", seed=42)
+        assert res2["ok"] is True and res2["wrong_acc"] == 0 and res2["device_fallback"] == "cpu", res2
     return res
 
 

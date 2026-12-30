@@ -39,6 +39,7 @@ DEFAULT_REPORT_OUT = DEFAULT_TELEMETRY_DIR / "RSI_ROI_META_SCHEDULER.md"
 
 UCB_EXPLORATION_C = 0.75
 SATURATED_ZERO_STREAK = 3
+HIBERNATE_ZERO_STREAK = 20
 SWAP_PRESSURE_PCT_THRESHOLD = 85.0
 
 
@@ -288,7 +289,12 @@ def compute_roi_schedule(
     for m in metrics:
         n_i = max(1, int(m["runs_7d"]))
         ucb = m["roi_score"] + UCB_EXPLORATION_C * math.sqrt(math.log(total_runs) / n_i)
-        if m["zero_gain_streak"] >= SATURATED_ZERO_STREAK and m["runs_7d"] >= SATURATED_ZERO_STREAK:
+        if m["zero_gain_streak"] >= HIBERNATE_ZERO_STREAK and m["runs_7d"] >= HIBERNATE_ZERO_STREAK:
+            directive = "hibernate_exhausted"
+            rec_cadence = 1440
+            attention_mode = "hibernate_exhausted"
+            reason = f'zero_gain_streak={m["zero_gain_streak"]}>={HIBERNATE_ZERO_STREAK}_hibernated'
+        elif m["zero_gain_streak"] >= SATURATED_ZERO_STREAK and m["runs_7d"] >= SATURATED_ZERO_STREAK:
             directive = "backoff_saturated"
             rec_cadence = min(1440, m["default_cadence_min"] * 3)
             reason = f"zero_gain_streak={m['zero_gain_streak']}>={SATURATED_ZERO_STREAK}"
@@ -320,6 +326,8 @@ def compute_roi_schedule(
             rec_cadence = burst_cadence
         elif directive == "backoff_saturated":
             attention_mode = "backoff_saturated"
+        elif directive == "hibernate_exhausted":
+            attention_mode = "hibernate_exhausted"
         elif directive == "explore_cold_start":
             attention_mode = "explore"
         else:
@@ -354,6 +362,40 @@ def compute_roi_schedule(
         "axon_cyber_discovery": "axon_cyber_discovery",
     }
     _DEFAULT_QUEUE_KEY = "axon_archevolve"
+
+    # --- EvolveGovernor state bridge (fail-open) ---
+    _GOVERNOR_LOOP_MAP: dict[str, str] = {
+        "axon_archevolve": "ArchEvolve",
+        "axon_momevolve": "MoMEvolve",
+        "axon_stratevolve": "StratEvolve",
+    }
+    evolve_governor_bridge: dict[str, Any] = {
+        "loaded": False, "stalled_below_ceiling": [], "saturated_at_ceiling": [], "hibernated_loops": []
+    }
+    governor_by_loop: dict[str, dict[str, Any]] = {}
+    try:
+        _g = json.loads((tdir / "EVOLVE_GOVERNOR_STATE.json").read_text(encoding="utf-8"))
+        if isinstance(_g, dict):
+            evolve_governor_bridge["loaded"] = True
+            for _k, _v in _g.items():
+                if isinstance(_v, dict):
+                    governor_by_loop[_k] = _v
+                    _c = _v.get("ceiling_status")
+                    if _c == "stalled_below_ceiling":
+                        evolve_governor_bridge["stalled_below_ceiling"].append(_k)
+                    elif _c == "saturated_at_ceiling":
+                        evolve_governor_bridge["saturated_at_ceiling"].append(_k)
+                    if _v.get("governor_hibernated"):
+                        evolve_governor_bridge["hibernated_loops"].append(_k)
+    except (OSError, ValueError, KeyError):
+        pass
+    for _r in ranked:
+        _gname = _GOVERNOR_LOOP_MAP.get(_r["loop"])
+        if _gname and _gname in governor_by_loop:
+            _gv = governor_by_loop[_gname]
+            _r["govern_mode"] = _gv.get("govern_mode")
+            _r["govern_ceiling_status"] = _gv.get("ceiling_status")
+            _r["govern_voi_share"] = _gv.get("voi_share")
 
     paper_queue: dict[str, list[str]] = {}
     top_code_backed: list[str] = []
@@ -462,7 +504,8 @@ def compute_roi_schedule(
         "host_memory": swap_info,
         "max_gpu0_concurrency": max_gpu0_concurrency,
         "boosted_loops": [r["loop"] for r in ranked if r["directive"] == "boost"],
-        "backed_off_loops": [r["loop"] for r in ranked if r["directive"] == "backoff_saturated"],
+        "backed_off_loops": [r["loop"] for r in ranked if r["directive"] in ("backoff_saturated", "hibernate_exhausted")],
+        "evolve_governor_bridge": evolve_governor_bridge,
         "attention_schema": attention_schema,
         "loops": ranked,
     }
@@ -598,6 +641,35 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("cere_math_rsi", trig_loops)
             cere_trig = next(t for t in sched["attention_schema"]["outer_loop_triggers"] if t["loop"] == "cere_math_rsi")
             self.assertEqual(cere_trig["recommended_papers"], ["paper_001", "paper_002", "paper_003"])
+
+    def test_hibernate_exhausted_and_governor_bridge(self) -> None:
+        now = dt.datetime(2026, 12, 5, 6, 0, tzinfo=UTC_TZ)
+        with tempfile.TemporaryDirectory(prefix="roi_hibernate_") as td:
+            tmp = Path(td)
+            ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            (tmp / "archevolve_rsi_ledger.jsonl").write_text(
+                "\n".join(json.dumps({"ts_utc": ts, "wall_ms": 500, "wrong_acc": 0, "new_niche_wins": 0}) for _ in range(20)) + "\n",
+                encoding="utf-8",
+            )
+            (tmp / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+                "ArchEvolve": {"govern_mode": "hibernate", "ceiling_status": "stalled_below_ceiling", "voi_share": 0.42, "governor_hibernated": True},
+                "MoMEvolve": {"govern_mode": "saturated", "ceiling_status": "saturated_at_ceiling", "voi_share": 0.1},
+            }), encoding="utf-8")
+            mem = tmp / "meminfo"
+            mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
+            sched = compute_roi_schedule(telemetry_dir=tmp, now_utc=now, meminfo_path=mem)
+            by_name = {r["loop"]: r for r in sched["loops"]}
+            self.assertEqual(by_name["axon_archevolve"]["directive"], "hibernate_exhausted")
+            self.assertEqual(by_name["axon_archevolve"]["recommended_cadence_min"], 1440)
+            self.assertEqual(by_name["axon_archevolve"]["attention_mode"], "hibernate_exhausted")
+            self.assertEqual(by_name["axon_archevolve"]["govern_mode"], "hibernate")
+            self.assertEqual(by_name["axon_archevolve"]["govern_ceiling_status"], "stalled_below_ceiling")
+            self.assertEqual(by_name["axon_archevolve"]["govern_voi_share"], 0.42)
+            bridge = sched["evolve_governor_bridge"]
+            self.assertTrue(bridge["loaded"])
+            self.assertIn("ArchEvolve", bridge["stalled_below_ceiling"])
+            self.assertIn("MoMEvolve", bridge["saturated_at_ceiling"])
+            self.assertIn("ArchEvolve", bridge["hibernated_loops"])
 
     def test_recipe_evolve_promotions_gain(self) -> None:
         # Ledger rows logging 'promotions' are credited properly

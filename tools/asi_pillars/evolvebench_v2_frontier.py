@@ -258,6 +258,54 @@ def eval_ceregraph_lineage_integrity(store_dir: Path, *, branch: str = "main") -
     return {"score": score, "ok": blobs_ok == blobs_checked, "head_sha256": head, "blobs_verified": blobs_ok, "blobs_total": blobs_checked}
 
 
+def eval_fixed50_blind_eval(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((telemetry_dir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json").read_text(encoding="utf-8"))
+        acc = float(data.get("overall_accuracy", 0.0))
+        return {
+            "score": round(acc * 100.0, 2),
+            "passed_count": int(data.get("passed_count", 0)),
+            "total_count": int(data.get("total_count", 0)),
+            "per_domain_accuracy": data.get("per_domain_accuracy", {}),
+            "available": True,
+        }
+    except (OSError, ValueError, TypeError):
+        return {"score": 0.0, "passed_count": 0, "total_count": 0, "per_domain_accuracy": {}, "available": False}
+
+
+def eval_prm_review_discrimination(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((telemetry_dir / "REVIEW_DISTILL_CALIBRATION_REPORT.json").read_text(encoding="utf-8"))
+        cal = data.get("calibration", {})
+        if not cal:
+            return {"score": 0.0, "fused_auc": 0.0, "raw_auc": 0.0, "cal_ece": 0.0, "available": False}
+        fused = float(cal.get("fused_auc", 0.0))
+        return {
+            "score": round(max(0.0, min(100.0, fused * 100.0)), 2),
+            "fused_auc": fused,
+            "raw_auc": float(cal.get("raw_auc", 0.0)),
+            "cal_ece": float(cal.get("cal_ece", 0.0)),
+            "available": True,
+        }
+    except (OSError, ValueError, TypeError):
+        return {"score": 0.0, "fused_auc": 0.0, "raw_auc": 0.0, "cal_ece": 0.0, "available": False}
+
+
+def eval_cold_decode_throughput(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((telemetry_dir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json").read_text(encoding="utf-8"))
+        mt = float(data.get("max_tok_per_s", 0.0))
+        return {
+            "score": round(min(100.0, mt / 5.0), 2),
+            "max_tok_per_s": mt,
+            "p50_tok_per_s": float(data.get("p50_tok_per_s", 0.0)),
+            "target_tok_per_s": 500.0,
+            "available": True,
+        }
+    except (OSError, ValueError, TypeError):
+        return {"score": 0.0, "max_tok_per_s": 0.0, "p50_tok_per_s": 0.0, "target_tok_per_s": 500.0, "available": False}
+
+
 def run_evolvebench_v2(
     *,
     contradictions_db: Path = DEFAULT_CONTRADICTIONS_DB,
@@ -266,6 +314,7 @@ def run_evolvebench_v2(
     micode_receipts: Path = DEFAULT_MICODE_RECEIPTS,
     ceregraph_store_dir: Path = DEFAULT_CEREGRAPH_STORE,
     ratchet_state_json: Path = DEFAULT_RATCHET_STATE_JSON,
+    telemetry_dir: Path | None = Path("/var/lib/axon-forge/telemetry"),
     report_json: Path | None = DEFAULT_REPORT_JSON,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -279,6 +328,11 @@ def run_evolvebench_v2(
         "ceregraph_lineage_integrity": eval_ceregraph_lineage_integrity(ceregraph_store_dir),
         "deterministic_compiler_coverage": eval_deterministic_compiler_coverage(ratchet_state_json),
     }
+    if telemetry_dir is not None:
+        td = Path(telemetry_dir)
+        axes["fixed50_blind_eval"] = eval_fixed50_blind_eval(td)
+        axes["prm_review_discrimination"] = eval_prm_review_discrimination(td)
+        axes["cold_decode_throughput"] = eval_cold_decode_throughput(td)
     total_score = round(sum(float(a["score"]) for a in axes.values()), 2)
     max_score = float(len(axes) * 100.0)
     headroom_gaps = [
@@ -344,6 +398,16 @@ def run_self_test() -> dict[str, Any]:
         rj = root / "ratchet.json"
         rj.write_text('{"ok": true, "deterministic_coverage_pct": 80.0, "playbooks_mined": 12}', encoding="utf-8")
 
+        # 5. Synthetic CereWorld telemetry dir (fixed50 blind eval + PRM calibration)
+        tdir = root / "telem"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json").write_text(
+            json.dumps({"overall_accuracy": 0.9, "passed_count": 45, "total_count": 50, "max_tok_per_s": 200.0, "p50_tok_per_s": 120.0}), encoding="utf-8"
+        )
+        (tdir / "REVIEW_DISTILL_CALIBRATION_REPORT.json").write_text(
+            json.dumps({"calibration": {"fused_auc": 0.72, "raw_auc": 0.65, "cal_ece": 0.03}}), encoding="utf-8"
+        )
+
         rep = run_evolvebench_v2(
             contradictions_db=cdb,
             smelted_fw_db=fdb,
@@ -351,6 +415,7 @@ def run_self_test() -> dict[str, Any]:
             micode_receipts=rec_p,
             ceregraph_store_dir=cg_dir,
             ratchet_state_json=rj,
+            telemetry_dir=tdir,
             report_json=root / "eb_v2.json",
         )
         assert rep["ok"] is True and rep["wrong_acc"] == 0 and rep["cuda_allocated_bytes"] == 0, rep
@@ -359,7 +424,10 @@ def run_self_test() -> dict[str, Any]:
         assert rep["axes"]["local_self_sufficiency"]["score"] == 50.0, rep["axes"]
         assert rep["axes"]["ceregraph_lineage_integrity"]["score"] == 100.0, rep["axes"]
         assert rep["axes"]["adversarial_ood_traps"]["score"] >= 50.0, rep["axes"]
-        assert rep["max_score"] == 700.0
+        assert rep["max_score"] == 1000.0
+        assert rep["axes"]["fixed50_blind_eval"]["score"] == 90.0 and rep["axes"]["fixed50_blind_eval"]["available"] is True
+        assert rep["axes"]["prm_review_discrimination"]["score"] == 72.0 and rep["axes"]["prm_review_discrimination"]["fused_auc"] == 0.72
+        assert rep["axes"]["cold_decode_throughput"]["score"] == 40.0 and rep["axes"]["cold_decode_throughput"]["max_tok_per_s"] == 200.0
         assert rep["axes"]["deterministic_compiler_coverage"]["score"] == 80.0
         assert rep["saturated"] is False and len(rep["headroom_gaps"]) >= 1, rep
         return {

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -156,11 +157,11 @@ class EvolveGovernor:
             st["flat_streak"] += 1
             st["surge_streak"] = 0
             if st["flat_streak"] >= 2:
-                if st.get("last_metric") is not None and float(st["last_metric"]) < 0.85:
+                if st.get("last_metric") is not None and float(st["last_metric"]) < 0.95:
                     # Unsaturated stalled engine: never throttle it into BACKOFF
                     st["mode"] = "FRONTIER_MUTATE"
                     st["trigger_frontier_discovery"] = True
-                    st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"])), 4)
+                    st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"]) * 0.5), 4)
                     st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
                 else:
                     st["cadence_multiplier"] = min(4.0, float(st["cadence_multiplier"]) * 2.0)
@@ -222,8 +223,8 @@ class EvolveGovernor:
             if st.get("ceiling_status") == "SATURATED_AT_CEILING" or (lm is not None and float(lm) >= 0.99):
                 weights[eid] = 0.25
             else:
-                headroom = max(0.2, 1.0 - float(lm)) if lm is not None else 0.5
-                ewma_boost = max(0.5, 1.0 + float(st.get("ewma_gain_per_s", 0.0)))
+                headroom = max(0.01, 1.0 - float(lm)) if lm is not None else 0.5
+                ewma_boost = 1.0 + min(2.0, math.log1p(max(0.0, float(st.get("ewma_gain_per_s", 0.0)))))
                 weights[eid] = headroom * ewma_boost * float(st.get("budget_multiplier", 1.0))
         total_w = sum(weights.values()) or 1.0
         floor = 0.25
@@ -256,6 +257,11 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
         s = gov.record_epoch("u", 0.0, 2.0, last_metric=0.48)
     assert s["mode"] == "FRONTIER_MUTATE" and s["trigger_frontier_discovery"] is True
     assert s["cadence_multiplier"] <= 1.0 and s["budget_multiplier"] >= 1.25
+    # a stalled engine at last_metric=0.87 (STALLED_BELOW_CEILING) is never throttled to 4.0x cadence
+    for _ in range(3):
+        s_stall = gov.record_epoch("s87", 0.0, 2.0, last_metric=0.87)
+    assert s_stall["ceiling_status"] == "STALLED_BELOW_CEILING" and s_stall["mode"] == "FRONTIER_MUTATE"
+    assert s_stall["cadence_multiplier"] <= 1.0 and s_stall["budget_multiplier"] >= 1.25
     if state_path.exists():
         state_path.unlink()  # discard throwaway state used by this verification pass
     # Heartbeat floor over 20 consecutive ticks at ceiling: never > max_skip_ticks consecutive skips
@@ -276,8 +282,17 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
         s = gov.record_epoch("e", 0.0, 2.0, last_metric=0.995)
     gov.record_epoch("u", 0.02, 2.0, last_metric=0.72)
     budgets = gov.allocate_voi_budgets(total_budget=10.0)
-    assert len(budgets) == 2 and min(budgets.values()) >= 0.25
+    assert len(budgets) >= 2 and min(budgets.values()) >= 0.25
     assert budgets["u"] > budgets["e"], budgets
+    # a millisecond-fast engine (ewma_gain_per_s=80.0, last_metric=0.96) cannot hijack >45% of the budget
+    _g2 = EvolveGovernor(state_path)
+    _g2._engine_state  # touch
+    _g2.state["engines"] = {"fast": {"ewma_gain_per_s": 80.0, "last_metric": 0.96, "ceiling_status": "ACTIVE", "budget_multiplier": 1.0}, "low": {"ewma_gain_per_s": 0.0, "last_metric": 0.72, "ceiling_status": "ACTIVE", "budget_multiplier": 1.0}}
+    _b2 = _g2.allocate_voi_budgets(total_budget=10.0)
+    if _b2["fast"] / sum(_b2.values()) > 0.45 + 1e-9:
+        raise AssertionError(_b2)
+    if state_path.exists():
+        state_path.unlink()
     # Unknown engine dispatch must be read-only (must not pollute gov.state['engines'])
     disp_unk = gov.decide_dispatch("unknown_engine", 7, last_metric=0.5)
     assert disp_unk["run"] is True and "unknown_engine" not in gov.state["engines"]
@@ -514,6 +529,9 @@ def score_all_evolve_systems(
     if scores.get("MoMEvolve", {}).get("sim2real_holdout_fidelity", 0.0) < 10.0:
         gaps.append("GENERALIST_TRANSFER_GAP")
     gaps.extend(placeholder_flags[:5])
+    zombie_penalty = round(min(50.0, zombies * 2.0), 2) if zombies else 0.0
+    if zombies:
+        total = max(0.0, total - zombie_penalty)
     total = round(total, 2)
     max_possible_score = len(ENGINE_TELEMETRY) * 100.0
     return {
@@ -535,6 +553,7 @@ def score_all_evolve_systems(
             {e: sum(ax.values()) for e, ax in scores.items()}
         ),
         "zombie_receipts": zombies,
+        "zombie_penalty": zombie_penalty,
         "gaps_and_opportunities": gaps[:10],
     }
 

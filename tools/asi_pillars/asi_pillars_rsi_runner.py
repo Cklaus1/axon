@@ -604,8 +604,8 @@ def _live_audit_auto_remediator(summary: dict[str, Any]) -> None:
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "forge_inkling_eval"))
         from audit_auto_remediator import run_remediation_cycle
-        rrm = run_remediation_cycle(dry_run=True)
-        summary["audit_auto_remediator"] = {"ok": bool(rrm.get("ok")), "findings_total": int(rrm.get("findings_total", 0)), "tier_counts": dict(rrm.get("tier_counts", {}))}
+        rrm = run_remediation_cycle(dry_run=False)
+        summary["audit_auto_remediator"] = {"ok": bool(rrm.get("ok")), "findings_total": int(rrm.get("findings_total", 0)), "tier_counts": dict(rrm.get("tier_counts", {})), "dry_run": bool(rrm.get("dry_run", False)), "autofix_summary": dict(rrm.get("autofix_summary", {})), "actions_executed": len(rrm.get("actions", []))}
     except Exception:
         pass
 
