@@ -136,10 +136,24 @@ def parse_cered_prometheus_metrics(text: str) -> dict:
         out['mean_ttft_ms'] = round(1000.0 * t_sum / t_cnt, 2)
     return out
 
+def _load_cere_operator_token(env_file: Path = Path('/etc/cere/cere-t4.env')) -> str | None:
+    tok = os.environ.get('CERE_OPERATOR_TOKEN')
+    if tok:
+        return tok
+    try:
+        if env_file.is_file() and not env_file.is_symlink():
+            for line in env_file.read_text(errors='replace').splitlines():
+                k, _, v = line.strip().partition('=')
+                if k.strip() == 'CERE_OPERATOR_TOKEN':
+                    return v.strip().strip('"').strip("'") or None
+    except OSError:
+        pass
+    return None
+
 def scrape_cered_metrics(url: str = 'http://127.0.0.1:18309/metrics', bearer_token=None, timeout: float = 2.0) -> dict:
     try:
         if bearer_token is None:
-            bearer_token = os.environ.get('CERE_OPERATOR_TOKEN')
+            bearer_token = _load_cere_operator_token()
         headers = {}
         if bearer_token:
             headers['Authorization'] = f'Bearer {bearer_token}'
@@ -314,6 +328,14 @@ def _run_self_test():
     assert m == {'prefix_cache_token_hit_pct': 25.0, 'prefix_state_evictions': 7, 'prefix_host_spills': 4, 'prefix_host_drops': 2, 'prefix_shortfall_tokens': 42, 'sidecar_respawns': 1, 'prefix_capture_skipped_end_pair': 3, 'mean_ttft_ms': 500.0}, m
     assert parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 0\ncere_tokens_total{kind="cached"} 0\ncere_ttft_seconds_sum 0\ncere_ttft_seconds_count 0\n') == {}
     with tempfile.TemporaryDirectory() as td:
+        envf = Path(td) / 'env'
+        envf.write_text('CERE_OPERATOR_TOKEN="tok123"\n')
+        _saved = os.environ.pop('CERE_OPERATOR_TOKEN', None)
+        try:
+            assert _load_cere_operator_token(env_file=envf) == 'tok123'
+        finally:
+            if _saved is not None:
+                os.environ['CERE_OPERATOR_TOKEN'] = _saved
         p = Path(td)
         (p / 'REVIEW_DISTILL_CALIBRATION_REPORT.json').write_text(json.dumps({'prm_fused_auc': 0.9}))
         (p / 'WHOLE_SYSTEM_SEAM_AUDIT_REPORT.json').write_text(json.dumps({'seam_passed': 9, 'seam_total': 10}))

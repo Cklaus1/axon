@@ -170,6 +170,38 @@ def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None
     return "Qwen4-35B-A3B"
 
 
+def resolve_adaptive_route_and_budget(requested_model: str, prompt: str = '',
+                                       *, context_tokens: int = 0,
+                                       bandit_state_path: Path | None = None,
+                                       pointer_path: Path | None = None) -> dict:
+    """Fail-open adaptive routing: base/specialist model + thinking budget + System-2 mode + best-of-n."""
+    model = resolve_gpu0_target_model(requested_model, pointer_path=pointer_path, prompt=prompt)
+    out: dict = {'model': model, 'thinking_budget': 0, 'tier': 'fast',
+                 'system2_mode': 'system1_fast', 'best_of_n': 1, 'bandit_consulted': False}
+    try:
+        from online_lora_thinking_bandit import select_adaptive_thinking_budget, ContextualLoraBandit
+        sb = select_adaptive_thinking_budget(prompt or '', context_tokens=int(context_tokens))
+        tier = str(sb.get('tier', 'fast'))
+        out['thinking_budget'] = int(sb.get('thinking_budget', 0))
+        out['tier'] = tier
+        # Read-only consult: load persisted state if given, select, never
+        # update/save. Reward updates belong to post-execution feedback.
+        bandit = ContextualLoraBandit.load(bandit_state_path) if bandit_state_path else ContextualLoraBandit()
+        bandit.select_adapter(tier, [model])
+        out['bandit_consulted'] = True
+    except Exception:
+        pass
+    try:
+        from system2_voi_organ_router import route_system2_voi
+        r = route_system2_voi(prompt, context_tokens=int(context_tokens))
+        if isinstance(r, dict):
+            out['system2_mode'] = str(r.get('mode', out['system2_mode']))
+            out['best_of_n'] = int(r.get('best_of_n', out['best_of_n']))
+    except Exception:
+        pass
+    return out
+
+
 def audit_monolith_loc_budget(paths: list[Path], *, warn_loc: int = 5000) -> dict:
     checked: list[Path] = []
     over: list[dict[str, Any]] = []
@@ -233,6 +265,13 @@ def _self_test() -> dict:
         assert is_code_review_prompt("Just refactor this module normally") is False
         assert is_rust_compiler_or_simpleqa_prompt("Run `cargo check` and fix borrow checker error") is True
         assert is_rust_compiler_or_simpleqa_prompt("Plain prose without compiler markers") is False
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / 'bandit.json'
+            easy = resolve_adaptive_route_and_budget('cereworld', 'Hello, a quick task.', bandit_state_path=bp)
+            assert easy['system2_mode'] == 'system1_fast' and easy['best_of_n'] == 1, easy
+            hard = resolve_adaptive_route_and_budget('cereworld', 'Prove that the sum of two even numbers is even in Lean4', bandit_state_path=bp)
+            assert hard['system2_mode'] == 'system2_voi' and hard['best_of_n'] == 4 and hard['tier'] == 'hard', hard
+            assert not bp.exists(), 'routing must not persist bandit state'
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             good = base / "good.json"
