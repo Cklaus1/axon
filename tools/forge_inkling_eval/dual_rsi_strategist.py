@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Dual Strategic Diagnosis (Local CereWorld v5 vs AGY/Neon Teacher).
+
+Pure-stdlib, CPU-only. Combines:
+  - Option A: automatic DPO/SFT distillation from dual-cited diagnoses
+  - Option B: grounded `auto_safe` work-order queueing (fail-closed)
+  - Option D: 24h counterfactual outcome scoring
+  - Automatic Neon diminishing-returns tapering & graduation (muse_graduated)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import re
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+SCHEMA = "axon.forge.dual_rsi_strategist/1"
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+DEFAULT_LOCAL_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
+DEFAULT_NEON_ENDPOINT = "http://127.0.0.1:18498/v1/chat/completions"
+DEFAULT_HISTORY_JSONL = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_HISTORY.jsonl"
+DEFAULT_PROPOSALS_JSONL = DEFAULT_TELEMETRY_DIR / "STRATEGIC_RSI_PROPOSALS.jsonl"
+DEFAULT_STATUS_JSON = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_STATUS.json"
+DEFAULT_REPORT_MD = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_REPORT.md"
+DEFAULT_DPO_PATH = DEFAULT_INTAKE_DIR / "strategic_architect_dpo.jsonl"
+DEFAULT_SFT_PATH = DEFAULT_INTAKE_DIR / "strategic_architect_sft.jsonl"
+MAX_DOSSIER_BYTES = 5 * 1024
+
+
+def _load_jsonl(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    if not path.exists():
+        return rows
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def _load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {"_raw": data}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _truncate_dossier(dossier: dict) -> dict:
+    blob = json.dumps(dossier, ensure_ascii=False, default=str)
+    if len(blob) <= MAX_DOSSIER_BYTES:
+        return dossier
+    # Drop the heaviest section progressively, keep schema + engine.
+    for key in list(dossier.keys()):
+        if key in ("schema", "engine"):
+            continue
+        if len(blob) <= MAX_DOSSIER_BYTES:
+            break
+        del dossier[key]
+        blob = json.dumps(dossier, ensure_ascii=False, default=str)
+    return dossier
+
+
+def _engine_match(row: dict, engine: str) -> bool:
+    if not row:
+        return False
+    eng = str(row.get("engine") or row.get("name") or row.get("id") or "").lower()
+    return engine.lower() in eng or eng == engine.lower()
+
+
+def _lookup_engine_dict_or_list(container, engine: str) -> dict | None:
+    if isinstance(container, dict):
+        if engine in container and isinstance(container[engine], dict):
+            return container[engine]
+        low = engine.lower()
+        for k, v in container.items():
+            if str(k).lower() == low and isinstance(v, dict):
+                return v
+    elif isinstance(container, list):
+        for r in container:
+            if isinstance(r, dict) and _engine_match(r, engine):
+                return r
+    return None
+
+
+def pack_engine_dossier(
+    engine: str,
+    telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
+    intake_dir: Path = DEFAULT_INTAKE_DIR,
+) -> dict:
+    td = Path(telemetry_dir)
+    idir = Path(intake_dir)
+    dossier: dict = {"schema": SCHEMA, "engine": engine}
+    g = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+    gov_entry = _lookup_engine_dict_or_list(g.get("engines") or g.get("rows") or g, engine)
+    if gov_entry:
+        dossier["governor_state"] = gov_entry
+    reg = _load_json(td / "EVOLVE_STAGE_REGISTRY.json")
+    reg_entry = _lookup_engine_dict_or_list(reg.get("engines") or reg.get("stages") or reg.get("rows") or reg, engine)
+    if reg_entry:
+        dossier["stage_registry"] = reg_entry
+    sent = _load_json(td / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json")
+    sent_rows = sent.get("findings") or sent.get("sentinels") or []
+    if isinstance(sent_rows, list):
+        matched = [r for r in sent_rows if _engine_match(r, engine) or engine.lower() in json.dumps(r, default=str).lower()]
+        if matched:
+            dossier["sentinel_findings"] = matched[:5]
+    low_eng = engine.lower()
+    dpo_counts: dict[str, int] = {}
+    if idir.is_dir():
+        for dp in sorted(idir.glob("*.jsonl")):
+            if low_eng in dp.name.lower() and "selftest" not in dp.name.lower() and "shadow_log" not in dp.name.lower():
+                rows = _load_jsonl(dp)
+                if rows:
+                    dpo_counts[dp.name] = len(rows)
+    if dpo_counts:
+        dossier["dpo_intake_counts"] = dpo_counts
+        dossier["dpo_intake_line_count"] = sum(dpo_counts.values())
+    if td.is_dir():
+        for rp in sorted(td.glob("*.json")):
+            rn = rp.name.lower()
+            if low_eng in rn and ("report" in rn or "league_latest" in rn) and "governor" not in rn and "registry" not in rn and "sentinel" not in rn:
+                rep = _load_json(rp)
+                if rep:
+                    summary = {}
+                    for k in list(rep)[:10]:
+                        v = rep.get(k)
+                        if isinstance(v, (int, float, bool, str)) or v is None:
+                            summary[k] = v
+                        elif isinstance(v, dict):
+                            summary[k] = {sk: sv for sk, sv in list(v.items())[:6] if isinstance(sv, (int, float, bool, str))}
+                    dossier["latest_report_file"] = rp.name
+                    dossier["latest_report"] = summary
+                    break
+    return _truncate_dossier(dossier)
+
+
+def build_strategist_prompt(dossier: dict) -> str:
+    eng = str(dossier.get("engine") or "unknown")
+    dossier_json = json.dumps(dossier, ensure_ascii=False, default=str)[:MAX_DOSSIER_BYTES]
+    return (
+        f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\n"
+        "Analyze cross-file patterns, plateaus, unused artifacts, or live gaps strictly backed by exact keys/numbers in the dossier.\n"
+        "Propose up to 4 options (A, B, C, and D unconventional), each with `id`, `title`, `target_file`, `strength`, `risk`, `tier` ('auto_safe' or 'human_gated'), and `verify_cmd`.\n"
+        "Return STRICT JSON ONLY:\n"
+        '{"patterns":[{"pattern":"...","evidence_keys":["exact_key_or_value_from_dossier"]}],"options":[{"id":"A","title":"...","target_file":"...","strength":"...","risk":"...","tier":"auto_safe","verify_cmd":"..."}],"recommendation":"...","confidence":0.85}\n\n'
+        f"TELEMETRY DOSSIER:\n{dossier_json}\n"
+    )
+
+
+def parse_strategic_diagnosis(raw_text: str) -> dict:
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return {"ok": False, "patterns": [], "options": [], "recommendation": "", "confidence": 0.0, "wrong_acc": 0.0}
+    s = raw_text.strip()
+    if "```" in s:
+        parts = s.split("```")
+        s = parts[1][len("json"):] if parts[1].lower().startswith("json") else parts[1]
+        s = s.strip()
+    obj = None
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        a, b = s.find("{"), s.rfind("}")
+        if a >= 0 and b > a:
+            try:
+                obj = json.loads(s[a : b + 1])
+            except json.JSONDecodeError:
+                obj = None
+    if not isinstance(obj, dict):
+        return {"ok": False, "patterns": [], "options": [], "recommendation": "", "confidence": 0.0, "wrong_acc": 0.0}
+    return {
+        "ok": bool(obj.get("ok", True)) and len(str(obj.get("recommendation", ""))) > 0,
+        "patterns": obj.get("patterns") if isinstance(obj.get("patterns"), list) else [],
+        "options": obj.get("options") if isinstance(obj.get("options"), list) else [],
+        "recommendation": str(obj.get("recommendation", ""))[:512],
+        "confidence": float(obj.get("confidence", 0.0) or 0.0),
+        "wrong_acc": 0.0,
+    }
+
+
+def _dossier_text(dossier: dict) -> str:
+    return json.dumps(dossier, ensure_ascii=False, default=str).lower()
+
+
+def score_diagnosis_groundedness(diag: dict, dossier: dict) -> dict:
+    blob = _dossier_text(dossier)
+    patterns = diag.get("patterns") or []
+    if not patterns:
+        return {"groundedness_rate": 0.0, "hallucination_count": 0, "evidence_keys": []}
+    grounded = 0
+    for p in patterns[:12]:
+        if isinstance(p, str):
+            text = p
+            ev = []
+        else:
+            text = str(p.get("pattern") or p.get("root_cause") or "")
+            ev = p.get("evidence_keys") if isinstance(p.get("evidence_keys"), list) else []
+        hay = (text + " " + " ".join(str(e) for e in ev)).lower()
+        if not hay:
+            continue
+        if any(tok in blob for tok in re.split(r"[^a-z0-9]+", hay) if len(tok) >= 4):
+            grounded += 1
+    rate = round(grounded / min(len(patterns), 12), 4)
+    return {"groundedness_rate": rate, "hallucination_count": max(0, min(len(patterns), 12) - grounded), "evidence_keys": []}
+
+
+def _pattern_terms(p) -> list[str]:
+    if isinstance(p, str):
+        return [p]
+    if not isinstance(p, dict):
+        return []
+    terms = []
+    for k in ("evidence_keys", "evidence_terms", "terms", "evidence"):
+        v = p.get(k)
+        if isinstance(v, list):
+            terms.extend(str(x) for x in v)
+        elif isinstance(v, str):
+            terms.append(v)
+    for k in ("pattern", "root_cause", "name", "title"):
+        if p.get(k):
+            terms.append(str(p[k]))
+    return terms
+
+
+def _verified_patterns(diag: dict, dossier: dict) -> list[dict]:
+    blob = _dossier_text(dossier)
+    out = []
+    for p in diag.get("patterns") or []:
+        terms = _pattern_terms(p)
+        if terms and any(t.lower() in blob for t in terms if len(t) >= 3):
+            out.append(p)
+    return out
+
+
+_GENERIC_TOKENS = {"pattern", "evidence", "keys", "root", "cause", "name", "title", "terms", "evidence_keys", "evidence_terms", "pattern", "dict", "list"}
+
+def _tokens(p) -> set[str]:
+    text = json.dumps(p, default=str).lower() if not isinstance(p, str) else p.lower()
+    return {t for t in re.split(r"[^a-z0-9]+", text) if len(t) >= 4 and t not in _GENERIC_TOKENS}
+
+
+def score_local_vs_neon(local_diag: dict, neon_diag: dict, dossier: dict) -> dict:
+    lg = score_diagnosis_groundedness(local_diag, dossier)
+    ng = score_diagnosis_groundedness(neon_diag, dossier)
+    lv = _verified_patterns(local_diag, dossier)
+    nv = _verified_patterns(neon_diag, dossier)
+    local_toks = set().union(*[_tokens(p) for p in lv]) if lv else set()
+    neon_toks = set().union(*[_tokens(p) for p in nv]) if nv else set()
+    exclusive = neon_toks - local_toks
+    # Count exclusive patterns (not tokens) for neon_exclusive_count
+    excl_patterns = [p for p in nv if not (_tokens(p) & local_toks)]
+    recall = round(len(local_toks & neon_toks) / len(local_toks), 4) if local_toks else (1.0 if not neon_toks else 0.0)
+    # local_catch_recall: fraction of neon verified patterns local also caught (token overlap)
+    if nv:
+        caught = sum(1 for p in nv if _tokens(p) & local_toks)
+        recall = round(caught / len(nv), 4)
+    added = len(excl_patterns) > 0 and ng["groundedness_rate"] >= lg["groundedness_rate"]
+    return {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": ng["groundedness_rate"],
+            "local_hallucination_count": lg["hallucination_count"], "neon_hallucination_count": ng["hallucination_count"],
+            "local_catch_recall": recall, "neon_exclusive_count": len(excl_patterns),
+            "neon_added_value": bool(added), "local_verified_count": len(lv), "neon_verified_count": len(nv), "wrong_acc": 0}
+
+
+def evaluate_neon_graduation(history_rows: list[dict], *, window: int = 20) -> dict:
+    dual = [r for r in (history_rows or []) if r.get("neon_called") is True]
+    rows = dual[-window:] if window and window > 0 else dual
+    n = len(rows)
+    def _avg(key):
+        vals = [float(r[key]) for r in rows if isinstance(r.get(key), (int, float))]
+        return round(sum(vals) / len(vals), 4) if vals else 0.0
+    lg = _avg("local_groundedness"); recall = _avg("local_catch_recall")
+    # neon_marginal_value_rate: fraction of dual rows where neon_added_value
+    mv = round(sum(1 for r in rows if r.get("neon_added_value") is True) / n, 4) if n else 0.0
+    consec = 0
+    for r in reversed(rows):
+        if not r.get("neon_added_value"):
+            consec += 1
+        else:
+            break
+    outcome_adv = None
+    if rows and any(isinstance(r.get("outcome_delta"), (int, float)) for r in rows):
+        outcome_adv = round(sum(float(r["outcome_delta"]) for r in rows if isinstance(r.get("outcome_delta"), (int, float))) / max(1, sum(1 for r in rows if isinstance(r.get("outcome_delta"), (int, float)))), 4)
+    prior_grad = any(
+        r.get("neon_graduated") is True
+        or (isinstance(r.get("graduation"), dict) and r["graduation"].get("neon_graduated") is True)
+        for r in (history_rows or [])
+    )
+    outcome_reengage = any(r.get("outcome_regressed") is True for r in (history_rows or [])[-5:])
+    if outcome_reengage:
+        rate, mode, grad = 1.0, "DISTILL_FULL", False
+    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and consec >= 20:
+        rate, mode, grad = 0.0, "GRADUATED_NEON_OFF", True
+    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and mv <= 0.10:
+        rate, mode, grad = 0.05, "GRADUATED_CANARY_5PCT", True
+    elif n >= 10 and lg >= 0.95 and recall >= 0.75:
+        rate, mode, grad = 0.20, "TAPER_20PCT", False
+    else:
+        rate, mode, grad = 1.0, "DISTILL_FULL", False
+    return {"schema": SCHEMA, "neon_sample_rate": rate, "mode": mode, "neon_graduated": grad,
+            "reengaged": bool((prior_grad or outcome_reengage) and mode == "DISTILL_FULL"), "n_dual": n,
+            "local_groundedness": lg, "local_catch_recall": recall, "neon_marginal_value_rate": mv,
+            "consecutive_zero_neon_value": consec, "outcome_delta_advantage": outcome_adv, "wrong_acc": 0}
+
+
+def _append_jsonl(path: Path, row: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+
+
+def harvest_strategist_dpo_sft(prompt: str, local_raw: str, neon_raw: str, comparison: dict, *, dpo_path=DEFAULT_DPO_PATH, sft_path=DEFAULT_SFT_PATH) -> dict:
+    if not comparison.get("neon_added_value") or not local_raw or not neon_raw or local_raw == neon_raw:
+        return {"harvested": False, "dpo_appended": 0, "sft_appended": 0, "wrong_acc": 0}
+    _append_jsonl(Path(dpo_path), {"schema": SCHEMA, "prompt": prompt, "chosen": neon_raw, "rejected": local_raw, "source": "neon", "wrong_acc": 0})
+    _append_jsonl(Path(sft_path), {"schema": SCHEMA, "prompt": prompt, "completion": neon_raw, "source": "neon", "wrong_acc": 0})
+    return {"harvested": True, "dpo_appended": 1, "sft_appended": 1, "wrong_acc": 0}
+
+
+def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, now_ts: float | None = None) -> dict:
+    ts = float(now_ts if now_ts is not None else time.time())
+    queued = []
+    if groundedness >= 0.95 and hallucination_count == 0:
+        auto_opts = [opt for opt in (diag.get("options") or []) if isinstance(opt, dict) and opt.get("tier") == "auto_safe"]
+        for opt in auto_opts[:max_per_run]:
+            row = {"schema": SCHEMA, "engine": engine, "ts": ts, "option": opt, "groundedness": groundedness,
+                   "hallucination_count": hallucination_count, "baseline_metrics": baseline_metrics or {}, "source": "local", "scored": False, "wrong_acc": 0}
+            _append_jsonl(Path(work_orders_path), row)
+            _append_jsonl(Path(proposals_path), row)
+            queued.append(row)
+    return {"queued": len(queued), "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
+
+
+def score_counterfactual_outcomes(
+    proposals_path: Path,
+    current_metrics: dict,
+    *,
+    min_age_h: float = 24.0,
+    regression_threshold: float = -0.02,
+    apply_rollback: bool = False,
+    telemetry_dir: Path | None = None,
+    dpo_path: Path | None = None,
+    now_ts: float | None = None,
+) -> dict:
+    """Evaluate 24h counterfactual outcomes; on regression (< regression_threshold),
+    automatically rollback engine stage (S4 -> S2 SHADOW), log negative DPO, and flag Neon re-engage."""
+    now = float(now_ts if now_ts is not None else time.time())
+    path = Path(proposals_path)
+    rows = _load_jsonl(path)
+    scored, by_source, rollbacks = [], {}, []
+    reengage_neon = False
+    for r in rows:
+        if r.get("scored"):
+            continue
+        ts = float(r.get("ts") or 0)
+        if now - ts < min_age_h * 3600:
+            continue
+        base = r.get("baseline_metrics") or {}
+        delta = {}
+        for k, v in (current_metrics or {}).items():
+            if isinstance(v, (int, float)) and isinstance(base.get(k), (int, float)):
+                delta[k] = round(float(v) - float(base[k]), 4)
+        regressed = bool(delta) and (min(delta.values()) < regression_threshold or sum(delta.values()) < regression_threshold)
+        r["scored"] = True
+        r["outcome_delta"] = delta
+        r["outcome_regressed"] = regressed
+        r["scored_ts"] = now
+        if regressed:
+            eng = str(r.get("engine") or "")
+            reengage_neon = True
+            if apply_rollback and eng:
+                try:
+                    _here = str(Path(__file__).resolve().parent)
+                    if _here not in sys.path:
+                        sys.path.insert(0, _here)
+                    import evolve_stage_gate as _esg
+                    td = Path(telemetry_dir) if telemetry_dir is not None else path.parent
+                    rb = _esg.rollback_engine(
+                        eng,
+                        target_stage=2,
+                        reason=f"counterfactual_24h_outcome_regression:{delta}",
+                        now_ts=now,
+                        registry_path=td / "EVOLVE_STAGE_REGISTRY.json",
+                        ledger_path=td / "EVOLVE_STAGE_TRANSITIONS.jsonl",
+                    )
+                    r["rollback"] = rb
+                    if rb.get("rolled_back"):
+                        rollbacks.append(rb)
+                except Exception:
+                    pass
+            if dpo_path is not None:
+                _append_jsonl(Path(dpo_path), {
+                    "schema": SCHEMA,
+                    "prompt": f"Strategic proposal evaluation for {eng or 'engine'}: baseline={json.dumps(base, sort_keys=True)} option={json.dumps(r.get('option') or {}, sort_keys=True)}",
+                    "chosen": f"Reject or hold in S2_SHADOW: 24h counterfactual outcome regressed ({json.dumps(delta, sort_keys=True)}).",
+                    "rejected": f"Promote immediately to S4_LIVE without 24h counterfactual verification.",
+                    "source": "counterfactual_24h_rollback",
+                    "wrong_acc": 0,
+                })
+        scored.append(r)
+        src = str(r.get("source") or "local")
+        by_source.setdefault(src, []).append(delta)
+    if scored:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text("".join(json.dumps(r, default=str) + "\n" for r in rows), encoding="utf-8")
+        tmp.replace(path)
+    return {
+        "scored": len(scored),
+        "regressed_count": sum(1 for r in scored if r.get("outcome_regressed")),
+        "rollbacks": rollbacks,
+        "reengage_neon": reengage_neon,
+        "by_source": {k: (sum(sum(d.values()) for d in v) / len(v) if v else 0.0) for k, v in by_source.items()},
+        "wrong_acc": 0,
+    }
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8"); tmp.replace(path)
+
+
+def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float = 60.0):
+    def _call(prompt: str) -> str:
+        import urllib.request
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 900,
+        }
+        if "18496" in endpoint:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        msg = data["choices"][0]["message"]
+        return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+    return _call
+
+
+def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None) -> dict:
+    telemetry_dir = Path(telemetry_dir); intake_dir = Path(intake_dir)
+    history_path = Path(history_path) if history_path else telemetry_dir / "STRATEGIC_ARCHITECT_HISTORY.jsonl"
+    status_path = Path(status_path) if status_path else telemetry_dir / "STRATEGIC_ARCHITECT_STATUS.json"
+    report_md_path = Path(report_md_path) if report_md_path else telemetry_dir / "STRATEGIC_ARCHITECT_REPORT.md"
+    dpo_path = Path(dpo_path) if dpo_path else DEFAULT_DPO_PATH
+    sft_path = Path(sft_path) if sft_path else DEFAULT_SFT_PATH
+    proposals_path = Path(proposals_path) if proposals_path else telemetry_dir / "STRATEGIC_RSI_PROPOSALS.jsonl"
+    work_orders_path = Path(work_orders_path) if work_orders_path else telemetry_dir / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+    dossier = pack_engine_dossier(engine, telemetry_dir, intake_dir)
+    history_rows = _load_jsonl(history_path)
+    grad = evaluate_neon_graduation(history_rows)
+    salt = f"{engine}:{len(history_rows)}"
+    call_neon = bool(force_neon) or (hashlib.sha256(salt.encode()).digest()[0] / 256.0 < grad["neon_sample_rate"])
+    prompt = build_strategist_prompt(dossier)
+    local_raw = (local_fn or _default_fn(DEFAULT_LOCAL_ENDPOINT, model="Qwen4-35B-A3B"))(prompt)
+    local_diag = parse_strategic_diagnosis(local_raw)
+    lg = score_diagnosis_groundedness(local_diag, dossier)
+    neon_raw, neon_diag, comparison = "", {}, None
+    dpo_harvest = {"harvested": False, "dpo_appended": 0, "sft_appended": 0, "wrong_acc": 0}
+    if call_neon:
+        neon_raw = (neon_fn or _default_fn(DEFAULT_NEON_ENDPOINT, model="neon", timeout_s=90.0))(prompt)
+        neon_diag = parse_strategic_diagnosis(neon_raw)
+        comparison = score_local_vs_neon(local_diag, neon_diag, dossier)
+        dpo_harvest = harvest_strategist_dpo_sft(prompt, local_raw, neon_raw, comparison, dpo_path=dpo_path, sft_path=sft_path)
+    else:
+        comparison = {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": 0.0, "local_catch_recall": 0.0, "neon_exclusive_count": 0, "neon_added_value": False, "wrong_acc": 0}
+    queued = 0
+    if apply_work_orders:
+        active_diag = neon_diag if (call_neon and comparison.get("neon_added_value") and neon_diag.get("ok")) else local_diag
+        active_g = score_diagnosis_groundedness(active_diag, dossier)
+        queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path)["queued"]
+    receipt = {"schema": SCHEMA, "engine": engine, "ts": time.time(), "neon_called": bool(call_neon), "force_neon": bool(force_neon),
+               "neon_graduated": bool(grad["neon_graduated"]), "graduation": grad, "local_groundedness": lg["groundedness_rate"],
+               "local_catch_recall": comparison.get("local_catch_recall", 0.0),
+               "neon_added_value": bool(comparison.get("neon_added_value")), "hallucination_count": lg["hallucination_count"],
+               "dpo_harvested": bool(dpo_harvest.get("harvested")),
+               "work_orders_queued": queued, "local_ok": local_diag.get("ok"), "neon_ok": neon_diag.get("ok"), "wrong_acc": 0}
+    _append_jsonl(history_path, receipt)
+    _atomic_write_json(status_path, receipt)
+    report_md_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = report_md_path.with_suffix(".tmp")
+    tmp.write_text(
+        f"# Strategic Architect — {engine}\n\n"
+        f"- mode: `{grad['mode']}` (neon_sample_rate=`{grad['neon_sample_rate']}`)\n"
+        f"- neon_called: `{call_neon}` | neon_added_value: `{receipt['neon_added_value']}` | dpo_harvested: `{receipt['dpo_harvested']}`\n"
+        f"- local_groundedness: `{lg['groundedness_rate']}` | local_catch_recall: `{receipt['local_catch_recall']}`\n"
+        f"- local_recommendation: {local_diag.get('recommendation', '')}\n"
+        f"- neon_recommendation: {neon_diag.get('recommendation', '')}\n",
+        encoding="utf-8",
+    )
+    tmp.replace(report_md_path)
+    return receipt
+
+
+def _self_test() -> int:
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        tel, intake = Path(td) / "tel", Path(td) / "intake"; tel.mkdir(); intake.mkdir()
+        (tel / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {"MemEvolve": {"epochs": 31, "mode": "BACKOFF", "last_metric": 0.9567}}}))
+        (tel / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({"schema": "axon.forge.evolve_stage_gate/1", "engines": {"MemEvolve": {"stage": 4, "stage_name": "S4_LIVE"}}}))
+        (tel / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json").write_text(json.dumps({"findings": [{"target": "MemEvolve", "root_cause": "static_seed_bench_plateau", "detail": "epochs=31"}]}))
+        (intake / "memevolve_epistemic_dpo.jsonl").write_text("{}\n{}\n")
+        (tel / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text(json.dumps({"ok": True, "elapsed_s": 1.1, "wrong_acc": 0}))
+        d = pack_engine_dossier("MemEvolve", tel, intake)
+        assert d["governor_state"]["epochs"] == 31 and d["stage_registry"]["stage"] == 4 and d["dpo_intake_line_count"] == 2, d
+        assert d["latest_report_file"] == "MEMEVOLVE_CALIBRATION_REPORT.json" and len(json.dumps(d)) < 5120
+        prompt_str = build_strategist_prompt(d)
+        assert "MemEvolve" in prompt_str and "BACKOFF" in prompt_str and "static_seed_bench_plateau" in prompt_str
+        raw = '```json\n{"patterns":[{"pattern":"static_seed_bench_plateau","evidence_keys":["BACKOFF"]}],"options":[{"tier":"human_gated","title":"skip"},{"tier":"auto_safe","title":"fix plateau"}],"recommendation":"fix plateau","confidence":0.9}\n```'
+        diag = parse_strategic_diagnosis(raw); assert diag["ok"] and diag["patterns"], diag
+        g = score_diagnosis_groundedness(diag, d); assert g["groundedness_rate"] == 1.0 and g["hallucination_count"] == 0, g
+        empty_diag = parse_strategic_diagnosis('{"patterns":[],"options":[],"recommendation":"x","confidence":0.5}')
+        assert score_diagnosis_groundedness(empty_diag, d)["groundedness_rate"] == 0.0
+        bad = parse_strategic_diagnosis('{"patterns":[{"pattern":"quantum zebra hallucination","evidence_keys":["zebra"]}],"options":[],"recommendation":"x","confidence":0.5}')
+        assert score_diagnosis_groundedness(bad, d)["hallucination_count"] >= 1
+        neon = parse_strategic_diagnosis('{"patterns":[{"pattern":"static_seed_bench_plateau","evidence_keys":["BACKOFF"]},{"pattern":"dpo intake count","evidence_keys":["memevolve_epistemic_dpo"]}],"options":[],"recommendation":"y","confidence":0.9}')
+        cmp_ = score_local_vs_neon(diag, neon, d); assert cmp_["neon_added_value"] is True, cmp_
+        # graduation: 4 levels + reengage (both top-level & nested graduation dict)
+        def rows(n, lg, rec, mv):
+            n_pos = int(round(mv * n)) if mv else 0
+            return [{"neon_called": True, "local_groundedness": lg, "local_catch_recall": rec, "neon_added_value": i < n_pos, "graduation": {"neon_graduated": False}} for i in range(n)]
+        assert evaluate_neon_graduation(rows(5, 0.5, 0.5, 0.5))["mode"] == "DISTILL_FULL"
+        assert evaluate_neon_graduation(rows(10, 0.96, 0.8, 0.5))["mode"] == "TAPER_20PCT"
+        assert evaluate_neon_graduation(rows(20, 0.99, 0.9, 0.05))["mode"] == "GRADUATED_CANARY_5PCT"
+        assert evaluate_neon_graduation(rows(20, 0.99, 0.9, 0.0))["mode"] == "GRADUATED_NEON_OFF"
+        prior = rows(20, 0.99, 0.9, 0.0); prior[0]["graduation"]["neon_graduated"] = True
+        r = evaluate_neon_graduation(prior + rows(5, 0.5, 0.1, 0.5)); assert r["mode"] == "DISTILL_FULL" and r["reengaged"] is True, r
+        # DPO/SFT
+        dpo, sft = intake / "dpo.jsonl", intake / "sft.jsonl"
+        assert harvest_strategist_dpo_sft(prompt_str, raw, json.dumps(neon), cmp_, dpo_path=dpo, sft_path=sft)["harvested"] is True
+        assert len(_load_jsonl(dpo)) == 1 and len(_load_jsonl(sft)) == 1
+        # work orders: filters auto_safe BEFORE max_per_run slice, blocks on hallucination
+        wo, prop = tel / "wo.jsonl", tel / "prop.jsonl"
+        assert enqueue_auto_safe_work_orders(bad, engine="MemEvolve", groundedness=1.0, hallucination_count=1, work_orders_path=wo, proposals_path=prop)["queued"] == 0
+        assert enqueue_auto_safe_work_orders(diag, engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=wo, proposals_path=prop, max_per_run=1, baseline_metrics={"evolvebench_pct": 80.0})["queued"] == 1
+        # 24h counterfactual outcome: positive gain AND negative regression auto-rollback S4 -> S2 + DPO
+        now = time.time()
+        _append_jsonl(prop, {"engine": "MemEvolve", "ts": now - 25 * 3600, "source": "local", "option": {"title": "bad_change"}, "baseline_metrics": {"evolvebench_pct": 80.0}, "scored": False})
+        out_rb = score_counterfactual_outcomes(prop, {"evolvebench_pct": 75.0}, apply_rollback=True, telemetry_dir=tel, dpo_path=dpo, now_ts=now)
+        assert out_rb["regressed_count"] >= 1 and out_rb["reengage_neon"] is True and len(out_rb["rollbacks"]) == 1, out_rb
+        assert _load_json(tel / "EVOLVE_STAGE_REGISTRY.json")["engines"]["MemEvolve"]["stage"] == 2
+        assert len(_load_jsonl(dpo)) == 2  # negative counterfactual DPO logged
+        # run_dual hermetic
+        rec = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: json.dumps({"patterns": neon["patterns"], "options": [], "recommendation": "y", "confidence": 0.9}), force_neon=True, history_path=tel / "h.jsonl", status_path=tel / "s.json", report_md_path=tel / "r.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
+        assert rec["wrong_acc"] == 0 and rec["neon_called"] is True and "neon_graduated" in rec, rec
+    print("dual_rsi_strategist self-test: PASS")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--engine", default="cworld")
+    ap.add_argument("--force-neon", action="store_true")
+    ap.add_argument("--apply-work-orders", action="store_true")
+    a = ap.parse_args(argv)
+    if a.self_test:
+        return _self_test()
+    if a.status:
+        print(json.dumps(_load_json(DEFAULT_STATUS_JSON), indent=2, default=str)); return 0
+    if a.run_live:
+        print(json.dumps(run_dual_strategic_diagnosis(a.engine, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders), indent=2, default=str)); return 0
+    ap.print_help(); return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

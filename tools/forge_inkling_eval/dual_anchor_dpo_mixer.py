@@ -42,6 +42,7 @@ FRONTIER_SOURCES = [
     "memevolve_epistemic_dpo.jsonl",
     "proofevolve_formal_dpo.jsonl",
     "cerestrat_frontier_reasoning_dpo.jsonl",
+    "strategic_architect_dpo.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"
