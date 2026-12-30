@@ -577,6 +577,142 @@ def detect_write_only_work_order_queue(
     return []
 
 
+def _num(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _walk_dicts(node: Any):
+    if isinstance(node, dict):
+        yield node
+        for v in node.values():
+            yield from _walk_dicts(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk_dicts(v)
+
+
+def _scan_json_docs(telemetry_dir: Path) -> list[Any]:
+    docs: list[Any] = []
+    try:
+        files = sorted(Path(telemetry_dir).glob("*.json"))
+    except Exception:
+        return docs
+    for fp in files:
+        d = _load_json(fp)
+        if isinstance(d, (dict, list)):
+            docs.append(d)
+    return docs
+
+
+def _contains_name(node: Any, name: str) -> bool:
+    if isinstance(node, dict):
+        return name in node or any(_contains_name(v, name) for v in node.values())
+    if isinstance(node, list):
+        return any(_contains_name(v, name) for v in node)
+    return isinstance(node, str) and node == name
+
+
+def detect_unharvested_neural_to_code_and_compile_backlog_stall(telemetry_dir: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for doc in _scan_json_docs(Path(telemetry_dir)):
+        for d in _walk_dicts(doc):
+            sieve = d.get("neural_to_code_roi_sieve")
+            if isinstance(sieve, dict):
+                for c in sieve.get("top_candidates") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    est, missed = _num(c.get("est_ms_saved_per_day")), _num(c.get("missed_count"))
+                    if est is not None and missed is not None and est >= 1000000 and missed >= 100:
+                        key = f"sieve:{c.get('candidate') or c.get('target_file') or est}"
+                        if key not in seen:
+                            seen.add(key)
+                            findings.append(_finding("unharvested_neural_to_code_and_compile_backlog_stall", "HIGH", str(c.get("candidate") or "neural_to_code_roi_sieve"), f"est_ms_saved_per_day={est} missed_count={missed}"))
+            ckp = d.get("code_kernel_perf")
+            if isinstance(ckp, dict):
+                ce = ckp.get("compileevolve") if isinstance(ckp.get("compileevolve"), dict) else {}
+                backlog = ce.get("backlog") if isinstance(ce.get("backlog"), dict) else ce
+                queued = _num(backlog.get("auto_safe_queued"))
+                gap = ckp.get("math_perf_gap") if isinstance(ckp.get("math_perf_gap"), dict) else {}
+                sc = gap.get("severity_count")
+                counts = gap.get("severity_counts") if isinstance(gap.get("severity_counts"), dict) else {}
+                high = False
+                if _num(sc) is not None and _num(sc) >= 3:
+                    high = True
+                if counts:
+                    hv = _num(counts.get("high") or counts.get("HIGH"))
+                    if (hv is not None and hv >= 1) or sum(_num(v) or 0 for v in counts.values()) >= 3:
+                        high = True
+                if queued is not None and queued >= 50 and high:
+                    if "backlog" not in seen:
+                        seen.add("backlog")
+                        findings.append(_finding("unharvested_neural_to_code_and_compile_backlog_stall", "HIGH", "code_kernel_perf.compileevolve", f"auto_safe_queued={queued} severity_count={sc} severity_counts={counts}"))
+    return findings
+
+
+def detect_governor_voi_and_cadence_inversion(telemetry_dir: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    docs = _scan_json_docs(Path(telemetry_dir))
+    # Engine mode / cadence / budget checks (governor state + any dossier).
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            if d.get("mode") == "FRONTIER_MUTATE":
+                cad, bud = _num(d.get("cadence_multiplier")), _num(d.get("budget_multiplier"))
+                if (cad is not None and cad > 1.0) or (bud is not None and bud < 1.0):
+                    name = str(d.get("engine") or d.get("name") or "unknown")
+                    # Only attribute when this dict looks like an engine entry.
+                    if "engine" in d or "name" in d or "ceiling_status" in d or "epochs" in d:
+                        if name not in seen:
+                            seen.add(name)
+                            findings.append(_finding("governor_voi_and_cadence_inversion", "HIGH", name, f"mode=FRONTIER_MUTATE cadence_multiplier={cad} budget_multiplier={bud}"))
+    # VOI allocation checks.
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            voi = d.get("voi_allocation")
+            if not isinstance(voi, (dict, list)):
+                continue
+            stage_summary = d.get("stage_summary")
+            entries: list[tuple[str, Any, dict]] = []
+            if isinstance(voi, dict):
+                for k, v in voi.items():
+                    entries.append((str(k), v.get("value") if isinstance(v, dict) else v, v if isinstance(v, dict) else {}))
+            else:
+                for v in voi:
+                    if isinstance(v, dict) and v.get("engine"):
+                        entries.append((str(v["engine"]), v.get("value"), v))
+            for name, raw_val, entry in entries:
+                val = _num(raw_val)
+                if val is None or val <= 0.5:
+                    continue
+                if entry.get("ceiling_status") == "SATURATED_AT_CEILING" or (stage_summary is not None and _contains_name(stage_summary, name)):
+                    if name not in seen:
+                        seen.add(name)
+                        findings.append(_finding("governor_voi_and_cadence_inversion", "HIGH", name, f"voi_allocation value={val} ceiling_status={entry.get('ceiling_status')} in_stage_summary={stage_summary is not None and _contains_name(stage_summary, name)}"))
+    return findings
+
+
+def detect_sub_ms_saturated_toy_bench(telemetry_dir: Path) -> list[dict[str, Any]]:
+    for doc in _scan_json_docs(Path(telemetry_dir)):
+        # Find latest_report elapsed_s in this document.
+        elapsed: float | None = None
+        for d in _walk_dicts(doc):
+            lr = d.get("latest_report")
+            if isinstance(lr, dict) and _num(lr.get("elapsed_s")) is not None:
+                elapsed = _num(lr.get("elapsed_s"))
+            elif "elapsed_s" in d and "latest_report" in d:
+                pass
+        if elapsed is None or elapsed >= 0.01:
+            continue
+        for d in _walk_dicts(doc):
+            if d.get("mode") != "SATURATED_HOLD":
+                continue
+            lm, flat = _num(d.get("last_metric")), _num(d.get("flat_streak"))
+            if lm is not None and lm >= 0.999 and flat is not None and flat >= 5 and d.get("trigger_frontier_discovery") is False:
+                return [_finding("sub_ms_saturated_toy_bench", "HIGH", str(d.get("engine") or d.get("name") or "governor_state"), f"last_metric={lm} flat_streak={flat} latest_report.elapsed_s={elapsed} trigger_frontier_discovery=False")]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -597,6 +733,9 @@ def run_all_proactive_sentinels(
     findings += detect_sentinel_coverage_gaps(td, now_ts=now_ts)
     findings += detect_frontier_cadence_budget_inversion(td)
     findings += detect_write_only_work_order_queue(td, now_ts=now_ts)
+    findings += detect_unharvested_neural_to_code_and_compile_backlog_stall(td)
+    findings += detect_governor_voi_and_cadence_inversion(td)
+    findings += detect_sub_ms_saturated_toy_bench(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -711,6 +850,27 @@ def _self_test() -> dict[str, Any]:
         (td / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl").write_text(
             json.dumps({"id": "wo-1", "ts": _now}) + "\n", encoding="utf-8")
         assert detect_write_only_work_order_queue(td, now_ts=_now) == []
+        # 12. New sentinels: unharvested neural->code / backlog, VOI+cadence, sub-ms toy bench.
+        assert detect_unharvested_neural_to_code_and_compile_backlog_stall(td) == []
+        assert detect_governor_voi_and_cadence_inversion(td) == []
+        assert detect_sub_ms_saturated_toy_bench(td) == []
+        (td / "DOSSIER_FIXTURE.json").write_text(json.dumps({
+            "neural_to_code_roi_sieve": {"top_candidates": [{"candidate": "c1", "est_ms_saved_per_day": 1000000, "missed_count": 100}]},
+            "code_kernel_perf": {"compileevolve": {"backlog": {"auto_safe_queued": 50}}, "math_perf_gap": {"severity_counts": {"high": 2}}},
+            "governor_fleet_summary": {"voi_allocation": [{"engine": "BigEngine", "value": 0.6, "ceiling_status": "SATURATED_AT_CEILING"}]},
+            "stage_summary": {"unwired": ["BigEngine"]},
+            "governor_state": {"engine": "ToyBench", "mode": "SATURATED_HOLD", "last_metric": 0.999, "flat_streak": 5, "trigger_frontier_discovery": False},
+            "latest_report": {"elapsed_s": 0.005},
+        }), encoding="utf-8")
+        f12 = detect_unharvested_neural_to_code_and_compile_backlog_stall(td)
+        assert len(f12) == 2 and all(f["severity"] == "HIGH" for f in f12), f12
+        f13 = detect_governor_voi_and_cadence_inversion(td)
+        assert any(f["target"] == "BigEngine" and f["severity"] == "HIGH" for f in f13), f13
+        f14 = detect_sub_ms_saturated_toy_bench(td)
+        assert len(f14) == 1 and f14[0]["target"] == "ToyBench" and f14[0]["severity"] == "HIGH", f14
+        # Malformed JSON is ignored, not fatal.
+        (td / "BROKEN.json").write_text("{not json", encoding="utf-8")
+        assert detect_sub_ms_saturated_toy_bench(td) == f14
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
