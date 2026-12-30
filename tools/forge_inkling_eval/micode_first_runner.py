@@ -50,7 +50,7 @@ DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.s
 DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
 DEFAULT_CEREWORLD_ROUTER_URL = "http://127.0.0.1:18496"
-DEFAULT_CEREWORLD_MODEL = "cereworld"
+DEFAULT_CEREWORLD_MODEL = "claude-fusen-cereworld"
 DEFAULT_ACTIVE_MODEL_POINTER = DEFAULT_FORGE_DIR / "telemetry" / "active_model_pointer.json"
 DEFAULT_TRAJECTORY_JSONL = DEFAULT_FORGE_DIR / "trainloop-intake" / "micode_exec_trajectories.jsonl"
 DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
@@ -1144,6 +1144,8 @@ def _load_active_model_pointer(
                 url = str(data.get("router_url") or DEFAULT_CEREWORLD_ROUTER_URL).strip()
                 mdl = str(data.get("model") or DEFAULT_CEREWORLD_MODEL).strip()
                 if url and mdl:
+                    if mdl == "cereworld":
+                        mdl = DEFAULT_CEREWORLD_MODEL
                     return url, mdl
     except Exception:
         pass
@@ -1820,16 +1822,15 @@ def _default_invoke_micode(
 ) -> tuple[int, str, str]:
     _ptr_url, ptr_model = _load_active_model_pointer()
     effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
+    resolved_model = resolve_valid_micode_cli_model(effective_model, fallback=DEFAULT_CEREWORLD_MODEL, micode_bin=str(micode_bin))
     cmd = [
         str(micode_bin),
         "--no-skills",
         "--no-mcp",
-        "--model",
-        effective_model,
-        "exec",
-        "--format",
-        "jsonl",
     ]
+    if resolved_model is not None:
+        cmd.extend(["--model", resolved_model])
+    cmd.extend(["exec", "--format", "jsonl"])
     if _micode_supports_rsi_flags(micode_bin):
         _append_micode_rsi_flags(
             cmd,
@@ -6736,6 +6737,16 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         )
         self.assertEqual(
             should_auto_enable_parallel_search("python_tooling", "surgical_edit", 3), 3,
+        )
+
+    def test_cereworld_model_alias_fix(self) -> None:
+        self.assertEqual(DEFAULT_CEREWORLD_MODEL, "claude-fusen-cereworld")
+        self.assertEqual(
+            resolve_valid_micode_cli_model(
+                "cereworld",
+                available_models={"claude-fusen-cereworld", "claude-fusen-muse"},
+            ),
+            "claude-fusen-cereworld",
         )
 
     def test_build_micode_cereworld_env_defaults_and_blocks_gpu1(self) -> None:
