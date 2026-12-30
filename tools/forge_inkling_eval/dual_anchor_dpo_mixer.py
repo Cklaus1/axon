@@ -185,6 +185,47 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
         raise
 
 
+class CurriculumEscalator:
+    """Progressively keep a larger top-difficulty fraction as epoch grows.
+
+    Fraction is min(1.0, 0.5 + 0.1*epoch): monotonic non-decreasing,
+    capped at 1.0. Epoch 0 is the un-escalated baseline (no filtering
+    applied by callers); escalate() itself still applies the formula.
+    CPU-only, deterministic sort (difficulty desc, then prompt/chosen).
+    """
+
+    @staticmethod
+    def fraction(epoch: int) -> float:
+        if epoch < 0:
+            raise ValueError("epoch must be >= 0")
+        return min(1.0, 0.5 + 0.1 * epoch)
+
+    @staticmethod
+    def _difficulty(pair: Any) -> float:
+        row = pair[1] if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[1], dict) else pair
+        if isinstance(row, dict):
+            try:
+                return float(row.get("difficulty", 0.0))
+            except (TypeError, ValueError):
+                pass
+            return float(len(str(row.get("prompt", ""))) + len(str(row.get("chosen", ""))))
+        return 0.0
+
+    @classmethod
+    def escalate(cls, pairs: list, epoch: int) -> list:
+        if epoch < 0:
+            raise ValueError("epoch must be >= 0")
+        if not pairs:
+            return []
+        frac = cls.fraction(epoch)
+        ordered = sorted(
+            pairs,
+            key=lambda p: (-cls._difficulty(p), str(p[1].get("prompt", "") if isinstance(p, tuple) and isinstance(p[1], dict) else p), str(p[1].get("chosen", "") if isinstance(p, tuple) and isinstance(p[1], dict) else "")),
+        )
+        keep = max(1, int(len(ordered) * frac + 0.999999)) if frac < 1.0 else len(ordered)
+        return ordered[:keep]
+
+
 def build_dual_anchor_dpo(
     anchor_sources: list[Path],
     frontier_sources: list[Path],
@@ -192,6 +233,7 @@ def build_dual_anchor_dpo(
     *,
     max_total: int = 4000,
     seed: int = 42,
+    epoch: int = 0,
 ) -> dict[str, Any]:
     anchors = _dedup_dpo_rows(_read_valid_dpo_rows_with_source(anchor_sources))
     # Primary frontier source first: dedup within it, then dedup rest
@@ -204,6 +246,9 @@ def build_dual_anchor_dpo(
     ) if len(frontier_sources) > 1 else []
     seen = {(r["prompt"], r["chosen"]) for _, r in primary}
     rest = [(s, r) for s, r in rest if (r["prompt"], r["chosen"]) not in seen]
+    if epoch > 0:
+        primary = CurriculumEscalator.escalate(primary, epoch)
+        rest = CurriculumEscalator.escalate(rest, epoch)
 
     target_each = min(max_total // 2, len(anchors), len(primary) + len(rest))
     rng = random.Random(seed)
@@ -314,6 +359,8 @@ def build_dual_anchor_dpo(
         "frontier_source_counts": dict(Counter(s for s, _ in f)),
         "total_rows": total,
         "anchor_ratio": ratio,
+        "curriculum_epoch": epoch,
+        "curriculum_fraction": CurriculumEscalator.fraction(epoch),
         "out_jsonl": str(out_jsonl),
     }
 
