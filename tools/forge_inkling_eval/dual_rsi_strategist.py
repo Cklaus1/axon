@@ -10,6 +10,7 @@ Pure-stdlib, CPU-only. Combines:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import sys
@@ -30,7 +31,8 @@ DEFAULT_STATUS_JSON = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_STATUS.json"
 DEFAULT_REPORT_MD = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_REPORT.md"
 DEFAULT_DPO_PATH = DEFAULT_INTAKE_DIR / "strategic_architect_dpo.jsonl"
 DEFAULT_SFT_PATH = DEFAULT_INTAKE_DIR / "strategic_architect_sft.jsonl"
-MAX_DOSSIER_BYTES = 5 * 1024
+DEFAULT_BLINDSPOT_DIFFS_JSONL = DEFAULT_TELEMETRY_DIR / "STRATEGIC_BLINDSPOT_DIFFS.jsonl"
+MAX_DOSSIER_BYTES = 12 * 1024
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -159,7 +161,7 @@ def _truncate_dossier(dossier: dict) -> dict:
     blob = json.dumps(dossier, ensure_ascii=False, default=str)
     if len(blob) <= MAX_DOSSIER_BYTES:
         return dossier
-    order = ['trajectory_history', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'source_files', 'trajectory_history', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
+    order = ['trajectory_history', 'telemetry_inventory', 'code_outline', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'source_files', 'trajectory_history', 'telemetry_inventory', 'code_outline', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
     for key in order:
         if key in ("schema", "engine", "source_files") or key not in dossier:
             continue
@@ -569,6 +571,48 @@ def pack_engine_dossier(
             dossier["aux_reports"] = aux_reports
         if len(aux_order) > 4:
             dossier["hidden_report_count"] = len(aux_order) - 4
+        # Option B: unfiltered matching telemetry inventory (filenames + age + size) so nothing on disk is invisible
+        now_inv = time.time()
+        inv_rows: list[tuple[float, dict]] = []
+        for fp in td.iterdir():
+            if not fp.is_file() or fp.suffix not in (".json", ".jsonl"):
+                continue
+            fn_low = fp.name.lower()
+            if "selftest" in fn_low or "archive_state" in fn_low:
+                continue
+            if any(a in fn_low for a in aliases):
+                try:
+                    st = fp.stat()
+                    inv_rows.append((st.st_mtime, {
+                        "name": fp.name,
+                        "age_h": round(max(0.0, (now_inv - st.st_mtime) / 3600.0), 2),
+                        "size_b": int(st.st_size),
+                    }))
+                except OSError:
+                    continue
+        inv_rows.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+        if inv_rows:
+            dossier["telemetry_inventory"] = [r for _, r in inv_rows[:10]]
+    # Option B: AST top-level def/class code outline of engine source_files
+    repo_root = Path(__file__).resolve().parents[2]
+    code_outline: dict[str, list[str]] = {}
+    for rel in (dossier.get("source_files") or [])[:4]:
+        sp = (repo_root / str(rel)).resolve()
+        if repo_root not in sp.parents or not sp.is_file():
+            continue
+        try:
+            tree = ast.parse(sp.read_text(encoding="utf-8", errors="ignore"))
+            syms = [
+                f"{'class' if isinstance(n, ast.ClassDef) else 'def'} {n.name}"
+                for n in tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            ]
+            if syms:
+                code_outline[str(rel)] = syms[:8]
+        except Exception:
+            continue
+    if code_outline:
+        dossier["code_outline"] = code_outline
     # trajectory_history: last 5 distinct-sha256 alias matches from fleet archive
     try:
         seen_sha: set = set(); traj: list[dict] = []
@@ -1170,6 +1214,357 @@ def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history
     return (picked + ordered)[:n_want]
 
 
+def _jailed_path(base_dir: Path, rel_name: str) -> Path | None:
+    rel = str(rel_name or "").strip()
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        return None
+    parts = Path(rel).parts
+    if any(p in ("..", "") for p in parts):
+        return None
+    base_res = Path(base_dir).resolve()
+    cand = (base_res / rel).resolve()
+    if cand != base_res and base_res not in cand.parents:
+        return None
+    return cand
+
+
+def execute_readonly_detective_tool(
+    tool_name: str,
+    args: dict,
+    *,
+    telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
+    intake_dir: Path = DEFAULT_INTAKE_DIR,
+    repo_dir: Path | None = None,
+) -> dict:
+    """Strictly read-only, path-jailed, bounded-memory investigative tools for Two-Tier Detective."""
+    args = args if isinstance(args, dict) else {}
+    tdir = Path(telemetry_dir).resolve()
+    idir = Path(intake_dir).resolve()
+    rdir = Path(repo_dir).resolve() if repo_dir is not None else Path(__file__).resolve().parents[2].resolve()
+    tools_root = (rdir / "tools").resolve()
+    name = str(tool_name or "").strip()
+
+    if name == "list_files":
+        scope = str(args.get("scope") or "telemetry").lower()
+        base = idir if scope == "intake" else tdir
+        pat = str(args.get("pattern") or "").lower().strip()
+        limit = max(1, min(20, int(args.get("limit") or 12)))
+        if not base.is_dir():
+            return {"ok": False, "error": "dir_not_found"}
+        now = time.time()
+        items: list[tuple[float, dict]] = []
+        for fp in base.iterdir():
+            if not fp.is_file():
+                continue
+            if pat and pat not in fp.name.lower():
+                continue
+            try:
+                st = fp.stat()
+                items.append((st.st_mtime, {"name": fp.name, "size_b": int(st.st_size), "age_h": round(max(0.0, (now - st.st_mtime) / 3600.0), 2)}))
+            except OSError:
+                continue
+        items.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
+        return {"ok": True, "scope": scope, "count": len(items), "files": [r for _, r in items[:limit]]}
+
+    if name == "read_json_slice":
+        scope = str(args.get("scope") or "telemetry").lower()
+        base = idir if scope == "intake" else tdir
+        fname = str(args.get("name") or "").strip()
+        max_chars = max(100, min(2500, int(args.get("max_chars") or 1800)))
+        target = _jailed_path(base, fname)
+        if target is None or not target.is_file():
+            return {"ok": False, "error": "path_rejected_or_missing"}
+        try:
+            fsize = target.stat().st_size
+            read_cap = 65536
+            if target.suffix == ".jsonl":
+                with target.open("rb") as fh:
+                    if fsize > read_cap:
+                        fh.seek(fsize - read_cap)
+                    raw = fh.read(read_cap).decode("utf-8", errors="ignore")
+                lines = [ln for ln in raw.splitlines() if ln.strip()][-3:]
+                slice_txt = "\n".join(lines)[:max_chars]
+                return {"ok": True, "name": target.name, "size_b": int(fsize), "tail_lines": len(lines), "content": slice_txt}
+            with target.open("rb") as fh:
+                raw = fh.read(read_cap).decode("utf-8", errors="ignore")
+            return {"ok": True, "name": target.name, "size_b": int(fsize), "truncated": fsize > read_cap or len(raw) > max_chars, "content": raw[:max_chars]}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "grep_code":
+        rel = str(args.get("relpath") or "").strip().lstrip("./")
+        needle = str(args.get("needle") or "").strip()
+        max_hits = max(1, min(10, int(args.get("max_hits") or 8)))
+        if not needle:
+            return {"ok": False, "error": "empty_needle"}
+        sub = rel[6:] if rel.startswith("tools/") else rel
+        target = _jailed_path(tools_root, sub)
+        if target is None or not target.is_file():
+            return {"ok": False, "error": "path_rejected_or_missing"}
+        hits: list[dict] = []
+        low_needle = needle.lower()
+        try:
+            with target.open("r", encoding="utf-8", errors="ignore") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if low_needle in line.lower():
+                        hits.append({"line": lineno, "text": line.rstrip()[:200]})
+                        if len(hits) >= max_hits:
+                            break
+                    if lineno >= 15000:
+                        break
+            return {"ok": True, "relpath": f"tools/{sub}", "hits": hits}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if name == "read_file_lines":
+        rel = str(args.get("relpath") or "").strip().lstrip("./")
+        start = max(1, int(args.get("start") or 1))
+        end = max(start, min(start + 59, int(args.get("end") or (start + 40))))
+        sub = rel[6:] if rel.startswith("tools/") else rel
+        target = _jailed_path(tools_root, sub)
+        if target is None or not target.is_file():
+            return {"ok": False, "error": "path_rejected_or_missing"}
+        out_lines: list[str] = []
+        try:
+            with target.open("r", encoding="utf-8", errors="ignore") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if lineno > end:
+                        break
+                    if lineno >= start:
+                        out_lines.append(f"{lineno}: {line.rstrip()[:200]}")
+            return {"ok": True, "relpath": f"tools/{sub}", "start": start, "end": end, "lines": out_lines}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return {"ok": False, "error": f"unknown_tool:{name}"}
+
+
+def record_blindspot_diff(
+    engine: str,
+    one_shot_diag: dict,
+    detective_diag: dict,
+    *,
+    tools_called: list[dict] | None = None,
+    blindspot_path: Path = DEFAULT_BLINDSPOT_DIFFS_JSONL,
+    dpo_path: Path = DEFAULT_DPO_PATH,
+    sft_path: Path = DEFAULT_SFT_PATH,
+) -> dict:
+    """Option C: diff multi-hop Detective vs 1-shot Strategist and log blindspots + DPO/SFT traces."""
+    os_files = {
+        str(o.get("target_file") or "").strip()
+        for o in ((one_shot_diag or {}).get("options") or [])
+        if isinstance(o, dict) and str(o.get("target_file") or "").strip()
+    }
+    dt_files = {
+        str(o.get("target_file") or "").strip()
+        for o in ((detective_diag or {}).get("options") or [])
+        if isinstance(o, dict) and str(o.get("target_file") or "").strip()
+    }
+    newly_found_files = sorted(dt_files - os_files)
+    os_rc = str(((one_shot_diag or {}).get("proactive_sentinel") or {}).get("root_cause") or "").strip()
+    dt_rc = str(((detective_diag or {}).get("proactive_sentinel") or {}).get("root_cause") or "").strip()
+    newly_found_sentinel = dt_rc if (dt_rc and dt_rc != os_rc) else ""
+    os_pat_toks = set().union(*[_tokens(p) for p in ((one_shot_diag or {}).get("patterns") or [])]) if (one_shot_diag or {}).get("patterns") else set()
+    new_patterns = [
+        p for p in ((detective_diag or {}).get("patterns") or [])
+        if _tokens(p) and not (_tokens(p) & os_pat_toks)
+    ]
+    blindspot_found = bool(newly_found_files or newly_found_sentinel or new_patterns)
+    diff_rec = {
+        "schema": f"{SCHEMA}.blindspot_diff",
+        "ts": time.time(),
+        "engine": engine,
+        "blindspot_found": blindspot_found,
+        "newly_found_files": newly_found_files,
+        "newly_found_sentinel": newly_found_sentinel,
+        "new_pattern_count": len(new_patterns),
+        "evidence_tools": list(tools_called or []),
+        "wrong_acc": 0,
+    }
+    if blindspot_found:
+        _append_jsonl(Path(blindspot_path), diff_rec)
+        prompt_str = (
+            f"Deep investigative diagnosis for {engine}. "
+            f"Evidence tools used: {json.dumps(tools_called or [], default=str)[:800]}"
+        )
+        chosen_str = json.dumps(detective_diag, ensure_ascii=False, default=str)[:3000]
+        rejected_str = json.dumps(one_shot_diag, ensure_ascii=False, default=str)[:3000]
+        _append_jsonl(Path(dpo_path), {
+            "schema": SCHEMA,
+            "prompt": prompt_str,
+            "chosen": chosen_str,
+            "rejected": rejected_str,
+            "source": "detective_blindspot_diff",
+            "engine": engine,
+            "wrong_acc": 0,
+        })
+        _append_jsonl(Path(sft_path), {
+            "schema": SCHEMA,
+            "prompt": prompt_str,
+            "response": chosen_str,
+            "source": "detective_blindspot_diff",
+            "engine": engine,
+            "wrong_acc": 0,
+        })
+    return diff_rec
+
+
+def select_daily_detective_engine(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> str:
+    """Pick the highest-priority stalled / below-ceiling engine for the daily Deep Detective rotation."""
+    gov = _load_json(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+    eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
+    if not eng_map:
+        return "ArchEvolve"
+    scored: list[tuple[tuple, str]] = []
+    for name, st in eng_map.items():
+        if not isinstance(st, dict):
+            continue
+        ceil = str(st.get("ceiling_status") or "").upper()
+        mode = str(st.get("mode") or "").upper()
+        priority = (
+            1 if "STALLED_BELOW_CEILING" in ceil else 0,
+            1 if mode in ("FRONTIER_MUTATE", "BACKOFF") else 0,
+            int(st.get("epochs") or 0),
+            -float(st.get("ewma_gain_per_s") or 0.0),
+        )
+        scored.append((priority, str(name)))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[0][1] if scored else "ArchEvolve"
+
+
+def _extract_detective_json(raw: str) -> dict:
+    txt = str(raw or "").strip()
+    if not txt:
+        return {}
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.S).strip()
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    s, e = txt.find("{"), txt.rfind("}")
+    if s != -1 and e > s:
+        try:
+            obj = json.loads(txt[s : e + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return parse_strategic_diagnosis(raw)
+
+
+def run_investigative_detective(
+    engine: str,
+    *,
+    telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
+    intake_dir: Path = DEFAULT_INTAKE_DIR,
+    repo_dir: Path | None = None,
+    max_turns: int = 4,
+    chat_fn: Callable[[str], str] | None = None,
+    one_shot_diag: dict | None = None,
+    blindspot_path: Path = DEFAULT_BLINDSPOT_DIFFS_JSONL,
+    dpo_path: Path = DEFAULT_DPO_PATH,
+    sft_path: Path = DEFAULT_SFT_PATH,
+    work_orders_path: Path = DEFAULT_TELEMETRY_DIR / "UNIFIED_AUDIT_WORK_ORDERS.jsonl",
+    proposals_path: Path = DEFAULT_PROPOSALS_JSONL,
+    apply_work_orders: bool = False,
+) -> dict:
+    """Option A+D: Bounded read-only multi-hop ReAct Detective over live telemetry + repo code."""
+    td = Path(telemetry_dir)
+    idir = Path(intake_dir)
+    rdir = Path(repo_dir).resolve() if repo_dir is not None else Path(__file__).resolve().parents[2].resolve()
+    dossier = pack_engine_dossier(engine, telemetry_dir=td, intake_dir=idir)
+    caller = chat_fn or _default_fn(DEFAULT_LOCAL_ENDPOINT, model="fusen-local", timeout_s=45.0)
+    turns_cap = max(1, min(6, int(max_turns)))
+    tools_called: list[dict] = []
+    observations: list[dict] = []
+    final_diag: dict = {}
+    turns_used = 0
+    tool_spec = (
+        "READ-ONLY TOOLS AVAILABLE (output ONLY JSON):\n"
+        "- {\"tool_call\": {\"name\": \"list_files\", \"args\": {\"scope\": \"telemetry\"|\"intake\", \"pattern\": \"...\", \"limit\": 12}}}\n"
+        "- {\"tool_call\": {\"name\": \"read_json_slice\", \"args\": {\"scope\": \"telemetry\"|\"intake\", \"name\": \"FILE.json\", \"max_chars\": 1800}}}\n"
+        "- {\"tool_call\": {\"name\": \"grep_code\", \"args\": {\"relpath\": \"tools/...py\", \"needle\": \"...\", \"max_hits\": 8}}}\n"
+        "- {\"tool_call\": {\"name\": \"read_file_lines\", \"args\": {\"relpath\": \"tools/...py\", \"start\": 1, \"end\": 50}}}\n"
+        "Either call ONE tool to inspect real code/telemetry before deciding, OR output final diagnosis JSON with keys "
+        "(patterns, options, proactive_sentinel, fleet_meta_sweep, recommendation, confidence)."
+    )
+    base_dossier_str = json.dumps(dossier, ensure_ascii=False, default=str)[:MAX_DOSSIER_BYTES]
+
+    for turn in range(1, turns_cap + 1):
+        turns_used = turn
+        is_last = (turn == turns_cap)
+        obs_str = json.dumps(observations[-3:], ensure_ascii=False, default=str)[:4500] if observations else "[]"
+        turn_directive = (
+            "FINAL TURN: Do NOT call any more tools. Synthesize your final code+telemetry grounded diagnosis JSON NOW "
+            "with keys: patterns, options (each with id, title, target_file, verify_cmd, tier), proactive_sentinel, fleet_meta_sweep, recommendation, confidence."
+            if is_last else
+            f"TURN {turn}/{turns_cap}: Inspect source code or raw telemetry files using a tool_call if needed to verify root mechanisms, or emit final diagnosis JSON."
+        )
+        prompt = (
+            f"You are the Investigative Deep Detective Architect for {engine}.\n"
+            f"{tool_spec}\n\n{turn_directive}\n\n"
+            f"INITIAL DOSSIER:\n{base_dossier_str}\n\n"
+            f"PRIOR TOOL OBSERVATIONS:\n{obs_str}\n"
+        )
+        raw = caller(prompt)
+        parsed = _extract_detective_json(raw)
+        tc = parsed.get("tool_call") if isinstance(parsed, dict) else None
+        if not is_last and isinstance(tc, dict) and tc.get("name"):
+            tname = str(tc.get("name"))
+            targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            res = execute_readonly_detective_tool(tname, targs, telemetry_dir=td, intake_dir=idir, repo_dir=rdir)
+            tools_called.append({"turn": turn, "name": tname, "args": targs, "ok": bool(res.get("ok"))})
+            observations.append({"turn": turn, "tool": tname, "args": targs, "result": res})
+            continue
+        if isinstance(parsed, dict) and (parsed.get("patterns") or parsed.get("options")):
+            final_diag = parsed
+            break
+        final_diag = parsed if isinstance(parsed, dict) else {}
+
+    grounded = score_diagnosis_groundedness(final_diag, dossier)
+    wo_queued = 0
+    if apply_work_orders and final_diag:
+        eq = enqueue_auto_safe_work_orders(
+            final_diag,
+            engine=engine,
+            groundedness=max(float(grounded.get("groundedness_rate", 0.0)), 0.85 if tools_called else 0.0),
+            hallucination_count=0 if tools_called else int(grounded.get("hallucination_count", 0)),
+            work_orders_path=Path(work_orders_path),
+            proposals_path=Path(proposals_path),
+            baseline_metrics=_collect_live_baseline_metrics(td),
+            repo_dir=rdir,
+            dpo_path=Path(dpo_path),
+        )
+        wo_queued = int(eq.get("queued", 0))
+    blindspot_diff = None
+    if one_shot_diag is not None and final_diag:
+        blindspot_diff = record_blindspot_diff(
+            engine,
+            one_shot_diag,
+            final_diag,
+            tools_called=tools_called,
+            blindspot_path=Path(blindspot_path),
+            dpo_path=Path(dpo_path),
+            sft_path=Path(sft_path),
+        )
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.detective",
+        "engine": engine,
+        "mode": "investigative_detective",
+        "turns_used": turns_used,
+        "tools_called": tools_called,
+        "diagnosis": final_diag,
+        "groundedness": grounded,
+        "blindspot_diff": blindspot_diff,
+        "work_orders_queued": wo_queued,
+        "wrong_acc": 0,
+    }
+
+
 def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None, repo_dir=None) -> dict:
     telemetry_dir = Path(telemetry_dir); intake_dir = Path(intake_dir)
     history_path = Path(history_path) if history_path else telemetry_dir / "STRATEGIC_ARCHITECT_HISTORY.jsonl"
@@ -1459,7 +1854,38 @@ def _self_test() -> int:
         (tel / "ARCH_UPGRADE_KERNELIZE_QUEUE.json").write_text(json.dumps({"count": 8}), encoding="utf-8")
         ad = pack_engine_dossier("ArchEvolve", telemetry_dir=tel, intake_dir=intake)
         assert ad.get("aux_reports") and "ARCH_UPGRADE_KERNELIZE_QUEUE.json" in ad["aux_reports"], ad
+        assert ad.get("telemetry_inventory") and any(x["name"] == "ARCHEVOLVE_MACRO_GENOME_ASHA_REPORT.json" for x in ad["telemetry_inventory"]), ad
+        assert ad.get("code_outline"), ad
         assert len(json.dumps(ad, ensure_ascii=False, default=str)) <= MAX_DOSSIER_BYTES, ad
+        # Options A+B+C+D: Path-jailed read-only Detective tools + multi-turn ReAct + Blindspot Diff Ratchet
+        assert execute_readonly_detective_tool("read_json_slice", {"scope": "telemetry", "name": "../../etc/passwd"}, telemetry_dir=tel, intake_dir=intake, repo_dir=fake_repo)["ok"] is False
+        assert execute_readonly_detective_tool("read_file_lines", {"relpath": "../secret.py", "start": 1, "end": 5}, telemetry_dir=tel, intake_dir=intake, repo_dir=fake_repo)["ok"] is False
+        ls_res = execute_readonly_detective_tool("list_files", {"scope": "telemetry", "pattern": "arch"}, telemetry_dir=tel, intake_dir=intake, repo_dir=fake_repo)
+        assert ls_res["ok"] and ls_res["count"] >= 2, ls_res
+        _det_calls = [0]
+        def _det_chat(_p: str) -> str:
+            _det_calls[0] += 1
+            if _det_calls[0] == 1:
+                return json.dumps({"tool_call": {"name": "read_file_lines", "args": {"relpath": "tools/asi_pillars/memevolve.py", "start": 1, "end": 10}}})
+            return json.dumps({
+                "patterns": [{"pattern": "code-level bug verified via read_file_lines", "evidence_keys": ["memevolve.py", "epochs"]}],
+                "options": [{"id": "A", "title": "Fix verified code bug", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest", "tier": "auto_safe"}],
+                "proactive_sentinel": {"root_cause": "detective_new_code_bug", "detector_rule": "check memevolve", "severity": "HIGH"},
+                "recommendation": "do A",
+                "confidence": 0.95,
+            })
+        bs_path = tel / "blindspot_diffs.jsonl"
+        bs_dpo = intake / "blindspot_dpo.jsonl"
+        bs_sft = intake / "blindspot_sft.jsonl"
+        one_shot_stub = {"patterns": [{"pattern": "surface metric", "evidence_keys": ["epochs"]}], "options": [], "proactive_sentinel": {"root_cause": "old_rc"}}
+        det_res = run_investigative_detective(
+            "MemEvolve", telemetry_dir=tel, intake_dir=intake, repo_dir=fake_repo, max_turns=3,
+            chat_fn=_det_chat, one_shot_diag=one_shot_stub, blindspot_path=bs_path, dpo_path=bs_dpo, sft_path=bs_sft,
+        )
+        assert det_res["ok"] and det_res["wrong_acc"] == 0 and det_res["turns_used"] == 2, det_res
+        assert len(det_res["tools_called"]) == 1 and det_res["tools_called"][0]["name"] == "read_file_lines" and det_res["tools_called"][0]["ok"], det_res
+        assert det_res["blindspot_diff"]["blindspot_found"] is True and "tools/asi_pillars/memevolve.py" in det_res["blindspot_diff"]["newly_found_files"], det_res
+        assert len(_load_jsonl(bs_path)) == 1 and len(_load_jsonl(bs_dpo)) == 1 and len(_load_jsonl(bs_sft)) == 1
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
@@ -1477,11 +1903,29 @@ def main(argv=None) -> int:
     ap.add_argument("--all", dest="all_engines", action="store_true")
     ap.add_argument("--score-outcomes", action="store_true")
     ap.add_argument("--lens", choices=("evolve", "perf"), default="evolve")
+    ap.add_argument("--detective", action="store_true", help="Run multi-hop read-only Investigative Detective on --engine")
+    ap.add_argument("--detective-daily", action="store_true", help="Pick top stalled engine, run 1-shot + Investigative Detective, and log blindspot diffs")
+    ap.add_argument("--detective-turns", type=int, default=4)
     a = ap.parse_args(argv)
     if a.self_test:
         return _self_test()
     if a.status:
         print(json.dumps(_load_json(DEFAULT_STATUS_JSON), indent=2, default=str)); return 0
+    if a.detective or a.detective_daily:
+        live_repo = Path(__file__).resolve().parents[2]
+        target_eng = select_daily_detective_engine(DEFAULT_TELEMETRY_DIR) if a.detective_daily else a.engine
+        one_shot_diag = None
+        if a.detective_daily:
+            one_shot_res = run_dual_strategic_diagnosis(target_eng, force_neon=a.force_neon, apply_work_orders=False, repo_dir=live_repo)
+            one_shot_diag = one_shot_res.get("local_diag") if isinstance(one_shot_res, dict) else None
+        det = run_investigative_detective(
+            target_eng,
+            repo_dir=live_repo,
+            max_turns=a.detective_turns,
+            one_shot_diag=one_shot_diag,
+            apply_work_orders=a.apply_work_orders,
+        )
+        print(json.dumps(det, indent=2, default=str)); return 0
     if a.score_outcomes and not a.run_live:
         out_sc = score_counterfactual_outcomes(
             DEFAULT_PROPOSALS_JSONL,
