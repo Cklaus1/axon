@@ -1341,6 +1341,49 @@ impl MathExpr {
         }
     }
 
+    pub fn contains_div(&self) -> bool {
+        use MathExpr::*;
+        match self {
+            Div(_, _) | RatLit(_, _) => true,
+            Neg(a) | Abs(a) | Sqrt(a) | NormSq(a) | Exp(a) | Ln(a) | Sin(a) | Cos(a) | Fact(a) | Floor(a) | Ceil(a) | DivisorSum(a) | DivisorCount(a) | PrimeDivisorSum(a) | IsPrime(a) | RatNum(a) | RatDen(a) => a.contains_div(),
+            Add(a,b) | Sub(a,b) | Mul(a,b) | Mod(a,b) | PowExpr(a,b) | Gcd(a,b) | Lcm(a,b) | Choose(a,b) | DigitSum(a,b) => a.contains_div() || b.contains_div(),
+            Pow(a,_) => a.contains_div(),
+            SumRange{body,..} | ProdRange{body,..} => body.contains_div(),
+            FilterSum{pred,body,..} | FilterProd{pred,body,..} => pred.contains_div_expr() || body.contains_div(),
+            Rec2 { init0, init1, step, .. } => init0.contains_div() || init1.contains_div() || step.contains_div(),
+            Rec3 { init0, init1, init2, step, .. } => init0.contains_div() || init1.contains_div() || init2.contains_div() || step.contains_div(),
+            _ => false,
+        }
+    }
+    pub fn contains_mod(&self) -> bool {
+        use MathExpr::*;
+        match self {
+            Mod(_, _) => true,
+            Neg(a) | Abs(a) | Sqrt(a) | NormSq(a) | Exp(a) | Ln(a) | Sin(a) | Cos(a) | Fact(a) | Floor(a) | Ceil(a) | DivisorSum(a) | DivisorCount(a) | PrimeDivisorSum(a) | IsPrime(a) | RatNum(a) | RatDen(a) => a.contains_mod(),
+            Add(a,b) | Sub(a,b) | Mul(a,b) | Div(a,b) | PowExpr(a,b) | Gcd(a,b) | Lcm(a,b) | Choose(a,b) | DigitSum(a,b) => a.contains_mod() || b.contains_mod(),
+            Pow(a,_) => a.contains_mod(),
+            SumRange{body,..} | ProdRange{body,..} => body.contains_mod(),
+            FilterSum{pred,body,..} | FilterProd{pred,body,..} => pred.contains_mod_expr() || body.contains_mod(),
+            Rec2 { init0, init1, step, .. } => init0.contains_mod() || init1.contains_mod() || step.contains_mod(),
+            Rec3 { init0, init1, init2, step, .. } => init0.contains_mod() || init1.contains_mod() || init2.contains_mod() || step.contains_mod(),
+            _ => false,
+        }
+    }
+    pub fn format_lean_real(&self) -> String {
+        match self {
+            MathExpr::IntLit(n) => format!("({n} : Real)"),
+            MathExpr::RatLit(n, d) => format!("(({n} : Real) / ({d} : Real))"),
+            MathExpr::Neg(a) => format!("(-{})", a.format_lean_real()),
+            MathExpr::Add(a, b) => format!("({} + {})", a.format_lean_real(), b.format_lean_real()),
+            MathExpr::Sub(a, b) => format!("({} - {})", a.format_lean_real(), b.format_lean_real()),
+            MathExpr::Mul(a, b) => format!("({} * {})", a.format_lean_real(), b.format_lean_real()),
+            MathExpr::Div(a, b) => format!("({} / {})", a.format_lean_real(), b.format_lean_real()),
+            MathExpr::Pow(a, e) => format!("({} ^ {e})", a.format_lean_real()),
+            MathExpr::PowExpr(a, b) => format!("({} ^ ({}))", a.format_lean_real(), b.format_lean_real()),
+            _ => self.format_lean(),
+        }
+    }
+
     pub fn format_lean(&self) -> String {
         match self {
             MathExpr::IntLit(n) => n.to_string(),
@@ -1354,7 +1397,14 @@ impl MathExpr {
             MathExpr::Div(a, b) => format!("({} / {})", a.format_lean(), b.format_lean()),
             MathExpr::Mod(a, b) => format!("({} % {})", a.format_lean(), b.format_lean()),
             MathExpr::Pow(a, e) => format!("({} ^ {e})", a.format_lean()),
-            MathExpr::PowExpr(a, b) => format!("({} ^ ({}))", a.format_lean(), b.format_lean()),
+            MathExpr::PowExpr(a, b) => {
+                if let MathExpr::IntLit(n) = a.as_ref() {
+                    if !matches!(b.as_ref(), MathExpr::IntLit(_) | MathExpr::Mod(_, _)) {
+                        return format!("(({n} : Real) ^ ({}))", b.format_lean());
+                    }
+                }
+                format!("({} ^ ({}))", a.format_lean(), b.format_lean())
+            }
             MathExpr::Gcd(a, b) => format!("Nat.gcd ({}) ({})", a.format_lean(), b.format_lean()),
             MathExpr::Lcm(a, b) => format!("Nat.lcm ({}) ({})", a.format_lean(), b.format_lean()),
             MathExpr::Fact(a) => format!("({})!", a.format_lean()),
@@ -1547,6 +1597,24 @@ impl MathPred {
         }
     }
 
+    pub fn contains_div_expr(&self) -> bool { match self { MathPred::Eq(a,b)|MathPred::Ne(a,b)|MathPred::Le(a,b)|MathPred::Lt(a,b)|MathPred::Ge(a,b)|MathPred::Gt(a,b) => a.contains_div()||b.contains_div(), MathPred::And(a,b)|MathPred::Or(a,b)|MathPred::Implies(a,b) => a.contains_div_expr()||b.contains_div_expr(), MathPred::Not(a) => a.contains_div_expr(), _ => false } }
+    pub fn contains_mod_expr(&self) -> bool { match self { MathPred::Eq(a,b)|MathPred::Ne(a,b)|MathPred::Le(a,b)|MathPred::Lt(a,b)|MathPred::Ge(a,b)|MathPred::Gt(a,b) => a.contains_mod()||b.contains_mod(), MathPred::And(a,b)|MathPred::Or(a,b)|MathPred::Implies(a,b) => a.contains_mod_expr()||b.contains_mod_expr(), MathPred::Not(a) => a.contains_mod_expr(), _ => false } }
+    pub fn contains_div(&self) -> bool { self.contains_div_expr() }
+    pub fn contains_mod(&self) -> bool { self.contains_mod_expr() }
+    pub fn format_lean_for_export(&self, has_vars: bool) -> String {
+        if !has_vars && self.contains_div() && !self.contains_mod() {
+            return match self {
+                MathPred::Eq(a, b) => format!("{} = {}", a.format_lean_real(), b.format_lean_real()),
+                MathPred::Ne(a, b) => format!("{} ≠ {}", a.format_lean_real(), b.format_lean_real()),
+                MathPred::Le(a, b) => format!("{} ≤ {}", a.format_lean_real(), b.format_lean_real()),
+                MathPred::Lt(a, b) => format!("{} < {}", a.format_lean_real(), b.format_lean_real()),
+                MathPred::Ge(a, b) => format!("{} ≥ {}", a.format_lean_real(), b.format_lean_real()),
+                MathPred::Gt(a, b) => format!("{} > {}", a.format_lean_real(), b.format_lean_real()),
+                _ => self.format_lean(),
+            };
+        }
+        self.format_lean()
+    }
     pub fn format_lean(&self) -> String {
         match self {
             MathPred::True => "True".into(),

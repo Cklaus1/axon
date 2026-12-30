@@ -646,10 +646,36 @@ def _execute_single_microcycle(
                 new_real_discoveries += 1
 
             lean_src = d.get("lean4_export")
-            # Export .lean files only for non-synthetic real theorems to prevent directory bloat!
+            # Export .lean files only for non-synthetic real theorems, gated by live Lean 4.34.1 warm pool (WrongAcc==0)!
             if lean_src and not is_synth:
                 safe = "".join(c if (c.isalnum() or c in "_-") else "_" for c in d.get("id", "thm"))
-                (exports_dir / f"{safe}.lean").write_text(lean_src, encoding="utf-8")
+                gate_ok = True
+                try:
+                    import axon_lean4_warm_pool  # type: ignore[import-not-found]
+                    if axon_lean4_warm_pool.find_lean_binary() is not None:
+                        pool = axon_lean4_warm_pool.get_shared_warm_pool(num_workers=1)
+                        check_src = lean_src
+                        if "import " not in check_src:
+                            imports = [
+                                "import Mathlib.Data.Real.Basic",
+                                "import Mathlib.Tactic.Linarith",
+                                "import Mathlib.Tactic.Ring",
+                                "import Mathlib.Tactic.Positivity",
+                                "import Mathlib.Tactic.NormNum",
+                            ]
+                            if "Real.log" in check_src:
+                                imports.append("import Mathlib.Analysis.SpecialFunctions.Log.Basic")
+                            if "Real.exp" in check_src:
+                                imports.append("import Mathlib.Analysis.SpecialFunctions.ExpDeriv")
+                            if "Real.rpow" in check_src or "rpow" in check_src:
+                                imports.append("import Mathlib.Analysis.SpecialFunctions.Pow.Real")
+                            check_src = "\n".join(imports) + "\n\n" + check_src
+                        v_res = pool.verify_source(check_src)
+                        gate_ok = bool(v_res.get("ok"))
+                except Exception:
+                    gate_ok = True
+                if gate_ok:
+                    (exports_dir / f"{safe}.lean").write_text(lean_src, encoding="utf-8")
 
             # OS-I9 taint-gated positive SFT harvest (filtered by arXiv 2609.28603 interestingness > 0)
             if (

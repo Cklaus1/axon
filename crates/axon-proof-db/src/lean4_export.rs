@@ -329,6 +329,9 @@ pub fn export_theorem_to_lean4_with_imports(
     if combined.contains("Real.exp") {
         imports.push("import Mathlib.Analysis.SpecialFunctions.ExpDeriv");
     }
+    if combined.contains("Real.rpow") || combined.contains("rpow") {
+        imports.push("import Mathlib.Analysis.SpecialFunctions.Pow.Real");
+    }
     let body = export_theorem_to_lean4(name, params, statement, proof_body, cert_digest);
     format!("{}\n\n{body}", imports.join("\n"))
 }

@@ -382,6 +382,7 @@ impl ProofSession {
         }
 
         let stmt_str = conj.goal.format_lean();
+        let export_stmt_str = conj.goal.format_lean_for_export(!conj.vars.is_empty());
         // Emit contrastive Cliff PRM whenever a cheaper perspective failed before the winning perspective succeeded!
         let cliff_prm = first_failed_persp.map(|(step_idx, failed_p)| {
             let stmt_hash = statement_sha256(&stmt_str);
@@ -443,7 +444,7 @@ impl ProofSession {
         let lean4 = export_theorem_to_lean4(
             &conj.name,
             &params,
-            &stmt_str,
+            &export_stmt_str,
             &combined_script,
             &cert_digest,
         );

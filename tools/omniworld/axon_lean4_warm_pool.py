@@ -54,6 +54,7 @@ WARM_IMPORTS: tuple[str, ...] = (
     "Mathlib.Tactic.NormNum",
     "Mathlib.Analysis.SpecialFunctions.Log.Basic",
     "Mathlib.Analysis.SpecialFunctions.ExpDeriv",
+    "Mathlib.Analysis.SpecialFunctions.Pow.Real",
 )
 
 # Deprecated or subset imports already covered by WARM_IMPORTS

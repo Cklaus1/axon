@@ -300,33 +300,193 @@ fn emit_mod_pow_steps(base: u64, exp: u64, modulus: u64, prefix: &str) -> Option
     Some((lines, acc_name))
 }
 
+
+fn mod_pow_u64(base: u64, mut exp: u64, modulus: u64) -> u64 {
+    if modulus == 1 {
+        return 0;
+    }
+    let mut acc: u128 = 1;
+    let mut b: u128 = (base % modulus) as u128;
+    let m = modulus as u128;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * b) % m;
+        }
+        b = (b * b) % m;
+        exp >>= 1;
+    }
+    acc as u64
+}
+
+fn emit_mod_expr_steps(
+    e: &MathExpr,
+    modulus: u64,
+    prefix: &str,
+) -> Option<(Vec<String>, String, u64)> {
+    if modulus <= 1 {
+        return None;
+    }
+    match e {
+        MathExpr::IntLit(v) if *v >= 0 => {
+            let rem = (*v as u64) % modulus;
+            Some((
+                vec![format!("have {prefix} : ({v} % {modulus}) = {rem} := by decide")],
+                prefix.to_string(),
+                rem,
+            ))
+        }
+        MathExpr::Pow(b, exp) => {
+            if let MathExpr::IntLit(bv) = b.as_ref() {
+                if *bv >= 0 {
+                    let rem = mod_pow_u64(*bv as u64, *exp as u64, modulus);
+                    if *exp == 0 || *exp <= 16 {
+                        return Some((
+                            vec![format!(
+                                "have {prefix} : (({bv} ^ {exp}) % {modulus}) = {rem} := by decide"
+                            )],
+                            prefix.to_string(),
+                            rem,
+                        ));
+                    }
+                    let (steps, final_h) = emit_mod_pow_steps(*bv as u64, *exp as u64, modulus, prefix)?;
+                    return Some((steps, final_h, rem));
+                }
+            }
+            None
+        }
+        MathExpr::PowExpr(b, exp) => {
+            if let MathExpr::IntLit(bv) = b.as_ref() {
+                if *bv >= 0 {
+                    match exp.as_ref() {
+                        MathExpr::IntLit(ev) if *ev >= 0 => {
+                            let rem = mod_pow_u64(*bv as u64, *ev as u64, modulus);
+                            if *ev == 0 || *ev <= 16 {
+                                return Some((
+                                    vec![format!(
+                                        "have {prefix} : (({bv} ^ ({ev})) % {modulus}) = {rem} := by decide"
+                                    )],
+                                    prefix.to_string(),
+                                    rem,
+                                ));
+                            }
+                            let (steps, final_h) =
+                                emit_mod_pow_steps(*bv as u64, *ev as u64, modulus, prefix)?;
+                            return Some((steps, final_h, rem));
+                        }
+                        MathExpr::Mod(inner, m2) => {
+                            if let MathExpr::IntLit(m2v) = m2.as_ref() {
+                                if *m2v > 1 {
+                                    let (mut lines, inner_h, ev) = emit_mod_expr_steps(
+                                        inner,
+                                        *m2v as u64,
+                                        &format!("{prefix}_e"),
+                                    )?;
+                                    let rem = mod_pow_u64(*bv as u64, ev, modulus);
+                                    let pow_h = format!("{prefix}_pw");
+                                    if ev <= 16 {
+                                        lines.push(format!(
+                                            "have {pow_h} : (({bv} ^ {ev}) % {modulus}) = {rem} := by decide"
+                                        ));
+                                    } else {
+                                        let (p_lines, p_fin) = emit_mod_pow_steps(
+                                            *bv as u64,
+                                            ev,
+                                            modulus,
+                                            &format!("{prefix}_pw"),
+                                        )?;
+                                        lines.extend(p_lines);
+                                        lines.push(format!(
+                                            "have {pow_h} : (({bv} ^ {ev}) % {modulus}) = {rem} := {p_fin}"
+                                        ));
+                                    }
+                                    lines.push(format!(
+                                        "have {prefix} : (({bv} ^ ({})) % {modulus}) = {rem} := by rw [{inner_h}]; exact {pow_h}",
+                                        exp.format_lean()
+                                    ));
+                                    return Some((lines, prefix.to_string(), rem));
+                                }
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            None
+        }
+        MathExpr::Add(a, b) => {
+            let (mut lines, ha, ra) = emit_mod_expr_steps(a, modulus, &format!("{prefix}_l"))?;
+            let (lines_b, hb, rb) = emit_mod_expr_steps(b, modulus, &format!("{prefix}_r"))?;
+            lines.extend(lines_b);
+            let rem = ((ra as u128 + rb as u128) % (modulus as u128)) as u64;
+            lines.push(format!(
+                "have {prefix} : (({} + {}) % {modulus}) = {rem} := by rw [Nat.add_mod, {ha}, {hb}]",
+                a.format_lean(),
+                b.format_lean()
+            ));
+            Some((lines, prefix.to_string(), rem))
+        }
+        MathExpr::Sub(a, b) => {
+            if let MathExpr::IntLit(k) = b.as_ref() {
+                if *k == 1 {
+                    let pow_base_pos = match a.as_ref() {
+                        MathExpr::Pow(base, _) | MathExpr::PowExpr(base, _) => {
+                            matches!(base.as_ref(), MathExpr::IntLit(bv) if *bv >= 1)
+                        }
+                        _ => false,
+                    };
+                    if pow_base_pos {
+                        let (mut lines, _ha, ra) =
+                            emit_mod_expr_steps(a, modulus, &format!("{prefix}_s"))?;
+                        let rem = (ra + modulus - (1 % modulus)) % modulus;
+                        let pos_h = format!("{prefix}_pos");
+                        lines.push(format!(
+                            "have {pos_h} : 1 ≤ {} := Nat.one_le_pow _ _ (by decide)",
+                            a.format_lean()
+                        ));
+                        lines.push(format!(
+                            "have {prefix} : (({} - 1) % {modulus}) = {rem} := by omega",
+                            a.format_lean()
+                        ));
+                        return Some((lines, prefix.to_string(), rem));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn format_norm_num_lean4_script(goal: &MathPred) -> String {
-    // Check for `(base ^ exp) % m = r` with large exponent `exp > 64`: emit O(log exp) Nat.pow_add witness!
+    // Recursive modular arithmetic: `(e % m) = r` for IntLit/Pow/PowExpr/nested Mod/Add/Sub(Pow, 1)!
     if let MathPred::Eq(MathExpr::Mod(lhs, m_expr), MathExpr::IntLit(rhs)) = goal {
         if let MathExpr::IntLit(m_val) = m_expr.as_ref() {
             if *m_val > 1 && *rhs >= 0 {
-                let b_e = match lhs.as_ref() {
-                    MathExpr::Pow(b, e) => match b.as_ref() {
-                        MathExpr::IntLit(bv) if *bv >= 0 && *e > 64 => Some((*bv as u64, *e as u64)),
-                        _ => None,
-                    },
-                    MathExpr::PowExpr(b, e) => match (b.as_ref(), e.as_ref()) {
-                        (MathExpr::IntLit(bv), MathExpr::IntLit(ev)) if *bv >= 0 && *ev > 64 => {
-                            Some((*bv as u64, *ev as u64))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((bv, ev)) = b_e {
-                    if let Some((steps, final_h)) = emit_mod_pow_steps(bv, ev, *m_val as u64, "mp") {
+                if let Some((steps, final_h, rem)) = emit_mod_expr_steps(lhs, *m_val as u64, "mp") {
+                    if rem == (*rhs as u64) {
                         return format!("by\n    {}\n    exact {final_h}", steps.join("\n    "));
                     }
                 }
             }
         }
     }
-    // Check for large-exponent closed comparisons (e.g. `100 ^ 117 > 117 ^ 100`): `by decide` closes in < 5ms!
+    // Closed rational-power equality: `base ^ (1 / n) = rhs`, `n >= 2` (exact `Real.rpow` proof)
+    if let MathPred::Eq(MathExpr::PowExpr(base, exp), rhs) = goal {
+        if let MathExpr::Div(num, den) = exp.as_ref() {
+            if let (MathExpr::IntLit(1), MathExpr::IntLit(n)) = (num.as_ref(), den.as_ref()) {
+                if *n >= 2 && goal.eval_exact(&BTreeMap::new()) == Some(true) {
+                    return format!(
+                        "by\n  rw [show {} = ({} ^ ({n} : Nat)) by norm_num]\n  rw [← Real.rpow_natCast, ← Real.rpow_mul (by norm_num)]\n  norm_num",
+                        base.format_lean_real(),
+                        rhs.format_lean_real()
+                    );
+                }
+            }
+        }
+    }
+    // Check for large-exponent closed integer comparisons (e.g. `100 ^ 117 > 117 ^ 100`): `by decide`!
+    // Skip `by decide` when `/` is present (Real/Rat expressions require `by norm_num`).
     let max_exp = match goal {
         MathPred::Eq(a, b) | MathPred::Ne(a, b) | MathPred::Le(a, b)
         | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
@@ -334,10 +494,60 @@ fn format_norm_num_lean4_script(goal: &MathPred) -> String {
         }
         _ => 0,
     };
-    if max_exp > 64 {
+    if max_exp > 64 && !goal.contains_div() {
         return "by decide".into();
     }
     "by norm_num".into()
+}
+
+fn find_rpow_base_for_var(e: &MathExpr, var: &str) -> Option<i64> {
+    match e {
+        MathExpr::PowExpr(b, exp) => {
+            if let (MathExpr::IntLit(bv), MathExpr::Var(v)) = (b.as_ref(), exp.as_ref()) {
+                if v == var && *bv > 1 {
+                    return Some(*bv);
+                }
+            }
+            find_rpow_base_for_var(b, var).or_else(|| find_rpow_base_for_var(exp, var))
+        }
+        MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
+            find_rpow_base_for_var(a, var).or_else(|| find_rpow_base_for_var(b, var))
+        }
+        MathExpr::Neg(a) | MathExpr::Pow(a, _) => find_rpow_base_for_var(a, var),
+        _ => None,
+    }
+}
+
+fn format_o6c_subst_lean4_script(conj: &Conjecture, trace: &[String], prefer_norm: bool) -> String {
+    if let Some(first) = trace.iter().find(|tr| tr.starts_with("subst ")) {
+        if let Some((var, repl)) = first.strip_prefix("subst ").and_then(|r| r.split_once(" := ")) {
+            // Check if any hypothesis contains `b ^ var` (e.g. `(11 + 5) = (2 * (2 ^ x)) → x = 3`)
+            let rpow_base = conj.hypotheses.iter().find_map(|h| match h {
+                MathPred::Eq(a, b) => {
+                    find_rpow_base_for_var(a, var).or_else(|| find_rpow_base_for_var(b, var))
+                }
+                _ => None,
+            });
+            if let Some(b) = rpow_base {
+                return format!(
+                    "by\n  have h_rpow : ({b} : Real) ^ {var} = ({b} : Real) ^ ({repl} : Real) := by norm_num at *; linarith\n  exact (Real.rpow_right_inj (by norm_num) (by norm_num)).mp h_rpow"
+                );
+            }
+            if prefer_norm {
+                return format!(
+                    "by\n  have h_sub : {var} = {repl} := by linarith\n  rw [h_sub]\n  first | norm_num | ring | linarith"
+                );
+            }
+            return format!(
+                "by\n  have h_sub : {var} = {repl} := by linarith\n  rw [h_sub]\n  first | ring | norm_num | linarith"
+            );
+        }
+    }
+    if prefer_norm {
+        "by first | (subst_vars; norm_num) | linarith | nlinarith".into()
+    } else {
+        "by first | (subst_vars; ring) | linarith | nlinarith".into()
+    }
 }
 
 fn format_interval_o5_lean4_script(goal: &MathPred) -> String {
@@ -595,7 +805,7 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                     return TacticOutcome {
                         proved: true,
                         tactic_used: tactic,
-                        lean4_tactic_script: "by first | (subst_vars; norm_num) | linarith | nlinarith".into(),
+                        lean4_tactic_script: format_o6c_subst_lean4_script(conj, &trace, true),
                         cert_receipt: None,
                         detail: format!("O6c equality subst ({}) -> exact BigRat", trace.join("; ")),
                         fix_hints: vec![],
@@ -620,7 +830,7 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                             return TacticOutcome {
                                 proved: true,
                                 tactic_used: tactic,
-                                lean4_tactic_script: "by first | (subst_vars; ring) | linarith | nlinarith".into(),
+                                lean4_tactic_script: format_o6c_subst_lean4_script(conj, &trace, false),
                                 cert_receipt: res.receipt,
                                 detail: format!("O6c equality subst ({}) -> C3 poly ideal", trace.join("; ")),
                                 fix_hints: vec![],
@@ -1420,5 +1630,73 @@ mod vacuity_tests {
         };
         let r_pos = run_smelted_micro_tactic(&c_pos, CompiledForMathlibMicroTactic::PositivityFast);
         assert!(r_pos.proved, "positivity fast failed: {:?}", r_pos);
+    }
+
+    #[test]
+    fn step1_lean4_exports_100pct_patterns() {
+        use crate::oracle_falsify::FalsifyBudget;
+        use crate::search::{ProofSession, SearchVerdict};
+        let mut sess = ProofSession::new_stateless();
+        let fb = FalsifyBudget { random_samples: 16, refine_steps: 2, seed: 11 };
+
+        // 1. Multi-term modular sum `(1111^2222 + 2222^3333 + 3333^4444) % 7 = 4`
+        let msum = Conjecture {
+            name: "mod_sum_3".into(),
+            domain: "number_theory".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("(((1111 ^ 2222) + (2222 ^ 3333)) + (3333 ^ 4444)) % 7 == 4").unwrap(),
+            description: "multi-term mod sum".into(),
+        };
+        let r_msum = sess.prove_conjecture(&msum, &fb);
+        assert_eq!(r_msum.verdict, SearchVerdict::Proved);
+        let l4_msum = r_msum.lean4_export.unwrap();
+        assert!(l4_msum.contains("Nat.add_mod") && l4_msum.contains("Nat.pow_add"), "bad mod sum export: {l4_msum}");
+
+        // 2. Nested modular exponent `(2014 ^ ((2014 ^ 2014) % 40)) % 110 = 56`
+        let mnest = Conjecture {
+            name: "mod_nested".into(),
+            domain: "number_theory".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("(2014 ^ ((2014 ^ 2014) % 40)) % 110 == 56").unwrap(),
+            description: "nested mod pow".into(),
+        };
+        let r_mnest = sess.prove_conjecture(&mnest, &fb);
+        assert_eq!(r_mnest.verdict, SearchVerdict::Proved);
+        let l4_mnest = r_mnest.lean4_export.unwrap();
+        assert!(l4_mnest.contains("Nat.pow_add") && l4_mnest.contains("rw ["), "bad nested mod export: {l4_mnest}");
+
+        // 3. Zero-var rational division gets `: Real` annotation so Lean does not default to Nat
+        let rat = Conjecture {
+            name: "rat_zero_var".into(),
+            domain: "algebra".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("1 - (1 / 6) == 5 / 6").unwrap(),
+            description: "zero-var rational".into(),
+        };
+        let r_rat = sess.prove_conjecture(&rat, &fb);
+        assert_eq!(r_rat.verdict, SearchVerdict::Proved);
+        let l4_rat = r_rat.lean4_export.unwrap();
+        assert!(l4_rat.contains(": Real"), "missing Real annotation for zero-var div: {l4_rat}");
+
+        // 4. Multi-var linear equality implication `(a + b) = (-c) -> a^2 + b^2 + 2*a*b = c^2`
+        let abc = Conjecture {
+            name: "abc_sq".into(),
+            domain: "algebra".into(),
+            vars: vec![
+                ("a".into(), VarDomain::Real),
+                ("b".into(), VarDomain::Real),
+                ("c".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("(a + b == -c) -> ((a^2 + b^2) + 2*a*b == c^2)").unwrap(),
+            description: "abc sq".into(),
+        };
+        let r_abc = sess.prove_conjecture(&abc, &fb);
+        assert_eq!(r_abc.verdict, SearchVerdict::Proved);
+        let l4_abc = r_abc.lean4_export.unwrap();
+        assert!(l4_abc.contains("intro h_imp0") && l4_abc.contains("have h_sub"), "bad abc export: {l4_abc}");
     }
 }
