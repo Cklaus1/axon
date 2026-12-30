@@ -85,6 +85,13 @@ def parse_perf_spec_backlog(spec_path: Path | None = None, *, max_items: int = 1
 
     def _voi(it: dict[str, Any]) -> float:
         score = 0.0
+        gate = it.get("gate", "").strip().lower()
+        if gate == "high":
+            score += 4.0
+        elif gate == "medium":
+            score += 2.0
+        elif gate == "low":
+            score += 0.5
         gain = it["gain"].lower()
         for token in ("10x", "50x", "100x", "4,500x", "gb", "-30%", "-45%", "saves"):
             if token in gain:
