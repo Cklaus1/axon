@@ -1048,7 +1048,7 @@ def verify_formathlib_dag_shm(
             return max(1, min(8 if len(dependents[item]) < 10 else 16, avail))
         if fsize >= 40_000 or len(dependents[item]) >= 10:
             return max(1, min(4 if len(dependents[item]) < 10 else 16, avail))
-        if fsize >= 14_000:
+        if fsize >= 14_000 or (cp_depth.get(item, 0) >= 1 and fsize >= 8_000):
             return max(1, min(4, avail))
         return 1
 
