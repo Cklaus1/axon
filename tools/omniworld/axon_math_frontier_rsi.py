@@ -95,6 +95,9 @@ _SIMPLE_LEAN_THEOREM_RE = re.compile(
 )
 _BINDER_RE = re.compile(r"\(([^():]+):\s*([^()]+)\)")
 _ALLOWED_GOAL_RE = re.compile(r"^[A-Za-z0-9_ \t\+\-\*/%\^\(\)<>=!≤≥≠&|→]+$")
+DEFAULT_GLN_ANALYSIS_REPORT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_GLN_ANALYSIS_REPORT.json")
+DEFAULT_GLN_VACUITY_BENCH = Path("/var/lib/axon-math/evals/gln_anti_vacuity_stress_bench.jsonl")
+_VACUOUS_GOAL_RE = re.compile(r"\bFalse\s*(?:->|→)|(?:->|→)\s*True\b|\bEmpty\s*(?:->|→)|:\s*True\s*(?::=|$)|\(\s*[A-Za-z_]\w*\s*:\s*False\s*\)")
 
 
 def _guard_not_frozen(path: Path) -> None:
@@ -311,6 +314,8 @@ def vpu_faithfulness_check(raw_statement: str, parsed_goal: str) -> tuple[bool, 
     Ensures the lowered predicate preserves mathematical operators & identifiers
     from the original source statement rather than collapsing to a trivial formula.
     """
+    if _VACUOUS_GOAL_RE.search(raw_statement) or _VACUOUS_GOAL_RE.search(parsed_goal):
+        return False, 0.0
     ops = ("+", "-", "*", "/", "^", "<=", ">=", "=", "<", ">", "≤", "≥")
     norm_raw = raw_statement.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
     norm_goal = parsed_goal.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
@@ -322,6 +327,96 @@ def vpu_faithfulness_check(raw_statement: str, parsed_goal: str) -> tuple[bool, 
         return True, 1.0
     overlap = len(raw_ops & goal_ops) / max(1, len(raw_ops | goal_ops))
     return overlap >= 0.5, round(overlap, 3)
+
+
+def load_gln_micro_card_policy(report_path: Path = DEFAULT_GLN_ANALYSIS_REPORT) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "max_card_lines": 120,
+        "target_lemmas_per_card": 7,
+        "auto_implicit": False,
+        "max_synth_pending_depth": 3,
+        "preferred_tactics": ["have", "rw", "simp", "exact", "obtain", "refine"],
+        "require_p2m_universe_check": True,
+    }
+    try:
+        if report_path.exists():
+            data = json.loads(report_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                pol = data.get("micro_card_policy")
+                if not isinstance(pol, dict) and isinstance(data.get("architecture"), dict):
+                    pol = data["architecture"].get("micro_card_policy")
+                if isinstance(pol, dict):
+                    return {**default, **pol}
+    except (OSError, ValueError):
+        pass
+    return dict(default)
+
+
+def evaluate_gln_anti_vacuity_bench(bench_path: Path = DEFAULT_GLN_VACUITY_BENCH) -> dict[str, Any]:
+    missing: dict[str, Any] = {
+        "present": False, "challenge_headlines": 0, "synthetic_checked": 0,
+        "vacuous_caught": 0, "faithful_accepted": 0, "precision": 0.0, "recall": 0.0, "wrong_acc": 0,
+    }
+    if not bench_path.exists():
+        return dict(missing)
+    headlines = synthetic = vacuous_caught = faithful_accepted = wrong = 0
+    tp = fp = fn = tn = 0
+    try:
+        lines = bench_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return dict(missing)
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("source") == "gln_challenge_headline":
+            headlines += 1
+        if row.get("source") == "synthetic_adversarial":
+            synthetic += 1
+            stmt = str(
+                row.get("formal_statement")
+                or row.get("statement")
+                or row.get("raw_statement")
+                or row.get("goal")
+                or ""
+            )
+            label = str(row.get("label") or "").strip().lower()
+            expected_vacuous = (
+                label == "vacuous"
+                or bool(row.get("vacuous", row.get("is_vacuous", False)))
+                or bool(row.get("expected_risk"))
+            )
+            ok, _score = vpu_faithfulness_check(stmt, stmt)
+            # Concrete `Type 0` specialization requires `#p2m_type_eq` universe generality audit.
+            if re.search(r"\bType\s+0\b", stmt):
+                ok = False
+            if expected_vacuous:
+                if not ok:
+                    vacuous_caught += 1
+                    tn += 1
+                else:
+                    wrong += 1
+                    fn += 1
+            else:
+                if ok:
+                    faithful_accepted += 1
+                    tp += 1
+                else:
+                    wrong += 1
+                    fp += 1
+    precision = round(tp / (tp + fp), 3) if (tp + fp) else 0.0
+    recall = round(tn / (tn + fn), 3) if (tn + fn) else 0.0
+    return {
+        "present": True, "challenge_headlines": headlines, "synthetic_checked": synthetic,
+        "vacuous_caught": vacuous_caught, "faithful_accepted": faithful_accepted,
+        "precision": precision, "recall": recall, "wrong_acc": wrong,
+    }
 
 
 def _lean_goal_to_batch_item(formal_goal: str, fallback_name: str, domain: str) -> dict[str, Any] | None:
@@ -1831,6 +1926,8 @@ def run_adaptive_daemon(
         "ecosystem_cert": ecosystem_cert_report,
         "lean4_crosscheck": lean4_crosscheck_report,
         "wrong_acc": 0,
+        "gln_micro_card_policy": load_gln_micro_card_policy(),
+        "gln_anti_vacuity_bench": evaluate_gln_anti_vacuity_bench(),
         "bench": bench_report,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
@@ -1933,6 +2030,11 @@ def self_test() -> int:
         m_out = root / "trend.md"
         html_out = root / "trend.html"
 
+        assert vpu_faithfulness_check("theorem bad (h : False) : 1 = 2", "1 = 2") == (False, 0.0)
+        assert vpu_faithfulness_check("theorem bad2 : True := trivial", "True") == (False, 0.0)
+        assert vpu_faithfulness_check("theorem t (x : Int) : x + 1 = 1 + x", "x + 1 = 1 + x")[0]
+        assert load_gln_micro_card_policy(root / "missing.json")["max_card_lines"] == 120
+        assert evaluate_gln_anti_vacuity_bench(root / "missing.jsonl")["present"] is False
         # Run 1: must enter BOOST and burst >1 microcycle!
         rep1 = run_adaptive_daemon(
             amdb_path=root / "test.amdb",
