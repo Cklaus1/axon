@@ -63,7 +63,35 @@ def _load_json(path: Path) -> dict:
         return {}
 
 
-_ENGINE_DPO_ALIASES = {'stratevolve': ('cerestrat', 'stratevolve')}
+_ENGINE_DPO_ALIASES: dict[str, tuple[str, ...]] = {
+    "actevolve": ("actevolve", "agency", "playtest", "agent"),
+    "archevolve": ("archevolve", "arch_", "topology", "macro_genome"),
+    "cogevolve": ("cogevolve", "cognitive", "router_dpo"),
+    "compileevolve": ("compileevolve", "compiler", "metal_coding", "metal_rsi", "coding_perf"),
+    "dataevolve": ("dataevolve", "curriculum", "dual_anchor", "super_teacher"),
+    "distillcompileevolve": ("distillcompileevolve", "distill", "decompile", "review_distill"),
+    "evalevolve": ("evalevolve", "cerestrat_eval", "adversarial", "cliff_prm"),
+    "memevolve": ("memevolve", "epistemic", "failure_recovery", "memory"),
+    "momevolve": ("momevolve", "mom_", "chimera", "lane2", "loopgate_dpo"),
+    "negotiateevolve": ("negotiateevolve", "negotiate", "tom", "council", "dialogue"),
+    "proofevolve": ("proofevolve", "proof", "axon_math", "cere_math", "lean"),
+    "scievolve": ("scievolve", "causal", "frontier_reasoning"),
+    "stratevolve": ("cerestrat", "stratevolve", "strategic_architect"),
+    "worldevolve": ("worldevolve", "world", "omniworld", "physics_omniworld", "exec_state"),
+}
+
+
+def _load_mixer_consumed_sources() -> set[str]:
+    try:
+        this_dir = str(Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        import dual_anchor_dpo_mixer as _mixer  # type: ignore
+        anchor = getattr(_mixer, "ANCHOR_SOURCES", ()) or ()
+        frontier = getattr(_mixer, "FRONTIER_SOURCES", ()) or ()
+        return {str(x) for x in (*anchor, *frontier)}
+    except Exception:
+        return set()
 
 _ENGINE_SOURCE_FILES: dict[str, list[str]] = {
     "ActEvolve": ["tools/asi_pillars/actevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
@@ -439,13 +467,30 @@ def pack_engine_dossier(
     dpo_counts: dict[str, int] = {}
     if idir.is_dir():
         for dp in sorted(idir.glob("*.jsonl")):
-            if any(a in dp.name.lower() for a in aliases) and "selftest" not in dp.name.lower() and "shadow_log" not in dp.name.lower():
+            low_name = dp.name.lower()
+            if (
+                any(a in low_name for a in aliases)
+                and "selftest" not in low_name
+                and "shadow_log" not in low_name
+                and low_name != "dual_anchor_zero_interference_dpo.jsonl"
+            ):
                 rows = _load_jsonl(dp)
                 if rows:
                     dpo_counts[dp.name] = len(rows)
     if dpo_counts:
-        dossier["dpo_intake_counts"] = dpo_counts
+        ranked = sorted(dpo_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        dossier["dpo_intake_total_files"] = len(dpo_counts)
+        dossier["dpo_intake_counts"] = dict(ranked[:8])
         dossier["dpo_intake_line_count"] = sum(dpo_counts.values())
+        consumed_sources = _load_mixer_consumed_sources()
+        unconsumed = [
+            (fname, cnt)
+            for fname, cnt in ranked
+            if (fname.endswith("_dpo.jsonl") or fname.endswith("_rlvr.jsonl"))
+            and fname not in consumed_sources
+        ]
+        if unconsumed:
+            dossier["unconsumed_domain_corpora"] = dict(unconsumed[:5])
     if td.is_dir():
         for rp in sorted(td.glob("*.json")):
             rn = rp.name.lower()
@@ -1340,6 +1385,13 @@ def _self_test() -> int:
         })
         rec_local_only = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: clean_rich_str, neon_fn=lambda p: "SHOULD_NOT_CALL", force_neon=False, history_path=h_off2, status_path=tel / "s_off2.json", report_md_path=tel / "r_off2.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
         assert rec_local_only["neon_called"] is False and rec_local_only["neon_trigger"] == "local_only_tapered", rec_local_only
+        # 3-Level Domain-Alias & Unconsumed-Corpora Unblinding check
+        (intake / "ui_os_world_dpo.jsonl").write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n' * 3, encoding="utf-8")
+        wd = pack_engine_dossier("WorldEvolve", telemetry_dir=tel, intake_dir=intake)
+        assert wd.get("dpo_intake_counts", {}).get("ui_os_world_dpo.jsonl") == 3, wd
+        assert wd.get("unconsumed_domain_corpora", {}).get("ui_os_world_dpo.jsonl") == 3, wd
+        assert wd.get("dpo_intake_total_files", 0) >= 1, wd
+        assert len(json.dumps(wd, ensure_ascii=False, default=str)) <= MAX_DOSSIER_BYTES, wd
     print("dual_rsi_strategist self-test: PASS")
     return 0
 

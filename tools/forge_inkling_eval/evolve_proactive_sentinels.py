@@ -839,6 +839,54 @@ def detect_adversarial_ceiling_dpo_dup_saturation(telemetry_dir: Path) -> list[d
     return []
 
 
+def detect_dossier_blindspot_unmapped_corpora(
+    telemetry_dir: Path,
+    *,
+    intake_dir: Path | None = None,
+    max_invisible_share: float = 0.60,
+) -> list[dict[str, Any]]:
+    """Flag when >max_invisible_share of *_dpo.jsonl intake files match no engine in _ENGINE_DPO_ALIASES."""
+    idir = Path(intake_dir) if intake_dir is not None else DEFAULT_INTAKE_DIR
+    if not idir.is_dir():
+        return []
+    try:
+        import dual_rsi_strategist as _drs  # type: ignore
+        alias_map = getattr(_drs, "_ENGINE_DPO_ALIASES", {}) or {}
+    except Exception:
+        return []
+    all_aliases: tuple[str, ...] = tuple(
+        str(a).lower()
+        for stems in alias_map.values()
+        for a in (stems if isinstance(stems, (list, tuple, set)) else (stems,))
+        if str(a).strip()
+    )
+    if not all_aliases:
+        return []
+    dpo_files: list[str] = []
+    for p in sorted(idir.glob("*_dpo.jsonl")):
+        low = p.name.lower()
+        if "selftest" in low or "shadow_log" in low or low == "dual_anchor_zero_interference_dpo.jsonl":
+            continue
+        try:
+            if p.stat().st_size > 0:
+                dpo_files.append(p.name)
+        except OSError:
+            continue
+    total = len(dpo_files)
+    if total < 5:
+        return []
+    invisible = [fn for fn in dpo_files if not any(a in fn.lower() for a in all_aliases)]
+    invisible_share = len(invisible) / float(total)
+    if invisible_share > float(max_invisible_share):
+        sample = ", ".join(invisible[:4])
+        detail = (
+            f"invisible_dpo_corpora={len(invisible)}/{total} ({invisible_share:.1%} > {max_invisible_share:.0%}); "
+            f"sample=[{sample}]"
+        )
+        return [_finding("dossier_blindspot_unmapped_corpora", "MEDIUM", "dual_rsi_strategist.py", detail)]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -867,6 +915,7 @@ def run_all_proactive_sentinels(
     findings += detect_calibrator_rollback_guard_blocks_valid_promotion(td)
     findings += detect_unknown_hard_class_curriculum_misallocation(td)
     findings += detect_adversarial_ceiling_dpo_dup_saturation(td)
+    findings += detect_dossier_blindspot_unmapped_corpora(td, intake_dir=intake_dir)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1032,6 +1081,18 @@ def _self_test() -> dict[str, Any]:
         assert len(f18) == 1 and f18[0]["severity"] == "HIGH", f18
         f19 = detect_adversarial_ceiling_dpo_dup_saturation(td)
         assert len(f19) == 1 and f19[0]["root_cause"] == "adversarial_ceiling_dpo_dup_saturation", f19
+        # 17. Dossier blindspot unmapped corpora sentinel: fires when >60% *_dpo.jsonl match no alias, clears when mapped
+        blind_dir = td / "blind_intake"
+        blind_dir.mkdir()
+        for i in range(5):
+            (blind_dir / f"zzz_unmapped_corpus_{i}_dpo.jsonl").write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n', encoding="utf-8")
+        f20 = detect_dossier_blindspot_unmapped_corpora(td, intake_dir=blind_dir, max_invisible_share=0.60)
+        assert len(f20) == 1 and f20[0]["root_cause"] == "dossier_blindspot_unmapped_corpora" and f20[0]["severity"] == "MEDIUM", f20
+        mapped_dir = td / "mapped_intake"
+        mapped_dir.mkdir()
+        for fn in ("ui_os_world_dpo.jsonl", "compiler_fast_dpo.jsonl", "epistemic_mem_dpo.jsonl", "proof_lean_dpo.jsonl", "agency_playtest_dpo.jsonl"):
+            (mapped_dir / fn).write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n', encoding="utf-8")
+        assert detect_dossier_blindspot_unmapped_corpora(td, intake_dir=mapped_dir, max_invisible_share=0.60) == []
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
