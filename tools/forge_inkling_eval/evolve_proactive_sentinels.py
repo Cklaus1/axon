@@ -519,6 +519,64 @@ def detect_frontier_cadence_budget_inversion(telemetry_dir: Path, *, min_epochs:
     return findings
 
 
+def detect_write_only_work_order_queue(
+    telemetry_dir: Path, *, max_pending_age_h: float = 24.0, now_ts: float | None = None
+) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff = now - max_pending_age_h * 3600.0
+    queue_path = td / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+    receipts_path = td / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
+    total_queue = 0
+    stale_pending = 0
+    try:
+        mtime = queue_path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if queue_path.is_file():
+        for line in queue_path.read_text(errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(row, dict):
+                continue
+            total_queue += 1
+            ts = row.get("ts") or row.get("ts_unix") or mtime
+            try:
+                ts_f = float(ts)
+            except (TypeError, ValueError):
+                ts_f = mtime
+            if ts_f < cutoff:
+                stale_pending += 1
+    recent_exec = 0
+    if receipts_path.is_file():
+        for line in receipts_path.read_text(errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(row, dict):
+                continue
+            ts = row.get("ts") or row.get("ts_unix") or 0
+            try:
+                ts_f = float(ts)
+            except (TypeError, ValueError):
+                ts_f = 0.0
+            if ts_f >= cutoff:
+                recent_exec += 1
+    if stale_pending > 0 and recent_exec == 0:
+        return [_finding(
+            "write_only_work_order_queue", "HIGH", "UNIFIED_AUDIT_WORK_ORDERS.jsonl",
+            f"stale_pending={stale_pending} total_queue={total_queue} recent_executed=0 age_h>={max_pending_age_h:g}",
+        )]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -538,6 +596,7 @@ def run_all_proactive_sentinels(
     findings += detect_governor_compute_roi_waste(td)
     findings += detect_sentinel_coverage_gaps(td, now_ts=now_ts)
     findings += detect_frontier_cadence_budget_inversion(td)
+    findings += detect_write_only_work_order_queue(td, now_ts=now_ts)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -643,6 +702,15 @@ def _self_test() -> dict[str, Any]:
         reg_p.write_text(json.dumps(raw), encoding="utf-8")
         f10 = detect_frontier_cadence_budget_inversion(td)
         assert {f["target"] for f in f10} == {"BadFrontier", "ArchEvolve"} and all(f["root_cause"] == "frontier_cadence_budget_inversion" and f["severity"] == "HIGH" for f in f10), f10
+        # 11. Write-only work-order queue: stale order (>24h) with 0 receipts fires; fresh receipt clears.
+        _now = 1000.0 + 50 * 3600.0
+        (td / "UNIFIED_AUDIT_WORK_ORDERS.jsonl").write_text(
+            json.dumps({"id": "wo-1", "ts": 1000.0}) + "\n", encoding="utf-8")
+        f11 = detect_write_only_work_order_queue(td, now_ts=_now)
+        assert len(f11) == 1 and f11[0]["root_cause"] == "write_only_work_order_queue" and f11[0]["severity"] == "HIGH", f11
+        (td / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl").write_text(
+            json.dumps({"id": "wo-1", "ts": _now}) + "\n", encoding="utf-8")
+        assert detect_write_only_work_order_queue(td, now_ts=_now) == []
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
