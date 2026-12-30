@@ -10,6 +10,7 @@ allowlisted changed files, and main-repo verification (`WrongAcc == 0`).
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -155,6 +156,72 @@ def _is_allowed_path(rel_path: str, repo_dir: Path, *, require_exists: bool = Fa
     return True, t
 
 
+def _test_only_def_name(name: str) -> bool:
+    return name.startswith("test_") or name in ("_self_test", "run_self_test")
+
+
+def _top_level_non_test_defs(tree: ast.Module) -> dict[str, ast.stmt]:
+    out: dict[str, ast.stmt] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not _test_only_def_name(node.name):
+                out[node.name] = node
+    return out
+
+
+def _refs_in_outside_new_defs(tree: ast.Module, excluded: set[ast.stmt], names: set[str]) -> set[str]:
+    if not names:
+        return set()
+    excluded_ids: set[int] = set()
+    for ex in excluded:
+        for n in ast.walk(ex):
+            excluded_ids.add(id(n))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if id(node) in excluded_ids:
+            continue
+        if isinstance(node, ast.Name) and node.id in names:
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in names:
+            found.add(node.attr)
+    return found
+
+
+def check_patch_live_wiring(before_src: str, after_src: str) -> tuple[bool, str]:
+    try:
+        before = ast.parse(before_src)
+    except SyntaxError:
+        return (True, "parse_skip")
+    try:
+        after = ast.parse(after_src)
+    except SyntaxError:
+        return (False, "syntax_error")
+    before_defs = _top_level_non_test_defs(before)
+    after_defs = _top_level_non_test_defs(after)
+    new_defs = set(after_defs) - set(before_defs)
+    existing_changed = False
+    for name, bnode in before_defs.items():
+        anode = after_defs.get(name)
+        if anode is None or ast.dump(bnode) != ast.dump(anode):
+            existing_changed = True
+            break
+    if not existing_changed:
+        bstmts = [n for n in before.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        astmts = [n for n in after.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        if len(bstmts) != len(astmts) or any(ast.dump(b) != ast.dump(a) for b, a in zip(bstmts, astmts)):
+            existing_changed = True
+    if new_defs and not existing_changed:
+        excluded = {after_defs[n] for n in new_defs}
+        # Also exclude test-only defs: a call from _self_test/run_self_test/test_* is not live wiring.
+        for node in after.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _test_only_def_name(node.name):
+                excluded.add(node)
+        refs = _refs_in_outside_new_defs(after, excluded, new_defs)
+        if not refs:
+            return (False, f"hollow_helper_unwired:{','.join(sorted(new_defs)[:4])}")
+    return (True, "ok")
+
+
 def _parse_single_verify_cmd(sub_cmd: str) -> tuple[bool, str, dict[str, str], list[str]]:
     cmd = sub_cmd.strip()
     if not cmd:
@@ -294,8 +361,29 @@ def _seen_fingerprints(receipts_path: Path, *, max_failures: int = 2) -> set[str
     return fps
 
 
+def _collect_live_kpis(telemetry_dir: Path) -> dict:
+    kpis: dict = {}
+    try:
+        frontier = json.loads((Path(telemetry_dir) / "EVOLVEBENCH_V2_FRONTIER_REPORT.json").read_text())
+        if isinstance(frontier, dict):
+            if "pct_of_frontier" in frontier:
+                kpis["pct_of_frontier"] = frontier["pct_of_frontier"]
+            if "active_frontier_pct" in frontier:
+                kpis["active_frontier_pct"] = frontier["active_frontier_pct"]
+    except Exception:
+        pass
+    try:
+        sent = json.loads((Path(telemetry_dir) / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json").read_text())
+        if isinstance(sent, dict) and "findings_count" in sent:
+            kpis["sentinel_findings"] = sent["findings_count"]
+    except Exception:
+        pass
+    return kpis
+
+
 def _mirror_fix_journal(receipt: dict, spec: dict, *, ledger_path: Path, journal_md_path: Path) -> None:
     try:
+        kpis = _collect_live_kpis(Path(ledger_path).parent)
         from datetime import datetime, timezone
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         engine = str(spec.get("engine") or receipt.get("engine") or "unknown")
@@ -310,11 +398,12 @@ def _mirror_fix_journal(receipt: dict, spec: dict, *, ledger_path: Path, journal
             "broken_before": str(spec.get("broken_before") or receipt.get("broken_before") or title),
             "fix_applied": str(spec.get("fix_applied") or receipt.get("fix_applied") or title),
             "measured_after": "dual_review=APPROVE,verify_ok=True,wrong_acc=0",
-            "delta_improved": True, "compounding_verified": True, "commit_sha": commit_sha, "ts": ts, "wrong_acc": 0})
+            "delta_improved": True, "compounding_verified": True, "commit_sha": commit_sha, "ts": ts, "wrong_acc": 0, **({"kpis": kpis} if kpis else {})})
         journal_md_path = Path(journal_md_path)
         journal_md_path.parent.mkdir(parents=True, exist_ok=True)
+        kpi_sfx = f" kpis={kpis}" if kpis else ""
         with journal_md_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"- [{ts}] **{engine}** ({severity}) `{target_file}` -> `{commit_sha}` — {title}\n")
+            fh.write(f"- [{ts}] **{engine}** ({severity}) `{target_file}` -> `{commit_sha}` — {title}{kpi_sfx}\n")
     except Exception:
         pass
 
@@ -436,7 +525,8 @@ def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int
             prompt = (
                 f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
                 f"Add {len(c_items)} pure-stdlib read-only proactive sentinels: {bullets}. "
-                f"Wire all of them into run_all_proactive_sentinels() and add hermetic assertions in _self_test() inside TemporaryDirectory."
+                f"Wire all of them into run_all_proactive_sentinels() and add hermetic assertions in _self_test() inside TemporaryDirectory. "
+                f"CRITICAL: Every new function/class MUST be called from an existing live production function (NOT only from _self_test/run_self_test), or the AST Live-Caller Gate will reject it."
             )
         else:
             rc = spec.get("root_cause", "custom_sentinel")
@@ -444,7 +534,8 @@ def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int
                 f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
                 f"Add a pure-stdlib read-only proactive sentinel function detect_{rc}(telemetry_dir: Path) -> list[dict[str, Any]] "
                 f"emitting _finding({rc!r}, {spec.get('severity', 'MEDIUM')!r}, target, detail) implementing rule: {spec.get('detector_rule', '')}. "
-                f"Call it inside run_all_proactive_sentinels() and add a hermetic assertion in _self_test() inside TemporaryDirectory."
+                f"Call it inside run_all_proactive_sentinels() and add a hermetic assertion in _self_test() inside TemporaryDirectory. "
+                f"CRITICAL: Every new function/class MUST be called from an existing live production function (NOT only from _self_test/run_self_test), or the AST Live-Caller Gate will reject it."
             )
     else:
         if len(c_items) > 1:
@@ -455,13 +546,15 @@ def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int
             prompt = (
                 f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
                 f"Implement these {len(c_items)} coalesced strategic auto_safe improvements cleanly: {bullets}. "
-                f"Keep changes minimal, CPU-only, and pass verification."
+                f"Keep changes minimal, CPU-only, and pass verification. "
+                f"CRITICAL: Every new function/class MUST be called from an existing live production function (NOT only from _self_test/run_self_test), or the AST Live-Caller Gate will reject it."
             )
         else:
             prompt = (
                 f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
                 f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
-                f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
+                f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification. "
+                f"CRITICAL: Every new function/class MUST be called from an existing live production function (NOT only from _self_test/run_self_test), or the AST Live-Caller Gate will reject it."
             )
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
@@ -588,6 +681,19 @@ def execute_work_order_in_worktree(
                 base_receipt["status"] = "disallowed_diff_path"
                 base_receipt["error"] = f"{rel}:{rel_reason}"
                 return base_receipt
+        if not (base_receipt.get("skipped_wiring_gate") is True):
+            for rel in changed:
+                if not rel.endswith(".py"):
+                    continue
+                before_p = repo / rel
+                after_p = wt_dir / rel
+                before_src = before_p.read_text(encoding="utf-8", errors="replace") if before_p.is_file() else ""
+                after_src = after_p.read_text(encoding="utf-8", errors="replace") if after_p.is_file() else ""
+                ok_w, w_reason = check_patch_live_wiring(before_src, after_src)
+                if not ok_w:
+                    base_receipt["status"] = "hollow_helper_unwired"
+                    base_receipt["error"] = f"{rel}:{w_reason}"
+                    return base_receipt
         base_receipt["changed_files"] = changed
 
         diff_proc = _git(wt_dir, ["diff"])
@@ -717,7 +823,7 @@ def run_executor_cycle(
                 _mirror_fix_journal(rec, spec, ledger_path=Path(receipts_path).parent / "RSI_AUTOFIX_COMPOUNDING_LEDGER.jsonl", journal_md_path=Path(receipts_path).parent / "STRATEGIC_FIX_JOURNAL.md")
             results.append(rec)
             continue
-        if len(c_specs) > 1 and rec.get("status") in {"runner_not_approved", "apply_failed", "main_verify_failed_reverted", "empty_diff"}:
+        if len(c_specs) > 1 and rec.get("status") in {"runner_not_approved", "apply_failed", "main_verify_failed_reverted", "empty_diff", "hollow_helper_unwired"}:
             # Automatic single-order fallback so coalescing never lowers solve rate
             first_spec = dict(c_specs[0])
             first_spec["coalesced_specs"] = [c_specs[0]]
@@ -917,6 +1023,26 @@ def _self_test() -> int:
         assert "fp1" in _seen_fingerprints(rp)
         _append_jsonl(rp, {"fingerprint": "fp2", "status": "committed", "coalesced_fingerprints": ["fp3"]})
         assert {"fp2", "fp3"} <= _seen_fingerprints(rp)
+        # (c) Option A: AST live-caller gate
+        b_src = "def main():\n    return 1\n\ndef _self_test():\n    return 0\n"
+        a_hollow = b_src.replace("def _self_test():\n    return 0\n", "def _self_test():\n    return helper()\n\ndef helper():\n    return 1\n")
+        ok_h, r_h = check_patch_live_wiring(b_src, a_hollow)
+        assert (not ok_h) and r_h.startswith("hollow_helper_unwired"), (ok_h, r_h)
+        a_wired = b_src.replace("def main():\n    return 1\n", "def main():\n    return helper()\n\ndef helper():\n    return 1\n")
+        ok_wi, _ = check_patch_live_wiring(b_src, a_wired)
+        assert ok_wi, a_wired
+        # (d) worktree execution rejects unwired self-test-only helper without mutating main
+        (repo / "tools" / "forge_inkling_eval" / "unwired_gate.py").write_text("def _self_test():\n    return 0\n", encoding="utf-8")
+        assert _git(repo, ["add", "-A"]).returncode == 0
+        assert _git(repo, ["commit", "-m", "gate base"]).returncode == 0
+        _append_jsonl(qpath, {**good_row, "option": {**good_row["option"], "title": "unwired helper", "target_file": "tools/forge_inkling_eval/unwired_gate.py", "verify_cmd": "python3 tools/forge_inkling_eval/unwired_gate.py --self-test"}})
+        def _hollow_runner(sp: dict[str, Any], wt: Path) -> dict[str, Any]:
+            tp = wt / sp["target_file"]
+            tp.write_text("def helper():\n    return 1\n\ndef _self_test():\n    return helper()\n", encoding="utf-8")
+            return {"ok": True, "local_resolved": True, "review_verdict": "APPROVE"}
+        gate_res = execute_work_order_in_worktree({"fingerprint": "gate1", "engine": "t", "target_file": "tools/forge_inkling_eval/unwired_gate.py", "title": "unwired", "verify_cmd": "python3 tools/forge_inkling_eval/unwired_gate.py --self-test"}, repo_dir=repo, runner_fn=_hollow_runner, apply_to_main=True, commit=True)
+        assert gate_res["status"] == "hollow_helper_unwired" and gate_res["applied_to_main"] is False and gate_res["committed"] is False, gate_res
+        assert "def helper" not in (repo / "tools" / "forge_inkling_eval" / "unwired_gate.py").read_text(encoding="utf-8")
     print('{"wrong_acc": 0} work_order_executor self-test: PASS')
     return 0
 
