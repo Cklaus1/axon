@@ -226,9 +226,19 @@ class EvolveGovernor:
             "reason": "governor_cadence_thinning" if skip else "dispatch_active",
         }
 
-    def allocate_voi_budgets(self, total_budget: float = 10.0) -> Dict[str, float]:
+    def allocate_voi_budgets(
+        self, total_budget: float = 10.0, *, stage_registry_path: Path | None = None
+    ) -> Dict[str, float]:
         """Allocate exploration VOI budget: unsaturated high-headroom engines get strictly more share
-        than saturated engines, with a guaranteed min floor of 0.25 per engine."""
+        than saturated engines, with a guaranteed min floor of 0.25 per engine.
+
+        When a stage registry exists, engines with ``stage == 0`` (S0_OFF/unwired)
+        are gated to 0.0 (bypassing the floor) and their budget is redistributed
+        proportionally across wired engines via
+        ``evolvebench_v2_frontier.governor_allocate_voi`` (local fallback on
+        ImportError), preserving the floor and <=45% fast-engine cap for wired
+        engines. Without a registry file, behaviour is exactly as before.
+        """
         engines = self.state.get("engines", {})
         if not engines:
             return {}
@@ -241,8 +251,64 @@ class EvolveGovernor:
                 headroom = max(0.01, 1.0 - float(lm)) if lm is not None else 0.5
                 ewma_boost = 1.0 + min(2.0, math.log1p(max(0.0, float(st.get("ewma_gain_per_s", 0.0)))))
                 weights[eid] = headroom * ewma_boost * float(st.get("budget_multiplier", 1.0))
-        total_w = sum(weights.values()) or 1.0
         floor = 0.25
+        reg_path = (
+            Path(stage_registry_path)
+            if stage_registry_path is not None
+            else (self.state_path.parent / "EVOLVE_STAGE_REGISTRY.json")
+        )
+        gated: set[str] = set()
+        if reg_path.is_file():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            except Exception:
+                reg = {}
+            reg_engines = reg.get("engines", {}) if isinstance(reg, dict) else {}
+            entries: Dict[str, Any] = {}
+            if isinstance(reg_engines, dict):
+                entries = reg_engines
+            elif isinstance(reg_engines, list):
+                for item in reg_engines:
+                    if isinstance(item, dict) and item.get("name"):
+                        entries[str(item["name"])] = item
+            for eid in engines:
+                info = entries.get(eid)
+                if isinstance(info, dict):
+                    try:
+                        if int(info.get("stage", 1)) == 0:
+                            gated.add(eid)
+                    except Exception:
+                        pass
+        if gated:
+            wired = {e: w for e, w in weights.items() if e not in gated}
+            if wired:
+                # Delegate proportional redistribution to the frontier helper.
+                # Mark wired engines ACTIVE/wired so its saturated/stage-0
+                # gating does not re-gate them; floor/cap are applied locally.
+                try:
+                    from tools.asi_pillars import evolvebench_v2_frontier as _v2f
+
+                    _alloc = _v2f.governor_allocate_voi(
+                        {
+                            e: {"status": "ACTIVE", "stage": 1, "wired": True, "weight": w}
+                            for e, w in wired.items()
+                        },
+                        total_budget=float(total_budget),
+                    )
+                    if not _alloc or any(float(_alloc.get(e, 0.0)) <= 0 for e in wired):
+                        raise ValueError("empty frontier allocation")
+                    allocated = {e: float(_alloc[e]) for e in wired}
+                except Exception:
+                    total_w = sum(wired.values()) or 1.0
+                    allocated = {e: float(total_budget) * w / total_w for e, w in wired.items()}
+                # Preserve floor and <=45% cap for wired engines.
+                allocated = {e: max(floor, b) for e, b in allocated.items()}
+                cap = 0.45 * float(total_budget)
+                allocated = {e: min(b, cap) for e, b in allocated.items()}
+                result = {e: 0.0 for e in gated}
+                result.update({e: round(b, 6) for e, b in allocated.items()})
+                return result
+        total_w = sum(weights.values()) or 1.0
         allocated = {e: max(floor, float(total_budget) * w / total_w) for e, w in weights.items()}
         return {e: round(b, 6) for e, b in allocated.items()}
 
@@ -308,6 +374,24 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
         raise AssertionError(_b2)
     if state_path.exists():
         state_path.unlink()
+    # Hermetic stage-0 gating: WorldEvolve unwired -> 0.0, wired engines >0
+    _reg = state_path.parent / "EVOLVE_STAGE_REGISTRY.json"
+    _had_reg = _reg.exists()
+    _saved_reg = _reg.read_bytes() if _had_reg else None
+    try:
+        _reg.write_text(json.dumps({"engines": {"WorldEvolve": {"stage": 0}, "u": {"stage": 1}, "e": {"stage": 2}}}))
+        _g3 = EvolveGovernor(state_path)
+        _g3.state["engines"] = {"WorldEvolve": {"ewma_gain_per_s": 1.0, "last_metric": 0.5, "ceiling_status": "ACTIVE", "budget_multiplier": 1.0}, "u": {"ewma_gain_per_s": 1.0, "last_metric": 0.72, "ceiling_status": "STALLED_BELOW_CEILING", "budget_multiplier": 1.0}, "e": {"ewma_gain_per_s": 1.0, "last_metric": 0.5, "ceiling_status": "ACTIVE", "budget_multiplier": 1.0}}
+        _b3 = _g3.allocate_voi_budgets(total_budget=10.0)
+        assert _b3.get("WorldEvolve") == 0.0, _b3
+        assert _b3.get("u", 0) > 0 and _b3.get("e", 0) > 0, _b3
+    finally:
+        if _had_reg:
+            _reg.write_bytes(_saved_reg)  # type: ignore[arg-type]
+        elif _reg.exists():
+            _reg.unlink()
+        if state_path.exists():
+            state_path.unlink()
     # Unknown engine dispatch must be read-only (must not pollute gov.state['engines'])
     disp_unk = gov.decide_dispatch("unknown_engine", 7, last_metric=0.5)
     assert disp_unk["run"] is True and "unknown_engine" not in gov.state["engines"]
