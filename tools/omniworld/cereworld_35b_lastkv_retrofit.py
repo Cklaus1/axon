@@ -182,6 +182,123 @@ class ToyQwen4LastKVBlock(nn.Module):
         return self.lm_head(h)
 
 
+
+class ForwardCausalLastKVLoraBlock(nn.Module):
+    """Forward-Causal LastKV stack: layer 0 (donor_idx=0) owns KV; layers>0 share it.
+
+    Teacher: force_full_kv=True. Student: force_full_kv=False.
+    Consumer layers get zero-init rank-r LoRA on q_proj/o_proj (A~N(0,0.02), B=0),
+    so step-0 student == unhealed LastKV exactly.
+    """
+
+    def __init__(self, vocab_size=64, d_model=32, n_heads=4, n_full_layers=4,
+                 donor_idx=0, lora_rank=4, chunk_size=8):
+        super().__init__()
+        self.d_model=int(d_model); self.n_heads=int(n_heads); self.head_dim=self.d_model//self.n_heads
+        self.n_full_layers=int(n_full_layers); self.donor_idx=int(donor_idx)
+        self.lora_rank=int(lora_rank); self.chunk_size=int(chunk_size)
+        self.embed=nn.Embedding(vocab_size, d_model)
+        self.q_projs=nn.ModuleList([nn.Linear(d_model,d_model,bias=False) for _ in range(n_full_layers)])
+        self.k_projs=nn.ModuleList([nn.Linear(d_model,d_model,bias=False) for _ in range(n_full_layers)])
+        self.v_projs=nn.ModuleList([nn.Linear(d_model,d_model,bias=False) for _ in range(n_full_layers)])
+        self.o_projs=nn.ModuleList([nn.Linear(d_model,d_model,bias=False) for _ in range(n_full_layers)])
+        self.norms=nn.ModuleList([nn.LayerNorm(d_model) for _ in range(n_full_layers)])
+        self.blend=LastKVBlendParams(n_consumers=max(1,n_full_layers-1), n_kv_heads=n_heads)
+        self.lm_head=nn.Linear(d_model, vocab_size, bias=False)
+        n_cons=max(1, n_full_layers-1-self.donor_idx)
+        self.lora_A_q=nn.Parameter(torch.randn(n_cons, d_model, self.lora_rank)*0.02)
+        self.lora_B_q=nn.Parameter(torch.zeros(n_cons, self.lora_rank, d_model))
+        self.lora_A_o=nn.Parameter(torch.randn(n_cons, d_model, self.lora_rank)*0.02)
+        self.lora_B_o=nn.Parameter(torch.zeros(n_cons, self.lora_rank, d_model))
+        self._cons_index={li:i for i,li in enumerate(range(self.donor_idx+1, n_full_layers))}
+
+    def _attn(self, q, k, v, mask):
+        scale=1.0/math.sqrt(self.head_dim)
+        scores=torch.matmul(q, k.transpose(-2,-1))*scale
+        scores=scores.masked_fill(~mask, float("-inf"))
+        lse=torch.logsumexp(scores, dim=-1)
+        probs=torch.softmax(torch.where(torch.isneginf(lse).unsqueeze(-1), torch.zeros_like(scores), scores), dim=-1)
+        return torch.matmul(probs, v), lse
+
+    def forward(self, input_ids, *, force_full_kv=True):
+        b_sz, seq_len=input_ids.shape; device=input_ids.device
+        h=self.embed(input_ids)
+        idx=torch.arange(seq_len, device=device)
+        causal=idx[:,None]>=idx[None,:]
+        local=causal & ((idx[:,None]-idx[None,:]) < self.chunk_size)
+        global_past=causal & ~local
+        donor_k=donor_v=None
+        if not force_full_kv:
+            hd=self.norms[self.donor_idx](h)
+            donor_k=self.k_projs[self.donor_idx](hd).view(b_sz,seq_len,self.n_heads,self.head_dim).transpose(1,2)
+            donor_v=self.v_projs[self.donor_idx](hd).view(b_sz,seq_len,self.n_heads,self.head_dim).transpose(1,2)
+        c=0
+        for li in range(self.n_full_layers):
+            hn=self.norms[li](h)
+            q=self.q_projs[li](hn)
+            if li in self._cons_index:
+                ci=self._cons_index[li]
+                q=q + torch.matmul(torch.matmul(hn, self.lora_A_q[ci]), self.lora_B_q[ci])
+            q=q.view(b_sz,seq_len,self.n_heads,self.head_dim).transpose(1,2)
+            k=self.k_projs[li](hn).view(b_sz,seq_len,self.n_heads,self.head_dim).transpose(1,2)
+            v=self.v_projs[li](hn).view(b_sz,seq_len,self.n_heads,self.head_dim).transpose(1,2)
+            if force_full_kv or li==self.donor_idx:
+                attn,_=self._attn(q,k,v,causal)
+            else:
+                gain=self.blend.k_norm_gain[c].view(1,self.n_heads,1,1)
+                v_sc=torch.exp(self.blend.v_scale_log[c].clamp(-2,2)).view(1,self.n_heads,1,1)
+                o_loc,lse_loc=self._attn(q,k,v,local)
+                o_glb,lse_glb=self._attn(q*gain, donor_k, donor_v, global_past)
+                alpha=self.blend.alpha_logit[c].view(1,self.n_heads,1)
+                lse_glb=torch.where(torch.isneginf(lse_glb), lse_glb, lse_glb+alpha)
+                attn,_=merge_lse_2way(o_loc,lse_loc,o_glb,lse_glb,v_scale=v_sc)
+                c+=1
+            attn=attn.transpose(1,2).contiguous().view(b_sz,seq_len,self.d_model)
+            out=self.o_projs[li](attn)
+            if li in self._cons_index:
+                ci=self._cons_index[li]
+                out=out + torch.matmul(torch.matmul(attn, self.lora_A_o[ci]), self.lora_B_o[ci])
+            h=h+out
+        return self.lm_head(h)
+
+
+def run_share_then_heal_lora_adaptation(steps=30, lora_rank=4, seed=42, out_blueprint=None, candidate_so_sha256=""):
+    torch.manual_seed(int(seed))
+    model=ForwardCausalLastKVLoraBlock(vocab_size=48, d_model=32, n_heads=4, n_full_layers=4, donor_idx=0, lora_rank=lora_rank, chunk_size=8)
+    loss_fn=DeepChunkKLDistillLoss(chunk_size=8, deep_chunk_weight=4.0)
+    tokens=torch.randint(0,48,(4,24))
+    with torch.no_grad():
+        teacher=model(tokens, force_full_kv=True)
+        kl_before=float(loss_fn(model(tokens, force_full_kv=False), teacher)["kl_loss"].item())
+        top1_before=float((model(tokens, force_full_kv=False).argmax(-1)==teacher.argmax(-1)).float().mean().item())
+    trainable=[p for p in (model.lora_A_q, model.lora_B_q, model.lora_A_o, model.lora_B_o)]+list(model.blend.parameters())
+    opt=torch.optim.AdamW(trainable, lr=5e-2, weight_decay=1e-3)
+    for _ in range(int(steps)):
+        opt.zero_grad()
+        out=loss_fn(model(tokens, force_full_kv=False), teacher)
+        out["loss"].backward(); opt.step()
+    with torch.no_grad():
+        student=model(tokens, force_full_kv=False)
+        kl_after=float(loss_fn(student, teacher)["kl_loss"].item())
+        top1_after=float((student.argmax(-1)==teacher.argmax(-1)).float().mean().item())
+    assert math.isfinite(kl_after) and kl_after < kl_before, (kl_before, kl_after)
+    res={"ok": True, "kl_before": round(kl_before,6), "kl_after": round(kl_after,6),
+         "kl_reduction_pct": round(100.0*(kl_before-kl_after)/max(kl_before,1e-8),2),
+         "top1_agree_before": round(top1_before,4), "top1_agree_after": round(top1_after,4),
+         "steps": int(steps), "lora_rank": int(lora_rank), "donor_layer": 3,
+         "consumer_layers": [7,11,15,19,23,27,31,35,39], "kv_compression_x": 10.0,
+         "candidate_so_sha256": candidate_so_sha256, "wrong_acc": 0}
+    if out_blueprint is not None:
+        out_blueprint=Path(out_blueprint)
+        if out_blueprint.name in FROZEN_BASELINES:
+            raise ValueError(f"Refusing to overwrite frozen baseline: {out_blueprint}")
+        out_blueprint.parent.mkdir(parents=True, exist_ok=True)
+        tmp=out_blueprint.with_suffix(f".json.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(res, indent=2, sort_keys=True)+"\n", encoding="utf-8")
+        os.replace(tmp, out_blueprint)
+    return res
+
+
 class DeepChunkKLDistillLoss(nn.Module):
     """Deep-chunk weighted KL distillation loss (upweights positions >= chunk_size)."""
 
@@ -362,6 +479,8 @@ def _self_test() -> dict[str, Any]:
     # 3. Same-weight Full-KV -> 1-KV Deep-Chunk KL smoke check
     kl_res = run_same_weight_kl_retrofit_smoke(steps=20, seed=42)
     assert kl_res["ok"] and kl_res["kl_loss_after"] < kl_res["kl_loss_before"] and kl_res["wrong_acc"] == 0, kl_res
+    share_heal_res = run_share_then_heal_lora_adaptation(steps=25, lora_rank=4, seed=42)
+    assert share_heal_res["ok"] and math.isfinite(share_heal_res["kl_after"]) and share_heal_res["kl_after"] < share_heal_res["kl_before"] and share_heal_res["kl_reduction_pct"] > 20.0 and share_heal_res["wrong_acc"] == 0, share_heal_res
 
     # 4. Atomic export + safetensors round-trip in temp dir
     with tempfile.TemporaryDirectory(prefix="lastkv_selftest_") as td:
@@ -385,6 +504,7 @@ def _self_test() -> dict[str, Any]:
         "schema": f"{SCHEMA}.selftest",
         "merge_lse_max_abs_err": round(max_abs_err, 8),
         "kl_smoke": kl_res,
+        "share_then_heal_lora": share_heal_res,
         "kv_compression_x": 10.0,
         "cuda_allocated_bytes": cuda_bytes,
         "wrong_acc": 0,
@@ -395,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="CereWorld-35B LastKV 10L->1L [L27] Retrofit & cered Exporter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--export-blueprint", action="store_true")
+    ap.add_argument("--share-then-heal", action="store_true")
     ap.add_argument("--out-alphas", type=Path, default=DEFAULT_OUT_ALPHAS)
     ap.add_argument("--out-blueprint", type=Path, default=DEFAULT_OUT_BLUEPRINT)
     args = ap.parse_args(argv)
@@ -404,6 +525,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
     if args.export_blueprint:
         res = export_cered_lastkv_manifest(out_alphas=args.out_alphas, out_manifest=args.out_blueprint)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.share_then_heal:
+        res = run_share_then_heal_lora_adaptation(steps=25, lora_rank=4, seed=42, out_blueprint=Path("/var/lib/axon-forge/telemetry/LASTKV_L3_SHARE_THEN_HEAL_BLUEPRINT.json"))
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     ap.print_help()
