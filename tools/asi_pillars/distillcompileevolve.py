@@ -162,6 +162,13 @@ def compute_reclaimable_vram_budget(audit_data: dict[str, Any]) -> dict[str, Any
     }
 
 
+def apply_adaptive_cadence_escalation(mul: float, flat_streak: int, threshold: int = 3, max_cap: float = 8.0) -> float:
+    """Force exploration past the current basin when a flat streak exceeds `threshold`."""
+    if flat_streak > threshold and flat_streak > 0:
+        return min(max(0.0, mul) * 1.5, max_cap)
+    return max(0.0, mul)
+
+
 def run_distillcompileevolve_pillar(telemetry_dir: Path | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     audit = audit_crystallization_candidates(telemetry_dir)
@@ -180,6 +187,7 @@ def run_distillcompileevolve_pillar(telemetry_dir: Path | None = None) -> dict[s
         "audit": audit,
         "shadow_canary": promo,
         "vram_budget": budget,
+        "cadence_escalation": "applied" if audit.get("flat_streak", 0) > 3 else "idle",
     }
 
 
