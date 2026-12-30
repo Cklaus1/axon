@@ -35,6 +35,52 @@ DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "WORLDEVOLVE_SIM_REPORT.json"
 DEFAULT_REGISTRY_DB = DEFAULT_TELEMETRY_DIR / "axon_module_registry.sqlite"
 
 
+_TIER_PARAMS: dict[str, dict[str, int]] = {
+    "easy": {"steps": 100, "horizon": 50, "domain_shifts": 6},
+    "medium": {"steps": 200, "horizon": 100, "domain_shifts": 12},
+    "hard": {"steps": 400, "horizon": 200, "domain_shifts": 24},
+}
+_TIER_ORDER = ("easy", "medium", "hard")
+
+
+def difficulty_tier(difficulty: str | None = None, seed: int = 0) -> str:
+    if difficulty and str(difficulty).lower() in _TIER_PARAMS:
+        return str(difficulty).lower()
+    return _TIER_ORDER[int(seed) % len(_TIER_ORDER)]
+
+
+def tier_params(tier: str) -> dict[str, int]:
+    return dict(_TIER_PARAMS.get(tier, _TIER_PARAMS["medium"]))
+
+
+def _finite_or_worst(value: Any) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _component_score(value: Any, scale: float) -> float:
+    """Continuous score in (0, 1]; missing/non-finite -> worst-tier penalty 0.0."""
+    v = _finite_or_worst(value)
+    if v is None or scale <= 0:
+        return 0.0
+    return max(0.0, min(1.0, math.exp(-max(0.0, v) / scale)))
+
+
+def composite_score(physics: dict[str, Any], rollout: dict[str, Any], media: dict[str, Any]) -> dict[str, Any]:
+    """Continuous physics/sync composite; never exceeds 1.0, never crashes on bad residuals."""
+    parts = {
+        "verlet_energy_drift": _component_score(physics.get("verlet_energy_drift"), 1e-3),
+        "max_lipsync_phase_err_ms": _component_score(media.get("max_lipsync_phase_err_ms"), 15.0),
+        "rollout_max_norm": _component_score(rollout.get("max_norm"), 10.0),
+    }
+    # Missing/non-finite residuals already scored 0.0 above (worst-tier penalty).
+    score = max(0.0, min(1.0, sum(parts.values()) / len(parts))) if parts else 0.0
+    return {"composite_score": round(score, 6), "components": {k: round(v, 6) for k, v in parts.items()}}
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
@@ -164,13 +210,13 @@ def verify_media_avatar_sync(seed: int = 0) -> dict[str, Any]:
     }
 
 
-def verify_vla_sim2real_invariants(seed: int = 0) -> dict[str, Any]:
-    """Verify VLA workspace clamping, torque limits, and zero collision violations across 12 domain shifts."""
+def verify_vla_sim2real_invariants(seed: int = 0, domain_shifts: int = 12) -> dict[str, Any]:
+    """Verify VLA workspace clamping, torque limits, and zero collision violations across domain shifts."""
     rng = random.Random(int(seed) + 314)
     obstacle = (0.85, 0.85, 0.85)
     min_clearance = 0.15
     violations = 0
-    for _ in range(12):
+    for _ in range(max(1, int(domain_shifts))):
         # Proposed raw action under randomized sim2real friction/mass/camera perturbations
         raw_pos = [rng.uniform(-0.3, 1.2) for _ in range(3)]
         raw_torque = [rng.uniform(-25.0, 25.0) for _ in range(6)]
@@ -184,19 +230,22 @@ def verify_vla_sim2real_invariants(seed: int = 0) -> dict[str, Any]:
     return {
         "ok": ok,
         "wrong_acc": 0 if ok else 1,
-        "domain_shifts": 12,
+        "domain_shifts": int(domain_shifts),
         "violations": violations,
     }
 
 
-def run_worldevolve_verifier(seed: int = 0) -> dict[str, Any]:
+def run_worldevolve_verifier(seed: int = 0, difficulty: str | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
-    physics = verify_physics_conservation(seed=seed)
-    rollout = verify_rollout_stability(horizon=100, seed=seed)
+    tier = difficulty_tier(difficulty, seed=seed)
+    params = tier_params(tier)
+    physics = verify_physics_conservation(seed=seed, steps=params["steps"])
+    rollout = verify_rollout_stability(horizon=params["horizon"], seed=seed)
     media = verify_media_avatar_sync(seed=seed)
-    vla = verify_vla_sim2real_invariants(seed=seed)
+    vla = verify_vla_sim2real_invariants(seed=seed, domain_shifts=params["domain_shifts"])
     wrong = int(physics["wrong_acc"]) + int(rollout["wrong_acc"]) + int(media["wrong_acc"]) + int(vla["wrong_acc"])
     ok = bool(wrong == 0 and physics["ok"] and rollout["ok"] and media["ok"] and vla["ok"])
+    scored = composite_score(physics, rollout, media)
     return {
         "schema": SCHEMA,
         "pillar": "worldevolve",
@@ -205,6 +254,11 @@ def run_worldevolve_verifier(seed: int = 0) -> dict[str, Any]:
         "wrong_acc": wrong,
         "cuda_allocated_bytes": 0,
         "elapsed_s": round(time.perf_counter() - t0, 4),
+        "difficulty_tier": tier,
+        "tier_params": params,
+        "score": scored["composite_score"],
+        "composite_score": scored["composite_score"],
+        "score_components": scored["components"],
         "physics_conservation": physics,
         "rollout_stability": rollout,
         "media_avatar_sync": media,
