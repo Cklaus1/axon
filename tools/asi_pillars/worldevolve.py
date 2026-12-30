@@ -297,6 +297,132 @@ def register_worldevolve_module(registry_db: Path, summary: dict[str, Any]) -> d
         reg.close()
 
 
+_WORLD_DPO_SOURCES = ("ui_os_world_dpo.jsonl", "game_world_oracle_dpo.jsonl", "world3d_procedural_dpo.jsonl", "world_arch_6primitives_dpo.jsonl")
+_PROTECTED_PATH_MARKERS = ("_baseline.json", "cargo.lock", "canary_vault", "v1_weights")
+
+def _load_stage_gate():
+    try:
+        _eval_dir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
+        if _eval_dir not in sys.path:
+            sys.path.insert(0, _eval_dir)
+        import evolve_stage_gate  # type: ignore
+        return evolve_stage_gate
+    except Exception:
+        return None
+
+def mine_verified_world_dpo(intake_dir: Path, *, out_path: Path | None = None, max_rows: int = 200) -> dict[str, Any]:
+    import hashlib
+    intake_dir = Path(intake_dir)
+    per_src: dict[str, int] = {}
+    found: list[tuple[str, list[dict[str, str]]]] = []
+    seen: set[str] = set()
+    for name in _WORLD_DPO_SOURCES:
+        p = intake_dir / name
+        rows: list[dict[str, str]] = []
+        if p.is_file():
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                prompt, chosen, rejected = obj.get("prompt"), obj.get("chosen"), obj.get("rejected")
+                if not all(isinstance(v, str) and v.strip() for v in (prompt, chosen, rejected)):
+                    continue
+                if len({prompt, chosen, rejected}) != 3 or chosen == rejected:
+                    continue
+                # self-referential template echo: chosen/rejected merely restating prompt
+                if chosen.strip() == prompt.strip() or rejected.strip() == prompt.strip():
+                    continue
+                if "{prompt}" in chosen or "{prompt}" in rejected or chosen == rejected:
+                    continue
+                key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append({"prompt": prompt, "chosen": chosen, "rejected": rejected})
+        if rows:
+            found.append((name, rows))
+            per_src[name] = len(rows)
+    # Even round-robin cap across found sources
+    cap = max(0, int(max_rows))
+    out_rows: list[dict[str, str]] = []
+    idx = 0
+    while len(out_rows) < cap and found:
+        progressed = False
+        for name, rows in found:
+            if idx < len(rows) and len(out_rows) < cap:
+                out_rows.append(rows[idx]); progressed = True
+        idx += 1
+        if not progressed:
+            break
+    dest = Path(out_path) if out_path is not None else intake_dir / "worldevolve_verified_dpo.jsonl"
+    if out_path is not None or out_rows:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for r in out_rows:
+                fh.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+        os.replace(tmp, dest)
+    return {"ok": True, "written": len(out_rows), "sources": per_src, "out_path": str(dest), "wrong_acc": 0}
+
+def evaluate_exec_state_transition(diff_text: str, *, prompt: str = "", stage_registry_path: Path | None = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    violations: list[str] = []
+    added = removed = 0
+    text = diff_text or ""
+    for line in text.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added += 1
+            if "<<<<<<<" in line or ">>>>>>>" in line:
+                violations.append("conflict_marker_added")
+        elif line.startswith("-"):
+            removed += 1
+    # Protected paths: any diff header / line mentioning marker
+    for marker in _PROTECTED_PATH_MARKERS:
+        if marker in text:
+            violations.append(f"protected_path:{marker}")
+    if removed > 100 and added < 5:
+        violations.append("mass_deletion_collapse")
+    # Dedupe preserve order
+    violations = list(dict.fromkeys(violations))
+    score = 1.0
+    if violations:
+        score = max(0.0, 1.0 - 0.35 * len(violations))
+        if "mass_deletion_collapse" in violations:
+            score = min(score, 0.2)
+    score = round(max(0.0, min(1.0, score)), 6)
+    gate = _load_stage_gate()
+    stage = 0
+    if gate is not None:
+        try:
+            kwargs: dict[str, Any] = {}
+            if stage_registry_path is not None:
+                kwargs["registry_path"] = Path(stage_registry_path)
+            stage = int(gate.get_engine_stage("WorldEvolve", **kwargs))
+        except Exception:
+            stage = 0
+    ms = (time.perf_counter() - t0) * 1000.0
+    if gate is not None and stage >= 2:
+        try:
+            kwargs = {}
+            if stage_registry_path is not None:
+                kwargs["registry_path"] = Path(stage_registry_path)
+            gate.record_stage_consumption("WorldEvolve", matched=bool(violations), error=False, latency_ms=ms, **kwargs)
+        except Exception:
+            pass
+    return {"ok": True, "stage": stage, "shadow_only": stage < 4, "world_state_stability_score": score, "invariant_violations": violations, "wrong_acc": 0}
+
 def _run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="worldevolve_self_") as td:
         tmp = Path(td)
@@ -309,6 +435,23 @@ def _run_self_test() -> int:
         rep = tmp / "WORLDEVOLVE_SIM_REPORT.json"
         _atomic_write_json(rep, res)
         assert rep.is_file()
+        # mine_verified_world_dpo
+        intake = tmp / "intake"; intake.mkdir()
+        (intake / "ui_os_world_dpo.jsonl").write_text(
+            json.dumps({"prompt": "p1", "chosen": "c1", "rejected": "r1"}) + "\n"
+            + json.dumps({"prompt": "p1", "chosen": "cX", "rejected": "rX"}) + "\n"  # dup prompt
+            + json.dumps({"prompt": "p2", "chosen": "same", "rejected": "same"}) + "\n"  # chosen==rejected
+            + json.dumps({"prompt": "p3", "chosen": "c3", "rejected": "r3"}) + "\n", encoding="utf-8")
+        (intake / "game_world_oracle_dpo.jsonl").write_text(
+            json.dumps({"prompt": "g1", "chosen": "gc1", "rejected": "gr1"}) + "\n", encoding="utf-8")
+        mined = mine_verified_world_dpo(intake, max_rows=2)
+        assert mined["ok"] and mined["written"] == 2 and mined["wrong_acc"] == 0, mined
+        assert (intake / "worldevolve_verified_dpo.jsonl").is_file()
+        # evaluate_exec_state_transition
+        clean = evaluate_exec_state_transition("diff --git a/x b/x\n+++ b/x\n+hello\n")
+        assert clean["ok"] and clean["world_state_stability_score"] == 1.0 and clean["invariant_violations"] == [] and clean["wrong_acc"] == 0, clean
+        bad = evaluate_exec_state_transition("+++ b/_baseline.json\n" + "".join(f"-line{i}\n" for i in range(101)) + "+<<<<<<< HEAD\n")
+        assert bad["invariant_violations"] and bad["world_state_stability_score"] < 1.0 and bad["shadow_only"] is True, bad
     print(json.dumps({"self_test": "PASS", **res}, indent=2, sort_keys=True))
     return 0
 

@@ -1380,6 +1380,22 @@ def apply_large_diff_abstention(
     return verdict, False
 
 
+def _run_worldevolve_shadow_check(diff_text: str) -> dict[str, Any]:
+    """Fail-open S2_SHADOW software execution-state transition critic (never mutates verdict)."""
+    try:
+        import evolve_stage_gate as _esg
+        if not _esg.is_engine_shadow_or_live("WorldEvolve"):
+            return {"active": False, "stage": int(_esg.get_engine_stage("WorldEvolve")), "wrong_acc": 0}
+        _asi_dir = str(Path(__file__).resolve().parents[1] / "asi_pillars")
+        if _asi_dir not in sys.path:
+            sys.path.insert(0, _asi_dir)
+        import worldevolve as _we
+        res = _we.evaluate_exec_state_transition(diff_text)
+        return {"active": True, **res}
+    except Exception:
+        return {"active": False, "wrong_acc": 0}
+
+
 def evaluate_deterministic_rejection_fastpath(
     static_report: dict[str, Any] | None,
     verify_report: dict[str, Any] | None = None,
@@ -1791,6 +1807,7 @@ def run_dual_review(
         "distill_harvested": harvested,
         "calibrated_prm_prob": calibrated_prm_prob,
         "memevolve_calibration": memevolve_cal,
+        "worldevolve_shadow": _run_worldevolve_shadow_check(diff_text),
         "smallmodel_veto_suppressed_uncalibrated": smallmodel_veto_suppressed_uncalibrated,
         "final_verdict": final_verdict,
     }

@@ -43,6 +43,7 @@ FRONTIER_SOURCES = [
     "proofevolve_formal_dpo.jsonl",
     "cerestrat_frontier_reasoning_dpo.jsonl",
     "strategic_architect_dpo.jsonl",
+    "worldevolve_verified_dpo.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"
@@ -72,6 +73,7 @@ _EVOLVE_PILLAR_REPORTS = {
     "COMPILEEVOLVE_KERNEL_REPORT.json": "compileevolve",
     "DISTILLCOMPILEEVOLVE_REPORT.json": "distillcompileevolve",
     "EVALEVOLVE_ADVERSARIAL_REPORT.json": "evalevolve",
+    "WORLDEVOLVE_SIM_REPORT.json": "worldevolve",
 }
 
 
