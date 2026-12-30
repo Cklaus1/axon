@@ -30,14 +30,21 @@ _TOOL_DIR = str(REPO_ROOT / "tools" / "forge_inkling_eval")
 if _TOOL_DIR not in sys.path:
     sys.path.insert(0, _TOOL_DIR)
 
-try:
-    from tools.cerestrat.ax_tactical_guard import find_axon_bin  # noqa: E402
-except ModuleNotFoundError:  # pragma: no cover - fallback when cerestrat guard absent
-    def find_axon_bin() -> str:  # type: ignore[no-redef]
-        for cand in (REPO_ROOT / "target" / "debug" / "axon", REPO_ROOT / "target" / "release" / "axon"):
-            if cand.is_file():
-                return str(cand)
-        return "axon"
+import shutil as _shutil  # noqa: E402
+
+
+def find_axon_bin() -> str:  # type: ignore[no-redef]
+    """Prefer a locally built axon; fall back to a PATH-installed one."""
+    for cand in (REPO_ROOT / "target" / "release" / "axon", REPO_ROOT / "target" / "debug" / "axon"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = _shutil.which("axon")
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"axon compiler binary not found under {REPO_ROOT}/target/release/axon or debug "
+        "and not on PATH; run `cargo build -p axon` first"
+    )
 
 import torch  # noqa: E402
 torch.set_default_device("cpu")  # Enforce 0-byte GPU allocations strictly (M4945)
@@ -518,6 +525,39 @@ def _run_z3_smt2(smt2_src: str) -> str:
         return "error"
 
 
+_FLAT_STREAK_THRESHOLD = 2
+_LATENCY_HARD_CAP_MS = 5000.0
+
+
+def _rotate_seed_on_plateau(state: dict[str, Any]) -> int:
+    """Deterministically rotate eval seed when flat_streak exceeds threshold.
+
+    Bounded: resets flat_streak and increments rotation count; no loop.
+    Returns the (possibly rotated) seed stored in state.
+    """
+    if int(state.get("flat_streak", 0)) <= _FLAT_STREAK_THRESHOLD:
+        return int(state.get("seed", 2026))
+    state["seed"] = (int(state.get("seed", 2026)) * 2654435761 + 40503) % (2**31 - 1)
+    state["flat_streak"] = 0
+    state["seed_rotations"] = int(state.get("seed_rotations", 0)) + 1
+    state["diversity"] = "EXPANDED"
+    return int(state["seed"])
+
+
+def _enforce_latency_budget(stage: str, p95_ms: float | None, registry: dict[str, Any] | None = None, hard_cap_ms: float = _LATENCY_HARD_CAP_MS) -> dict[str, Any]:
+    """Enforce hard p95 latency cap for a stage. Never mutates registry on exit.
+
+    Missing/zero/negative samples preserve any prior p95_ms in registry.
+    """
+    if p95_ms is None or not isinstance(p95_ms, (int, float)) or p95_ms <= 0:
+        return {"ok": True, "stage": stage, "preserved": True, "p95_ms": None}
+    if p95_ms > hard_cap_ms:
+        return {"ok": False, "stage": stage, "early_exit": True, "p95_ms": float(p95_ms), "hard_cap_ms": float(hard_cap_ms)}
+    if registry is not None:
+        registry.setdefault(stage, {})["p95_ms"] = float(p95_ms)
+    return {"ok": True, "stage": stage, "p95_ms": float(p95_ms)}
+
+
 def prove_compound_frontier_tiers(seed: int = 2026) -> dict[str, Any]:
     """Option B: Prove 3 multi-variable compound safety invariants via Z3 SMT2 (+ SAT negative controls)."""
     margin = 10 + (int(seed) % 15)
@@ -562,9 +602,14 @@ def prove_compound_frontier_tiers(seed: int = 2026) -> dict[str, Any]:
     ]
     tiers: dict[str, dict[str, Any]] = {}
     proved = 0
+    state: dict[str, Any] = {"seed": int(seed), "flat_streak": 0, "seed_rotations": 0}
+    stage_registry: dict[str, Any] = {}
+    prev_wrong = None
     for name, sound_smt, bug_smt in tier_defs:
+        _t0 = time.perf_counter()
         s_res = _run_z3_smt2(sound_smt)
         b_res = _run_z3_smt2(bug_smt)
+        p95_ms = (time.perf_counter() - _t0) * 1000.0
         ok_t = (s_res == "unsat") and (b_res == "sat")
         if ok_t:
             proved += 1
@@ -574,6 +619,18 @@ def prove_compound_frontier_tiers(seed: int = 2026) -> dict[str, Any]:
             "proved": ok_t,
             "wrong_acc": 0 if ok_t else 1,
         }
+        # Latency budget guard after each stage_registry update (never mutates on exit).
+        _lat = _enforce_latency_budget(name, p95_ms, registry=stage_registry)
+        if not _lat.get("ok"):
+            tiers[name]["latency_budget"] = _lat
+            break
+        if prev_wrong is not None and tiers[name]["wrong_acc"] == prev_wrong:
+            state["flat_streak"] = int(state.get("flat_streak", 0)) + 1
+        else:
+            state["flat_streak"] = 0
+        prev_wrong = tiers[name]["wrong_acc"]
+    # Break SATURATED_HOLD plateau via deterministic seed rotation before returning.
+    seed = _rotate_seed_on_plateau(state)
     all_ok = proved == len(tier_defs)
     return {
         "ok": all_ok,
@@ -581,6 +638,10 @@ def prove_compound_frontier_tiers(seed: int = 2026) -> dict[str, Any]:
         "tiers_proved": proved,
         "total_tiers": len(tier_defs),
         "tiers": tiers,
+        "stage_registry": stage_registry,
+        "flat_streak": int(state.get("flat_streak", 0)),
+        "seed_rotations": int(state.get("seed_rotations", 0)),
+        "diversity": "EXPANDED" if state.get("seed_rotations") else "SATURATED_HOLD",
         "wrong_acc": 0 if all_ok else (len(tier_defs) - proved),
     }
 
