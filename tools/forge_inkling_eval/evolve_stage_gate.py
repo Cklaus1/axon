@@ -357,6 +357,35 @@ def backfill_s4_counters(registry_path: Path = DEFAULT_REGISTRY_PATH) -> dict:
     return {"ok": True, "updated": updated, "count": len(updated), "wrong_acc": 0}
 
 
+FRONTIER_MUTATE = "FRONTIER_MUTATE"
+ZERO_CONSUMPTION_REANCHOR_EPOCHS = 3
+
+
+def evaluate_stage_gate(engine: str, entry: dict, *, mode: str = "STABLE",
+                        cadence_multiplier: float = 1.0,
+                        budget_multiplier: float = 1.0,
+                        epochs: int | None = None) -> dict:
+    """Live stage-gate decision: zero-consumption re-anchor + FRONTIER_MUTATE cadence clamp.
+
+    No-op when matched/consumed > 0 or epochs < N. Clamp only in FRONTIER_MUTATE
+    with budget >= 1.5, raising cadence to >= 0.5 (never lowering/raising otherwise).
+    """
+    matched_total = int(entry.get("matched_total", 0)) if isinstance(entry, dict) else 0
+    consumed_total = int(entry.get("consumed_total", 0)) if isinstance(entry, dict) else 0
+    n_epochs = int(entry.get("epochs", 0)) if epochs is None and isinstance(entry, dict) else int(epochs or 0)
+    re_anchored = matched_total == 0 and consumed_total == 0 and n_epochs >= ZERO_CONSUMPTION_REANCHOR_EPOCHS
+    if mode == FRONTIER_MUTATE and budget_multiplier >= 1.5:
+        cadence_multiplier = max(cadence_multiplier, 0.5)
+    return {
+        "engine": engine, "matched_total": matched_total, "consumed_total": consumed_total,
+        "epochs": 0 if re_anchored else n_epochs,
+        "anchor_epoch": 0 if re_anchored else n_epochs,
+        "re_anchored": re_anchored, "mode": mode,
+        "cadence_multiplier": cadence_multiplier, "budget_multiplier": budget_multiplier,
+        "wrong_acc": 0,
+    }
+
+
 def compute_stage_weighted_wiring(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -380,6 +409,7 @@ def compute_stage_weighted_wiring(
     unwired: list[str] = []
     signal_only: list[str] = []
     total_weight = 0.0
+    gates: dict[str, dict] = {}
     for name, entry in reg["engines"].items():
         if not isinstance(entry, dict):
             continue
@@ -394,6 +424,7 @@ def compute_stage_weighted_wiring(
             unwired.append(name)
         elif stage == 1:
             signal_only.append(name)
+        gates[name] = evaluate_stage_gate(name, entry)
     n = len(engines)
     pct = round(100.0 * total_weight / n, 2) if n else 0.0
     return {
@@ -403,6 +434,7 @@ def compute_stage_weighted_wiring(
         "stage_counts": {str(k): v for k, v in stage_counts.items()},
         "unwired": unwired,
         "signal_only": signal_only,
+        "gates": gates,
         "wrong_acc": 0,
     }
 
@@ -568,7 +600,22 @@ def _self_test() -> None:
         assert after["ArchEvolve"]["consumed_total"] == 0 and after["ArchEvolve"]["p95_ms"] == 0.0
         assert after["MoMEvolve"]["consumed_total"] == 7 and after["MoMEvolve"]["p95_ms"] == 3.5, after["MoMEvolve"]
         assert backfill_s4_counters(reg)["count"] == 0
-    print("self_test: PASS (12/12)")
+        # 13. evaluate_stage_gate: zero-consumption re-anchor + FRONTIER_MUTATE cadence clamp
+        g = evaluate_stage_gate("E", {"matched_total": 0, "consumed_total": 0, "epochs": 3})
+        assert g["re_anchored"] and g["epochs"] == 0 and g["anchor_epoch"] == 0, g
+        g = evaluate_stage_gate("E", {"matched_total": 0, "consumed_total": 0, "epochs": 2})
+        assert not g["re_anchored"] and g["epochs"] == 2, g
+        g = evaluate_stage_gate("E", {"matched_total": 1, "consumed_total": 0, "epochs": 9})
+        assert not g["re_anchored"] and g["epochs"] == 9, g
+        g = evaluate_stage_gate("E", {}, mode=FRONTIER_MUTATE, cadence_multiplier=0.2, budget_multiplier=1.5)
+        assert g["cadence_multiplier"] == 0.5, g
+        g = evaluate_stage_gate("E", {}, mode=FRONTIER_MUTATE, cadence_multiplier=0.9, budget_multiplier=2.0)
+        assert g["cadence_multiplier"] == 0.9, g
+        g = evaluate_stage_gate("E", {}, mode=FRONTIER_MUTATE, cadence_multiplier=0.2, budget_multiplier=1.4)
+        assert g["cadence_multiplier"] == 0.2, g
+        g = evaluate_stage_gate("E", {}, mode="STABLE", cadence_multiplier=0.2, budget_multiplier=2.0)
+        assert g["cadence_multiplier"] == 0.2, g
+    print("self_test: PASS (13/13)")
 
 
 def main() -> None:
