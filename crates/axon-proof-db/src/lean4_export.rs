@@ -6,8 +6,8 @@
 //! inside Layer-0 `axon-proof-kernel`.
 
 use axon_proof_kernel::{
-    BigNat, BinderInfo, CheckVerdict, Decl, KernelEnv, LevelId, ProofCertificate,
-    ReducibilityHint, TermId,
+    BigNat, BinderInfo, CheckVerdict, CtorInfo, Decl, IndInfo, KernelEnv, LevelId, ProofCertificate,
+    RecInfo, RecRule, ReducibilityHint, TermId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,10 +50,138 @@ pub fn import_lean4_export(
         if toks.len() == 1 && toks[0].contains('.') && toks[0].chars().all(|c| c.is_ascii_digit() || c == '.') {
             continue;
         }
-
-        // Declaration lines start with `#AX`, `#DEF`, `#THM`, `#QUOT`, `#IND`
+        // Declaration lines start with `#AX`, `#DEF`, `#THM`, `#IND`, `#CTOR`, `#REC`, `#QUOT`
         if toks[0].starts_with('#') {
             match toks[0] {
+                "#IND" => {
+                    // #IND <name_id> <type_id> <num_params> <num_indices> <is_rec_0_1> <num_ctors> <ctor_name_ids...> [level_param_name_ids...]
+                    if toks.len() < 7 {
+                        report.errors.push(format!("line {}: malformed #IND", line_no + 1));
+                        continue;
+                    }
+                    let (Some(name), Some(ty)) = (
+                        toks[1].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned(),
+                        toks[2].parse::<u64>().ok().and_then(|x| exprs.get(&x)).copied(),
+                    ) else {
+                        report.errors.push(format!("line {}: unknown name/type in #IND", line_no + 1));
+                        continue;
+                    };
+                    let Ok(num_params) = toks[3].parse::<u16>() else { continue };
+                    let Ok(num_indices) = toks[4].parse::<u16>() else { continue };
+                    let Ok(is_rec_u8) = toks[5].parse::<u8>() else { continue };
+                    let Ok(num_ctors) = toks[6].parse::<u16>() else { continue };
+                    if 7 + num_ctors as usize > toks.len() {
+                        report.errors.push(format!("line {}: truncated ctors in #IND {name}", line_no + 1));
+                        continue;
+                    }
+                    let ctors = toks[7..7 + num_ctors as usize]
+                        .iter()
+                        .filter_map(|t| t.parse::<u64>().ok().and_then(|x| names.get(&x)).cloned())
+                        .collect();
+                    let level_params = parse_level_params(&toks[(7 + num_ctors as usize)..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Inductive(IndInfo {
+                            name,
+                            level_params,
+                            num_params,
+                            num_indices,
+                            ty,
+                            ctors,
+                            is_rec: is_rec_u8 != 0,
+                        }),
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
+                "#CTOR" => {
+                    // #CTOR <name_id> <ind_name_id> <type_id> <ctor_idx> <num_params> <num_fields> [level_param_name_ids...]
+                    if toks.len() < 7 {
+                        report.errors.push(format!("line {}: malformed #CTOR", line_no + 1));
+                        continue;
+                    }
+                    let (Some(name), Some(ind_name), Some(ty)) = (
+                        toks[1].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned(),
+                        toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned(),
+                        toks[3].parse::<u64>().ok().and_then(|x| exprs.get(&x)).copied(),
+                    ) else {
+                        report.errors.push(format!("line {}: unknown name/type in #CTOR", line_no + 1));
+                        continue;
+                    };
+                    let Ok(ctor_idx) = toks[4].parse::<u16>() else { continue };
+                    let Ok(num_params) = toks[5].parse::<u16>() else { continue };
+                    let Ok(num_fields) = toks[6].parse::<u16>() else { continue };
+                    let level_params = parse_level_params(&toks[7..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Constructor(CtorInfo {
+                            name,
+                            ind_name,
+                            ctor_idx,
+                            num_params,
+                            num_fields,
+                            level_params,
+                            ty,
+                        }),
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
+                "#REC" => {
+                    // #REC <name_id> <ind_name_id> <type_id> <num_params> <num_indices> <num_motives> <num_minors> <num_rules>
+                    //      [<rule_ctor_name_id> <rule_num_fields> <rule_rhs_expr_id>]... [level_param_name_ids...]
+                    if toks.len() < 9 {
+                        report.errors.push(format!("line {}: malformed #REC", line_no + 1));
+                        continue;
+                    }
+                    let (Some(name), Some(ind_name), Some(ty)) = (
+                        toks[1].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned(),
+                        toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned(),
+                        toks[3].parse::<u64>().ok().and_then(|x| exprs.get(&x)).copied(),
+                    ) else {
+                        report.errors.push(format!("line {}: unknown name/type in #REC", line_no + 1));
+                        continue;
+                    };
+                    let Ok(num_params) = toks[4].parse::<u16>() else { continue };
+                    let Ok(num_indices) = toks[5].parse::<u16>() else { continue };
+                    let Ok(num_motives) = toks[6].parse::<u16>() else { continue };
+                    let Ok(num_minors) = toks[7].parse::<u16>() else { continue };
+                    let Ok(num_rules) = toks[8].parse::<u16>() else { continue };
+                    let base: usize = 9;
+                    if base + num_rules as usize * 3 > toks.len() {
+                        report.errors.push(format!("line {}: truncated rules in #REC {name}", line_no + 1));
+                        continue;
+                    }
+                    let mut rules = Vec::with_capacity(num_rules as usize);
+                    for r in 0..num_rules as usize {
+                        let o = base + r * 3;
+                        let Some(ctor) = toks[o].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned() else {
+                            continue;
+                        };
+                        let Ok(num_fields) = toks[o + 1].parse::<u16>() else { continue };
+                        let Some(&rhs) = toks[o + 2].parse::<u64>().ok().and_then(|x| exprs.get(&x)) else {
+                            continue;
+                        };
+                        rules.push(RecRule { ctor_name: ctor, num_fields, rhs });
+                    }
+                    let level_params = parse_level_params(&toks[(base + num_rules as usize * 3)..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Recursor(RecInfo {
+                            name,
+                            ind_name,
+                            level_params,
+                            num_params,
+                            num_indices,
+                            num_motives,
+                            num_minors,
+                            ty,
+                            rules,
+                        }),
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
                 "#AX" => {
                     // #AX <name_id> <type_id> [level_param_name_ids...]
                     if toks.len() < 3 {

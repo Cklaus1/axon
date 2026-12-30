@@ -208,13 +208,55 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
     set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #EV 0" }
     return id
 
+def isAuxCompilerDecl (n : Name) : Bool :=
+  match n with
+  | .str _ s =>
+    s == "casesOn" || s == "recOn" || s == "noConfusion" || s == "noConfusionType" ||
+    s == "brecOn" || s == "below" || s == "binductionOn" || s == "sizeOf_spec" ||
+    s == "ctorIdx" || s == "ctorElim" || s == "ctorElimType" || s == "toCtorIdx" ||
+    s == "elim" || s == "inj" || s == "injEq" || s.startsWith "match_" || s.startsWith "_cstage" || s.startsWith "_sizeOf"
+  | _ => false
+
+def declPhase (ci : ConstantInfo) : Nat :=
+  match ci with
+  | .inductInfo _ => 0
+  | .ctorInfo _ => 1
+  | .recInfo _ => 2
+  | .defnInfo _ => 3
+  | .thmInfo _ => 4
+  | _ => 5
+
 def exportDecl (env : Kernel.Environment) (name : Name) : ExportM Bool := do
+  if isAuxCompilerDecl name then return false
   let some ci := env.find? name | return false
   let nid ← exportName name
   let tid ← exportExpr ci.type
   let lpIds ← ci.levelParams.mapM exportName
   let lpStr := if lpIds.isEmpty then "" else " " ++ String.intercalate " " (lpIds.map toString)
   match ci with
+  | .inductInfo ii =>
+    let ctorIds ← ii.ctors.mapM exportName
+    let ctorStr := if ctorIds.isEmpty then "" else " " ++ String.intercalate " " (ctorIds.map toString)
+    let isRecInt := if ii.isRec then 1 else 0
+    let st ← get
+    set { st with lines := st.lines.push s!"#IND {nid} {tid} {ii.numParams} {ii.numIndices} {isRecInt} {ctorIds.length}{ctorStr}{lpStr}" }
+    return true
+  | .ctorInfo ctor =>
+    let indId ← exportName ctor.induct
+    let st ← get
+    set { st with lines := st.lines.push s!"#CTOR {nid} {indId} {tid} {ctor.cidx} {ctor.numParams} {ctor.numFields}{lpStr}" }
+    return true
+  | .recInfo ri =>
+    let indId ← exportName ri.getMajorInduct
+    let mut ruleParts : Array String := #[]
+    for rule in ri.rules do
+      let cid ← exportName rule.ctor
+      let rid ← exportExpr rule.rhs
+      ruleParts := ruleParts.push s!"{cid} {rule.nfields} {rid}"
+    let rulesStr := if ruleParts.isEmpty then "" else " " ++ String.intercalate " " ruleParts.toList
+    let st ← get
+    set { st with lines := st.lines.push s!"#REC {nid} {indId} {tid} {ri.numParams} {ri.numIndices} {ri.numMotives} {ri.numMinors} {ri.rules.length}{rulesStr}{lpStr}" }
+    return true
   | .thmInfo ti =>
     let vid ← exportExpr ti.value
     let st ← get
@@ -250,12 +292,14 @@ unsafe def main (args : List String) : IO UInt32 := do
       return 3
     let finalEnv := st.commandState.env.checked.get
     let t1 ← IO.monoMsNow
-    let mut newNames : Array Name := #[]
-    for (n, _) in finalEnv.constants.map₂.toList do
-      if !baseEnv.contains n then
-        newNames := newNames.push n
+    let mut newNames : Array (Nat × Name) := #[]
+    for (n, ci) in finalEnv.constants.map₂.toList do
+      if !baseEnv.contains n && !isAuxCompilerDecl n then
+        newNames := newNames.push (declPhase ci, n)
+    -- Emit in strict topological phase order: Inductives (0) -> Ctors (1) -> Recs (2) -> Defs (3) -> Thms (4)
+    let ordered := newNames.qsort (fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.toString < b.2.toString))
     let (_, expSt) ← (do
-      for n in newNames do
+      for (_, n) in ordered do
         let _ ← exportDecl finalEnv n
     ).run {}
     IO.FS.writeFile outExportFile (String.intercalate "\n" expSt.lines.toList ++ "\n")
@@ -287,6 +331,40 @@ theorem form_leaf_nat_div_1 : Eq (Nat.div 2026 97) 20 := Eq.refl 20
 theorem form_leaf_true_intro : True := True.intro
 theorem form_leaf_bool_refl (b : Bool) : Eq b b := Eq.refl b
 theorem form_leaf_eq_poly_refl.{u} (α : Sort u) (x : α) : Eq x x := Eq.refl x
+
+-- Inductive ForMathlib-style leaf types + constructors + recursors + iota-reduced theorems!
+inductive MyBool : Type where
+  | ff : MyBool
+  | tt : MyBool
+
+noncomputable def myBoolNot (b : MyBool) : MyBool :=
+  MyBool.rec (motive := fun _ => MyBool) MyBool.tt MyBool.ff b
+
+theorem form_leaf_mybool_not_ff : Eq (myBoolNot MyBool.ff) MyBool.tt := Eq.refl MyBool.tt
+theorem form_leaf_mybool_not_tt : Eq (myBoolNot MyBool.tt) MyBool.ff := Eq.refl MyBool.ff
+theorem form_leaf_mybool_not_not_ff : Eq (myBoolNot (myBoolNot MyBool.ff)) MyBool.ff := Eq.refl MyBool.ff
+theorem form_leaf_mybool_not_not_tt : Eq (myBoolNot (myBoolNot MyBool.tt)) MyBool.tt := Eq.refl MyBool.tt
+
+inductive MyOption.{u} (α : Type u) : Type u where
+  | none : MyOption α
+  | some (val : α) : MyOption α
+
+noncomputable def myOptionGetD.{u} (α : Type u) (d : α) (o : MyOption α) : α :=
+  MyOption.rec (motive := fun _ => α) d (fun v => v) o
+
+theorem form_leaf_myopt_none_getd.{u} (α : Type u) (d : α) :
+    Eq (myOptionGetD α d (MyOption.none)) d := Eq.refl d
+theorem form_leaf_myopt_some_getd.{u} (α : Type u) (d : α) (x : α) :
+    Eq (myOptionGetD α d (MyOption.some x)) x := Eq.refl x
+
+inductive MyPair.{u, v} (α : Type u) (β : Type v) : Type (max u v) where
+  | mk (fst : α) (snd : β) : MyPair α β
+
+noncomputable def myPairSwap.{u, v} (α : Type u) (β : Type v) (p : MyPair α β) : MyPair β α :=
+  MyPair.rec (motive := fun _ => MyPair β α) (fun a b => MyPair.mk b a) p
+
+theorem form_leaf_mypair_swap_swap.{u, v} (α : Type u) (β : Type v) (a : α) (b : β) :
+    Eq (myPairSwap β α (myPairSwap α β (MyPair.mk a b))) (MyPair.mk a b) := Eq.refl (MyPair.mk a b)
 """
 
 
@@ -428,16 +506,38 @@ def run_dual_kernel_replay_benchmark(
         bad2_json = json.loads(r_bad2.stdout) if r_bad2.stdout.strip().startswith("{") else {}
         ill_typed_rejected = (r_bad2.returncode != 0) and int(bad2_json.get("failed_decls", 0)) >= 1
 
+        # 4c. Adversarial P-I5 strict positivity control: `Bad.mk : (Bad -> Prop) -> Bad` MUST fail!
+        bad_pos = tdir / "bad_positivity.lean4export"
+        bad_pos.write_text(
+            "0.1.3\n"
+            "1 #NS 0 Bad\n2 #NS 1 mk\n3 #NS 0 f\n4 #NS 0 b\n"
+            "1 #US 0\n"
+            "1 #ES 0\n2 #ES 1\n3 #EC 1\n4 #EP #BD 4 3 1\n5 #EP #BD 3 4 3\n"
+            "#IND 1 2 0 0 1 1 2\n"
+            "#CTOR 2 1 5 0 0 1\n",
+            encoding="utf-8",
+        )
+        r_bad3 = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(bad_pos)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        bad3_json = json.loads(r_bad3.stdout) if r_bad3.stdout.strip().startswith("{") else {}
+        non_positive_rejected = (r_bad3.returncode != 0) and int(bad3_json.get("failed_decls", 0)) >= 1
+
         rust_ms = float(rust_rep.get("wall_ms", 0.0))
         speedup_vs_lean4_wall = round(lean4_wall_ms / max(rust_ms, 0.001), 1)
         speedup_vs_lean4_internal = (
             round(lean4_internal_ms / max(rust_ms, 0.001), 1) if lean4_internal_ms > 0 else speedup_vs_lean4_wall
         )
         ok = (
-            int(rust_rep.get("proved_decls", 0)) >= 15
+            int(rust_rep.get("proved_decls", 0)) >= 30
             and int(rust_rep.get("wrong_acc", 1)) == 0
             and sorry_rejected
             and ill_typed_rejected
+            and non_positive_rejected
         )
         return {
             "schema": SCHEMA,
@@ -453,6 +553,7 @@ def run_dual_kernel_replay_benchmark(
             "speedup_rust_vs_lean4_internal_x": speedup_vs_lean4_internal,
             "adversarial_sorry_rejected": sorry_rejected,
             "adversarial_ill_typed_rejected": ill_typed_rejected,
+            "adversarial_non_positive_rejected": non_positive_rejected,
             "wrong_acc": 0 if ok else 1,
         }
 

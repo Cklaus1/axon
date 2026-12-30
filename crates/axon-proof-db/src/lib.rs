@@ -105,6 +105,104 @@ mod tests {
     }
 
     #[test]
+    fn lean4_export_importer_roundtrips_inductive_ctor_and_rec() {
+        // 1. Valid inductive `MyBool : Type` with ctors `MyBool.ff`, `MyBool.tt`, recursor `MyBool.rec`,
+        //    and an iota-reduced theorem `Eq MyBool (MyBool.rec (fun _ => MyBool) MyBool.tt MyBool.ff MyBool.ff) MyBool.tt`.
+        let mut env = KernelEnv::new();
+        env.init_primitives();
+        let valid_export = "\
+0.1.3
+1 #NS 0 MyBool
+2 #NS 1 ff
+3 #NS 1 tt
+4 #NS 1 rec
+5 #NS 0 motive
+6 #NS 0 hff
+7 #NS 0 htt
+8 #NS 0 t
+9 #NS 0 u
+10 #NS 0 Eq
+11 #NS 10 refl
+12 #NS 0 mybool_iota_thm
+1 #US 0
+2 #UP 9
+1 #ES 1
+2 #EC 1
+3 #EC 2
+4 #EC 3
+5 #ES 2
+6 #EP #BD 8 2 5
+7 #EA 6 3
+8 #EA 6 4
+9 #EV 0
+10 #EV 1
+11 #EV 2
+12 #EV 3
+13 #EA 9 3
+14 #EA 10 4
+15 #EA 12 9
+16 #EP #BD 8 2 15
+17 #EP #BD 7 14 16
+18 #EP #BD 6 13 17
+19 #EP #BD 5 6 18
+20 #EL #BD 7 14 10
+21 #EL #BD 6 13 20
+22 #EL #BD 5 6 21
+23 #EL #BD 7 14 9
+24 #EL #BD 6 13 23
+25 #EL #BD 5 6 24
+26 #EC 4 1
+27 #EL #BD 8 2 2
+28 #EA 26 27
+29 #EA 28 4
+30 #EA 29 3
+31 #EA 30 3
+32 #EC 10 1
+33 #EA 32 2
+34 #EA 33 31
+35 #EA 34 4
+36 #EC 11 1
+37 #EA 36 2
+38 #EA 37 4
+#IND 1 1 0 0 0 2 2 3
+#CTOR 2 1 2 0 0 0
+#CTOR 3 1 2 1 0 0
+#REC 4 1 19 0 0 1 2 2 2 0 22 3 0 25 9
+#THM 12 35 38
+";
+        let rep = import_lean4_export(&mut env, valid_export, 50_000);
+        assert_eq!(rep.parsed_decls, 5, "errors: {:?}", rep.errors);
+        assert_eq!(rep.proved_decls, 5, "errors: {:?}", rep.errors);
+        assert_eq!(rep.failed_decls, 0, "errors: {:?}", rep.errors);
+
+        // 2. Non-strictly-positive inductive `Bad : Type` with `Bad.mk : (Bad -> Prop) -> Bad` MUST fail P-I5!
+        let mut env_bad = KernelEnv::new();
+        env_bad.init_primitives();
+        let bad_export = "\
+0.1.3
+1 #NS 0 Bad
+2 #NS 1 mk
+3 #NS 0 f
+4 #NS 0 b
+1 #US 0
+1 #ES 0
+2 #ES 1
+3 #EC 1
+4 #EP #BD 4 3 1
+5 #EP #BD 3 4 3
+#IND 1 2 0 0 1 1 2
+#CTOR 2 1 5 0 0 1
+";
+        let rep_bad = import_lean4_export(&mut env_bad, bad_export, 50_000);
+        assert_eq!(rep_bad.parsed_decls, 2);
+        assert_eq!(rep_bad.failed_decls, 1, "expected PositivityError: {:?}", rep_bad.certificates);
+        assert_eq!(
+            rep_bad.certificates.last().map(|c| c.verdict),
+            Some(axon_proof_kernel::CheckVerdict::PositivityError)
+        );
+    }
+
+    #[test]
     fn hybrid_premise_retriever_ranks_relevant_theorems() {
         let db = build_core_mathdb();
         let idx = PremiseIndex::build(&db);
