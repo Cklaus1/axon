@@ -38,6 +38,10 @@ FRONTIER_SOURCES = [
     "cerestrat_llm_dpo.jsonl",
     "cerestrat_evalevolve_dpo.jsonl",
     "cerestrat_mined_dpo.jsonl",
+    "dataevolve_pillar_synced_dpo.jsonl",
+    "memevolve_epistemic_dpo.jsonl",
+    "proofevolve_formal_dpo.jsonl",
+    "cerestrat_frontier_reasoning_dpo.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"
@@ -115,7 +119,15 @@ def _read_valid_dpo_rows_with_source(
                 continue
             if not isinstance(r, dict):
                 continue
-            p, c, j = (str(r.get(k) or "") for k in ("prompt", "chosen", "rejected"))
+            p = "" if r.get("prompt") is None else str(r.get("prompt"))
+            c = "" if r.get("chosen") is None else str(r.get("chosen"))
+            j = "" if r.get("rejected") is None else str(r.get("rejected"))
+            if not p and r.get("observation") is not None:
+                parts = [f"Domain: {r.get('domain', 'unknown')}",
+                         f"Observation: {json.dumps(r['observation'], sort_keys=True, ensure_ascii=False)}"]
+                if r.get("rationale"):
+                    parts.append(f"Rationale: {r['rationale']}")
+                p = "\n".join(parts)
             if not p or not c or not j or c == j:
                 continue
             out.append((src.name, {"prompt": p, "chosen": c, "rejected": j}))
@@ -373,6 +385,15 @@ def self_test() -> bool:
         assert "cerestrat_evalevolve_dpo.jsonl" in FRONTIER_SOURCES
         assert "cerestrat_llm_dpo.jsonl" in FRONTIER_SOURCES
         assert "cerestrat_mined_dpo.jsonl" in FRONTIER_SOURCES
+        for _new_src in ("dataevolve_pillar_synced_dpo.jsonl", "memevolve_epistemic_dpo.jsonl", "proofevolve_formal_dpo.jsonl", "cerestrat_frontier_reasoning_dpo.jsonl"):
+            assert _new_src in FRONTIER_SOURCES, _new_src
+        # Observation-schema fallback + falsy chosen=0 preservation (cerestrat_evalevolve_dpo.jsonl format)
+        obs_p = write("obs.jsonl", [
+            {"domain": "multiagent_ops", "observation": {"loads": [9, 9]}, "rationale": "defend", "chosen": 0, "rejected": 1},
+            {"domain": "chess", "observation": {"fen": "6k1/8/8/8/8/8/8/3R2K1"}, "chosen": "d1d8", "rejected": "e1e8"},
+        ])
+        obs_rows = _read_valid_dpo_rows([obs_p])
+        assert len(obs_rows) == 2 and obs_rows[0]["chosen"] == "0" and "multiagent_ops" in obs_rows[0]["prompt"], obs_rows
         assert _read_evolve_pillar_signals(d) == {}
         (d / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0}), encoding="utf-8")
         (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text(json.dumps({"ok": False, "wrong_acc": 0}), encoding="utf-8")
@@ -395,6 +416,16 @@ def run_live(max_total: int = 4000) -> int:
     rep["dataevolve_curriculum"] = _read_dataevolve_curriculum_hint(OUT_REPORT.parent)
     rep["evolve_pillar_signals"] = _read_evolve_pillar_signals(OUT_REPORT.parent)
     _atomic_write_json(OUT_REPORT, rep)
+    try:
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from evolve_stage_gate import record_stage_consumption
+        record_stage_consumption("DataEvolve", matched=bool(rep["dataevolve_curriculum"].get("loaded")))
+        for _eng, _src_name in (("ProofEvolve", "proofevolve_formal_dpo.jsonl"), ("MemEvolve", "memevolve_epistemic_dpo.jsonl"), ("EvalEvolve", "cerestrat_evalevolve_dpo.jsonl")):
+            if int(rep.get("frontier_source_counts", {}).get(_src_name, 0)) > 0:
+                record_stage_consumption(_eng, matched=True)
+    except Exception:
+        pass
     print(json.dumps(rep, ensure_ascii=False))
     return 0 if (rep["ok"] and rep["wrong_acc"] == 0) else 1
 
