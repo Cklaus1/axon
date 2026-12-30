@@ -493,6 +493,32 @@ def detect_sentinel_coverage_gaps(
     return out
 
 
+def detect_frontier_cadence_budget_inversion(telemetry_dir: Path, *, min_epochs: int = 10, max_cadence: float = 0.5, min_budget: float = 1.5) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    findings: list[dict[str, Any]] = []
+    gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+    for name, e in _engines(gov).items():
+        if not isinstance(e, dict):
+            continue
+        try:
+            epochs = float(e.get("epochs", 0) or 0)
+            cad = float(e.get("cadence_multiplier", 1.0) if e.get("cadence_multiplier") is not None else 1.0)
+            bud = float(e.get("budget_multiplier", 1.0) if e.get("budget_multiplier") is not None else 1.0)
+        except (TypeError, ValueError):
+            continue
+        if (str(e.get("mode", "")).upper() == "FRONTIER_MUTATE"
+            and str(e.get("ceiling_status", "")).upper() == "STALLED_BELOW_CEILING"
+            and epochs >= min_epochs and cad <= max_cadence and bud >= min_budget):
+            findings.append(_finding("frontier_cadence_budget_inversion", "HIGH", name,
+                f"FRONTIER_MUTATE/STALLED_BELOW_CEILING epochs={epochs:g} cadence_multiplier={cad:g}<= {max_cadence} budget_multiplier={bud:g}>= {min_budget}"))
+    reg = _load_json(td / "EVOLVE_STAGE_REGISTRY.json")
+    for name, e in _engines(reg).items():
+        if isinstance(e, dict) and e.get("stage") == 4 and ("consumed_total" not in e or "error_total" not in e):
+            missing = [k for k in ("consumed_total", "error_total") if k not in e]
+            findings.append(_finding("frontier_cadence_budget_inversion", "HIGH", name, f"S4 engine missing counters: {missing}"))
+    return findings
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -511,6 +537,7 @@ def run_all_proactive_sentinels(
     findings += detect_negative_marginal_ate(td)
     findings += detect_governor_compute_roi_waste(td)
     findings += detect_sentinel_coverage_gaps(td, now_ts=now_ts)
+    findings += detect_frontier_cadence_budget_inversion(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -606,6 +633,16 @@ def _self_test() -> dict[str, Any]:
         f8 = detect_sentinel_coverage_gaps(td, max_gap_h=48.0, known_sentinels={"known_rc"}, now_ts=1000.0 + 50 * 3600.0)
         assert len(f8) == 1 and f8[0]["root_cause"] == "sentinel_coverage_gap", f8
 
+        # 10. Frontier cadence/budget inversion + S4 missing counters
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {
+            "BadFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 0.4, "budget_multiplier": 2.0},
+            "OkFrontier": {"mode": "FRONTIER_MUTATE", "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 12, "cadence_multiplier": 0.9, "budget_multiplier": 2.0},
+        }}), encoding="utf-8")
+        raw = json.loads(reg_p.read_text(encoding="utf-8"))
+        raw["engines"]["ArchEvolve"].pop("consumed_total", None); raw["engines"]["ArchEvolve"].pop("error_total", None)
+        reg_p.write_text(json.dumps(raw), encoding="utf-8")
+        f10 = detect_frontier_cadence_budget_inversion(td)
+        assert {f["target"] for f in f10} == {"BadFrontier", "ArchEvolve"} and all(f["root_cause"] == "frontier_cadence_budget_inversion" and f["severity"] == "HIGH" for f in f10), f10
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep

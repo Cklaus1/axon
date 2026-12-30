@@ -202,6 +202,11 @@ def promote_engine(engine: str, target_stage: int, *, reason: str,
     if evidence is not None:
         entry["evidence"] = evidence
     entry["wrong_acc"] = 0
+    if target_stage == 4:
+        entry.setdefault("consumed_total", 0)
+        entry.setdefault("matched_total", 0)
+        entry.setdefault("error_total", 0)
+        entry.setdefault("p95_ms", 0.0)
     _save_registry(reg, registry_path)
     _append_jsonl(ledger_path, {"ts": now, "event": "promote", "engine": engine,
                                  "prev_stage": prev_stage, "stage": target_stage,
@@ -321,6 +326,10 @@ def bootstrap_registry_from_telemetry(telemetry_dir: Path = DEFAULT_TELEMETRY_DI
             entry: dict = {"stage": stage, "stage_name": STAGE_NAMES.get(stage, "S0_OFF")}
             if stage == 4:
                 entry["last_consumed_ts"] = now
+                entry.setdefault("consumed_total", 0)
+                entry.setdefault("matched_total", 0)
+                entry.setdefault("error_total", 0)
+                entry.setdefault("p95_ms", 0.0)
             engines[eng] = entry
             bootstrapped += 1
     reg["wrong_acc"] = 0
@@ -329,6 +338,23 @@ def bootstrap_registry_from_telemetry(telemetry_dir: Path = DEFAULT_TELEMETRY_DI
                            "total_engines": len(engines), "wrong_acc": 0})
     return {"ok": True, "bootstrapped": bootstrapped, "total_engines": len(engines),
             "wrong_acc": 0}
+
+
+def backfill_s4_counters(registry_path: Path = DEFAULT_REGISTRY_PATH) -> dict:
+    reg = load_stage_registry(registry_path)
+    updated: list[str] = []
+    for name, entry in (reg.get("engines") or {}).items():
+        if isinstance(entry, dict) and entry.get("stage") == 4:
+            before = dict(entry)
+            entry.setdefault("consumed_total", 0)
+            entry.setdefault("matched_total", 0)
+            entry.setdefault("error_total", 0)
+            entry.setdefault("p95_ms", 0.0)
+            if entry != before:
+                updated.append(name)
+    if updated:
+        _save_registry(reg, registry_path)
+    return {"ok": True, "updated": updated, "count": len(updated), "wrong_acc": 0}
 
 
 def compute_stage_weighted_wiring(
@@ -526,7 +552,23 @@ def _self_test() -> None:
         # 4*1.0 + 3*0.75 + 5*0.25 + 2*0.0 = 7.5 / 14 = 53.57%
         assert w2["stage_weighted_pct"] == 53.57, w2
         assert "WorldEvolve" in w2["unwired"] and "DataEvolve" in w2["signal_only"]
-    print("self_test: PASS (11/11)")
+        # 12. S4 defaults + backfill (no clobber)
+        s4 = load_stage_registry(reg)["engines"]
+        for k, v in (("consumed_total", 0), ("matched_total", 0), ("error_total", 0), ("p95_ms", 0.0)):
+            assert k in s4["ArchEvolve"], (k, s4["ArchEvolve"])
+        # ArchEvolve is S4 baseline; strip counters then backfill, preserve existing on MoMEvolve
+        raw = json.loads(reg.read_text(encoding="utf-8"))
+        for k in ("consumed_total", "matched_total", "error_total", "p95_ms"):
+            raw["engines"]["ArchEvolve"].pop(k, None)
+        raw["engines"]["MoMEvolve"].update({"consumed_total": 7, "matched_total": 5, "error_total": 1, "p95_ms": 3.5})
+        reg.write_text(json.dumps(raw), encoding="utf-8")
+        bf = backfill_s4_counters(reg)
+        assert bf["ok"] and bf["count"] == len(bf["updated"]) and bf["wrong_acc"] == 0 and "ArchEvolve" in bf["updated"], bf
+        after = load_stage_registry(reg)["engines"]
+        assert after["ArchEvolve"]["consumed_total"] == 0 and after["ArchEvolve"]["p95_ms"] == 0.0
+        assert after["MoMEvolve"]["consumed_total"] == 7 and after["MoMEvolve"]["p95_ms"] == 3.5, after["MoMEvolve"]
+        assert backfill_s4_counters(reg)["count"] == 0
+    print("self_test: PASS (12/12)")
 
 
 def main() -> None:
@@ -538,6 +580,7 @@ def main() -> None:
     g.add_argument("--status", action="store_true")
     g.add_argument("--promote", nargs=2, metavar=("ENGINE", "STAGE"))
     g.add_argument("--rollback", nargs=1, metavar="ENGINE")
+    g.add_argument("--backfill-s4", action="store_true")
     ap.add_argument("--to-stage", type=int, default=2)
     ap.add_argument("--reason", default="")
     ap.add_argument("--ate", type=float, default=None)
@@ -546,7 +589,9 @@ def main() -> None:
     if args.self_test:
         _self_test()
         sys.exit(0)
-    if args.bootstrap:
+    if args.backfill_s4:
+        print(json.dumps(backfill_s4_counters()))
+    elif args.bootstrap:
         print(json.dumps(bootstrap_registry_from_telemetry()))
     elif args.status:
         print(json.dumps(load_stage_registry()))
