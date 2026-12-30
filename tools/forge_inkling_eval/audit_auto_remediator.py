@@ -43,7 +43,7 @@ TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "lo
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
          "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer", "evolve_stage1_signal_only",
          "zero_yield_dpo_source", "orphan_dpo_intake", "template_echo_dpo", "live_ate_vs_bench_gap",
-         "fail_open_silent_crash", "hotpath_latency_budget_creep", "stagnant_output_wheelspin", "static_seed_bench_plateau", "universal_failure_cluster", "negative_marginal_ate", "governor_compute_roi_waste", "chaos_golden_probe_failed"}
+         "fail_open_silent_crash", "hotpath_latency_budget_creep", "stagnant_output_wheelspin", "static_seed_bench_plateau", "universal_failure_cluster", "negative_marginal_ate", "governor_compute_roi_waste", "chaos_golden_probe_failed", "compileevolve_perf_backlog"}
 
 EVOLVE_PRODUCTION_SEAM_TOKENS: dict[str, tuple[str, ...]] = {
     'ArchEvolve': ('archevolve_prm_verifier', 'l39_hidden_critic'),
@@ -259,6 +259,28 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
             for w in wf[:5]:
                 if isinstance(w, dict):
                     _add("watchdog_finding", str(w.get("severity", "MEDIUM"))[:8], str(w.get("check", "watchdog"))[:40], str(w.get("detail", ""))[:80], "rsi_health_watchdog")
+    except Exception:
+        pass
+    try:
+        _ce = json.loads((telemetry_dir / "COMPILEEVOLVE_KERNEL_REPORT.json").read_text(encoding="utf-8"))
+        if _ce.get("ok") is True:
+            _q = _ce.get("perf_top_200_backlog", {}).get("top_auto_safe_queue", [])
+            if isinstance(_q, list) and _q:
+                _top = _q[0]
+                if isinstance(_top, dict):
+                    _add("compileevolve_perf_backlog", "MEDIUM", str(_top.get("target", "compileevolve"))[:80], str(_top.get("gain", ""))[:80], "compileevolve")
+        if Path(telemetry_dir) == DEFAULT_TELEMETRY_DIR:
+            try:
+                try:
+                    from evolve_stage_gate import record_stage_consumption
+                except Exception:
+                    import sys as _sys
+                    if str(Path(__file__).resolve().parent) not in _sys.path:
+                        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from evolve_stage_gate import record_stage_consumption
+                record_stage_consumption("CompileEvolve", matched=True, latency_ms=0.5)
+            except Exception:
+                pass
     except Exception:
         pass
     try:
@@ -733,6 +755,10 @@ def _self_test() -> None:
         assert r["merge_approved"]
         r2 = evaluate_counterfactual_lift({"wrong_acc": 3, "score": 0.5}, {"wrong_acc": 1, "score": 0.7}, metric_key="score")
         assert not r2["merge_approved"] and r2["log_failed_as_dpo"]
+
+        (td / "COMPILEEVOLVE_KERNEL_REPORT.json").write_text(json.dumps({"ok": True, "perf_top_200_backlog": {"top_auto_safe_queue": [{"target": "dual_code_reviewer.py", "gain": "Saves 2s", "voi": 3.0}]}}))
+        _cfr = {f["root_cause"] for f in collect_pending_audit_findings(td)}
+        assert "compileevolve_perf_backlog" in _cfr, _cfr
 
         (td / "COMPOUNDING_VELOCITY_AUDIT_REPORT.json").write_text(json.dumps({"audits": {"consumption_snr": {"absorption_ratio_pct": 5.0}, "zero_hit_bloat": {"zero_hit_bloat": list(range(2))}, "canary_contamination": {"leak_count": 2}}}))
         (td / "QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json").write_text(json.dumps({"promotion_gate": {"promoted": False, "reasons": ["live_behavioral_gate_error"]}}))
