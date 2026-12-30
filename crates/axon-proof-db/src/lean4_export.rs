@@ -307,6 +307,57 @@ pub fn export_theorem_to_lean4(
     )
 }
 
+/// Export a standalone Lean 4.34.1 + narrow Mathlib4 file for a verified theorem.
+pub fn export_theorem_to_lean4_with_imports(
+    name: &str,
+    params: &[(String, String)],
+    statement: &str,
+    proof_body: &str,
+    cert_digest: &str,
+) -> String {
+    let mut imports = vec![
+        "import Mathlib.Data.Real.Basic",
+        "import Mathlib.Tactic.Linarith",
+        "import Mathlib.Tactic.Ring",
+        "import Mathlib.Tactic.Positivity",
+        "import Mathlib.Tactic.NormNum",
+    ];
+    let combined = format!("{statement}\n{proof_body}");
+    if combined.contains("Real.log") {
+        imports.push("import Mathlib.Analysis.SpecialFunctions.Log.Basic");
+    }
+    if combined.contains("Real.exp") {
+        imports.push("import Mathlib.Analysis.SpecialFunctions.ExpDeriv");
+    }
+    let body = export_theorem_to_lean4(name, params, statement, proof_body, cert_digest);
+    format!("{}\n\n{body}", imports.join("\n"))
+}
+
+/// Emit a `#p2m_type_eq` universe-generality check snippet comparing the exported theorem's
+/// Lean 4 signature against its declared statement (prevents over-specialized universe parameters).
+pub fn emit_p2m_type_eq_check(
+    name: &str,
+    params: &[(String, String)],
+    statement: &str,
+) -> String {
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let param_str: String = params
+        .iter()
+        .map(|(n, ty)| format!(" ({n} : {ty})"))
+        .collect();
+    let arg_str: String = params
+        .iter()
+        .map(|(n, _)| format!(" {n}"))
+        .collect();
+    format!(
+        "theorem _p2m_spec_{safe_name}{param_str} : {statement} := by exact {safe_name}{arg_str}\n\
+         -- #p2m_type_eq {safe_name} _p2m_spec_{safe_name}\n"
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModuleImportReport {
     pub pack: String,

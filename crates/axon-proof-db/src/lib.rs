@@ -12,8 +12,8 @@ pub use amdb::{
 };
 pub use bootstrap::build_core_mathdb;
 pub use lean4_export::{
-    export_theorem_to_lean4, import_lean4_export, import_motemath_modules_jsonl, Lean4ImportReport,
-    ModuleImportReport,
+    emit_p2m_type_eq_check, export_theorem_to_lean4, export_theorem_to_lean4_with_imports,
+    import_lean4_export, import_motemath_modules_jsonl, Lean4ImportReport, ModuleImportReport,
 };
 pub use retriever::{PremiseHit, PremiseIndex};
 
@@ -91,6 +91,17 @@ mod tests {
             &rep.certificates[0].decl_hash,
         );
         assert!(lean_src.contains("theorem imp_id"));
+        let p2m = emit_p2m_type_eq_check("imp_id", &[("P".into(), "Prop".into()), ("h".into(), "P".into())], "P");
+        assert!(p2m.contains("by exact imp_id P h"));
+        assert!(p2m.contains("#p2m_type_eq imp_id _p2m_spec_imp_id"));
+        let full = export_theorem_to_lean4_with_imports(
+            "exp_bound",
+            &[("x".into(), "Real".into())],
+            "Real.exp x ≥ 1 + x",
+            "by linarith [Real.add_one_le_exp x]",
+            &rep.certificates[0].decl_hash,
+        );
+        assert!(full.contains("import Mathlib.Analysis.SpecialFunctions.ExpDeriv"));
     }
 
     #[test]
