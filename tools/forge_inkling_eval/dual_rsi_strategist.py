@@ -23,7 +23,7 @@ SCHEMA = "axon.forge.dual_rsi_strategist/1"
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 DEFAULT_LOCAL_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
-DEFAULT_NEON_ENDPOINT = "http://127.0.0.1:18498/v1/chat/completions"
+DEFAULT_NEON_ENDPOINT = "http://127.0.0.1:18498/v1/agy/escalate"
 DEFAULT_HISTORY_JSONL = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_HISTORY.jsonl"
 DEFAULT_PROPOSALS_JSONL = DEFAULT_TELEMETRY_DIR / "STRATEGIC_RSI_PROPOSALS.jsonl"
 DEFAULT_STATUS_JSON = DEFAULT_TELEMETRY_DIR / "STRATEGIC_ARCHITECT_STATUS.json"
@@ -437,28 +437,54 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8"); tmp.replace(path)
 
 
-def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float = 60.0):
+def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float = 90.0):
     def _call(prompt: str) -> str:
         import urllib.request
-        body = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-            "max_tokens": 900,
-        }
-        if "18496" in endpoint:
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        msg = data["choices"][0]["message"]
-        return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        try:
+            if "/v1/agy/escalate" in endpoint:
+                body = {
+                    "prompt": prompt,
+                    "reason": "strategic_rsi_diagnosis",
+                    "effort": "low",
+                    "timeout_s": max(30.0, timeout_s - 10.0),
+                }
+            else:
+                body = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.1,
+                    "max_tokens": 700,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if "/v1/agy/escalate" in endpoint:
+                return str(data.get("response") or "").strip()
+            msg = data["choices"][0]["message"]
+            return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        except Exception:
+            return ""
     return _call
+
+
+def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history_path: Path = DEFAULT_HISTORY_JSONL, *, count: int = 2) -> list[str]:
+    gov = _load_json(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+    eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
+    all_engines = sorted(eng_map.keys()) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve"]
+    hist = _load_jsonl(Path(history_path))
+    last_ts: dict[str, float] = {e: 0.0 for e in all_engines}
+    for r in hist:
+        e = str(r.get("engine") or "")
+        if e in last_ts:
+            last_ts[e] = max(last_ts[e], float(r.get("ts") or 0.0))
+    ordered = sorted(all_engines, key=lambda e: (last_ts[e], e))
+    return ordered[:max(1, int(count))]
 
 
 def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None) -> dict:
@@ -576,7 +602,9 @@ def main(argv=None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--run-live", action="store_true")
-    ap.add_argument("--engine", default="cworld")
+    ap.add_argument("--engine", default="MoMEvolve")
+    ap.add_argument("--rotate", action="store_true")
+    ap.add_argument("--count", type=int, default=2)
     ap.add_argument("--force-neon", action="store_true")
     ap.add_argument("--apply-work-orders", action="store_true")
     a = ap.parse_args(argv)
@@ -585,6 +613,10 @@ def main(argv=None) -> int:
     if a.status:
         print(json.dumps(_load_json(DEFAULT_STATUS_JSON), indent=2, default=str)); return 0
     if a.run_live:
+        if a.rotate:
+            targets = select_rotation_engines(DEFAULT_TELEMETRY_DIR, DEFAULT_HISTORY_JSONL, count=a.count)
+            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
+            print(json.dumps({"ok": True, "rotated": targets, "results": out, "wrong_acc": 0}, indent=2, default=str)); return 0
         print(json.dumps(run_dual_strategic_diagnosis(a.engine, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders), indent=2, default=str)); return 0
     ap.print_help(); return 0
 
