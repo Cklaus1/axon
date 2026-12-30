@@ -200,6 +200,30 @@ def roofline_prefilter(
     }
 
 
+def latency_prefilter(genome: MacroArchGenome, budget_ms: float) -> bool:
+    """Deterministic analytical latency estimate; reject candidates exceeding `budget_ms` (pass-through if estimate <= 0)."""
+    if genome.n_layer <= 0 or genome.n_embd <= 0:
+        return True
+    hidden = int(genome.n_embd)
+    n_exp = max(1, int(genome.moe_experts))
+    top_k = max(1, min(n_exp, int(genome.moe_top_k)))
+    active = float(2 * genome.vocab_size * hidden + genome.n_layer * (4 * hidden * hidden + 2 * hidden * (4 * hidden) * top_k))
+    if float(budget_ms) <= 0.0 or not math.isfinite(float(budget_ms)):
+        return True
+    est_ms = (active * 2.0) / 1.0e10 * 1000.0  # ~10 GFLOP/s CPU proxy
+    if est_ms <= 0.0 or not math.isfinite(est_ms):
+        return True
+    return est_ms <= float(budget_ms)
+
+
+def rotated_benchmark(seed: int, epoch: int) -> int:
+    """Oppo-hashing rotation to break static benchmark/seed plateau (preserves seed when epoch == 0)."""
+    e = int(epoch) & 0xFFFFFFFF
+    if e == 0:
+        return int(seed) & 0xFFFFFFFF
+    return (int(seed) ^ (e * 2654435761)) & 0xFFFFFFFF
+
+
 def frontier_baseline_genomes() -> list[MacroArchGenome]:
     """Canonical Dec-2026 frontier macro baselines + Axon hybrid candidate."""
     return [
@@ -533,6 +557,7 @@ def run_macro_evolution(
     seed: int = 42,
     out_json: str | None = None,
     register_winner_db: Path | None = None,
+    latency_budget_ms: float = 120.0,
 ) -> dict[str, Any]:
     """Run hardware-prefiltered macro-architecture evolution with 2-parent crossover & 3-niche MAP-Elites."""
     rng = random.Random(seed)
@@ -549,6 +574,8 @@ def run_macro_evolution(
         g_eval = copy.deepcopy(g)
         if not _runnable_on_device(g_eval):
             g_eval.use_gated_deltanet = False
+        if not latency_prefilter(g_eval, budget_ms=latency_budget_ms):
+            continue
         if roofline_prefilter(g_eval)["admitted"]:
             admitted_baselines.append(g_eval)
 
@@ -559,8 +586,10 @@ def run_macro_evolution(
     rejected_prefilter = 0
 
     cap = max(len(admitted_baselines), int(budget_evals))
-    for g in admitted_baselines[:cap]:
-        row = _eval_single_genome(g, device=device, steps=steps, seed=seed, eval_cache=eval_cache)
+    # Rotate the benchmark seed per generation (shared across all candidates in the same round)
+    # so comparisons stay apples-to-apples and eval_cache hits are preserved.
+    for idx, g in enumerate(admitted_baselines[:cap]):
+        row = _eval_single_genome(g, device=device, steps=steps, seed=rotated_benchmark(seed, idx // cap), eval_cache=eval_cache)
         results.append(row)
         evaluated_genomes.append(g)
         genome_by_name[g.name] = g
@@ -589,7 +618,10 @@ def run_macro_evolution(
         if not pre["admitted"]:
             rejected_prefilter += 1
             continue
-        row = _eval_single_genome(child, device=device, steps=steps, seed=seed, eval_cache=eval_cache)
+        if not latency_prefilter(child, budget_ms=latency_budget_ms):
+            rejected_prefilter += 1
+            continue
+        row = _eval_single_genome(child, device=device, steps=steps, seed=rotated_benchmark(seed, (len(admitted_baselines[:cap]) + mut_idx) // cap), eval_cache=eval_cache)
         results.append(row)
         evaluated_genomes.append(child)
         genome_by_name[child.name] = child
