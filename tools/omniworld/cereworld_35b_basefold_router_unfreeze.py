@@ -236,6 +236,199 @@ def fold_lora_into_base_weights(
     }
 
 
+@torch.no_grad()
+def batched_top_right_singular_vectors(
+    matrix_batch: torch.Tensor,
+    k: int,
+    *,
+    oversample: int = 4,
+    niter: int = 2,
+    seed: int = 42,
+) -> torch.Tensor:
+    """Randomized SVD top-k right singular vectors [B, N, k_eff] for batched [B, M, N] tensors (MIT, LastKV)."""
+    b_sz, m_dim, n_dim = matrix_batch.shape
+    q_dim = min(int(k) + int(oversample), m_dim, n_dim)
+    k_eff = min(int(k), q_dim)
+    if k_eff <= 0:
+        return torch.zeros((b_sz, n_dim, 0), device=matrix_batch.device, dtype=matrix_batch.dtype)
+    a_mat = matrix_batch.float()
+    gen = torch.Generator(device=a_mat.device)
+    gen.manual_seed(int(seed))
+    omega = torch.randn((b_sz, m_dim, q_dim), device=a_mat.device, dtype=a_mat.dtype, generator=gen)
+    y_mat = torch.bmm(a_mat.transpose(1, 2), omega)
+    q_mat, _ = torch.linalg.qr(y_mat, mode="reduced")
+    for _ in range(int(niter)):
+        z_mat = torch.bmm(a_mat, q_mat)
+        qz_mat, _ = torch.linalg.qr(z_mat, mode="reduced")
+        y_mat = torch.bmm(a_mat.transpose(1, 2), qz_mat)
+        q_mat, _ = torch.linalg.qr(y_mat, mode="reduced")
+    b_mat = torch.bmm(a_mat, q_mat)
+    _, _, vh_mat = torch.linalg.svd(b_mat, full_matrices=False)
+    v_k = torch.bmm(q_mat, vh_mat[:, :k_eff, :].transpose(1, 2))
+    nz = (a_mat.flatten(1).norm(dim=1) > 1e-10).to(a_mat.dtype)[:, None, None]
+    return (v_k * nz).to(matrix_batch.dtype)
+
+
+@torch.no_grad()
+def nullspace_orthogonal_graft(
+    base_weight: torch.Tensor,
+    primary_weight: torch.Tensor,
+    secondary_weight: torch.Tensor,
+    *,
+    rank_k: int = 16,
+    primary_scale: float = 1.0,
+    secondary_scale: float = 1.0,
+) -> torch.Tensor:
+    """Project secondary specialist delta onto orthogonal complement of primary top-k right singular subspace."""
+    orig_dtype = base_weight.dtype
+    orig_shape = base_weight.shape
+    d_pri = primary_weight.float() - base_weight.float()
+    d_sec = secondary_weight.float() - base_weight.float()
+    if d_pri.ndim == 2:
+        d_pri_3d = d_pri.unsqueeze(0)
+        d_sec_3d = d_sec.unsqueeze(0)
+    elif d_pri.ndim == 3:
+        d_pri_3d = d_pri
+        d_sec_3d = d_sec
+    else:
+        return (base_weight.float() + float(primary_scale) * d_pri + float(secondary_scale) * d_sec).to(orig_dtype)
+    v_k = batched_top_right_singular_vectors(d_pri_3d, k=rank_k)
+    if v_k.shape[-1] > 0:
+        proj = torch.bmm(torch.bmm(d_sec_3d, v_k), v_k.transpose(1, 2))
+        d_sec_orth = d_sec_3d - proj
+    else:
+        d_sec_orth = d_sec_3d
+    merged = base_weight.float().reshape_as(d_pri_3d) + float(primary_scale) * d_pri_3d + float(secondary_scale) * d_sec_orth
+    return merged.reshape(orig_shape).to(orig_dtype)
+
+
+@torch.no_grad()
+def fold_two_loras_nullspace_orthogonal(
+    base_weights: dict[str, torch.Tensor],
+    primary_loras: dict[str, tuple[torch.Tensor, torch.Tensor, float]],
+    secondary_loras: dict[str, tuple[torch.Tensor, torch.Tensor, float]],
+    *,
+    rank_k: int = 16,
+    primary_scale: float = 1.0,
+    secondary_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Fold primary + secondary LoRA pairs onto base weights via nullspace-orthogonal grafting."""
+    merged: dict[str, torch.Tensor] = {}
+    folded_keys: list[str] = []
+    max_subspace_leak = 0.0
+    retained_ratios: list[float] = []
+    for k, w_base in base_weights.items():
+        has_p = k in primary_loras
+        has_s = k in secondary_loras
+        if not has_p and not has_s:
+            merged[k] = w_base.detach().clone()
+            continue
+        wb_f = w_base.detach().float()
+        if has_p:
+            ap, bp, sp = primary_loras[k]
+            d_pri = float(sp) * (bp.detach().float() @ ap.detach().float())
+        else:
+            d_pri = torch.zeros_like(wb_f)
+        if has_s:
+            as_, bs_, ss = secondary_loras[k]
+            d_sec = float(ss) * (bs_.detach().float() @ as_.detach().float())
+        else:
+            d_sec = torch.zeros_like(wb_f)
+        w_pri = wb_f + d_pri
+        w_sec = wb_f + d_sec
+        w_m = nullspace_orthogonal_graft(
+            wb_f, w_pri, w_sec, rank_k=rank_k, primary_scale=primary_scale, secondary_scale=secondary_scale
+        )
+        merged[k] = w_m.to(dtype=w_base.dtype)
+        folded_keys.append(k)
+        if has_p and has_s and wb_f.ndim == 2:
+            v_k = batched_top_right_singular_vectors(d_pri.unsqueeze(0), k=rank_k)
+            if v_k.shape[-1] > 0:
+                d_sec_orth = (w_m - wb_f - float(primary_scale) * d_pri) / max(abs(float(secondary_scale)), 1e-12)
+                leak = float((d_sec_orth @ v_k[0]).norm().item() / max(float(d_sec.norm().item()), 1e-12))
+                max_subspace_leak = max(max_subspace_leak, leak)
+                retained_ratios.append(float(d_sec_orth.norm().item() / max(float(d_sec.norm().item()), 1e-12)))
+    return {
+        "ok": max_subspace_leak < 1e-4,
+        "merged": merged,
+        "folded_keys": folded_keys,
+        "max_subspace_leak": round(max_subspace_leak, 8),
+        "mean_secondary_energy_retained": round(sum(retained_ratios) / len(retained_ratios), 4) if retained_ratios else 1.0,
+        "rank_k": int(rank_k),
+        "wrong_acc": 0 if max_subspace_leak < 1e-4 else 1,
+    }
+
+
+def _load_lora_pairs_from_dir(lora_dir: Path) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+    cfg_p = Path(lora_dir) / "adapter_config.json"
+    st_p = Path(lora_dir) / "adapter_model.safetensors"
+    if not cfg_p.is_file() or not st_p.is_file():
+        return {}
+    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    r = max(1, int(cfg.get("r", 8)))
+    alpha = float(cfg.get("lora_alpha", r))
+    scale = alpha / float(r)
+    a_map: dict[str, torch.Tensor] = {}
+    b_map: dict[str, torch.Tensor] = {}
+    with safe_open(str(st_p), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            if k.endswith(".lora_A.weight"):
+                a_map[k[: -len(".lora_A.weight")]] = sf.get_tensor(k)
+            elif k.endswith(".lora_B.weight"):
+                b_map[k[: -len(".lora_B.weight")]] = sf.get_tensor(k)
+    return {k: (a_map[k], b_map[k], scale) for k in a_map if k in b_map}
+
+
+def benchmark_nullspace_graft_on_loras(
+    primary_lora_dir: Path,
+    secondary_lora_dir: Path,
+    *,
+    rank_k: int = 16,
+    max_tensors: int = 24,
+    out_json: Path | None = None,
+) -> dict[str, Any]:
+    """Compare naive additive vs nullspace-orthogonal folding on two real LoRA adapter directories (CPU-only)."""
+    pri = _load_lora_pairs_from_dir(primary_lora_dir)
+    sec = _load_lora_pairs_from_dir(secondary_lora_dir)
+    shared = sorted(set(pri.keys()) & set(sec.keys()))[: max(1, int(max_tensors))]
+    if not shared:
+        return {"ok": False, "error": "no_shared_lora_keys", "primary_count": len(pri), "secondary_count": len(sec), "wrong_acc": 0}
+    base_zeros = {k: torch.zeros((pri[k][1].shape[0], pri[k][0].shape[1]), dtype=torch.float32) for k in shared}
+    naive_leaks: list[float] = []
+    for k in shared:
+        ap, bp, sp = pri[k]
+        as_, bs_, ss = sec[k]
+        d_pri = float(sp) * (bp.float() @ ap.float())
+        d_sec = float(ss) * (bs_.float() @ as_.float())
+        v_k = batched_top_right_singular_vectors(d_pri.unsqueeze(0), k=rank_k)
+        if v_k.shape[-1] > 0:
+            naive_leaks.append(float((d_sec @ v_k[0]).norm().item() / max(float(d_sec.norm().item()), 1e-12)))
+    orth = fold_two_loras_nullspace_orthogonal(
+        base_zeros,
+        {k: pri[k] for k in shared},
+        {k: sec[k] for k in shared},
+        rank_k=rank_k,
+    )
+    report = {
+        "schema": f"{SCHEMA}.nullspace_graft_bench",
+        "ok": bool(orth["ok"]),
+        "primary_lora": str(primary_lora_dir),
+        "secondary_lora": str(secondary_lora_dir),
+        "shared_keys_total": len(set(pri.keys()) & set(sec.keys())),
+        "benchmarked_keys": len(shared),
+        "rank_k": int(rank_k),
+        "naive_additive_mean_primary_subspace_leak": round(sum(naive_leaks) / len(naive_leaks), 6) if naive_leaks else 0.0,
+        "naive_additive_max_primary_subspace_leak": round(max(naive_leaks), 6) if naive_leaks else 0.0,
+        "nullspace_orth_max_primary_subspace_leak": orth["max_subspace_leak"],
+        "nullspace_orth_mean_secondary_energy_retained": orth["mean_secondary_energy_retained"],
+        "wrong_acc": int(orth["wrong_acc"]),
+        "cuda_allocated_bytes": 0,
+    }
+    if out_json is not None:
+        _atomic_write_json(report, Path(out_json))
+    return report
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -680,6 +873,17 @@ def run_self_test() -> dict[str, Any]:
         man8 = materialize_cerepack_v2_staged(cerepack_dir=cp8, out_dir=out8, lora_dir=td_p / "no_lora", router_deltas_path=td_p / "no_r.safetensors", shared_expert_deltas_path=td_p / "no_s.safetensors", routed_expert_deltas_path=td_p / "routed.safetensors")
         assert man8["ok"] and man8["routed_expert_tensors_folded"] == 1, man8
         assert _sha256_file(cp8 / "model-00001-of-00001.safetensors") == sha8, "v1 mutated in nvfp4 test!"
+    # 9. Nullspace-orthogonal 2-LoRA grafting (LastKV merge.py): zero leak into primary top-k subspace
+    wb9 = {"layer.0.q_proj": torch.randn(32, 48, dtype=torch.float32) * 0.1}
+    p_a9, p_b9 = torch.randn(6, 48) * 0.1, torch.randn(32, 6) * 0.1
+    s_a9, s_b9 = torch.randn(6, 48) * 0.1, torch.randn(32, 6) * 0.1
+    og9 = fold_two_loras_nullspace_orthogonal(
+        wb9,
+        {"layer.0.q_proj": (p_a9, p_b9, 1.0)},
+        {"layer.0.q_proj": (s_a9, s_b9, 1.0)},
+        rank_k=6,
+    )
+    assert og9["ok"] and og9["max_subspace_leak"] < 1e-4 and og9["wrong_acc"] == 0, og9
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -687,6 +891,7 @@ def run_self_test() -> dict[str, Any]:
         "task_loss_delta": r["task_loss_delta"],
         "fp32_fold_err": f32_res["max_parity_err"],
         "bf16_fold_err": bf16_res["max_parity_err"],
+        "nullspace_max_leak": og9["max_subspace_leak"],
         "wrong_acc": 0,
     }
 
@@ -706,10 +911,24 @@ def main() -> int:
     ap.add_argument("--out-routed-experts", type=Path, default=None)
     ap.add_argument("--materialize-cerepack-v2", action="store_true")
     ap.add_argument("--out-cerepack-v2-dir", type=Path, default=DEFAULT_CEREPACK_V2_DIR)
+    ap.add_argument("--benchmark-nullspace-graft", action="store_true")
+    ap.add_argument("--primary-lora-dir", type=Path, default=Path("/var/lib/axon-forge/adapters/qwen4-35b-v52-dual-anchor-lora"))
+    ap.add_argument("--secondary-lora-dir", type=Path, default=DEFAULT_LIVE_LORA_DIR)
+    ap.add_argument("--nullspace-rank-k", type=int, default=16)
+    ap.add_argument("--out-nullspace-bench", type=Path, default=Path("/var/lib/axon-forge/telemetry/CEREWORLD_V53_NULLSPACE_GRAFT_BENCH.json"))
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.benchmark_nullspace_graft:
+        res = benchmark_nullspace_graft_on_loras(
+            args.primary_lora_dir,
+            args.secondary_lora_dir,
+            rank_k=args.nullspace_rank_k,
+            out_json=args.out_nullspace_bench,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.train_real_35b_routers:
