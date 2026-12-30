@@ -793,6 +793,52 @@ def detect_calibrator_rollback_guard_blocks_valid_promotion(telemetry_dir: Path)
     return findings
 
 
+def detect_unknown_hard_class_curriculum_misallocation(telemetry_dir: Path) -> list[dict[str, Any]]:
+    latest = _load_json(Path(telemetry_dir) / "latest_report.json")
+    if not isinstance(latest, dict):
+        return []
+    gov = _load_json(Path(telemetry_dir) / "governor_state.json")
+    ceiling = ""
+    if isinstance(gov, dict):
+        ceiling = str(gov.get("ceiling_status") or "")
+    if latest.get("prioritize_hard_class") == "unknown":
+        return [_finding("unknown_hard_class_curriculum_misallocation", "HIGH", "latest_report", "prioritize_hard_class == 'unknown'")]
+    cw = latest.get("curriculum_weights")
+    if isinstance(cw, dict) and _num(cw.get("unknown")) is not None and (float(cw["unknown"]) > 0.10 and ceiling == "STALLED_BELOW_CEILING"):
+        return [_finding("unknown_hard_class_curriculum_misallocation", "HIGH", "latest_report", f"curriculum_weights.unknown={cw['unknown']} > 0.10 and ceiling_status={ceiling}")]
+    return []
+
+
+def detect_adversarial_ceiling_dpo_dup_saturation(telemetry_dir: Path) -> list[dict[str, Any]]:
+    latest = _load_json(Path(telemetry_dir) / "latest_report.json")
+    if not isinstance(latest, dict):
+        return []
+    dpo = latest.get("master_dpo_sync")
+    if not isinstance(dpo, dict) or not isinstance(dpo.get("skipped_dup"), (int, float)) or not isinstance(dpo.get("total"), (int, float)):
+        return []
+    skipped = float(dpo["skipped_dup"]) / max(1.0, float(dpo["total"]))
+    if skipped <= 0.5:
+        return []
+    mode = ""
+    hardening = False
+    frontier = True
+    if isinstance(latest.get("governor_state"), dict):
+        gs = latest["governor_state"]
+        mode = str(gs.get("mode") or "")
+        hardening = gs.get("benchmark_hardening_recommended") is True
+        frontier = gs.get("trigger_frontier_discovery") is not False
+    elif isinstance(latest.get("s1_gates_served_by_governor"), list):
+        for g in latest["s1_gates_served_by_governor"]:
+            if isinstance(g, dict) and g.get("mode") == "SATURATED_HOLD":
+                mode = "SATURATED_HOLD"
+                hardening = g.get("benchmark_hardening_recommended") is True
+                frontier = g.get("trigger_frontier_discovery") is not False
+                break
+    if mode == "SATURATED_HOLD" and hardening and not frontier and skipped > 0.5:
+        return [_finding("adversarial_ceiling_dpo_dup_saturation", "HIGH", "master_dpo_sync", f"mode=SATURATED_HOLD skipped_dup/total={skipped:.3f} > 0.5")]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -819,6 +865,8 @@ def run_all_proactive_sentinels(
     findings += detect_saturated_s0_unconsumed_dpo_waste(td)
     findings += detect_pareto_hypervolume_stagnation_under_frontier_mutate(td)
     findings += detect_calibrator_rollback_guard_blocks_valid_promotion(td)
+    findings += detect_unknown_hard_class_curriculum_misallocation(td)
+    findings += detect_adversarial_ceiling_dpo_dup_saturation(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -971,6 +1019,19 @@ def _self_test() -> dict[str, Any]:
         assert len(f16) == 1 and f16[0]["target"] == "ParetoStuck" and f16[0]["severity"] == "HIGH", f16
         f17 = detect_calibrator_rollback_guard_blocks_valid_promotion(td)
         assert len(f17) == 1 and f17[0]["target"] == "CalBlocked" and f17[0]["severity"] == "HIGH", f17
+        # 16. New sentinels: unknown hard class misallocation, adversarial DPO dup saturation.
+        assert detect_unknown_hard_class_curriculum_misallocation(td) == []
+        assert detect_adversarial_ceiling_dpo_dup_saturation(td) == []
+        (td / "latest_report.json").write_text(json.dumps({
+            "prioritize_hard_class": "unknown",
+            "master_dpo_sync": {"skipped_dup": 30, "total": 40},
+            "s1_gates_served_by_governor": [{"mode": "SATURATED_HOLD", "benchmark_hardening_recommended": True, "trigger_frontier_discovery": False}],
+        }), encoding="utf-8")
+        (td / "governor_state.json").write_text(json.dumps({"ceiling_status": "STALLED_BELOW_CEILING"}), encoding="utf-8")
+        f18 = detect_unknown_hard_class_curriculum_misallocation(td)
+        assert len(f18) == 1 and f18[0]["severity"] == "HIGH", f18
+        f19 = detect_adversarial_ceiling_dpo_dup_saturation(td)
+        assert len(f19) == 1 and f19[0]["root_cause"] == "adversarial_ceiling_dpo_dup_saturation", f19
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
