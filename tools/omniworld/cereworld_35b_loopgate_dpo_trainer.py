@@ -699,9 +699,19 @@ def sync_adapter_to_secondary_lane(adapter_name: str, lora_path: str, secondary_
         return {'synced': False, 'endpoint': base_url, 'error': str(e)}
 
 
-def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8) -> dict[str, Any]:
-    """Fail-soft slot guard: evict 1 superseded v1/v35 adapter if GPU 0 is at max_adapters."""
+def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8, protected: set[str] | None = None) -> dict[str, Any]:
+    """Fail-soft slot guard: evict 1 non-protected adapter if GPU 0 is at max_adapters."""
     import urllib.request
+    prot = {"Qwen4-35B-A3B", "cyber-ipi-defense-lora", "qwen4-35b-v52-dual-anchor-lora"}
+    if protected:
+        prot |= set(protected)
+    try:
+        if DEFAULT_ACTIVE_ADAPTER_POINTER.is_file():
+            ptr_data = json.loads(DEFAULT_ACTIVE_ADAPTER_POINTER.read_text(encoding="utf-8"))
+            if isinstance(ptr_data, dict) and isinstance(ptr_data.get("adapter"), str) and ptr_data["adapter"]:
+                prot.add(ptr_data["adapter"])
+    except Exception:
+        pass
     try:
         with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -713,24 +723,34 @@ def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8) -> dict[st
         if len(adapters) < max_slots:
             return {"evicted": None, "slots_before": len(adapters)}
         victim = None
-        if "qwen4-35b-axon-math-lora-v1" in adapters:
+        if "qwen4-35b-axon-math-lora-v1" in adapters and "qwen4-35b-axon-math-lora-v1" not in prot:
             victim = "qwen4-35b-axon-math-lora-v1"
         else:
-            candidates = sorted(
-                a for a in adapters
-                if a.startswith("cyber-finder-v")
-                and "v83b" not in a
-                and "ipi-defense" not in a
-                and "chimera" not in a
-            )
-            if candidates:
-                victim = candidates[0]
+            canaries = sorted(a for a in adapters if a.endswith("-canary") and a not in prot)
+            if canaries:
+                victim = canaries[0]
+            else:
+                candidates = sorted(
+                    a for a in adapters
+                    if a not in prot
+                    and a.startswith("cyber-finder-v")
+                    and "v83b" not in a
+                    and "ipi-defense" not in a
+                    and "chimera" not in a
+                )
+                if candidates:
+                    victim = candidates[0]
+                else:
+                    fallback = sorted(a for a in adapters if a not in prot and "chimera" not in a)
+                    if fallback:
+                        victim = fallback[0]
         if not victim:
             return {"evicted": None, "slots_before": len(adapters)}
         req = urllib.request.Request(
             f"{base_url}/v1/unload_lora_adapter",
             data=json.dumps({"lora_name": victim}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            method="POST",
         )
         with urllib.request.urlopen(req, timeout=15) as ul:
             ok = ul.status == 200
@@ -759,17 +779,60 @@ def _default_unload_lora_adapter(base_url: str, lora_name: str) -> None:
 
 
 def _default_load_lora_adapter(base_url: str, lora_name: str, lora_path: str) -> int:
+    import urllib.error
     import urllib.request
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/load_lora_adapter",
         data=json.dumps({"lora_name": lora_name, "lora_path": lora_path}).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return int(resp.status)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:240].strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {body or exc.reason}") from exc
 
 
-def reload_adapter_with_rollback(adapter_dir: Path, mirror_dir: Path, base_url: str, pointer_path: Path, *, adapter_root: Path = Path('/root/cere/lora'), unload_fn=None, load_fn=None, slot_fn=None) -> dict:
+def should_replace_active_champion(
+    pointer_path: Path,
+    candidate_adapter: str,
+    *,
+    head_to_head_fn=None,
+) -> tuple[bool, str]:
+    """Option D Dual-Champion guard: never blindly overwrite a distinct higher-performing champion."""
+    current = ""
+    try:
+        if Path(pointer_path).is_file():
+            data = json.loads(Path(pointer_path).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                current = str(data.get("adapter") or "").strip()
+    except Exception:
+        current = ""
+    if not current:
+        return True, "no_existing_champion"
+    cand_base = str(candidate_adapter or "").removesuffix("-live")
+    cur_base = current.removesuffix("-live")
+    if cand_base == cur_base:
+        return True, "same_family_upgrade"
+    if head_to_head_fn is not None:
+        try:
+            res = head_to_head_fn(candidate_adapter, current) or {}
+            c_sc = float(res.get("candidate_score", 0.0))
+            ch_sc = float(res.get("champion_score", 1.0))
+            if c_sc >= ch_sc:
+                return True, f"beat_or_tied_champion:{c_sc:.4f}>={ch_sc:.4f}"
+            return False, f"champion_outperformed_candidate:{c_sc:.4f}<{ch_sc:.4f}"
+        except Exception as exc:
+            return False, f"head_to_head_error:{type(exc).__name__}"
+    return False, f"champion_preserved_loaded_in_mom_pool:{current}"
+
+
+def reload_adapter_with_rollback(adapter_dir: Path, mirror_dir: Path, base_url: str, pointer_path: Path, *, adapter_root: Path = Path('/root/cere/lora'), unload_fn=None, load_fn=None, slot_fn=None, fallback_alias: str | None = None) -> dict:
     cered_dir = _resolve_cered_adapter_dir(mirror_dir, adapter_root=adapter_root)
     backup_dir = cered_dir.parent / (cered_dir.name + '.prev_backup')
     had_backup = False
@@ -802,8 +865,32 @@ def reload_adapter_with_rollback(adapter_dir: Path, mirror_dir: Path, base_url: 
         if status == 200:
             if had_backup:
                 shutil.rmtree(backup_dir, ignore_errors=True)
-            return {'ok': True, 'rolled_back': False, 'adapter': cered_dir.name, 'cered_dir': str(cered_dir), 'status': 200, 'wrong_acc': 0}
+            return {'ok': True, 'rolled_back': False, 'adapter': cered_dir.name, 'used_dynamic_alias': False, 'cered_dir': str(cered_dir), 'status': 200, 'wrong_acc': 0}
         err = f"load_lora_adapter returned HTTP {status}"
+    # Static-name fallback: if cered pinned the boot adapter name, hot-load under a dynamic `-live` alias.
+    dyn = fallback_alias or f"{cered_dir.name}-live"
+    if dyn != cered_dir.name:
+        try:
+            unload_fn(dyn)
+        except Exception:
+            pass
+        try:
+            if slot_fn is not None:
+                slot_fn(base_url)
+            else:
+                _ensure_free_gpu0_lora_slot(base_url)
+        except Exception:
+            pass
+        try:
+            dyn_status = load_fn(dyn, str(cered_dir))
+        except Exception as exc2:
+            err = f"{err} | dynamic_alias({dyn}): {exc2}"
+        else:
+            if dyn_status == 200:
+                if had_backup:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                return {'ok': True, 'rolled_back': False, 'adapter': dyn, 'used_dynamic_alias': True, 'cered_dir': str(cered_dir), 'status': 200, 'wrong_acc': 0}
+            err = f"{err} | dynamic_alias({dyn}): HTTP {dyn_status}"
     # Rollback only on load failure / non-200.
     if had_backup and backup_dir.exists():
         try:
@@ -991,12 +1078,18 @@ def train_35b_gpu0(
             pointer_pub = {"published": False, "rolled_back": True}
         else:
             cered_dir = Path(str(reload_res["cered_dir"]))
-            _sec = sync_adapter_to_secondary_lane(cered_dir.name, str(cered_dir))
-            abi_res = {**abi_res, "mirrored_to": str(cered_dir), "secondary_lane_sync": _sec}
+            loaded_name = str(reload_res.get("adapter") or cered_dir.name)
+            _sec = sync_adapter_to_secondary_lane(loaded_name, str(cered_dir))
+            abi_res = {**abi_res, "mirrored_to": str(cered_dir), "loaded_adapter": loaded_name, "secondary_lane_sync": _sec}
             if (cered_dir / "adapter_model.safetensors").is_file() or (cered_dir / "adapter_config.json").is_file():
-                pointer_pub = publish_canary_active_adapter_pointer(
-                    DEFAULT_ACTIVE_ADAPTER_POINTER, cered_dir.name, promoted=True, wrong_acc=0,
-                )
+                replace_ok, replace_reason = should_replace_active_champion(DEFAULT_ACTIVE_ADAPTER_POINTER, loaded_name)
+                if replace_ok:
+                    pointer_pub = publish_canary_active_adapter_pointer(
+                        DEFAULT_ACTIVE_ADAPTER_POINTER, loaded_name, promoted=True, wrong_acc=0,
+                    )
+                    pointer_pub["replace_reason"] = replace_reason
+                else:
+                    pointer_pub = {"published": False, "loaded_in_mom_pool": True, "adapter": loaded_name, "replace_reason": replace_reason}
             else:
                 pointer_pub = {"published": False}
     else:
@@ -1258,6 +1351,21 @@ def run_self_test() -> dict[str, Any]:
             load_fn=lambda n, p: 200,
         )
         assert _ok_rb["ok"] is True and _ok_rb["rolled_back"] is False, _ok_rb
+        # Static name 400 -> dynamic `-live` alias 200 succeeds cleanly
+        _dyn_rb = reload_adapter_with_rollback(
+            _new_dir, _live_dir, "http://127.0.0.1:9999", _ptr,
+            adapter_root=_root_lora,
+            unload_fn=lambda n: None,
+            slot_fn=lambda u: {"evicted": None},
+            load_fn=lambda n, p: 200 if n.endswith("-live") else 400,
+        )
+        assert _dyn_rb["ok"] is True and _dyn_rb["used_dynamic_alias"] is True and _dyn_rb["adapter"] == "cand_lora-live", _dyn_rb
+        # Option D Dual-Champion guard: preserve distinct champion without head-to-head win, allow same family or H2H win
+        _ptr.write_text('{"adapter": "qwen4-35b-v52-dual-anchor-lora"}\n', encoding="utf-8")
+        assert should_replace_active_champion(_ptr, "qwen4-35b-a3b-loopgate-council-dpo-v1-live")[0] is False
+        assert should_replace_active_champion(_ptr, "qwen4-35b-v52-dual-anchor-lora-live")[0] is True
+        assert should_replace_active_champion(_ptr, "cand-live", head_to_head_fn=lambda a, b: {"candidate_score": 0.9, "champion_score": 0.86})[0] is True
+        assert should_replace_active_champion(_ptr, "cand-live", head_to_head_fn=lambda a, b: {"candidate_score": 0.8, "champion_score": 0.86})[0] is False
         assert json.loads((_live_dir / "adapter_config.json").read_text())["ver"] == "new"
     return {
             "ok": True,
