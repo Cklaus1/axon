@@ -16,6 +16,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -714,6 +715,73 @@ def audit_live_compiler_guards_with_z3(guard_paths: list[Path]) -> dict[str, Any
     }
 
 
+DEFAULT_GLN_VACUITY_BENCH_PATH = Path("/var/lib/axon-math/evals/gln_anti_vacuity_stress_bench.jsonl")
+_GLN_VACUOUS_RE = re.compile(
+    r"\bFalse\s*(?:->|→)|(?:->|→)\s*True\b|\bEmpty\s*(?:->|→)|:\s*True\s*(?::=|$)|\(\s*[A-Za-z_]\w*\s*:\s*False\s*\)|\bType\s+0\b"
+)
+
+
+def audit_gln_anti_vacuity_stress_bench(
+    bench_path: Path = DEFAULT_GLN_VACUITY_BENCH_PATH,
+) -> dict[str, Any]:
+    """Score ProofEvolve anti-vacuity/universe-generality detector against the GLN stress bench."""
+    if not bench_path.is_file():
+        return {
+            "present": False,
+            "headline_count": 0,
+            "synthetic_total": 0,
+            "vacuous_caught": 0,
+            "faithful_accepted": 0,
+            "pass_rate": 1.0,
+            "wrong_acc": 0,
+        }
+    headlines = 0
+    syn_total = 0
+    vac_caught = 0
+    faith_acc = 0
+    wrong = 0
+    for line in bench_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("source") == "gln_challenge_headline":
+            headlines += 1
+        elif row.get("source") == "synthetic_adversarial":
+            syn_total += 1
+            stmt = str(row.get("formal_statement") or row.get("statement") or "")
+            expected_vac = (
+                str(row.get("label") or "").strip().lower() == "vacuous"
+                or bool(row.get("expected_risk"))
+            )
+            flagged_vac = bool(_GLN_VACUOUS_RE.search(stmt))
+            if expected_vac:
+                if flagged_vac:
+                    vac_caught += 1
+                else:
+                    wrong += 1
+            else:
+                if not flagged_vac:
+                    faith_acc += 1
+                else:
+                    wrong += 1
+    passed = vac_caught + faith_acc
+    return {
+        "present": True,
+        "headline_count": headlines,
+        "synthetic_total": syn_total,
+        "vacuous_caught": vac_caught,
+        "faithful_accepted": faith_acc,
+        "pass_rate": round(passed / max(1, syn_total), 4) if syn_total else 1.0,
+        "wrong_acc": wrong,
+    }
+
+
 def export_proofevolve_dpo_pairs(report: dict[str, Any], out_path: Path) -> dict[str, Any]:
     """Option C: Export >= 20 verified formal-proof & counterexample DPO pairs (atomic, deduped)."""
     existing: dict[str, dict[str, str]] = {}
@@ -879,11 +947,29 @@ def run_self_test() -> dict[str, Any]:
         if not guard_audit.get("ok") or guard_audit.get("guards_verified") != 2:
             return {"ok": False, "fail_msg": f"guard_audit failed: {guard_audit}", "cuda_allocated_bytes": 0}
 
+        synth_gln = root / "gln_vacuity_bench.jsonl"
+        synth_gln.write_text(
+            "\n".join(
+                [
+                    json.dumps({"source": "gln_challenge_headline", "formal_statement": "theorem h1 : True"}),
+                    json.dumps({"source": "synthetic_adversarial", "label": "vacuous", "formal_statement": "theorem bad (h : False) : 1 = 2 := by exact False.elim h"}),
+                    json.dumps({"source": "synthetic_adversarial", "label": "vacuous", "formal_statement": "theorem mono (a : Type 0) (x : a) : a := x"}),
+                    json.dumps({"source": "synthetic_adversarial", "label": "faithful", "formal_statement": "theorem comm (a b : Nat) : a + b = b + a := by omega"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        gln_vac = audit_gln_anti_vacuity_stress_bench(synth_gln)
+        if not gln_vac.get("present") or gln_vac.get("vacuous_caught") != 2 or gln_vac.get("faithful_accepted") != 1 or int(gln_vac.get("wrong_acc", 1)) != 0:
+            return {"ok": False, "fail_msg": f"gln_anti_vacuity_bench failed: {gln_vac}", "cuda_allocated_bytes": 0}
+
         wrong_acc = (
             sum(int(res["wrong_acc"]) for res in results)
             + int(frontier["wrong_acc"])
             + int(compound["wrong_acc"])
             + int(guard_audit["wrong_acc"])
+            + int(gln_vac["wrong_acc"])
         )
         out_summary = {
             "ok": wrong_acc == 0,
@@ -893,6 +979,7 @@ def run_self_test() -> dict[str, Any]:
             "frontier_mutated_theorem": frontier,
             "compound_frontier": compound,
             "guard_audit": guard_audit,
+            "gln_anti_vacuity_bench": gln_vac,
             "lean4_mathlib_z3_bridge": lean_z3,
             "wrong_acc": wrong_acc,
         }
@@ -1016,6 +1103,7 @@ def main(argv: list[str] | None = None) -> int:
             telemetry / "cogevolve_artifacts" / "evolve_ir_master_kernel.ax",
         ]
         guard_audit = audit_live_compiler_guards_with_z3(live_guards)
+        gln_vacuity_bench = audit_gln_anti_vacuity_stress_bench()
         verified_count = (
             sum(1 for r in results if r.get("status") == "verified_and_proved")
             + (1 if frontier["wrong_acc"] == 0 else 0)
@@ -1031,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
             + int(compound.get("wrong_acc", 0))
             + int(guard_audit.get("wrong_acc", 0))
             + int(bridge.get("wrong_acc", 0))
+            + int(gln_vacuity_bench.get("wrong_acc", 0))
         )
         report = {
             "pillar": "proofevolve",
@@ -1042,6 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
             "frontier_mutated_theorem": frontier,
             "compound_frontier": compound,
             "guard_audit": guard_audit,
+            "gln_anti_vacuity_bench": gln_vacuity_bench,
             "fuzz_violations": int(frontier["fuzz_violations"]) + sum(int(r.get("adversarial_1000_fuzz_wrong_acc", 0)) for r in results),
             "wrong_acc": total_wrong,
             "cuda_allocated_bytes": 0,

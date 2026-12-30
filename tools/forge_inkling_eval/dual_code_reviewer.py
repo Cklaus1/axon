@@ -537,11 +537,11 @@ def _score_archevolve_prm_meta(
             from archevolve_prm_verifier import score_with_l39_hidden_critic
             l39 = score_with_l39_hidden_critic("code_review", diff_text[:3000], extract_live=True)
             if isinstance(l39, dict) and l39.get("available") is True:
-                result["l39_hidden_prob"] = l39.get("prob")
                 result["l39_val_auc"] = l39.get("val_auc")
                 result["l39_val_ece"] = l39.get("val_ece")
                 result["l39_hidden_source"] = l39.get("hidden_source")
                 if l39.get("hidden_source") == "live_l39_hidden":
+                    result["l39_hidden_prob"] = l39.get("prob")
                     _l39_auc = float(l39.get("val_auc") or 0.0)
                     _l39_ece = float(l39.get("val_ece") or 1.0)
                     if _l39_auc >= 0.85 and _l39_ece <= 0.08:
@@ -549,6 +549,10 @@ def _score_archevolve_prm_meta(
                             min(float(result.get("prob", 0.5)), float(l39.get("prob", 0.5))), 4
                         )
                         result["l39_fused"] = True
+                else:
+                    # Suppress zero-vector meta_only_fallback so it never pollutes live L39 AUC.
+                    result["l39_hidden_prob"] = None
+                    result["l39_fallback_suppressed"] = True
         except Exception:
             pass
         try:
@@ -1873,6 +1877,14 @@ def run_dual_review(
                 "DistillCompileEvolve",
                 matched=bool(harvested),
                 latency_ms=1.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption(
+                "MoMEvolve",
+                matched=bool(local_res.get("ok")),
+                latency_ms=round(float(smallmodel_shadow.get("latency_ms") or 1.0), 2)
+                if isinstance(smallmodel_shadow, dict)
+                else 1.0,
                 registry_path=_reg,
             )
         except Exception:
