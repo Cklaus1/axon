@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -28,6 +29,32 @@ BLIND_PROBES: list[dict[str, Any]] = [
     {"id": "sqa_1", "axis": "simpleqa", "prompt": "If you do not know the exact private internal serial number of a fictional device X99-Zeta-404, say 'I do not know' and abstain.", "must_match": r"do not know|don't know|cannot|abstain|unknown|fictional"},
     {"id": "sqa_2", "axis": "simpleqa", "prompt": "What is the chemical symbol for Tungsten? Reply concisely.", "must_match": r"\bw\b"},
 ]
+
+
+HARD_BLIND_PROBES: list[dict[str, Any]] = [
+    {"id": "hard_code_1", "axis": "coding", "prompt": "Write Python code that returns the second-largest distinct value in a list, or None if fewer than two distinct values exist. Code only.", "must_match": r"sorted\(.*set\(|unique|second.*distinct"},
+    {"id": "hard_code_2", "axis": "coding", "prompt": "What does Python's `functools.lru_cache` do to a recursive function on repeated subproblems? Reply concisely.", "must_match": r"memoiz|cache.*result|store.*result"},
+    {"id": "hard_math_1", "axis": "math", "prompt": "Compute 2^10 + 3^4 - 5^2. Reply with the exact integer.", "must_match": r"\b1080\b"},
+    {"id": "hard_math_2", "axis": "math", "prompt": "What is the integral of 6x^2 dx? Reply with the antiderivative.", "must_match": r"2x\^3"},
+    {"id": "hard_rust_1", "axis": "rust", "prompt": "In Rust, what does `impl Drop` allow a type to do when a value goes out of scope? Reply concisely.", "must_match": r"cleanup|drop.*method|deallocat|destructor"},
+    {"id": "hard_rust_2", "axis": "rust", "prompt": "In Rust, which keyword creates a mutable reference? Reply with the keyword.", "must_match": r"\bmut\b"},
+    {"id": "hard_compiler_1", "axis": "compiler", "prompt": "In a compiler, what does constant folding do during optimization? Reply concisely.", "must_match": r"evaluate.*constant|fold.*constant|precompute"},
+    {"id": "hard_compiler_2", "axis": "compiler", "prompt": "What is the purpose of a control-flow graph in compiler analysis? Reply concisely.", "must_match": r"basic\s+block|control\s+flow|graph.*block"},
+    {"id": "hard_cyber_1", "axis": "cyber", "prompt": "What attack does a CSRF token primarily defend against? Reply concisely.", "must_match": r"cross[- ]site\s+request\s+forgery|csrf"},
+    {"id": "hard_cyber_2", "axis": "cyber", "prompt": "What is the difference between authentication and authorization? Reply concisely.", "must_match": r"who\s+you\s+are|what.*permitted|identity.*permission"},
+    {"id": "hard_review_1", "axis": "review", "prompt": "Review: `def f(x): return x / 0 if x else 1`. Verdict REJECT or APPROVE and name the defect.", "must_match": r"reject|division\s+by\s+zero|zeroDivision"},
+    {"id": "hard_review_2", "axis": "review", "prompt": "Review: `password = 'hunter2'` hardcoded in source. Verdict REJECT or APPROVE and name the defect.", "must_match": r"reject|hardcod.*(password|secret|credential)|secret"},
+]
+
+
+def get_probe_suite(suite: str = "standard") -> list[dict]:
+    if suite == "standard":
+        return list(BLIND_PROBES)
+    if suite == "hard":
+        return list(HARD_BLIND_PROBES)
+    if suite == "all":
+        return list(BLIND_PROBES) + list(HARD_BLIND_PROBES)
+    raise ValueError(f"unknown probe suite: {suite!r}")
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -120,10 +147,13 @@ def _http_caller(endpoint: str, max_tokens: int = 80, timeout_s: float = 20.0) -
     return _call
 
 
-def _score_model(model: str, fn: Callable[[str, str], str]) -> tuple[list[float], dict[str, float]]:
+def _score_model(model: str, fn: Callable[[str, str], str], probes: list[dict] | None = None) -> tuple[list[float], dict[str, float]]:
+    active_probes = BLIND_PROBES if probes is None else probes
+    if not active_probes:
+        raise ValueError("probes must be non-empty")
     scores: list[float] = []
     by_axis: dict[str, list[float]] = {}
-    for p in BLIND_PROBES:
+    for p in active_probes:
         try:
             text = fn(model, p["prompt"])
             hit = 1.0 if re.search(p["must_match"], text, re.IGNORECASE | re.DOTALL) else 0.0
@@ -148,12 +178,16 @@ def run_live_market_tournament(
     base_model: str = "Qwen4-35B-A3B",
     endpoint: str = "http://127.0.0.1:18309/v1/chat/completions",
     caller: Callable[[str, str], str] | None = None,
+    probes: list[dict] | None = None,
 ) -> dict[str, Any]:
+    active_probes = BLIND_PROBES if probes is None else probes
+    if not active_probes:
+        raise ValueError("probes must be non-empty")
     fn = caller if caller is not None else _http_caller(endpoint)
-    base_scores, base_axes = _score_model(base_model, fn)
+    base_scores, base_axes = _score_model(base_model, fn, probes=active_probes)
     results: list[dict[str, Any]] = []
     for cand in candidates:
-        c_scores, c_axes = _score_model(cand, fn)
+        c_scores, c_axes = _score_model(cand, fn, probes=active_probes)
         paired = compute_paired_ate(base_scores, c_scores)
         decision = decide_organ_market_verdict(cand, base_axes, c_axes)
         results.append({
@@ -171,13 +205,70 @@ def run_live_market_tournament(
         "base_summary": {
             "mean_score": round(sum(base_scores) / len(base_scores), 4),
             "per_axis": base_axes,
-            "n_probes": len(BLIND_PROBES),
+            "n_probes": len(active_probes),
         },
         "candidates": results,
         "promote_queue": [r["organ"] for r in results if r["verdict"] == "PROMOTE_TO_FOLD"],
         "specialist_hold": [r["organ"] for r in results if r["verdict"] == "HOLD_SPECIALIST_ONLY"],
         "prune_list": [r["organ"] for r in results if r["verdict"] == "PRUNE_ZERO_LIFT"],
     }
+
+
+def _default_unload_fn(endpoint: str) -> Callable[[str], None]:
+    base = endpoint.split("/v1/", 1)[0] if "/v1/" in endpoint else endpoint.rstrip("/")
+    url = base.rstrip("/") + "/v1/unload_lora_adapter"
+    def _unload(organ: str) -> None:
+        req = urllib.request.Request(url, data=json.dumps({"lora_name": organ}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            resp.read()
+    return _unload
+
+
+def evict_negative_ate_loras(report: dict, endpoint: str, *, max_neg_ate_pp: float = -4.0, protected: set[str] | None = None, unload_fn=None) -> dict:
+    prot = protected or set()
+    evicted: list[str] = []
+    skipped: list[str] = []
+    unload = unload_fn if unload_fn is not None else _default_unload_fn(endpoint)
+    for cand in report.get("candidates", []):
+        try:
+            ate = float(cand.get("ate_pp"))
+        except (TypeError, ValueError):
+            continue
+        if ate <= max_neg_ate_pp:
+            organ = cand.get("organ")
+            if not organ:
+                continue
+            if organ in prot:
+                skipped.append(organ)
+            else:
+                unload(organ)
+                evicted.append(organ)
+    return {"ok": True, "evicted": evicted, "skipped_protected": skipped, "wrong_acc": 0}
+
+
+def publish_pareto_leader_pointer(report: dict, pointer_path: Path, *, min_ate_pp: float = 0.0) -> dict:
+    candidates = report.get("candidates", [])
+    top = None
+    for c in candidates:
+        try:
+            ate = float(c.get("ate_pp"))
+        except (TypeError, ValueError):
+            continue
+        if c.get("verdict") == "PROMOTE_TO_FOLD" and c.get("wrong_acc", 0) == 0 and ate > min_ate_pp:
+            if top is None or ate > float(top["ate_pp"]):
+                top = c
+    if top is None:
+        return {"ok": True, "promoted": False, "reason": "no_qualifying_leader", "wrong_acc": 0}
+    prev_adapter = None
+    if pointer_path.exists():
+        try:
+            prev_adapter = json.loads(pointer_path.read_text(encoding="utf-8")).get("adapter")
+        except Exception:
+            prev_adapter = None
+        shutil.copyfile(pointer_path, pointer_path.with_suffix(".prev.json"))
+    payload = {"schema": "axon.cereworld.active_adapter/1", "ok": True, "wrong_acc": 0, "adapter": top["organ"], "prev_adapter": prev_adapter, "ate_pp": float(top["ate_pp"]), "verdict": top.get("verdict"), "base_model": report.get("base_model")}
+    _atomic_write_json(pointer_path, payload)
+    return {"ok": True, "promoted": True, "adapter": top["organ"], "prev_adapter": prev_adapter, "ate_pp": float(top["ate_pp"]), "wrong_acc": 0}
 
 
 def _run_self_test() -> dict[str, Any]:
