@@ -61,6 +61,16 @@ _FP8_SAFE_NICHES = ("vision_encoder", "dit_adapter", "embed_leaf", "ocr_leaf", "
 _FP8_EXCLUDED_NICHES = ("dit_vae", "core", "compiled_guard_router")
 _NO_SMELT_CAPS = ("smelt_policy:leaf_no_smelt", "leaf_no_smelt", "no_smelt")
 _STREAM_CHUNK_ROWS = 1024
+_LIVE_SERVING_PRIORITY_PREFIXES = ('frontier_coding', 'specialist_llm:', 'chimera_formal_proof', 'compiled_guard_router', 'speculative_drafter', 'engram_knowledge', 'archevolve:formal_verifier_cyber', 'archevolve:llm_router_attn', 'phase2_mla_kv')
+_OFFLINE_MEDIA_DEPRIORITY_PREFIXES = ('audio_', 'game_', 'world_3d', 'dit_', 'video_')
+
+
+def classify_challenger_priority(niche: str, challenger_mode: str = '') -> tuple[str, float]:
+    if niche.startswith(_LIVE_SERVING_PRIORITY_PREFIXES):
+        return ('live_serving', 30.0)
+    if challenger_mode == 'proposal_only' and niche.startswith(_OFFLINE_MEDIA_DEPRIORITY_PREFIXES):
+        return ('offline_media', -25.0)
+    return ('standard', 0.0)
 
 _SPECIALIST_LLM_DOMAINS = (
     "formal_proof",
@@ -1014,6 +1024,10 @@ def generate_challenger_queue(
                 }
             )
 
+    for item in queue:
+        tier, delta = classify_challenger_priority(str(item.get('niche', '')), str(item.get('challenger_mode', '')))
+        item['priority_tier'] = tier
+        item['roi_score'] = round(max(1.0, float(item.get('roi_score', 0.0)) + delta), 2)
     queue.sort(key=lambda q: (-float(q["roi_score"]), q["niche"], q["source_module_id"]))
     if queue_path is not None:
         queue_path = Path(queue_path)
@@ -2268,6 +2282,8 @@ def run_self_test() -> int:
         assert _bsync["ok"] and _bsync["ingested"] == 3 and _bsync["total_rows"] == 3, _bsync
         _bsync2 = sync_online_bandit_feedback(_tb)
         assert _bsync2["ingested"] == 0 and _bsync2["total_rows"] == 3, _bsync2
+        assert classify_challenger_priority('frontier_coding', 'proposal_only') == ('live_serving', 30.0)
+        assert classify_challenger_priority('audio_music', 'proposal_only') == ('offline_media', -25.0)
         # Option B: proposal_only challenger evaluation + cooldown persistence
         _p_cd = root / "prop_cooldown.json"
         _peval = evaluate_proposal_challengers(
