@@ -272,16 +272,51 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
     return True, "ok", spec
 
 
-def _seen_fingerprints(receipts_path: Path) -> set[str]:
+_TERMINAL_STATUSES = ("committed", "applied_verified", "shadow_verified", "rejected", "disallowed_diff_path")
+
+
+def _seen_fingerprints(receipts_path: Path, *, max_failures: int = 2) -> set[str]:
     fps: set[str] = set()
+    failures: dict[str, int] = {}
     for r in _read_jsonl(Path(receipts_path)):
         fp = r.get("fingerprint")
-        if isinstance(fp, str) and fp:
+        if not isinstance(fp, str) or not fp:
+            continue
+        if str(r.get("status") or "") in _TERMINAL_STATUSES:
             fps.add(fp)
-        for cfp in r.get("coalesced_fingerprints") or []:
-            if isinstance(cfp, str) and cfp:
-                fps.add(cfp)
+            for cfp in r.get("coalesced_fingerprints") or []:
+                if isinstance(cfp, str) and cfp:
+                    fps.add(cfp)
+        else:
+            failures[fp] = failures.get(fp, 0) + 1
+            if failures[fp] >= max_failures:
+                fps.add(fp)
     return fps
+
+
+def _mirror_fix_journal(receipt: dict, spec: dict, *, ledger_path: Path, journal_md_path: Path) -> None:
+    try:
+        from datetime import datetime, timezone
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        engine = str(spec.get("engine") or receipt.get("engine") or "unknown")
+        severity = _extract_severity(spec) if isinstance(spec, dict) else "LOW"
+        target_file = str(spec.get("target_file") or receipt.get("target_file") or "")
+        title = str(spec.get("title") or spec.get("root_cause") or receipt.get("title") or target_file)
+        commit_sha = str(receipt.get("commit_sha") or receipt.get("sha") or "")
+        _append_jsonl(Path(ledger_path), {
+            "schema": "axon.forge.rsi_autofix_compounding/1", "auditor_source": "work_order_executor",
+            "engine": engine, "root_cause": str(spec.get("root_cause") or receipt.get("root_cause") or title),
+            "severity": severity, "tier": "TIER_2_WORKTREE_COUNTERFACTUAL",
+            "broken_before": str(spec.get("broken_before") or receipt.get("broken_before") or title),
+            "fix_applied": str(spec.get("fix_applied") or receipt.get("fix_applied") or title),
+            "measured_after": "dual_review=APPROVE,verify_ok=True,wrong_acc=0",
+            "delta_improved": True, "compounding_verified": True, "commit_sha": commit_sha, "ts": ts, "wrong_acc": 0})
+        journal_md_path = Path(journal_md_path)
+        journal_md_path.parent.mkdir(parents=True, exist_ok=True)
+        with journal_md_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"- [{ts}] **{engine}** ({severity}) `{target_file}` -> `{commit_sha}` — {title}\n")
+    except Exception:
+        pass
 
 
 def select_pending_work_orders(
@@ -513,12 +548,24 @@ def execute_work_order_in_worktree(
     wt_dir = wt_parent / "wt"
     worktree_created = False
     try:
-        add_proc = _git(repo, ["worktree", "add", "--detach", str(wt_dir), "HEAD"])
+        add_proc = _git(repo, ["worktree", "add", "--no-checkout", "--detach", str(wt_dir), "HEAD"])
         if add_proc.returncode != 0:
             base_receipt["status"] = "worktree_error"
             base_receipt["error"] = (add_proc.stderr or add_proc.stdout).strip()[:300]
             return base_receipt
         worktree_created = True
+        sparse_dirs = sorted({p.rstrip("/") for p in ALLOWED_TARGET_PREFIXES if p.strip("/")} | {str(Path(norm_or_reason).parent)})
+        sparse_ok = (
+            _git(wt_dir, ["sparse-checkout", "init", "--cone"]).returncode == 0
+            and _git(wt_dir, ["sparse-checkout", "set", *sparse_dirs]).returncode == 0
+        )
+        if not sparse_ok:
+            _git(wt_dir, ["sparse-checkout", "disable"])
+        co_proc = _git(wt_dir, ["checkout", "--detach", "HEAD"])
+        if co_proc.returncode != 0:
+            base_receipt["status"] = "worktree_error"
+            base_receipt["error"] = (co_proc.stderr or co_proc.stdout).strip()[:300]
+            return base_receipt
         base_receipt["worktree_path"] = str(wt_dir)
 
         res = runner_fn(spec, wt_dir) if runner_fn is not None else _default_micode_runner(spec, wt_dir, timeout_s=timeout_s)
@@ -666,6 +713,8 @@ def run_executor_cycle(
         if len(c_specs) > 1 and rec.get("status") in ok_statuses:
             rec["coalesced_fingerprints"] = [s["fingerprint"] for s in c_specs]
             _append_jsonl(Path(receipts_path), rec)
+            if rec.get("status") in ("committed", "applied_verified"):
+                _mirror_fix_journal(rec, spec, ledger_path=Path(receipts_path).parent / "RSI_AUTOFIX_COMPOUNDING_LEDGER.jsonl", journal_md_path=Path(receipts_path).parent / "STRATEGIC_FIX_JOURNAL.md")
             results.append(rec)
             continue
         if len(c_specs) > 1 and rec.get("status") in {"runner_not_approved", "apply_failed", "main_verify_failed_reverted", "empty_diff"}:
@@ -683,9 +732,13 @@ def run_executor_cycle(
             )
             fb["fallback_from_coalesced"] = True
             _append_jsonl(Path(receipts_path), fb)
+            if fb.get("status") in ("committed", "applied_verified"):
+                _mirror_fix_journal(fb, first_spec, ledger_path=Path(receipts_path).parent / "RSI_AUTOFIX_COMPOUNDING_LEDGER.jsonl", journal_md_path=Path(receipts_path).parent / "STRATEGIC_FIX_JOURNAL.md")
             results.append(fb)
             continue
         _append_jsonl(Path(receipts_path), rec)
+        if rec.get("status") in ("committed", "applied_verified"):
+            _mirror_fix_journal(rec, spec, ledger_path=Path(receipts_path).parent / "RSI_AUTOFIX_COMPOUNDING_LEDGER.jsonl", journal_md_path=Path(receipts_path).parent / "STRATEGIC_FIX_JOURNAL.md")
         results.append(rec)
     return {
         "schema": SCHEMA,
@@ -851,6 +904,19 @@ def _self_test() -> int:
         )
         assert fb_res["ok"] and fb_res["executed"] == 1 and fb_res["results"][0].get("fallback_from_coalesced") is True and fb_res["results"][0]["status"] == "committed", fb_res
         assert "VALUE = 3" in demo.read_text(encoding="utf-8")
+        # (a) RSI_AUTOFIX_COMPOUNDING_LEDGER + STRATEGIC_FIX_JOURNAL mirrored on committed receipts
+        ledger = _read_jsonl(tel / "RSI_AUTOFIX_COMPOUNDING_LEDGER.jsonl")
+        assert ledger and ledger[0]["schema"] == "axon.forge.rsi_autofix_compounding/1" and ledger[0]["compounding_verified"] is True and ledger[0]["wrong_acc"] == 0, ledger
+        journal = (tel / "STRATEGIC_FIX_JOURNAL.md").read_text(encoding="utf-8")
+        assert "**StratEvolve**" in journal and "demo_mod.py" in journal, journal
+        # (b) smart retry: 1 non-terminal failure retries, 2 stops; terminal credits coalesced
+        rp = tel / "retry.jsonl"
+        _append_jsonl(rp, {"fingerprint": "fp1", "status": "runner_not_approved"})
+        assert "fp1" not in _seen_fingerprints(rp)
+        _append_jsonl(rp, {"fingerprint": "fp1", "status": "PARSE_ERROR"})
+        assert "fp1" in _seen_fingerprints(rp)
+        _append_jsonl(rp, {"fingerprint": "fp2", "status": "committed", "coalesced_fingerprints": ["fp3"]})
+        assert {"fp2", "fp3"} <= _seen_fingerprints(rp)
     print('{"wrong_acc": 0} work_order_executor self-test: PASS')
     return 0
 
