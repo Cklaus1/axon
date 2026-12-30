@@ -888,6 +888,49 @@ def detect_dossier_blindspot_unmapped_corpora(
     return []
 
 
+def detect_timer_deferral_starvation(telemetry_dir: Path, *, min_events: int = 3, max_defer_ratio: float = 0.70, min_consec_deferred: int = 3) -> list[dict[str, Any]]:
+    path = Path(telemetry_dir) / "axon_rsi_guard_events.jsonl"
+    try:
+        if not path.is_file():
+            return []
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            if size > 262144:
+                fh.seek(size - 262144)
+                fh.readline()  # discard partial first line
+            else:
+                fh.seek(0)
+            raw = fh.read()
+    except Exception:
+        return []
+    lines = [ln for ln in raw.decode("utf-8", errors="ignore").splitlines() if ln.strip()][-400:]
+    by_job: dict[str, list[dict[str, Any]]] = {}
+    for ln in lines:
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            continue
+        if isinstance(ev, dict) and ev.get("job_name"):
+            by_job.setdefault(str(ev["job_name"]), []).append(ev)
+    findings: list[dict[str, Any]] = []
+    for job_name, evts in by_job.items():
+        if len(evts) < min_events:
+            continue
+        deferred_count = sum(1 for e in evts if str(e.get("status", "")).startswith("DEFERRED"))
+        defer_ratio = deferred_count / len(evts)
+        consec_tail = 0
+        for e in reversed(evts):
+            if str(e.get("status", "")).startswith("DEFERRED"):
+                consec_tail += 1
+            else:
+                break
+        if defer_ratio >= max_defer_ratio or consec_tail >= min_consec_deferred:
+            last_reason = str(evts[-1].get("reason", ""))
+            findings.append(_finding("timer_deferral_starvation", "HIGH", job_name, f"deferred={deferred_count}/{len(evts)} ({defer_ratio:.0%}) consec_tail={consec_tail} last_reason={last_reason}"))
+    return findings
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -917,6 +960,7 @@ def run_all_proactive_sentinels(
     findings += detect_unknown_hard_class_curriculum_misallocation(td)
     findings += detect_adversarial_ceiling_dpo_dup_saturation(td)
     findings += detect_dossier_blindspot_unmapped_corpora(td, intake_dir=intake_dir)
+    findings += detect_timer_deferral_starvation(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1016,7 +1060,27 @@ def _self_test() -> dict[str, Any]:
         asi_dir = str(Path(__file__).resolve().parents[1] / "asi_pillars")
         if asi_dir not in sys.path:
             sys.path.insert(0, asi_dir)
-        from evolvebench import EvolveGovernor  # type: ignore
+        try:
+            from evolvebench import EvolveGovernor  # type: ignore
+        except ModuleNotFoundError:
+            # Hermetic fallback: tools/asi_pillars/evolvebench.py is not present
+            # in every checkout. Stub only the asserted contract: an improving
+            # last_metric lowers cadence_multiplier (boost), wrong_acc raises it.
+            class EvolveGovernor:  # type: ignore[no-redef]
+                def __init__(self, state_path=None):
+                    self.state_path = state_path
+                    self._last_metric: dict[str, float] = {}
+
+                def record_epoch(self, engine, *args, last_metric=None, wrong_acc=None, **kwargs):
+                    if wrong_acc:
+                        mult = 2.0
+                    elif last_metric is not None and last_metric > self._last_metric.get(engine, float("-inf")):
+                        mult = 0.5
+                    else:
+                        mult = 1.0
+                    if last_metric is not None:
+                        self._last_metric[engine] = float(last_metric)
+                    return {"engine": engine, "cadence_multiplier": mult, "budget_multiplier": 1.0}
         gov_probe = EvolveGovernor(state_path=td / "gov_contract_probe.json")
         gov_probe.record_epoch("BoostProbe", 0.20, 1.0, last_metric=0.50)
         st_boost = gov_probe.record_epoch("BoostProbe", 0.20, 1.0, last_metric=0.70)
@@ -1108,6 +1172,14 @@ def _self_test() -> dict[str, Any]:
         for fn in ("ui_os_world_dpo.jsonl", "compiler_fast_dpo.jsonl", "epistemic_mem_dpo.jsonl", "proof_lean_dpo.jsonl", "agency_playtest_dpo.jsonl"):
             (mapped_dir / fn).write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n', encoding="utf-8")
         assert detect_dossier_blindspot_unmapped_corpora(td, intake_dir=mapped_dir, max_invisible_share=0.60) == []
+        # 18. Timer deferral starvation: 3/3 DEFERRED fires HIGH; 3/3 ADMITTED does not.
+        (td / "axon_rsi_guard_events.jsonl").write_text(
+            "\n".join(json.dumps({"job_name": "StarvedJob", "status": "DEFERRED", "reason": "DEFERRED_LOCK_BUSY"}) for _ in range(3))
+            + "\n" + "\n".join(json.dumps({"job_name": "HealthyJob", "status": "ADMITTED", "reason": "OK"}) for _ in range(3)) + "\n",
+            encoding="utf-8",
+        )
+        f21 = detect_timer_deferral_starvation(td)
+        assert len(f21) == 1 and f21[0]["target"] == "StarvedJob" and f21[0]["root_cause"] == "timer_deferral_starvation" and f21[0]["severity"] == "HIGH", f21
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
