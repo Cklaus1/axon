@@ -110,6 +110,8 @@ class EvolveGovernor:
             {
                 "ewma_gain_per_s": 0.0,
                 "flat_streak": 0,
+                "low_gain_streak": 0,
+                "benchmark_hardening_recommended": False,
                 "surge_streak": 0,
                 "cadence_multiplier": 1.0,
                 "budget_multiplier": 1.0,
@@ -138,6 +140,11 @@ class EvolveGovernor:
                 st["ceiling_status"] = "STALLED_BELOW_CEILING"
             else:
                 st["ceiling_status"] = "ACTIVE"
+        if last_metric is not None and float(last_metric) < 0.95 and float(metric_delta) < 0.005:
+            st["low_gain_streak"] = int(st.get("low_gain_streak", 0)) + 1
+        elif float(metric_delta) >= 0.005 or (last_metric is not None and float(last_metric) >= 0.95):
+            st["low_gain_streak"] = 0
+        exhaustion_eps = 0.002 if (last_metric is not None and float(last_metric) < 0.95) else 1e-4
         if wrong_acc > 0:  # safety brake strictly dominates
             st.update(_SAFETY_BRAKE)
         elif metric_delta > 0.01:  # surge
@@ -153,7 +160,7 @@ class EvolveGovernor:
                 st["mode"] = "BOOST"
                 st["cadence_multiplier"] = max(0.25, float(st["cadence_multiplier"]) * 0.5)
                 st["budget_multiplier"] = min(2.0, float(st["budget_multiplier"]) * 1.5)
-        elif metric_delta <= 1e-4:  # exhaustion
+        elif metric_delta <= exhaustion_eps:  # exhaustion
             st["flat_streak"] += 1
             st["surge_streak"] = 0
             if st["flat_streak"] >= 2:
@@ -182,6 +189,14 @@ class EvolveGovernor:
             st["trigger_frontier_discovery"] = False
             st["cadence_multiplier"] = round((float(st["cadence_multiplier"]) + 1.0) / 2.0, 4)
             st["budget_multiplier"] = round((float(st["budget_multiplier"]) + 1.0) / 2.0, 4)
+        if wrong_acc == 0 and int(st.get("low_gain_streak", 0)) >= 4:
+            st["mode"] = "FRONTIER_MUTATE"
+            st["trigger_frontier_discovery"] = True
+            st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"]) * 0.5), 4)
+            st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
+        st["benchmark_hardening_recommended"] = bool(
+            st.get("mode") == "SATURATED_HOLD" and int(st.get("flat_streak", 0)) >= 6
+        )
         return st
 
     def decide_dispatch(
@@ -767,6 +782,20 @@ def main() -> None:
             b = register_evolvebench_module(db, s)
             assert b["registered"] is False
             assert s["total_score"] == s["total_score"]
+            # Micro-jitter: unsaturated 0.74 +0.0005 x2 -> FRONTIER_MUTATE (not STEADY reset)
+            _g = EvolveGovernor(t / "gov_jitter.json")
+            _st = None
+            for _ in range(2):
+                _st = _g.record_epoch("jitter", 0.0005, 1.0, wrong_acc=0, last_metric=0.74)
+            assert _st["mode"] == "FRONTIER_MUTATE" and _st["trigger_frontier_discovery"] is True, _st
+            assert _st.get("low_gain_streak", 0) == 2, _st
+            # Saturated 1.0 x6 flat -> SATURATED_HOLD + hardening
+            _g2 = EvolveGovernor(t / "gov_sat.json")
+            _st2 = None
+            for _ in range(6):
+                _st2 = _g2.record_epoch("sat", 0.0, 1.0, wrong_acc=0, last_metric=1.0)
+            assert _st2["mode"] == "SATURATED_HOLD" and _st2.get("benchmark_hardening_recommended") is True, _st2
+            assert _st2.get("low_gain_streak", 0) == 0, _st2
         print(json.dumps({"ok": True, "self_test": "passed", "engines": 14}))
         return
     tele = Path(os.environ.get("AXON_TELEMETRY_DIR", "/var/lib/axon-forge/telemetry"))

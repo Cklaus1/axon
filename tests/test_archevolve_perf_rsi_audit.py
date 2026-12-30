@@ -56,12 +56,12 @@ def test_stale_priors():
 
 
 def test_denovo_low_rate_critical_and_needs_two_rows():
-    rows = [{'denovo': True, 'compiled': False}, {'denovo': True, 'compiled': False}]
+    rows = [{'denovo': True, 'compiled': False}] * 5
     r = audit_archevolve_health({}, FRESH, rows, now_ts=NOW)
     f = next(x for x in r['findings'] if x['id'] == 'denovo_compile_rate_low')
     assert f['severity'] == 'critical' and f['remediation_layer'] == 'B'
-    # single row: no finding
-    r1 = audit_archevolve_health({}, FRESH, rows[:1], now_ts=NOW)
+    # <5 rows: no finding
+    r1 = audit_archevolve_health({}, FRESH, rows[:4], now_ts=NOW)
     assert 'denovo_compile_rate_low' not in _ids(r1)
 
 
@@ -87,7 +87,7 @@ def test_bandit_and_stage3_and_stalled():
 
 def test_deterministic_ordering():
     archive = {'domains': {f'd{i}': {'score': 0.0} for i in range(12)}, 'bandit_arms': list(range(61)), 'last_mut_per_min': 1.0}
-    rows = [{'denovo': True, 'compiled': False}] * 2
+    rows = [{'denovo': True, 'compiled': False}] * 5
     r1 = audit_archevolve_health(archive, None, rows, now_ts=NOW)
     r2 = audit_archevolve_health(archive, None, rows, now_ts=NOW)
     assert r1 == r2
@@ -135,7 +135,7 @@ def test_filter_autofix_tickets_and_layer_b_worktree_gate(tmp_path: Path):
     ledger = tmp_path / 'audit.jsonl'
     arch.write_text(json.dumps({'domains': {f'd{i}': {'score': 1.0} for i in range(12)}, 'bandit_arms': list(range(62))}), encoding='utf-8')
     priors.write_text(json.dumps({'generated_at_ts': NOW}), encoding='utf-8')
-    synth.write_text(json.dumps({'synth_mode': 'denovo', 'ok': False}) + '\n' + json.dumps({'synth_mode': 'denovo', 'ok': False}) + '\n', encoding='utf-8')
+    synth.write_text('\n'.join(json.dumps({'synth_mode': 'denovo', 'ok': False}) for _ in range(5)) + '\n', encoding='utf-8')
     out = run_audit_cycle(
         archive_path=arch, priors_path=priors, synth_ledger_path=synth, audit_ledger_path=ledger,
         repo=tmp_path, execute_layer_a=False, execute_layer_b=True,
@@ -145,3 +145,29 @@ def test_filter_autofix_tickets_and_layer_b_worktree_gate(tmp_path: Path):
     assert out['wrong_acc'] == 0 and out['layer_b_queued_count'] >= 3
     lines = [json.loads(ln) for ln in ledger.read_text(encoding='utf-8').splitlines() if ln.strip()]
     assert len(lines) == 1 and lines[0]['wrong_acc'] == 0
+
+
+def test_live_map_elites_and_bandit_and_mutants():
+    r = audit_archevolve_health(
+        {"map_elites": [{"domain": "d1", "stage3": True}, {"domain": "d2"}],
+         "operator_bandit": {"arms": {"a": 1, "b": 2, "c": 3}}, "mutants_evaluated": 42},
+        None, [])
+    assert r["metrics"]["active_domains"] == 2
+    assert r["metrics"]["stage3_domains_covered"] == 1
+    assert r["metrics"]["bandit_arm_count"] == 3
+    assert r["metrics"]["mutants_evaluated"] == 42
+
+def test_denovo_high_band_and_cluster():
+    rows = [{"synth_mode": "denovo", "ok": False, "error": "compile boom: x", "domain": "d1"}] * 4 + [{"synth_mode": "denovo", "ok": True}] * 4
+    r = audit_archevolve_health({}, None, rows)
+    by = {f["id"]: f for f in r["findings"]}
+    assert by["denovo_compile_rate_low"]["severity"] == "high"
+    assert by["denovo_dominant_failure_cluster"]["severity"] == "high"
+    assert r["metrics"]["top_denovo_failure_cluster"]["count"] == 4 and r["metrics"]["denovo_compile_rate"] == 0.5
+    assert "archevolve_llm_topology_synth.py --self-test" in by["denovo_dominant_failure_cluster"]["verify_cmd"]
+
+def test_plateau():
+    ledger = [{"best_by_domain": {"d1": 1.0}, "llm_iso": 1.0, "world_iso": 1.0} for _ in range(20)]
+    r = audit_archevolve_health({}, None, [], ledger_rows=ledger)
+    assert any(f["id"] == "archevolve_frontier_plateau" and f["severity"] == "high" for f in r["findings"])
+    assert r["metrics"]["plateau_details"] is not None

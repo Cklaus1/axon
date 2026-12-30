@@ -19,6 +19,8 @@ DEFAULT_MATH_CHIMERA_POINTER = Path("/var/lib/axon-forge/telemetry/REASONING_MAT
 DEFAULT_RUST_SIMPLEQA_POINTER = Path("/var/lib/axon-forge/telemetry/RUST_SIMPLEQA_ACTIVE_ADAPTER.json")
 DEFAULT_REVIEW_CRITIC_POINTER = Path("/var/lib/axon-forge/telemetry/REVIEW_CRITIC_ACTIVE_ADAPTER.json")
 DEFAULT_AIF_KNEE_PATH = Path("/var/lib/axon-forge/telemetry/AIF_CONCURRENCY_KNEE.json")
+DEFAULT_LIVE_CEREPACK_POINTER = Path('/var/lib/axon-forge/telemetry/LIVE_CEREPACK_POINTER.json')
+DEFAULT_LIVE_CEREPACK_DIR = Path('/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v52-mtp-nvfp4-staged')
 _ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
 _CEREWORLD_ALIASES = frozenset({
     "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
@@ -46,6 +48,30 @@ def _read_canary_active_adapter(pointer_path: Path | None = None, *, bypass_cach
     _ACTIVE_ADAPTER_CACHE["path"] = str(path)
     _ACTIVE_ADAPTER_CACHE["adapter"] = adapter
     return adapter
+
+
+def resolve_live_cerepack_dir(pointer_path: Path | None = None, default_dir: Path | None = None) -> Path:
+    fallback = Path(default_dir) if default_dir is not None else DEFAULT_LIVE_CEREPACK_DIR
+    path = Path(pointer_path) if pointer_path is not None else Path(os.environ.get('AXON_LIVE_CEREPACK_POINTER', str(DEFAULT_LIVE_CEREPACK_POINTER)))
+    try:
+        if path.is_file() and not path.is_symlink():
+            d = json.loads(path.read_text(encoding='utf-8', errors='replace'))
+            if isinstance(d, dict) and d.get('ok') is True and int(d.get('wrong_acc', 1)) == 0:
+                cand = Path(str(d.get('cerepack_dir', '')).strip())
+                if str(cand) and cand.is_dir():
+                    return cand
+    except (OSError, ValueError, TypeError):
+        pass
+    return fallback
+
+
+def should_escalate_to_k2_parallel(prescreen_pass_prob: float | None, task_class: str = '', domain: str = '') -> bool:
+    try:
+        if prescreen_pass_prob is not None and float(prescreen_pass_prob) < 0.55:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return task_class in ('greenfield_large', 'compiler') or domain in ('rust', 'rust_compiler', 'axon_compiler')
 
 
 def is_math_proof_prompt(prompt: str) -> bool:
@@ -167,7 +193,7 @@ def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None
                     return rust_adapter
         adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
     if adapter:
-        return adapter
+        return adapter if requested_model.strip().lower() in _CEREWORLD_ALIASES else "Qwen4-35B-A3B"
     return "Qwen4-35B-A3B"
 
 
@@ -408,6 +434,30 @@ def _self_test() -> dict:
             }), encoding="utf-8")
             _k2 = load_aif_concurrency_knee(k)
             assert _k2["source"] == "empirical_sweep" and _k2["per_gpu_overflow_threshold"] == 16 and _k2["dual_gpu_interactive_cap"] == 4 and _k2["dual_gpu_max_batch_cap"] == 64
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td); target = base / "pack"; target.mkdir()
+            fallback = base / "fallback"; fallback.mkdir()
+            ptr = base / "ptr.json"
+            ptr.write_text(json.dumps({"ok": True, "wrong_acc": 0, "cerepack_dir": str(target)}))
+            assert resolve_live_cerepack_dir(ptr, default_dir=fallback) == target
+            ptr.write_text(json.dumps({"ok": True, "wrong_acc": 1, "cerepack_dir": str(target)}))
+            assert resolve_live_cerepack_dir(ptr, default_dir=fallback) == fallback
+            ptr.write_text(json.dumps({"ok": False, "wrong_acc": 0, "cerepack_dir": str(target)}))
+            assert resolve_live_cerepack_dir(ptr, default_dir=fallback) == fallback
+            ptr.write_text(json.dumps({"ok": True, "wrong_acc": 0, "cerepack_dir": str(base / "nope")}))
+            assert resolve_live_cerepack_dir(ptr, default_dir=fallback) == fallback
+            ptr.write_text("not json")
+            assert resolve_live_cerepack_dir(ptr, default_dir=fallback) == fallback
+            assert resolve_live_cerepack_dir(base / "missing.json", default_dir=fallback) == fallback
+            assert resolve_live_cerepack_dir(base / "missing.json") == DEFAULT_LIVE_CEREPACK_DIR
+            assert should_escalate_to_k2_parallel(0.54) is True
+            assert should_escalate_to_k2_parallel(0.55) is False
+            assert should_escalate_to_k2_parallel(None) is False
+            assert should_escalate_to_k2_parallel(0.9, task_class="compiler") is True
+            assert should_escalate_to_k2_parallel(0.9, task_class="greenfield_large") is True
+            assert should_escalate_to_k2_parallel(0.9, domain="rust") is True
+            assert should_escalate_to_k2_parallel(0.9, domain="axon_compiler") is True
+            assert should_escalate_to_k2_parallel(0.9) is False
         return {"ok": True, "wrong_acc": 0}
     finally:
         if saved is not None:

@@ -135,16 +135,86 @@ def build_dual_anchor_dpo(
 
     target_each = min(max_total // 2, len(anchors), len(primary) + len(rest))
     rng = random.Random(seed)
-    rng.shuffle(anchors)
-    rng.shuffle(primary)
-    rng.shuffle(rest)
+
+    def _grouped(rows):
+        groups: dict[str, list] = {}
+        order: list[str] = []
+        for s, r in rows:
+            if s not in groups:
+                groups[s] = []
+                order.append(s)
+            groups[s].append((s, r))
+        for g in groups.values():
+            rng.shuffle(g)
+        return order, groups
+
+    def _fill(groups, order, chosen, need):
+        # Proportional fill: repeatedly take from source with most leftovers.
+        while need > 0:
+            avail = [(len(groups[s]) - chosen.get(s, 0), idx, s) for idx, s in enumerate(order)
+                     if len(groups[s]) - chosen.get(s, 0) > 0]
+            if not avail:
+                break
+            avail.sort(key=lambda t: (-t[0], t[1]))
+            s = avail[0][2]
+            chosen[s] = chosen.get(s, 0) + 1
+            need -= 1
+        return need
+
+    def _take(groups, order, chosen, limit):
+        out = []
+        for s in order:
+            n = min(limit, len(groups[s]) - chosen.get(s, 0))
+            if n <= 0:
+                continue
+            start = chosen.get(s, 0)
+            out.extend(groups[s][start:start + n])
+            chosen[s] = start + n
+        return out
+
     if target_each == 0:
-        a = anchors[:max_total]
-        f = (primary + rest)[: max(0, max_total - len(a))]
+        a_all = list(anchors)
+        f_all = list(primary) + list(rest)
+        rng.shuffle(a_all)
+        rng.shuffle(f_all)
+        a = a_all[:max_total]
+        f = f_all[: max(0, max_total - len(a))]
     else:
-        a = anchors[:target_each]
-        # Primary prioritized: all of primary (up to target) before rest.
-        f = primary[:target_each] + rest[: max(0, target_each - len(primary[:target_each]))]
+        # Anchor: per-source floor (no overshoot when len(a_order) > target_each),
+        # then proportional fill from leftovers, then shuffle across sources.
+        a_order, a_groups = _grouped(anchors)
+        a_chosen: dict[str, int] = {}
+        floor = target_each // len(a_order) if a_order else 0
+        if floor > 0:
+            _take(a_groups, a_order, a_chosen, floor)
+        if sum(a_chosen.values()) < target_each:
+            _fill(a_groups, a_order, a_chosen, target_each - sum(a_chosen.values()))
+        a = []
+        for s in a_order:
+            a.extend(a_groups[s][:a_chosen.get(s, 0)])
+        a = a[:target_each]
+        rng.shuffle(a)
+
+        # Frontier: 100% of first source (strictly capped at target_each),
+        # then equal floor + proportional fill from remaining sources, then shuffle.
+        p_order, p_groups = _grouped(primary)
+        f: list = []
+        if p_order:
+            f = _take(p_groups, p_order, {}, target_each)[:target_each]
+        remaining = target_each - len(f)
+        if remaining > 0 and rest:
+            r_order, r_groups = _grouped(rest)
+            r_chosen: dict[str, int] = {}
+            r_floor = remaining // len(r_order) if r_order else 0
+            if r_floor > 0:
+                _take(r_groups, r_order, r_chosen, r_floor)
+            if sum(r_chosen.values()) < remaining:
+                _fill(r_groups, r_order, r_chosen, remaining - sum(r_chosen.values()))
+            rest_part = []
+            for s in r_order:
+                rest_part.extend(r_groups[s][:r_chosen.get(s, 0)])
+            f = (f + rest_part)[:target_each]
+        rng.shuffle(f)
 
     mixed: list[dict[str, Any]] = []
     i, j = 0, 0
@@ -216,6 +286,28 @@ def self_test() -> bool:
         assert rep2["frontier_rows"] == 10 and rep2["anchor_rows"] == 10, rep2
         assert rep2["frontier_source_counts"] == {"lane2_onpolicy_hard_negatives_dpo.jsonl": 10}, rep2
         assert rep2["wrong_acc"] == 0 and rep2["anchor_ratio"] == 0.5, rep2
+        # Imbalanced frontier: primary 1000, big secondary 2000, small 300.
+        # remaining=1000, floor=500 each -> small gets all 300 (not starved),
+        # big gets 500 floor + 200 fill = 700.
+        def mk(prefix, n):
+            return [{"prompt": f"{prefix}{i}", "chosen": f"{prefix}c{i}", "rejected": f"{prefix}j{i}"} for i in range(n)]
+        pa = write("big_anchor.jsonl", mk("ba", 2000))
+        pf = write("lane2_onpolicy_hard_negatives_dpo.jsonl", mk("pf", 1000))
+        bf = write("big_frontier.jsonl", mk("bf", 2000))
+        sf = write("small_frontier.jsonl", mk("sf", 300))
+        o3 = d / "o3.jsonl"
+        rep3 = build_dual_anchor_dpo([pa], [pf, bf, sf], o3, max_total=4000)
+        assert rep3["total_rows"] == 4000 and rep3["anchor_rows"] == 2000 and rep3["frontier_rows"] == 2000, rep3
+        assert rep3["frontier_source_counts"] == {
+            "lane2_onpolicy_hard_negatives_dpo.jsonl": 1000,
+            "big_frontier.jsonl": 700, "small_frontier.jsonl": 300}, rep3
+        assert rep3["wrong_acc"] == 0 and rep3["anchor_ratio"] == 0.5, rep3
+        # Edge case: more anchor sources than target_each must never overshoot.
+        many_a = [write(f"ma{k}.jsonl", mk(f"ma{k}_", 3)) for k in range(5)]
+        o4 = d / "o4.jsonl"
+        rep4 = build_dual_anchor_dpo(many_a, [f1], o4, max_total=4)
+        assert rep4["total_rows"] == 4 and rep4["anchor_rows"] == 2 and rep4["frontier_rows"] == 2, rep4
+        assert rep4["anchor_ratio"] == 0.5 and rep4["wrong_acc"] == 0, rep4
     return True
 
 

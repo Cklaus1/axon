@@ -85,7 +85,37 @@ FASTPATH_MIN_ACTIVE_SAMPLES = 100
 FASTPATH_MIN_ACTIVE_AUC = 0.72
 FASTPATH_MAX_ACTIVE_ECE = 0.12
 FASTPATH_MAX_DIFF_BYTES = 16384
+FASTPATH_EXPANDED_MAX_DIFF_BYTES = 24576
 FASTPATH_MIN_PROB_FLOOR = 0.75
+DEFAULT_TFIDF_CRITIC_PATH = Path("/var/lib/axon-forge/models/axon_review_tfidf_critic_15k.json")
+_TFIDF_CRITIC_CACHE: dict[str, Any] = {"path": "", "mtime": 0.0, "model": None}
+
+
+def _score_tfidf_critic(
+    diff_text: str, model_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Fail-soft, mtime-cached 0.1ms CPU TF-IDF review critic lookup."""
+    path = Path(model_path) if model_path is not None else DEFAULT_TFIDF_CRITIC_PATH
+    try:
+        if not path.is_file():
+            return None
+        mtime = float(path.stat().st_mtime)
+        if _TFIDF_CRITIC_CACHE["path"] != str(path) or _TFIDF_CRITIC_CACHE["mtime"] != mtime or _TFIDF_CRITIC_CACHE["model"] is None:
+            model_dict = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(model_dict, dict):
+                return None
+            _TFIDF_CRITIC_CACHE["path"] = str(path)
+            _TFIDF_CRITIC_CACHE["mtime"] = mtime
+            _TFIDF_CRITIC_CACHE["model"] = model_dict
+        from axon_review_tfidf_critic import score_diff_text
+        res = score_diff_text(diff_text, _TFIDF_CRITIC_CACHE["model"])
+        if not isinstance(res, dict) or not res.get("ok"):
+            return None
+        val_ece = _TFIDF_CRITIC_CACHE["model"].get("val_ece")
+        res["val_ece"] = float(val_ece) if isinstance(val_ece, (int, float)) else None
+        return res
+    except Exception:
+        return None
 LOCAL_REVIEWER_MAX_APPROVE_BYTES = int(os.environ.get("AXON_LOCAL_REVIEWER_MAX_APPROVE_BYTES", "8192"))
 FASTPATH_FORBIDDEN_PATH_TOKENS = (
     "cere-t4",
@@ -511,6 +541,14 @@ def _score_archevolve_prm_meta(
                         result["l39_fused"] = True
         except Exception:
             pass
+        try:
+            tfidf = _score_tfidf_critic(diff_text)
+            if isinstance(tfidf, dict):
+                result["tfidf_critic_prob"] = tfidf.get("prob_approve")
+                result["tfidf_val_ece"] = tfidf.get("val_ece")
+                result["tfidf_safe_approve"] = bool(tfidf.get("safe_approve"))
+        except Exception:
+            pass
         return result
     return None
 
@@ -537,8 +575,39 @@ def evaluate_smallmodel_fastpath(
     if verify_report is None or not verify_report.get("ok"):
         reasons.append("verify_not_ok")
     diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
-    if diff_bytes > FASTPATH_MAX_DIFF_BYTES:
-        reasons.append(f"diff_too_large_{diff_bytes}_gt_{FASTPATH_MAX_DIFF_BYTES}")
+    effective_max_bytes = FASTPATH_MAX_DIFF_BYTES
+    if (
+        verify_report is not None
+        and verify_report.get("ok") is True
+        and isinstance(calibrated_prm_meta, dict)
+        and calibrated_prm_meta.get("available") is True
+    ):
+        try:
+            _e_l39_p = float(calibrated_prm_meta.get("l39_hidden_prob") or 0.0)
+            _e_l39_auc = float(calibrated_prm_meta.get("l39_val_auc") or 0.0)
+            _e_l39_ece = float(calibrated_prm_meta.get("l39_val_ece") if calibrated_prm_meta.get("l39_val_ece") is not None else 1.0)
+            _l39_hi = (
+                math.isfinite(_e_l39_p) and _e_l39_p >= 0.96
+                and math.isfinite(_e_l39_auc) and _e_l39_auc >= 0.90
+                and math.isfinite(_e_l39_ece) and _e_l39_ece <= 0.08
+            )
+        except (TypeError, ValueError):
+            _l39_hi = False
+        try:
+            _e_tf_p = float(calibrated_prm_meta.get("tfidf_critic_prob") or 0.0)
+            _e_tf_ece = float(calibrated_prm_meta.get("tfidf_val_ece") if calibrated_prm_meta.get("tfidf_val_ece") is not None else 1.0)
+            _e_prm_p = float(calibrated_prm_meta.get("prob") or 0.0)
+            _tf_hi = (
+                math.isfinite(_e_tf_p) and _e_tf_p >= 0.92
+                and math.isfinite(_e_tf_ece) and _e_tf_ece <= 0.05
+                and math.isfinite(_e_prm_p) and _e_prm_p >= 0.75
+            )
+        except (TypeError, ValueError):
+            _tf_hi = False
+        if _l39_hi or _tf_hi:
+            effective_max_bytes = FASTPATH_EXPANDED_MAX_DIFF_BYTES
+    if diff_bytes > effective_max_bytes:
+        reasons.append(f"diff_too_large_{diff_bytes}_gt_{effective_max_bytes}")
     low_diff = diff_text.lower()
     for tok in FASTPATH_FORBIDDEN_PATH_TOKENS:
         if tok in low_diff:
@@ -2154,6 +2223,43 @@ class _SelfTest(unittest.TestCase):
                                           smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=ok_meta)
         self.assertFalse(r3["eligible"])
         self.assertNotEqual(r3["critic"], "l39_hidden_prm_consensus")
+
+    def test_expanded_24kb_fastpath_and_tfidf_consensus(self) -> None:
+        diff_20k = "+++ b/tools/y.py\n@@ -1 +1 @@\n+" + ("a" * 20000) + "\n"
+        diff_26k = "+++ b/tools/y.py\n@@ -1 +1 @@\n+" + ("a" * 26000) + "\n"
+        base_meta = {"available": True, "val_auc": 0.76, "val_ece": 0.04, "prob": 0.82}
+        # Baseline 16KB gate rejects 20KB diff without high-confidence consensus
+        r0 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=base_meta,
+        )
+        self.assertFalse(r0["eligible"])
+        # High-confidence L39 consensus allows up to 24KB when verify_ok=True
+        l39_meta = {**base_meta, "l39_hidden_prob": 0.97, "l39_val_auc": 0.95, "l39_val_ece": 0.05}
+        r1 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=l39_meta,
+        )
+        self.assertTrue(r1["eligible"])
+        # High-confidence TF-IDF consensus allows up to 24KB when verify_ok=True
+        tf_meta = {**base_meta, "tfidf_critic_prob": 0.95, "tfidf_val_ece": 0.02}
+        r2 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertTrue(r2["eligible"])
+        # Strictly rejected above 24576 bytes even with high-confidence consensus
+        r3 = evaluate_smallmodel_fastpath(
+            diff_text=diff_26k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertFalse(r3["eligible"])
+        # Rejected when verify_ok=False
+        r4 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": False},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertFalse(r4["eligible"])
 
     def test_resolve_smallmodel_fastpath_auto_mode(self) -> None:
         """Hermetic: resolve_smallmodel_fastpath_enabled auto-mode and gate interaction."""

@@ -28,6 +28,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -230,6 +231,7 @@ def verify_synthesized_candidate(
     except Exception as exc:
         return {"ok": False, "wrong_acc": 1, "sha256": "", "max_causal_leak": 1.0, "error": f"compile_failed: {exc}"}
 
+    stage = "forward(2,32,64)"
     try:
         torch.manual_seed(42)
         mod = op_cls(d_model=d_model, n_heads=4)
@@ -245,6 +247,7 @@ def verify_synthesized_candidate(
         is_causal = bool(getattr(op_cls, "is_causal", True))
         if expected_causal is True and not is_causal:
             return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": "domain_requires_is_causal_True"}
+        stage = "causal_check(2,32,64)"
         leak_val = 0.0
         if is_causal:
             x2 = x.clone()
@@ -267,6 +270,7 @@ def verify_synthesized_candidate(
                 return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(b_leak, 6), "error": f"batch_leak={b_leak:.6f}"}
 
         # Finite backward gradients + multiple widths check (d_model=64 and 128)
+        stage = "backward_grad(2,32,64)"
         mod.train()
         xg = torch.randn(2, seq_len, d_model, requires_grad=True)
         yg = mod(xg)
@@ -279,6 +283,7 @@ def verify_synthesized_candidate(
                 return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "non_finite_param_grad"}
 
         # Verify width-agnostic instantiation (d_model=128, n_heads=8)
+        stage = "width128(1,16,128)"
         mod128 = op_cls(d_model=128, n_heads=8).eval()
         with torch.no_grad():
             y128 = mod128(torch.randn(1, 16, 128))
@@ -286,6 +291,7 @@ def verify_synthesized_candidate(
             return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "failed_width_128_check"}
 
         # Zero-VRAM meta-device check: catches hardcoded CPU tensors & unregistered tensor attributes
+        stage = "meta_device(2,16,64)"
         try:
             mod_meta = op_cls(d_model=64, n_heads=4).to("meta").eval()
             with torch.no_grad():
@@ -303,7 +309,22 @@ def verify_synthesized_candidate(
         kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
         return {"ok": True, "wrong_acc": 0, "sha256": src_sha, "max_causal_leak": round(leak_val, 8), "kv_bytes_per_token": kv_b, "error": ""}
     except Exception as exc:
-        return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
+        err = f"runtime_failed[{stage}]: {type(exc).__name__}: {exc}"
+        try:
+            frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+            cand = None
+            for fr in frames:
+                if fr.filename == "<string>" or "candidate" in fr.filename or fr.filename.startswith("<archevolve") or fr.filename.startswith("<"):
+                    cand = fr
+            if cand is not None:
+                lines = source.splitlines()
+                if 1 <= cand.lineno <= len(lines):
+                    err += f" @ line {cand.lineno}: {lines[cand.lineno - 1].strip()}"
+        except Exception:
+            pass
+        if "size of tensor" in str(exc) or "shape" in str(exc) or "mat1" in str(exc):
+            err += " [HINT: derive B,T,D=x.shape dynamically, check Conv1d transpose(1,2) and head dim hd=D//self.n_heads]"
+        return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": err}
 
 
 def _format_sim2real_guidance(priors_path: Path = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json')) -> str:
@@ -485,11 +506,12 @@ def synthesize_topology_for_domain(
     attempts = 0
     for attempt in range(1, max(1, int(max_repairs) + 1) + 1):
         attempts = attempt
+        _shape_fix = ("SHAPE-FIX: fix the exact failing line and verify tensor shapes for both (2,32,64,n_heads=4) and (1,16,128,n_heads=8); derive B,T,D=x.shape dynamically, check Conv1d transpose(1,2) and head dim hd=D//self.n_heads.\n" if any(s in last_err.lower() for s in ("size of tensor", "shape", "mat1")) else "")
         try:
             cur_prompt = prompt if attempt == 1 else (
                 f"{shape_invariant}"
                 f"Your previous synthesized `CandidateOperator` for `{domain}` FAILED strict verification:\n"
-                f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
+                f"ERROR: {last_err}\n{_shape_fix}\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
                 "Fix the exact error above while keeping the novel paper-inspired mechanism intact. "
                 "Output ONLY a single clean ```python block defining `class CandidateOperator(TokenMixerContract):` with ZERO imports."
             )
@@ -790,11 +812,12 @@ def synthesize_denovo_topology_for_domain(
     attempts = 0
     for attempt in range(1, max(1, int(max_repairs) + 1) + 1):
         attempts = attempt
+        _shape_fix = ("SHAPE-FIX: fix the exact failing line and verify tensor shapes for both (2,32,64,n_heads=4) and (1,16,128,n_heads=8); derive B,T,D=x.shape dynamically, check Conv1d transpose(1,2) and head dim hd=D//self.n_heads.\n" if any(s in last_err.lower() for s in ("size of tensor", "shape", "mat1")) else "")
         try:
             cur_prompt = prompt if attempt == 1 else (
                 f"{shape_invariant}"
                 f"Your previous de-novo `CandidateOperator` for `{domain}` FAILED strict verification:\n"
-                f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
+                f"ERROR: {last_err}\n{_shape_fix}\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
                 "Fix the exact error above while preserving your novel mechanism. "
                 "Output ONLY a single clean ```python block defining `class CandidateOperator(TokenMixerContract):` with ZERO imports."
             )
@@ -1052,6 +1075,19 @@ def run_self_test() -> dict[str, Any]:
     )
     v_dev = verify_synthesized_candidate(cpu_tensor_src)
     assert v_dev["ok"] is False and "device_mismatch_meta" in v_dev["error"], v_dev
+
+    shape_bad_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(32, 32)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return self.proj(x)\n"
+    )
+    v_shape = verify_synthesized_candidate(shape_bad_src)
+    assert v_shape["ok"] is False and "runtime_failed[" in v_shape["error"] and "line " in v_shape["error"] and "[HINT:" in v_shape["error"], v_shape
 
     from archevolve_code import TokenMixerContract as _TMC, run_stage0_contract_gate  # type: ignore
 

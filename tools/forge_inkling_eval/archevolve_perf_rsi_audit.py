@@ -18,9 +18,12 @@ DEFAULT_ARCHIVE_PATH = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES
 DEFAULT_PRIORS_PATH = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json')
 DEFAULT_SYNTH_LEDGER = Path('/var/lib/axon-forge/telemetry/archevolve_llm_synth_ledger.jsonl')
 DEFAULT_AUDIT_LEDGER = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_RSI_AUDIT_LEDGER.jsonl')
+DEFAULT_RSI_LEDGER = Path('/var/lib/axon-forge/telemetry/archevolve_rsi_ledger.jsonl')
+AUDIT_VERIFY_CMD = "CUDA_VISIBLE_DEVICES='' python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/archevolve_perf_rsi_audit.py --self-test"
+SYNTH_VERIFY_CMD = "CUDA_VISIBLE_DEVICES='' python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/archevolve_llm_topology_synth.py --self-test"
 
 # Recent window for denovo rows: last N rows that look like denovo attempts.
-_RECENT_DENOVO_LIMIT = 20
+_RECENT_DENOVO_LIMIT = 50
 
 
 def _as_dict(v: Any) -> dict:
@@ -72,7 +75,7 @@ def _finding(fid, severity, category, title, why, layer, fix_prompt, verify_cmd)
     }
 
 
-def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_rows: list[dict], *, now_ts: float | None = None, baseline_mut_per_min: float = 25.0) -> dict:
+def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_rows: list[dict], *, now_ts: float | None = None, baseline_mut_per_min: float = 25.0, ledger_rows: list[dict] | None = None) -> dict:
     if now_ts is None:
         now_ts = time.time()
     archive_data = _as_dict(archive_data)
@@ -88,15 +91,54 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             if isinstance(d, dict) and d.get('name'):
                 domains[str(d['name'])] = d
     active_domains = len(domains)
+    # Live map_elites schema
+    _me = archive_data.get('map_elites')
+    if isinstance(_me, dict):
+        _doms = _me.get('domains') or _me.get('domain_scores') or _me.get('elites') or _me
+        if isinstance(_doms, dict):
+            for _k, _v in _doms.items():
+                if isinstance(_v, dict):
+                    domains.setdefault(str(_k), _v)
+                elif isinstance(_v, list):
+                    domains.setdefault(str(_k), {'cells': _v})
+            active_domains = len(domains)
+        elif isinstance(_doms, list):
+            for _d in _doms:
+                if isinstance(_d, dict) and _d.get('domain'):
+                    domains.setdefault(str(_d['domain']), _d)
+            active_domains = len(domains)
+    elif isinstance(_me, list):
+        for _d in _me:
+            if isinstance(_d, dict) and _d.get('domain'):
+                domains.setdefault(str(_d['domain']), _d)
+        active_domains = len(domains)
 
-    # stage3 coverage
-    stage3 = 0
-    for v in domains.values():
+    # stage3 coverage (deduplicated per domain)
+    _stage3_domains: set[str] = set()
+    for _k, v in domains.items():
         if isinstance(v, dict):
             if v.get('stage3') is True or str(v.get('stage') or '').lower() in ('stage3', 'stage_3', '3') or v.get('stage3_covered') is True:
-                stage3 += 1
+                _stage3_domains.add(str(_k))
         elif v is True:
-            stage3 += 1
+            _stage3_domains.add(str(_k))
+    _me2 = archive_data.get('map_elites')
+    _recs: list[Any] = []
+    if isinstance(_me2, list):
+        _recs = _me2
+    elif isinstance(_me2, dict):
+        for _v in _me2.values():
+            if isinstance(_v, list):
+                _recs.extend(_v)
+            elif isinstance(_v, dict) and _v.get('domain'):
+                _recs.append(_v)
+    for _r in _recs:
+        if isinstance(_r, dict) and _r.get('domain') and (
+            _r.get('stage3') is True
+            or str(_r.get('stage') or '').lower() in ('stage3', 'stage_3', '3')
+            or _r.get('stage3_covered') is True
+        ):
+            _stage3_domains.add(str(_r['domain']))
+    stage3 = len(_stage3_domains)
     # Also accept top-level explicit counts if present.
     if 'stage3_domains_covered' in archive_data:
         try:
@@ -110,7 +152,14 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             pass
 
     # --- bandit arms ---
-    arms = archive_data.get('bandit_arms') or archive_data.get('arms') or []
+    _ob = archive_data.get('operator_bandit')
+    if isinstance(_ob, dict):
+        _arms_nested = _ob.get('arms') or _ob.get('bandit_arms') or _ob
+        arms = _arms_nested
+    elif isinstance(_ob, list):
+        arms = _ob
+    else:
+        arms = archive_data.get('bandit_arms') or archive_data.get('arms') or []
     if isinstance(arms, dict):
         bandit_arm_count = len(arms)
     elif isinstance(arms, list):
@@ -190,15 +239,57 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
         ))
 
     # Denovo compile rate
-    if denovo_compile_rate is not None and len(denovo_rows) >= 2 and denovo_compile_rate < 0.50:
+    if denovo_compile_rate is not None and len(denovo_rows) >= 5 and denovo_compile_rate < 0.75:
+        _sev = 'critical' if denovo_compile_rate < 0.50 else 'high'
         findings.append(_finding(
-            'denovo_compile_rate_low', 'critical', 'denovo',
-            'Denovo compile rate below 0.50',
-            f'Recent denovo compile rate is {denovo_compile_rate:.2f} over {len(denovo_rows)} attempts (< 0.50).',
+            'denovo_compile_rate_low', _sev, 'denovo',
+            f'Denovo compile rate below 0.75 ({_sev})',
+            f'Recent denovo compile rate is {denovo_compile_rate:.2f} over {len(denovo_rows)} attempts (< 0.75).',
             'B',
             'Diagnose denovo synthesis failures, tighten generation constraints, and add compile-feedback repair for denovo candidates.',
-            'python3 -m pytest tests/test_archevolve_perf_rsi_audit.py -q',
+            AUDIT_VERIFY_CMD,
         ))
+    # Failure-signature clustering
+    top_denovo_failure_cluster = None
+    _failing = [r for r in denovo_rows if not _compiled(r)]
+    if _failing:
+        from collections import Counter
+        _cnt = Counter(str(r.get('error') or '')[:48] for r in _failing)
+        _top, _n = _cnt.most_common(1)[0]
+        if _top and _n >= 4 and _n >= 0.30 * len(_failing):
+            _doms_f = sorted({str(r.get('domain') or r.get('target_domain') or '?') for r in _failing if str(r.get('error') or '')[:48] == _top})
+            top_denovo_failure_cluster = {'error_prefix': _top, 'count': _n, 'failing_count': len(_failing), 'domains': _doms_f}
+            findings.append(_finding(
+                'denovo_dominant_failure_cluster', 'high', 'denovo',
+                'Dominant denovo failure cluster',
+                f"Top error prefix {_top!r} accounts for {_n}/{len(_failing)} failing denovo rows in domains: {', '.join(_doms_f)}.",
+                'B',
+                f"Fix dominant denovo failure {_top!r} for domains: {', '.join(_doms_f)}.",
+                SYNTH_VERIFY_CMD,
+            ))
+    # Plateau detection
+    plateau_details = None
+    if ledger_rows and len(ledger_rows) >= 20:
+        _old, _new = ledger_rows[-20], ledger_rows[-1]
+        if isinstance(_old, dict) and isinstance(_new, dict):
+            _obd, _nbd = _as_dict(_old.get('best_by_domain')), _as_dict(_new.get('best_by_domain'))
+            _improved = [k for k in _nbd if k in _obd and isinstance(_nbd[k], (int,float)) and isinstance(_obd[k], (int,float)) and _nbd[k] > _obd[k]]
+            def _num(d, *ks):
+                for k in ks:
+                    if isinstance(d.get(k), (int,float)): return float(d[k])
+                return 0.0
+            _d_llm = _num(_new,'llm_iso') - _num(_old,'llm_iso')
+            _d_world = _num(_new,'world_iso') - _num(_old,'world_iso')
+            if not _improved and _d_llm <= 0 and _d_world <= 0:
+                plateau_details = {'improved_domains': [], 'llm_iso_delta': _d_llm, 'world_iso_delta': _d_world, 'window': 20}
+                findings.append(_finding(
+                    'archevolve_frontier_plateau', 'high', 'plateau',
+                    'ArchEvolve frontier plateau over last 20 ledger rows',
+                    f'0 improved domains in best_by_domain; llm_iso delta {_d_llm:.4g}, world_iso delta {_d_world:.4g} over last 20 ledger rows.',
+                    'B',
+                    'Inject diversity / new denovo seeds and re-evaluate frontier; plateau detected over last 20 ledger rows.',
+                    AUDIT_VERIFY_CMD,
+                ))
 
     # Throughput
     if last_mut_per_min > 0 and last_mut_per_min < baseline_mut_per_min * 0.80:
@@ -208,7 +299,7 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             f'last_mut_per_min={last_mut_per_min:.2f} < 0.80 * baseline {baseline_mut_per_min:.2f}.',
             'B',
             'Profile the mutation pipeline, remove bottlenecks, and restore throughput toward baseline.',
-            'python3 -m pytest tests/test_archevolve_perf_rsi_audit.py -q',
+            AUDIT_VERIFY_CMD,
         ))
 
     # Bandit arms
@@ -219,7 +310,7 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             f'bandit_arm_count={bandit_arm_count} > 60; exploration is diluted.',
             'B',
             'Prune underperforming bandit arms and consolidate similar arms to <= 60.',
-            'python3 -m pytest tests/test_archevolve_perf_rsi_audit.py -q',
+            AUDIT_VERIFY_CMD,
         ))
 
     # Stage3 coverage
@@ -230,7 +321,7 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             f'stage3_domains_covered={stage3} of active_domains={active_domains} (< 25%).',
             'B',
             'Schedule stage3 evaluation for uncovered active domains, prioritising highest-value domains first.',
-            'python3 -m pytest tests/test_archevolve_perf_rsi_audit.py -q',
+            AUDIT_VERIFY_CMD,
         ))
 
     # Stalled domains
@@ -241,7 +332,7 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             f'{len(stalled_domains)} domain(s) have score <= 0: {", ".join(stalled_domains[:10])}.',
             'A',
             f'Queue repair / re-seeding for stalled domains: {", ".join(stalled_domains[:10])}.',
-            'python3 -m pytest tests/test_archevolve_perf_rsi_audit.py -q',
+            AUDIT_VERIFY_CMD,
         ))
 
     # Deterministic severity ordering, stable by id within severity.
@@ -259,6 +350,9 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             'priors_age_hours': priors_age_hours,
             'denovo_compile_rate': denovo_compile_rate,
             'stalled_domains': stalled_domains,
+            'mutants_evaluated': archive_data.get('mutants_evaluated') if isinstance(archive_data.get('mutants_evaluated'), (int,float)) else None,
+            'top_denovo_failure_cluster': top_denovo_failure_cluster,
+            'plateau_details': plateau_details,
         },
         'findings': findings,
         'auto_fix': [f for f in findings if f['severity'] in AUTO_FIX_SEVERITIES],
@@ -422,6 +516,7 @@ def run_audit_cycle(
     dispatch_fn=None,
     ab_gate_fn=None,
     dry_run: bool = False,
+    rsi_ledger_path: Path | str = DEFAULT_RSI_LEDGER,
 ) -> dict[str, Any]:
     """Run one 6h ArchEvolve Layer A+B audit cycle, executing all critical/high/medium tickets when enabled."""
     import subprocess
@@ -429,7 +524,9 @@ def run_audit_cycle(
     archive_data = _read_json_safe(Path(archive_path)) or {}
     priors_data = _read_json_safe(Path(priors_path))
     synth_rows = _read_jsonl_safe(Path(synth_ledger_path))
-    health = audit_archevolve_health(archive_data, priors_data, synth_rows)
+    _ledger_path = Path(rsi_ledger_path)
+    _ledger_rows = _read_jsonl_safe(_ledger_path)[-50:] if _ledger_path.is_file() else []
+    health = audit_archevolve_health(archive_data, priors_data, synth_rows, ledger_rows=_ledger_rows)
 
     layer_a_actions: list[dict[str, Any]] = []
     if execute_layer_a and not dry_run:
@@ -483,12 +580,13 @@ def _self_test() -> dict[str, Any]:
         ledger = tmp / 'audit.jsonl'
         arch.write_text(json.dumps({'domains': {f'd{i}': {'score': 1.0} for i in range(12)}, 'bandit_arms': list(range(65)), 'last_mut_per_min': 10.0}), encoding='utf-8')
         priors.write_text(json.dumps({'generated_at_ts': time.time() - 3600}), encoding='utf-8')
-        synth.write_text('\n'.join([json.dumps({'synth_mode': 'denovo', 'ok': False})] * 2) + '\n', encoding='utf-8')
+        synth.write_text('\n'.join([json.dumps({'synth_mode': 'denovo', 'ok': False})] * 5) + '\n', encoding='utf-8')
         out = run_audit_cycle(
             archive_path=arch, priors_path=priors, synth_ledger_path=synth, audit_ledger_path=ledger,
             execute_layer_a=False, execute_layer_b=True,
             dispatch_fn=lambda t, r: {'local_resolved': True, 'review_verdict': 'APPROVE'},
             ab_gate_fn=lambda t, r, d: {'ok': True, 'wrong_acc': 0},
+            rsi_ledger_path=tmp / 'no_rsi.jsonl',
         )
         assert out['wrong_acc'] == 0 and out['layer_b_queued_count'] == 4 and len(out['layer_b_results']) == 4
         assert all(x['merged'] for x in out['layer_b_results'])

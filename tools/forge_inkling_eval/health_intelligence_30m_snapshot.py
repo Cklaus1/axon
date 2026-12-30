@@ -75,8 +75,10 @@ def compute_live_tok_per_s(current, prev, *, fallback=None):
         pass
     return fallback
 
-def probe_gpu0_live_tok_s(*, gpu0_util_pct, endpoint='http://127.0.0.1:18309/v1/chat/completions', max_util_pct=70.0):
+def probe_gpu0_live_tok_s(*, gpu0_util_pct, gpu0_free_mib=None, min_free_mib=15000.0, endpoint='http://127.0.0.1:18309/v1/chat/completions', max_util_pct=60.0):
     if gpu0_util_pct is None or float(gpu0_util_pct) >= max_util_pct:
+        return None
+    if gpu0_free_mib is not None and float(gpu0_free_mib) < min_free_mib:
         return None
     body = json.dumps({'model': 'Qwen4-35B-A3B', 'messages': [{'role': 'user', 'content': 'Reply with OK'}], 'max_tokens': 24, 'temperature': 0.0}).encode()
     req = urllib.request.Request(endpoint, data=body, headers={'Content-Type': 'application/json'}, method='POST')
@@ -240,10 +242,12 @@ def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path(
     snap['dpo_train_pairs'] = dpo.get('train_pairs', dpo.get('dpo_train_pairs'))
     ld = bridge.get('live_decode') if isinstance(bridge.get('live_decode'), dict) else {}
     snap['live_tok_per_s'] = bridge.get('live_tok_per_s') or ld.get('live_tok_per_s') or ld.get('tok_per_s')
+    g0 = next((g.get('utilization_gpu') for g in gpu if g.get('index') == 0), None)
+    g0_free = next((g.get('memory_free') for g in gpu if g.get('index') == 0), None)
+    snap['probe_deferred_gpu_busy'] = bool((g0 is not None and float(g0) > 60.0) or (g0_free is not None and float(g0_free) < 15000.0))
     if allow_live_probe:
         snap['cered_gpu0_metrics'] = scrape_cered_metrics()
-        g0 = next((g.get('utilization_gpu') for g in gpu if g.get('index') == 0), None)
-        probed = probe_gpu0_live_tok_s(gpu0_util_pct=g0)
+        probed = probe_gpu0_live_tok_s(gpu0_util_pct=g0, gpu0_free_mib=g0_free)
         if probed is not None:
             snap['live_tok_per_s'] = probed
         snap['gpu0_lora_slots_used'] = probe_lora_slots_used('http://127.0.0.1:18309/v1/models', 'Qwen4-35B-A3B')
@@ -286,6 +290,8 @@ def bisect_regression_suspects(current, prev, *, repo_dir=None):
     if current.get('adapter_sha256') != prev.get('adapter_sha256'): res['adapter_changed'] = True
     def delta(k): return (current.get(k) - prev.get(k)) if isinstance(current.get(k), (int, float)) and isinstance(prev.get(k), (int, float)) else None
     checks = [('prm_fused_auc', -0.02), ('live_tok_per_s', -15.0), ('seam_passed', 0)]
+    if current.get('probe_deferred_gpu_busy') is True:
+        checks = [c for c in checks if c[0] != 'live_tok_per_s']
     for k, thr in checks:
         d = delta(k)
         if d is not None and d < thr: res['regressions'].append({'metric': k, 'delta': d, 'threshold': thr})
@@ -327,7 +333,18 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
                 except Exception: pass
     except Exception: pass
     current = collect_pulse_metrics(td, repo_dir=repo_dir, allow_live_probe=allow_live_probe)
-    current['live_tok_per_s'] = compute_live_tok_per_s(current, history[-1] if history else None, fallback=current.get('live_tok_per_s'))
+    if current.get('probe_deferred_gpu_busy') is True:
+        preserved = None
+        for h in reversed(history):
+            if isinstance(h, dict) and isinstance(h.get('live_tok_per_s'), (int, float)) and not h.get('probe_deferred_gpu_busy'):
+                preserved = h['live_tok_per_s']
+                break
+        if preserved is None and history and isinstance(history[-1], dict) and isinstance(history[-1].get('live_tok_per_s'), (int, float)):
+            preserved = history[-1]['live_tok_per_s']
+        if preserved is not None:
+            current['live_tok_per_s'] = preserved
+    else:
+        current['live_tok_per_s'] = compute_live_tok_per_s(current, history[-1] if history else None, fallback=current.get('live_tok_per_s'))
     current['deltas'] = compute_window_deltas(current, history, now_ts=current['ts_unix'])
     current['bisector'] = bisect_regression_suspects(current, history[-1] if history else None, repo_dir=repo_dir)
     if not dry_run:
@@ -358,6 +375,10 @@ def _run_self_test():
     assert d['30m']['live_tok_per_s']['delta'] == 10.0
     low = compute_window_deltas(snap(now, attempt1_pass_rate_pct=80.0), [snap(now - 3600, sample_count=4)], now_ts=now)
     assert low['30m']['attempt1_pass_rate_pct']['regression_flag'] is False
+    assert probe_gpu0_live_tok_s(gpu0_util_pct=65.0) is None
+    assert probe_gpu0_live_tok_s(gpu0_util_pct=10.0, gpu0_free_mib=6400.0) is None
+    _b2 = bisect_regression_suspects(snap(now, live_tok_per_s=200.0, probe_deferred_gpu_busy=True), snap(now - 3600, live_tok_per_s=400.0))
+    assert not _b2['regression_detected'] and not any(r['metric'] == 'live_tok_per_s' for r in _b2['regressions'])
     assert parse_cered_prometheus_metrics('') == {}
     assert parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 0\n') == {}
     m = parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 400\ncere_tokens_total{kind="cached"} 100\ncere_ttft_seconds_sum 1.5\ncere_ttft_seconds_count 3\ncere_prefix_cache_host_drops_total 2\ncere_prefix_cache_state_evictions_total 7\ncere_prefix_cache_capture_skipped_by_site_total{site="end_pair"} 3\ncere_prefix_cache_capture_skipped_by_site_total{site="other"} 99\ncere_prefix_cache_host_spills_total 4\ncere_prefix_cache_hit_shortfall_tokens_total 42\ncere_sidecar_respawns_total 1\n')

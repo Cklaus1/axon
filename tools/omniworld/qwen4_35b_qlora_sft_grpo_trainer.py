@@ -62,7 +62,24 @@ def _resolve_active_cerepack_dir() -> Path:
     candidates = []
     if env_dir:
         candidates.append(Path(env_dir))
+    # Live pointer: prefer the verified live CerePack over stale fallbacks.
+    # Only prepend when ok, wrong_acc==0, and tokenizer.json is present;
+    # missing/corrupt pointer preserves existing fallbacks/order.
+    try:
+        _ptr = Path(os.environ.get("AXON_LIVE_CEREPACK_POINTER", "/var/lib/axon-forge/telemetry/LIVE_CEREPACK_POINTER.json"))
+        _d = json.loads(_ptr.read_text())
+    except Exception:
+        _d = {}
+    if isinstance(_d, dict) and _d.get("ok") is True:
+        try:
+            _valid = int(_d.get("wrong_acc", 1)) == 0 and isinstance(_d.get("cerepack_dir"), str) and (Path(_d["cerepack_dir"]) / "tokenizer.json").is_file()
+        except Exception:
+            _valid = False
+        if _valid:
+            # Prepend before fallbacks, but an explicit AXON_CEREPACK_DIR wins.
+            candidates.insert(1 if env_dir else 0, Path(_d["cerepack_dir"]))
     base = Path("/var/lib/axon-forge/stage/cere-artifacts")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v52-mtp-nvfp4-staged")
     candidates.append(base / "qwen4-35b-a3b-cerepack-v5-cyber-grpo-v1-l15-top24-pure-staged")
     candidates.append(base / "qwen4-35b-a3b-cerepack-v5-staged")
     candidates.append(base / "qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")

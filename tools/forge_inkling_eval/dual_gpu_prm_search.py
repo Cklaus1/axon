@@ -87,6 +87,7 @@ def resolve_dual_gpu_lanes(
             "lane_url": active[lane_idx],
             "healthy_lanes": len(healthy),
             "configured_lanes": len(raw),
+            "fusen_lane_header": "primary" if i % 2 == 0 else "secondary",
         })
     return assignments
 
@@ -250,6 +251,7 @@ def run_self_test() -> dict[str, Any]:
         probe_fn=lambda _u: True,
     )
     assert len(lanes_both) == 4
+    assert [a["fusen_lane_header"] for a in lanes_both] == ["primary", "secondary", "primary", "secondary"], lanes_both
     assert [a["lane_url"] for a in lanes_both] == [
         "http://127.0.0.1:18309/v1",
         "http://127.0.0.1:18496/v1",

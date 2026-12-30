@@ -31,15 +31,16 @@ AUDITOR_SOURCES = (
     "compounding_blindspot", "dpo_length_bias", "crash_coredump_storm",
     "repeat_error_retention", "prm_calibration", "adapter_staleness",
     "hollow_commit_guard", "tmpfs_sandbox_leaks", "speculative_roofline", "training_diversity_entropy", "failed_rsi_services",
-    "silent_off_switch_enforcer",
+    "silent_off_switch_enforcer", "schema_contract_sentinel", "orphan_selftest_zombies", "stale_evolve_reports",
 )
+AUDITORS = AUDITOR_SOURCES
 FROZEN_PROTECTED_PATTERNS = ("cere-t4", "_baseline.json", "canary_vault", "tkg_delete", "v1_weights")
 COOLDOWN_SECONDS = 6 * 3600
 MAX_CONSECUTIVE_FAILURES = 2
-TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine", "tmpfs_sandbox_leaks", "zombie_receipts"}
+TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine", "tmpfs_sandbox_leaks", "zombie_receipts", "orphan_selftest_zombies"}
 TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
-         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch"}
+         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed"}
 TIER_2_SEVERITY = {"CRITICAL", "P0", "HIGH", "MEDIUM"}
 
 
@@ -220,6 +221,12 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
                 pass
     except Exception:
         pass
+    try:
+        for _f in detect_schema_contract_and_evolve_blindspots(telemetry_dir):
+            if _f["root_cause"] not in seen:
+                seen.add(_f["root_cause"]); findings.append(_f)
+    except Exception:
+        pass
     for f in findings:
         f["voi_score"] = score_finding_voi(f)
     return sorted(findings, key=lambda f: (-float(f.get("voi_score", 0.0)), f.get("root_cause", "")))
@@ -227,6 +234,76 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
 
 ALLOWED_OFF_SWITCHES = frozenset({"axon-qwen4-heal-canary.timer", "LOOPGATE_DLP_DISABLED", "LOOPGATE_LOCAL_ONLY"})
 
+
+def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_report_age_h: float = 24.0, now_ts: float | None = None) -> list[dict]:
+    import subprocess
+    now = time.time() if now_ts is None else float(now_ts)
+    out: list[dict] = []
+    try:
+        mp = telemetry_dir / "ARCHEVOLVE_MAP_ELITES.json"
+        lp = telemetry_dir / "ARCHEVOLVE_RSI_AUDIT_LEDGER.jsonl"
+        if mp.is_file() and mp.stat().st_size > 200 and lp.is_file():
+            lines = [l for l in lp.read_text(encoding='utf-8', errors='ignore').splitlines() if l.strip()]
+            if lines:
+                try:
+                    last = json.loads(lines[-1])
+                    if isinstance(last, dict) and last.get('active_domains') == 0:
+                        out.append({'root_cause': 'schema_contract_drift', 'severity': 'HIGH', 'target': 'ARCHEVOLVE_MAP_ELITES.json', 'detail': 'map_elites_nonempty_but_latest_ledger_active_domains_0', 'auditor_source': 'schema_contract_sentinel'})
+                except Exception: pass
+    except Exception: pass
+    try:
+        gp = telemetry_dir / 'EVOLVE_GOVERNOR_STATE.json'
+        if gp.is_file() and gp.stat().st_size > 200:
+            d = json.loads(gp.read_text(encoding='utf-8', errors='ignore'))
+            engines = d.get('engines', d) if isinstance(d, dict) else {}
+            vals = engines.values() if isinstance(engines, dict) else engines
+            n = sum(1 for e in vals if isinstance(e, dict) and e.get('mode') == 'SATURATED_HOLD' and int(e.get('flat_streak', 0) or 0) >= 6)
+            if n >= 3:
+                out.append({'root_cause': 'benchmark_hardening_needed', 'severity': 'MEDIUM', 'target': 'EVOLVE_GOVERNOR_STATE.json', 'detail': f'{n}_engines_saturated_hold_flat_streak>=6', 'auditor_source': 'schema_contract_sentinel'})
+    except Exception: pass
+    try:
+        for rp in telemetry_dir.glob('*EVOLVE*REPORT*.json'):
+            try:
+                if (now - rp.stat().st_mtime) / 3600.0 > max_report_age_h:
+                    out.append({'root_cause': 'stale_evolve_report', 'severity': 'MEDIUM', 'target': rp.name, 'detail': f'age_h>{max_report_age_h}', 'auditor_source': 'stale_evolve_reports'})
+            except Exception: pass
+    except Exception: pass
+    return out
+
+def _parse_ps_procs(text: str) -> list[dict]:
+    procs=[]
+    for line in text.splitlines():
+        parts=line.split(None,2)
+        if len(parts)<3: continue
+        try: procs.append({'pid':int(parts[0]),'etimes':int(float(parts[1])),'args':parts[2]})
+        except Exception: pass
+    return procs
+
+def reap_orphan_selftest_zombies(*, proc_list=None, kill_fn=None, current_pid=None) -> dict:
+    import signal as _sig
+    if proc_list is None:
+        try:
+            import subprocess as _sp
+            r=_sp.run(['ps','-eo','pid,etimes,args'],capture_output=True,text=True,timeout=10)
+            proc_list=_parse_ps_procs(r.stdout) if r.returncode==0 else []
+        except Exception: proc_list=[]
+    cur=os.getpid() if current_pid is None else current_pid
+    targets=[]
+    for p in proc_list or []:
+        try:
+            if int(p.get('pid',0))==cur: continue
+            if 'python3' not in str(p.get('args','')): continue
+            if '--self-test' not in str(p.get('args','')): continue
+            if int(p.get('etimes',0) or 0) > 3600: targets.append(int(p['pid']))
+        except Exception: pass
+    killed=[]
+    for pid in targets:
+        try:
+            if kill_fn is not None: kill_fn(pid)
+            else: os.kill(pid, _sig.SIGTERM)
+            killed.append(pid)
+        except Exception: pass
+    return {'fix_applied':'reaped_orphan_selftest_zombies' if killed else 'no_orphan_selftest_zombies','compounding_verified':bool(killed),'delta_improved':len(killed),'broken_before':len(targets),'measured_after':len(targets)-len(killed),'killed_pids':killed}
 
 def detect_silent_off_switches(telemetry_dir: Path) -> list[dict]:
     out: list[dict] = []
@@ -309,6 +386,8 @@ def execute_tier1_fix(finding: dict, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR
                 pass
         count_after = max(0, count_before - _arch_moved)
         return {"fix_applied": "archived_stale_rsi_receipts", "compounding_verified": count_after < count_before, "delta_improved": count_before - count_after, "broken_before": count_before, "measured_after": count_after}
+    if root_cause == "orphan_selftest_zombies":
+        return reap_orphan_selftest_zombies(proc_list=finding.get('proc_list'))
     if root_cause == "tmpfs_sandbox_leaks":
         cutoff = time.time() - 3600
         count_before = 0
@@ -454,7 +533,24 @@ def _self_test() -> None:
         assert any(f["root_cause"] == "canary_leak_quarantine" for f in found)
         assert any(f["root_cause"] == "zero_hit_bloat" for f in found)
         assert all(f["root_cause"] != "tkg_delete" for f in found)
-        assert len(AUDITOR_SOURCES) == 26
+        assert len(AUDITOR_SOURCES) == 29 and len(AUDITORS) == 29
+        assert 'orphan_selftest_zombies' in TIER_1 and {'schema_contract_drift','stale_evolve_report','benchmark_hardening_needed'} <= TIER_2
+        # hermetic blindspot tests
+        _td2 = td / 'blind'; _td2.mkdir()
+        (_td2/'ARCHEVOLVE_MAP_ELITES.json').write_text(json.dumps({'x': 'y'*300}))
+        (_td2/'ARCHEVOLVE_RSI_AUDIT_LEDGER.jsonl').write_text(json.dumps({'active_domains': 0})+'\n')
+        _eng = {f'e{i}': {'mode':'SATURATED_HOLD','flat_streak':6} for i in range(3)}
+        (_td2/'EVOLVE_GOVERNOR_STATE.json').write_text(json.dumps({'engines': _eng, 'pad': 'z'*300}))
+        _rp = _td2/'FOO_EVOLVE_REPORT.json'; _rp.write_text('{}'); _old=time.time()-25*3600; os.utime(_rp, (_old,_old))
+        _bl = detect_schema_contract_and_evolve_blindspots(_td2, now_ts=time.time())
+        assert any(f['root_cause']=='schema_contract_drift' and f['severity']=='HIGH' for f in _bl), _bl
+        assert any(f['root_cause']=='benchmark_hardening_needed' for f in _bl), _bl
+        assert any(f['root_cause']=='stale_evolve_report' for f in _bl), _bl
+        assert any(f['root_cause']=='schema_contract_drift' for f in collect_pending_audit_findings(_td2))
+        _killed=[]
+        _r = reap_orphan_selftest_zombies(proc_list=[{'pid':9999,'etimes':4000,'args':'python3 x.py --self-test'},{'pid':9998,'etimes':10,'args':'python3 x.py --self-test'},{'pid':9997,'etimes':4000,'args':'python3 x.py'},{'pid':os.getpid(),'etimes':4000,'args':'python3 x.py --self-test'}], kill_fn=_killed.append, current_pid=os.getpid())
+        assert _killed==[9999] and _r['broken_before']==1 and _r['measured_after']==0, _r
+        assert classify_finding_tier({'root_cause':'orphan_selftest_zombies','severity':'HIGH'})['tier']=='TIER_1_DETERMINISTIC_SAFE'
         assert score_finding_voi({"severity": "CRITICAL", "root_cause": "x"}) > score_finding_voi({"severity": "MEDIUM", "root_cause": "y"})
         res = run_remediation_cycle(telemetry_dir=td, state_path=td / "s.json", report_path=td / "r.json", queue_path=td / "q.jsonl", dry_run=True)
         assert res["ok"] and res["wrong_acc"] == 0 and not (td / "q.jsonl").exists()

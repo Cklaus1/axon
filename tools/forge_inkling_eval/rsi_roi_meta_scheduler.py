@@ -370,30 +370,34 @@ def compute_roi_schedule(
         "axon_stratevolve": "StratEvolve",
     }
     evolve_governor_bridge: dict[str, Any] = {
-        "loaded": False, "stalled_below_ceiling": [], "saturated_at_ceiling": [], "hibernated_loops": []
+        "loaded": False, "stalled_below_ceiling": [], "saturated_at_ceiling": [], "hibernated_loops": [],
+        "benchmark_hardening_recommended": [],
     }
     governor_by_loop: dict[str, dict[str, Any]] = {}
     try:
         _g = json.loads((tdir / "EVOLVE_GOVERNOR_STATE.json").read_text(encoding="utf-8"))
         if isinstance(_g, dict):
             evolve_governor_bridge["loaded"] = True
-            for _k, _v in _g.items():
+            _src = _g.get('engines') if isinstance(_g.get('engines'), dict) else _g
+            for _k, _v in _src.items():
                 if isinstance(_v, dict):
                     governor_by_loop[_k] = _v
-                    _c = _v.get("ceiling_status")
-                    if _c == "stalled_below_ceiling":
+                    _cs = str(_v.get('ceiling_status') or '').strip().lower()
+                    if _cs == 'stalled_below_ceiling':
                         evolve_governor_bridge["stalled_below_ceiling"].append(_k)
-                    elif _c == "saturated_at_ceiling":
+                    elif _cs == 'saturated_at_ceiling':
                         evolve_governor_bridge["saturated_at_ceiling"].append(_k)
                     if _v.get("governor_hibernated"):
                         evolve_governor_bridge["hibernated_loops"].append(_k)
+                    if _v.get('benchmark_hardening_recommended') is True:
+                        evolve_governor_bridge["benchmark_hardening_recommended"].append(_k)
     except (OSError, ValueError, KeyError):
         pass
     for _r in ranked:
         _gname = _GOVERNOR_LOOP_MAP.get(_r["loop"])
         if _gname and _gname in governor_by_loop:
             _gv = governor_by_loop[_gname]
-            _r["govern_mode"] = _gv.get("govern_mode")
+            _r["govern_mode"] = _gv.get("govern_mode") or _gv.get("mode")
             _r["govern_ceiling_status"] = _gv.get("ceiling_status")
             _r["govern_voi_share"] = _gv.get("voi_share")
 
@@ -670,6 +674,28 @@ class _SelfTest(unittest.TestCase):
             self.assertIn("ArchEvolve", bridge["stalled_below_ceiling"])
             self.assertIn("MoMEvolve", bridge["saturated_at_ceiling"])
             self.assertIn("ArchEvolve", bridge["hibernated_loops"])
+
+    def test_nested_production_governor_schema(self) -> None:
+        now = dt.datetime(2026, 12, 5, 6, 0, tzinfo=UTC_TZ)
+        with tempfile.TemporaryDirectory(prefix="roi_gov_nested_") as td:
+            tmp = Path(td)
+            (tmp / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+                'schema': 'axon.evolve_governor/1',
+                'engines': {
+                    'ArchEvolve': {'mode': 'FRONTIER_MUTATE', 'ceiling_status': 'STALLED_BELOW_CEILING'},
+                    'EvalEvolve': {'mode': 'SATURATED_HOLD', 'ceiling_status': 'SATURATED_AT_CEILING', 'benchmark_hardening_recommended': True},
+                },
+            }), encoding="utf-8")
+            mem = tmp / "meminfo"
+            mem.write_text("MemAvailable: 60000000 kB\nSwapTotal: 8000000 kB\nSwapFree: 4000000 kB\n", encoding="utf-8")
+            sched = compute_roi_schedule(telemetry_dir=tmp, now_utc=now, meminfo_path=mem)
+            bridge = sched["evolve_governor_bridge"]
+            self.assertTrue(bridge["loaded"])
+            self.assertIn("ArchEvolve", bridge["stalled_below_ceiling"])
+            self.assertIn("EvalEvolve", bridge["saturated_at_ceiling"])
+            self.assertIn("EvalEvolve", bridge["benchmark_hardening_recommended"])
+            by_name = {r["loop"]: r for r in sched["loops"]}
+            self.assertEqual(by_name["axon_archevolve"]["govern_mode"], "FRONTIER_MUTATE")
 
     def test_recipe_evolve_promotions_gain(self) -> None:
         # Ledger rows logging 'promotions' are credited properly

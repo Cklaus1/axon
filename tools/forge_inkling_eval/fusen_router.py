@@ -3474,13 +3474,46 @@ class _SingleflightGate:
 
 # --- GPU0 hotswap drain flag ---
 try:
-    from .fusen_adapter_policy import is_gpu0_draining
+    from .fusen_adapter_policy import is_gpu0_draining, select_dual_lane_aif_regime
 except ImportError:
     try:
-        from fusen_adapter_policy import is_gpu0_draining
+        from fusen_adapter_policy import is_gpu0_draining, select_dual_lane_aif_regime
     except ImportError:
         def is_gpu0_draining(*_args: Any, **_kwargs: Any) -> bool:
             return False
+        def select_dual_lane_aif_regime(primary_inflight: int = 0, secondary_inflight: int = 0, primary_draining: bool = False) -> dict:
+            return {"mode": "none"}
+
+
+_BUSSM_LOCK = threading.Lock()
+_BUSSM_CACHE: dict[str, Any] = {"ts": 0.0, "busy": False}
+
+
+def _is_gpu0_busy_for_drain(max_util_pct: float = 85.0, min_free_mib: float = 15000.0) -> bool:
+    if os.environ.get("FUSEN_BUSY_GPU0_DRAIN", "1") == "0":
+        return False
+    now = time.monotonic()
+    with _BUSSM_LOCK:
+        if _BUSSM_CACHE["ts"] > 0.0 and (now - float(_BUSSM_CACHE["ts"])) < 5.0:
+            return bool(_BUSSM_CACHE["busy"])
+    busy = False
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if out.returncode == 0:
+            for line in out.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3 and parts[0] == "0":
+                    busy = float(parts[1]) >= max_util_pct or float(parts[2]) < min_free_mib
+                    break
+    except Exception:
+        busy = False
+    with _BUSSM_LOCK:
+        _BUSSM_CACHE["ts"] = time.monotonic()
+        _BUSSM_CACHE["busy"] = busy
+    return busy
 
 
 class FleetLoadBalancer:
@@ -4703,6 +4736,34 @@ class FusenRouterEngine:
                     plan["adaptive_7axis"] = _p7
             except Exception:
                 pass
+            # Dual-lane AIF drain: when secondary tee lane is configured, honor explicit
+            # X-Fusen-Lane: secondary or automatically drain busy/unhealthy GPU-0 to the
+            # idle secondary lane BEFORE falling back to remote megapc_5090_vllm.
+            if bool(self.qwen_tee_url) and plan.get("upstream") == "gpu0_inkling":
+                try:
+                    _lane_sec = _hdr_ci(hdrs, "x-fusen-lane") == "secondary"
+                    _gpu0_unhealthy = (
+                        not self.load_balancer.is_healthy("gpu0_inkling")
+                        or self._is_tier_circuit_open("tier_1_inkling_gpu0")
+                    )
+                    _primary_draining = _gpu0_unhealthy or _is_gpu0_busy_for_drain()
+                    _regime = select_dual_lane_aif_regime(
+                        primary_inflight=self.load_balancer.active_streams("gpu0_inkling"),
+                        secondary_inflight=self.load_balancer.active_streams("loopgate_qwen"),
+                        primary_draining=_primary_draining,
+                    )
+                    if _lane_sec or _regime.get("mode") == "drain_to_secondary":
+                        plan = {
+                            **plan,
+                            "tier": "tier_2_qwen_local",
+                            "upstream": "loopgate_qwen",
+                            "upstream_model": "claude-qwen",
+                            "fallback_model": plan.get("fallback_model") or "claude-sonnet-5-5",
+                            "reason": "secondary_lane_header" if _lane_sec else "gpu0_busy_drain_to_secondary",
+                            "aif_regime": _regime,
+                        }
+                except Exception:
+                    pass
             # Fast-skip unhealthy/stopped GPU-0 Tier-1 target with zero wasted retries
             if plan.get("upstream") == "gpu0_inkling" and (
                 not self.load_balancer.is_healthy("gpu0_inkling")
