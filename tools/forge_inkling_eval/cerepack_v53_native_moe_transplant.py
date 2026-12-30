@@ -111,15 +111,33 @@ def apply_closed_form_2048_bridge(
     return wg.contiguous(), wu.contiguous(), wd.contiguous()
 
 
-def blend_router_row_bounded_kl(orig_row: Any, donor_row: Any, *, alpha: float = 0.25) -> Any:
-    """Norm-preserving bounded trust-region blend of a router gate row."""
+def frobenius_norm_match(
+    donor_w: Any, orig_q_u8: Any, orig_scale_e4m3: Any, orig_global_f32: Any, *, gain: float = 1.0
+) -> Any:
+    """Scale a donor weight to exactly match the Frobenius norm of the replaced NVFP4 expert (residual-shock guard)."""
+    orig_w = dequantize_nvfp4_block16(orig_q_u8, orig_scale_e4m3, float(orig_global_f32.item()))
+    orig_norm = float(orig_w.float().norm().item())
+    donor_norm = max(float(donor_w.float().norm().item()), 1e-12)
+    return (donor_w.float() * ((orig_norm * gain) / donor_norm)).to(donor_w.dtype)
+
+
+def blend_router_row_bounded_kl(
+    orig_row: Any, donor_row: Any, *, alpha: float = 0.0, cold_scale: float = 0.15
+) -> Any:
+    """Norm-preserving bounded trust-region blend of a router gate row.
+
+    `alpha <= 0.0` (cold-start safe default) starts the replaced slot cold at `cold_scale`.
+    `alpha > 0.0` performs the norm-preserving bounded-KL blend.
+    """
     import torch
 
+    if alpha <= 0.0:
+        return (orig_row.float() * cold_scale).to(orig_row.dtype)
     o = orig_row.float()
     d = donor_row.float()
     o_norm = float(o.norm().item())
     d_norm = float(d.norm().item())
-    if o_norm <= 1e-12 or d_norm <= 1e-12 or alpha <= 0.0:
+    if o_norm <= 1e-12 or d_norm <= 1e-12:
         return orig_row.clone()
     d_scaled = d * (o_norm / d_norm)
     blended = (1.0 - alpha) * o + alpha * d_scaled
@@ -135,7 +153,9 @@ def stage_v53_frontier_mom_transplant(
     chimera_dir: Path,
     *,
     max_slots_per_layer: int = 4,
-    router_alpha: float = 0.25,
+    router_alpha: float = 0.0,
+    gain: float = 1.0,
+    router_cold_scale: float = 0.15,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if not src_v52_dir.is_dir():
@@ -251,7 +271,9 @@ def stage_v53_frontier_mom_transplant(
                 rmat = tensors[rkey].clone()
                 for s_i, e_id in enumerate(slots):
                     d_row = packed_donors[(lnum * max_slots_per_layer + s_i) % n_donors]["router"]
-                    rmat[e_id] = blend_router_row_bounded_kl(rmat[e_id], d_row, alpha=router_alpha)
+                    rmat[e_id] = blend_router_row_bounded_kl(
+                        rmat[e_id], d_row, alpha=router_alpha, cold_scale=router_cold_scale
+                    )
                 tensors[rkey] = rmat
             for s_i, e_id in enumerate(slots):
                 pref = f"model.language_model.layers.{lnum}.mlp.experts.{e_id}"
@@ -262,6 +284,14 @@ def stage_v53_frontier_mom_transplant(
                     if wkey not in tensors:
                         continue
                     q, sc, gl = donor[proj]
+                    skey = f"{pref}.{proj}_proj.weight_scale"
+                    s2key = f"{pref}.{proj}_proj.weight_scale_2"
+                    if skey in tensors and s2key in tensors:
+                        q = frobenius_norm_match(
+                            q, tensors[wkey], tensors[skey], tensors[s2key], gain=gain
+                        )
+                        qf, s2, g3 = quantize_nvfp4_block16(q)
+                        q, sc, gl = qf, s2, g3
                     tensors[wkey] = q.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale"] = sc.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale_2"] = gl.clone()
@@ -309,10 +339,19 @@ def _run_self_test() -> dict[str, Any]:
     )
     assert wg.shape == (512, 2048) and wu.shape == (512, 2048) and wd.shape == (2048, 512)
 
-    orig = torch.randn(2048, dtype=torch.bfloat16)
-    donor = torch.randn(2048, dtype=torch.bfloat16) * 5.0
-    blended = blend_router_row_bounded_kl(orig, donor, alpha=0.25)
-    assert abs(float(blended.float().norm().item()) - float(orig.float().norm().item())) < 0.2
+    orig_row = torch.randn(2048, dtype=torch.bfloat16)
+    donor_row = torch.randn(2048, dtype=torch.bfloat16) * 5.0
+    cold = blend_router_row_bounded_kl(orig_row, donor_row, alpha=0.0, cold_scale=0.15)
+    assert abs(float(cold.float().norm().item()) - 0.15 * float(orig_row.float().norm().item())) < 1e-3
+    blended = blend_router_row_bounded_kl(orig_row, donor_row, alpha=0.25)
+    assert abs(float(blended.float().norm().item()) - float(orig_row.float().norm().item())) < 0.2
+
+    oq, osc, og = quantize_nvfp4_block16(torch.randn(128, 256))
+    match = frobenius_norm_match(torch.randn(128, 256) * 3.0, oq, osc, torch.tensor(og, dtype=torch.float32))
+    deq_orig = dequantize_nvfp4_block16(oq, osc, float(og))
+    assert abs(float(match.float().norm().item()) - float(deq_orig.float().norm().item())) < 0.02 * float(
+        deq_orig.float().norm().item()
+    )
 
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
@@ -330,7 +369,9 @@ def main() -> int:
     ap.add_argument("--dst", default=str(DEFAULT_V53_DST))
     ap.add_argument("--chimera", default=str(DEFAULT_CHIMERA))
     ap.add_argument("--max-slots-per-layer", type=int, default=4)
-    ap.add_argument("--router-alpha", type=float, default=0.25)
+    ap.add_argument("--router-alpha", type=float, default=0.0)
+    ap.add_argument("--gain", type=float, default=1.0)
+    ap.add_argument("--router-cold-scale", type=float, default=0.15)
     args = ap.parse_args()
 
     if args.self_test:
@@ -341,6 +382,8 @@ def main() -> int:
             Path(args.src), Path(args.dst), Path(args.chimera),
             max_slots_per_layer=args.max_slots_per_layer,
             router_alpha=args.router_alpha,
+            gain=args.gain,
+            router_cold_scale=args.router_cold_scale,
             dry_run=args.dry_run,
         )
         _atomic_write_json(DEFAULT_REPORT, rep)
