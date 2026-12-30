@@ -63,13 +63,24 @@ def _load_json(path: Path) -> dict:
         return {}
 
 
+_ENGINE_DPO_ALIASES = {'stratevolve': ('cerestrat', 'stratevolve')}
+
+def _summarize_nested_dict(v: dict) -> dict:
+    out: dict = {}
+    for k, sv in list(v.items())[:6]:
+        if isinstance(sv, (int, float, bool, str)):
+            out[k] = sv
+    if not out and v:
+        return {'_count': len(v), 'sample_keys': sorted(str(k) for k in v.keys())[:4]}
+    return out
+
 def _truncate_dossier(dossier: dict) -> dict:
     blob = json.dumps(dossier, ensure_ascii=False, default=str)
     if len(blob) <= MAX_DOSSIER_BYTES:
         return dossier
-    # Drop the heaviest section progressively, keep schema + engine.
-    for key in list(dossier.keys()):
-        if key in ("schema", "engine"):
+    order = ['trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
+    for key in order:
+        if key in ("schema", "engine") or key not in dossier:
             continue
         if len(blob) <= MAX_DOSSIER_BYTES:
             break
@@ -125,10 +136,11 @@ def pack_engine_dossier(
         if matched:
             dossier["sentinel_findings"] = matched[:5]
     low_eng = engine.lower()
+    aliases = _ENGINE_DPO_ALIASES.get(low_eng, (low_eng,))
     dpo_counts: dict[str, int] = {}
     if idir.is_dir():
         for dp in sorted(idir.glob("*.jsonl")):
-            if low_eng in dp.name.lower() and "selftest" not in dp.name.lower() and "shadow_log" not in dp.name.lower():
+            if any(a in dp.name.lower() for a in aliases) and "selftest" not in dp.name.lower() and "shadow_log" not in dp.name.lower():
                 rows = _load_jsonl(dp)
                 if rows:
                     dpo_counts[dp.name] = len(rows)
@@ -147,10 +159,23 @@ def pack_engine_dossier(
                         if isinstance(v, (int, float, bool, str)) or v is None:
                             summary[k] = v
                         elif isinstance(v, dict):
-                            summary[k] = {sk: sv for sk, sv in list(v.items())[:6] if isinstance(sv, (int, float, bool, str))}
+                            summary[k] = _summarize_nested_dict(v)
                     dossier["latest_report_file"] = rp.name
                     dossier["latest_report"] = summary
                     break
+    # trajectory_history: last 5 distinct-sha256 alias matches from fleet archive
+    try:
+        seen_sha: set = set(); traj: list[dict] = []
+        for r in _load_jsonl(td / "EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl"):
+            if not isinstance(r, dict): continue
+            blob = json.dumps(r, sort_keys=True, default=str)
+            sha = hashlib.sha256(blob.encode()).hexdigest()
+            if sha in seen_sha: continue
+            hay = blob.lower()
+            if not any(a in hay for a in aliases): continue
+            seen_sha.add(sha); traj.append({'ts_unix': r.get('ts_unix'), 'file': r.get('file'), 'summary': r.get('summary')})
+        if traj: dossier['trajectory_history'] = traj[-5:]
+    except Exception: pass
     return _truncate_dossier(dossier)
 
 
@@ -647,6 +672,7 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
                "neon_fleet_meta_sweep": neon_diag.get("fleet_meta_sweep") or {},
                "local_ok": local_diag.get("ok"), "neon_ok": neon_diag.get("ok"), "wrong_acc": 0}
     _append_jsonl(history_path, receipt)
+    _append_jsonl(telemetry_dir / 'STRATEGIC_ARCHITECT_ARCHIVE.jsonl', {'schema': SCHEMA, 'ts': receipt['ts'], 'engine': engine, 'local_diag': local_diag, 'neon_diag': neon_diag, 'comparison': comparison, 'receipt': receipt, 'wrong_acc': 0})
     _atomic_write_json(status_path, receipt)
     _atomic_write_json(telemetry_dir / "STRATEGIC_ARCHITECT_LAST_COMPARE.json", {"engine": engine, "dossier": dossier, "local_diag": local_diag, "neon_diag": neon_diag, "comparison": comparison, "receipt": receipt, "wrong_acc": 0})
     report_md_path.parent.mkdir(parents=True, exist_ok=True)
@@ -745,6 +771,22 @@ def _self_test() -> int:
         push_sibling_priority_queue(tel, ["ProofEvolve", "SciEvolve"], max_add=2)
         rot = select_rotation_engines(tel, tel / "h.jsonl", count=2)
         assert rot == ["ProofEvolve", "SciEvolve"], rot
+        # StratEvolve alias DPO + leagues summary + trajectory dedup/cap + archive append-only
+        (intake / "cerestrat_evalevolve_dpo.jsonl").write_text("{}\n{}\n{}\n")
+        (tel / "STRATEVOLVE_LEAGUE_LATEST.json").write_text(json.dumps({"leagues": {"alpha": {"x": 1}, "beta": {"y": 2}, "gamma": {"z": 3}}}))
+        arch_rows = [{"ts_unix": 1000+i, "file": f"cerestrat_{i}.json", "summary": f"s{i}", "engine": "cerestrat"} for i in range(7)]
+        arch_rows.append(dict(arch_rows[6]))  # duplicate sha -> deduped
+        arch_rows.append({"ts_unix": 9999, "file": "other.json", "summary": "unrelated", "engine": "Other"})
+        (tel / "EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl").write_text("".join(json.dumps(r)+"\n" for r in arch_rows))
+        d2 = pack_engine_dossier("StratEvolve", tel, intake)
+        assert d2.get("dpo_intake_counts", {}).get("cerestrat_evalevolve_dpo.jsonl") == 3, d2
+        assert d2["latest_report"]["leagues"].get("_count") == 3 and d2["latest_report"]["leagues"].get("sample_keys") == ["alpha", "beta", "gamma"], d2
+        assert len(d2.get("trajectory_history", [])) == 5 and d2["trajectory_history"][-1]["file"] == "cerestrat_6.json", d2
+        assert d2["trajectory_history"][0] == {'ts_unix': 1002, 'file': 'cerestrat_2.json', 'summary': 's2'}, d2
+        # archive: 2 calls -> 2 lines (first call already appended above)
+        rec2 = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: json.dumps({"patterns": neon["patterns"], "options": [], "recommendation": "y", "confidence": 0.9}), force_neon=True, history_path=tel / "h2.jsonl", status_path=tel / "s2.json", report_md_path=tel / "r2.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
+        arch = _load_jsonl(tel / "STRATEGIC_ARCHITECT_ARCHIVE.jsonl")
+        assert len(arch) == 2 and all(r.get("wrong_acc") == 0 and r.get("schema") == SCHEMA for r in arch), arch
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
