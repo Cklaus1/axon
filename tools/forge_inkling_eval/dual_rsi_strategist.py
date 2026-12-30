@@ -111,6 +111,120 @@ def _lookup_engine_dict_or_list(container, engine: str) -> dict | None:
     return None
 
 
+def _find_report(td: Path, name: str) -> dict:
+    p = Path(td) / name
+    return _load_json(p) if p.is_file() else {}
+
+
+def _scalar_pick(d: dict, keys: list[str]) -> dict:
+    if not isinstance(d, dict):
+        return {}
+    return {k: d.get(k) for k in keys if k in d and isinstance(d.get(k), (int, float, bool, str))}
+
+
+def compute_neural_to_code_roi_sieve(telemetry_dir: Path) -> list[dict]:
+    """Rank neural->code offload candidates by estimated ms saved/day (stdlib only)."""
+    td = Path(telemetry_dir)
+    candidates: list[dict] = []
+    # (a) dual_review_history: small/familiar reviews where fastpath was not applied.
+    rows = [r for r in _load_jsonl(td / "dual_review_history.jsonl")[-500:] if isinstance(r, dict)]
+    missed = [
+        r for r in rows
+        if r.get("smallmodel_fastpath_applied") is False
+        and (
+            (isinstance(r.get("diff_bytes"), (int, float)) and r["diff_bytes"] <= 8192)
+            or (isinstance(r.get("smallmodel_shadow"), dict) and "familiar" in str(r["smallmodel_shadow"].get("shadow_risk_tier", "")).lower())
+            or r.get("small") is True or r.get("familiar") is True
+        )
+    ]
+    if not missed:
+        missed = [r for r in rows if r.get("smallmodel_fastpath_applied") is False]
+    lats = sorted(float(r["local_latency_ms"]) for r in missed if isinstance(r.get("local_latency_ms"), (int, float)))
+    if lats:
+        avg = sum(lats) / len(lats)
+        median = lats[len(lats) // 2] if len(lats) % 2 else (lats[len(lats) // 2 - 1] + lats[len(lats) // 2]) / 2
+        counts: dict[str, int] = {}
+        for r in missed:
+            reasons = r.get("smallmodel_fastpath_reasons")
+            if isinstance(reasons, list):
+                for reason in reasons:
+                    counts[str(reason)] = counts.get(str(reason), 0) + 1
+            elif isinstance(reasons, str) and reasons:
+                counts[reasons] = counts.get(reasons, 0) + 1
+        top_blocker = max(counts, key=counts.get) if counts else "unknown"
+        est = round(avg * len(missed) * 0.5, 2)
+        candidates.append({
+            "candidate": f"smallmodel_fastpath:{top_blocker}",
+            "axis": "neural_to_code",
+            "avg_latency_ms": round(avg, 2),
+            "est_ms_saved_per_day": float(est),
+            "blocker": top_blocker,
+            "target_file": "tools/forge_inkling_eval/dual_code_reviewer.py",
+            "median_latency_ms": round(median, 2),
+            "missed_count": len(missed),
+        })
+    # (b) micode_first_receipts: prescreen latency / local resolution rate.
+    receipts = [r for r in _load_jsonl(td / "micode_first_receipts.jsonl")[-300:] if isinstance(r, dict)]
+    pres = []
+    for r in receipts:
+        p = r.get("prescreen_ms")
+        if p is None and isinstance(r.get("cereworld_prescreen"), dict):
+            p = r["cereworld_prescreen"].get("prescreen_ms")
+        if isinstance(p, (int, float)):
+            pres.append(float(p))
+    if pres:
+        avg_p = sum(pres) / len(pres)
+        resolved = [r for r in receipts if r.get("local_resolved") is True]
+        rate = len(resolved) / len(receipts) if receipts else 0.0
+        candidates.append({
+            "candidate": "micode_first_prescreen_fastreject",
+            "axis": "neural_to_code",
+            "avg_latency_ms": round(avg_p, 2),
+            "est_ms_saved_per_day": float(round(avg_p * (1.0 - rate) * len(receipts), 2)),
+            "blocker": "prescreen_escalation_overhead",
+            "target_file": "tools/forge_inkling_eval/micode_first_runner.py",
+            "local_resolved_rate": round(rate, 4),
+        })
+    # (c) weight-to-code reports.
+    mom = _find_report(td, "MOM_DECOMPILE_SCAN_REPORT.json")
+    proof = mom.get("offload_then_prune_proof") if isinstance(mom.get("offload_then_prune_proof"), dict) else {}
+    if proof:
+        candidates.append({
+            "candidate": "mom_decompile_offload_prune",
+            "axis": "neural_to_code",
+            "avg_latency_ms": float(proof.get("avg_latency_ms") or proof.get("latency_ms") or 0.0),
+            "est_ms_saved_per_day": float(proof.get("est_ms_saved_per_day") or proof.get("savings_ms_per_day") or 0.0),
+            "blocker": str(proof.get("blocker") or "offload_then_prune"),
+            "target_file": "tools/forge_inkling_eval/mom_decompile_scanner.py",
+        })
+    distill = _find_report(td, "DISTILLCOMPILEEVOLVE_REPORT.json")
+    if distill:
+        audit = distill.get("audit") if isinstance(distill.get("audit"), dict) else {}
+        vram = distill.get("vram_budget") if isinstance(distill.get("vram_budget"), dict) else {}
+        candidates.append({
+            "candidate": "distillcompile_vram_budget",
+            "axis": "weight_smelt",
+            "avg_latency_ms": float(audit.get("avg_latency_ms") or 0.0),
+            "est_ms_saved_per_day": float(audit.get("est_ms_saved_per_day") or vram.get("est_ms_saved_per_day") or 0.0),
+            "blocker": str(audit.get("blocker") or "vram_budget"),
+            "target_file": "tools/forge_inkling_eval/dual_code_reviewer.py",
+        })
+    head = _find_report(td, "MEMEVOLVE_WEIGHTCOMPILE_HEAD.json")
+    if head:
+        candidates.append({
+            "candidate": "memevolve_weightcompile_head",
+            "axis": "neural_to_code",
+            "avg_latency_ms": float(head.get("avg_latency_ms") or 0.0),
+            "est_ms_saved_per_day": float(head.get("est_ms_saved_per_day") or 0.0),
+            "blocker": str(head.get("blocker") or "weight_compile_shadow_only"),
+            "target_file": "tools/forge_inkling_eval/memevolve_live_bridge.py",
+            "n": head.get("n"),
+            "bias": head.get("bias"),
+        })
+    candidates.sort(key=lambda c: float(c.get("est_ms_saved_per_day") or 0.0), reverse=True)
+    return candidates[:5]
+
+
 def pack_engine_dossier(
     engine: str,
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
@@ -118,6 +232,60 @@ def pack_engine_dossier(
 ) -> dict:
     td = Path(telemetry_dir)
     idir = Path(intake_dir)
+    if engine.lower() == "perfsmeltarchitect":
+        mom = _find_report(td, "MOM_DECOMPILE_SCAN_REPORT.json")
+        distill = _find_report(td, "DISTILLCOMPILEEVOLVE_REPORT.json")
+        head = _find_report(td, "MEMEVOLVE_WEIGHTCOMPILE_HEAD.json")
+        fleet = _find_report(td, "CEREWORLD_35B_MOM_V3_SMELTED_FLEET_REPORT.json")
+        adapter = _find_report(td, "CEREWORLD_ACTIVE_ADAPTER.json")
+        ablation = _find_report(td, "MOM_CAUSAL_ABLATION_MARKET_REPORT.json")
+        knee = _find_report(td, "AIF_CONCURRENCY_KNEE.json")
+        comp = _find_report(td, "COMPILEEVOLVE_KERNEL_REPORT.json")
+        math_gap = _find_report(td, "AXON_MATH_PERF_GAP_AUDIT.json")
+        gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+        gov_engs = sorted(gov["engines"].keys()) if isinstance(gov.get("engines"), dict) else []
+        pulse_rows = _load_jsonl(td / "HEALTH_INTELLIGENCE_30M_SNAPSHOT.jsonl")
+        latest_pulse = pulse_rows[-1] if pulse_rows else {}
+        dossier = {
+            "schema": SCHEMA,
+            "engine": engine,
+            "neural_to_code_roi_sieve": {
+                "top_candidates": compute_neural_to_code_roi_sieve(td),
+                "mom_decompile": _summarize_nested_dict(mom.get("offload_then_prune_proof") or {}),
+                "distillcompile": {
+                    "audit": _summarize_nested_dict(distill.get("audit") or {}),
+                    "vram_budget": _summarize_nested_dict(distill.get("vram_budget") or {}),
+                },
+                "memevolve_head": _scalar_pick(head, ["n", "bias", "lr"]),
+            },
+            "weight_smelt_opt": {
+                "fleet": _scalar_pick(fleet, ["fleet_compression_ratio", "fleet_size_reduction_pct", "total_savings_gb", "total_experts_before", "total_experts_after", "max_rel_l2_err"]),
+                "active_adapter": _scalar_pick(adapter, ["adapter", "evidence"]),
+                "causal_ablation": {
+                    "base_summary": _summarize_nested_dict(ablation.get("base_summary") or {}),
+                    "promote_count": len(ablation.get("promote_queue") or []),
+                    "prune_count": len(ablation.get("prune_list") or []),
+                },
+            },
+            "serving_throughput": {
+                "aif_knee": _scalar_pick(knee, ["recommended_per_gpu_overflow_threshold", "recommended_dual_gpu_interactive_cap", "recommended_dual_gpu_max_batch_cap"]),
+                "single_gpu_knee": _summarize_nested_dict(knee.get("single_gpu_knee") or {}),
+                "dual_gpu_aif_knee": _summarize_nested_dict(knee.get("dual_gpu_aif_knee") or {}),
+                "pulse": _summarize_nested_dict(latest_pulse.get("metrics") if isinstance(latest_pulse.get("metrics"), dict) else latest_pulse),
+            },
+            "code_kernel_perf": {
+                "compileevolve": {
+                    **_scalar_pick(comp, ["geomean_speedup_x", "kernels_benchmarked"]),
+                    "backlog": _summarize_nested_dict(comp.get("perf_top_200_backlog") or {}),
+                },
+                "math_perf_gap": {
+                    "findings_count": len(math_gap.get("findings") or []),
+                    "severity_counts": _summarize_nested_dict(math_gap.get("severity_counts") or {}),
+                },
+            },
+            "valid_sibling_engines": gov_engs + (["MetaEvolveGovernor"] if "MetaEvolveGovernor" not in gov_engs else []),
+        }
+        return _truncate_dossier(dossier)
     if engine.lower() == "metaevolvegovernor":
         gov_state = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
         engines = gov_state.get("engines") if isinstance(gov_state.get("engines"), dict) else {}
@@ -286,9 +454,19 @@ def _term_in_dossier(term: str, blob: str) -> bool:
 def build_strategist_prompt(dossier: dict) -> str:
     eng = str(dossier.get("engine") or "unknown")
     dossier_json = json.dumps(dossier, ensure_ascii=False, default=str)[:MAX_DOSSIER_BYTES]
+    if eng.lower() == "perfsmeltarchitect":
+        header = (
+            "You are a strategic Performance, Smelting & Neural-to-Code Architect diagnosing the Axon/CereWorld fleet from grounded live telemetry.\n"
+            "Focus explicitly across all 4 optimization axes: (1) Neural Weights -> Deterministic Code (WeightCompile, decompile scanner, fastpath gates replacing 35B token calls), "
+            "(2) Weight Smelting & Optimization (MoM ablation/pruning, NVFP4/quantization, LoRA base-folding), "
+            "(3) Serving Throughput & Concurrency (tok/s, AIF concurrency knee, IPC/sidecar overhead), "
+            "(4) Code & Kernel Optimization (Rust/LLVM/SIMD/Python hot loops, CompileEvolve backlog, math perf gaps). Require WrongAcc == 0 on every optimization.\n"
+        )
+    else:
+        header = f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\n"
     return (
-        f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\n"
-        "Enforce the 3-Level Meta-Process. L1 Fix Options: 4 concrete options (A, B, C, D unconventional) with id, title, target_file, strength, risk, tier ('auto_safe'|'human_gated'), verify_cmd.\n"
+        header
+        + "Enforce the 3-Level Meta-Process. L1 Fix Options: 4 concrete options (A, B, C, D unconventional) with id, title, target_file, strength, risk, tier ('auto_safe'|'human_gated'), verify_cmd.\n"
         "L2 Proactive Sentinel: proactive_sentinel{root_cause snake_case, detector_rule exact deterministic check, target_file 'tools/forge_inkling_eval/evolve_proactive_sentinels.py', severity 'HIGH'|'MEDIUM'}.\n"
         "L3 Fleet-Wide Sibling Meta-Sweep: fleet_meta_sweep{sibling_engines [...], check_pattern, auto_queue_siblings:true}.\n"
         "patterns: >=2 concrete cross-file patterns, each with >=2 evidence_keys exactly from the dossier (dotted keys like governor_state.mode allowed).\n"
@@ -705,7 +883,11 @@ def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history
     td = Path(telemetry_dir)
     gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
     eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
-    all_engines = (sorted(eng_map.keys()) + ["MetaEvolveGovernor"]) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve", "MetaEvolveGovernor"]
+    base_list = sorted(eng_map.keys()) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve"]
+    all_engines = list(base_list)
+    for extra in ("MetaEvolveGovernor", "PerfSmeltArchitect"):
+        if extra not in all_engines:
+            all_engines.append(extra)
     n_want = max(1, int(count))
     picked: list[str] = []
     qpath = td / "STRATEGIC_SIBLING_PRIORITY_QUEUE.json"
@@ -920,6 +1102,22 @@ def _self_test() -> int:
         run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: raw, apply_work_orders=True, force_neon=False, history_path=tel / "h_bm.jsonl", status_path=tel / "s_bm.json", report_md_path=tel / "r_bm.md", dpo_path=dpo, sft_path=sft, proposals_path=prop_bm, work_orders_path=tel / "wo_bm.jsonl")
         bm_rows = _load_jsonl(prop_bm)
         assert bm_rows and bm_rows[0]["baseline_metrics"].get("evolvebench_pct") == 80.86, bm_rows
+        # PerfSmeltArchitect + Neural-to-Code ROI Sieve
+        (tel / "dual_review_history.jsonl").write_text(
+            "\n".join(json.dumps({"smallmodel_fastpath_applied": False, "diff_bytes": 1200, "local_latency_ms": 2200.0, "smallmodel_fastpath_reasons": ["calibration_samples_67_lt_100"]}) for _ in range(4)) + "\n"
+        )
+        (tel / "CEREWORLD_35B_MOM_V3_SMELTED_FLEET_REPORT.json").write_text(json.dumps({"fleet_compression_ratio": 5.34, "total_savings_gb": 21.35}))
+        (tel / "AIF_CONCURRENCY_KNEE.json").write_text(json.dumps({"recommended_per_gpu_overflow_threshold": 8, "recommended_dual_gpu_interactive_cap": 16}))
+        (tel / "COMPILEEVOLVE_KERNEL_REPORT.json").write_text(json.dumps({"geomean_speedup_x": 52.5, "kernels_benchmarked": 4, "perf_top_200_backlog": {"auto_safe": 123}}))
+        (tel / "AXON_MATH_PERF_GAP_AUDIT.json").write_text(json.dumps({"findings": [{"id": 1}], "severity_counts": {"HIGH": 1}}))
+        sieve = compute_neural_to_code_roi_sieve(tel)
+        assert sieve and sieve[0]["axis"] == "neural_to_code" and sieve[0]["est_ms_saved_per_day"] > 0, sieve
+        pd = pack_engine_dossier("PerfSmeltArchitect", telemetry_dir=tel, intake_dir=intake)
+        assert all(k in pd for k in ("neural_to_code_roi_sieve", "weight_smelt_opt", "serving_throughput", "code_kernel_perf")), pd
+        assert len(json.dumps(pd)) <= MAX_DOSSIER_BYTES
+        pp = build_strategist_prompt(pd)
+        assert "Neural Weights -> Deterministic Code" in pp and "Weight Smelting" in pp, pp
+        assert "PerfSmeltArchitect" in select_rotation_engines(tel, tel / "h_empty.jsonl", count=20, consume_priority=False)
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
@@ -936,6 +1134,7 @@ def main(argv=None) -> int:
     ap.add_argument("--apply-work-orders", action="store_true")
     ap.add_argument("--all", dest="all_engines", action="store_true")
     ap.add_argument("--score-outcomes", action="store_true")
+    ap.add_argument("--lens", choices=("evolve", "perf"), default="evolve")
     a = ap.parse_args(argv)
     if a.self_test:
         return _self_test()
@@ -963,14 +1162,18 @@ def main(argv=None) -> int:
         if a.all_engines:
             gov = _load_json(DEFAULT_TELEMETRY_DIR / "EVOLVE_GOVERNOR_STATE.json")
             eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
-            targets = sorted(eng_map.keys()) + ["MetaEvolveGovernor"]
+            targets = sorted(eng_map.keys())
+            for extra in ("MetaEvolveGovernor", "PerfSmeltArchitect"):
+                if extra not in targets:
+                    targets.append(extra)
             out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
             print(json.dumps({"ok": True, "all_targets": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
         if a.rotate:
             targets = select_rotation_engines(DEFAULT_TELEMETRY_DIR, DEFAULT_HISTORY_JSONL, count=a.count)
             out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
             print(json.dumps({"ok": True, "rotated": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
-        res = run_dual_strategic_diagnosis(a.engine, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders)
+        target_eng = "PerfSmeltArchitect" if a.lens == "perf" else a.engine
+        res = run_dual_strategic_diagnosis(target_eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders)
         if outcomes is not None:
             res["outcomes"] = outcomes
         print(json.dumps(res, indent=2, default=str)); return 0
