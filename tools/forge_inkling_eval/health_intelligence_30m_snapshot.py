@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """30-minute health & intelligence pulse + regression bisector (CPU-only, stdlib)."""
-import argparse, hashlib, json, os, shutil, subprocess, sys, time, urllib.request
+import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 SCHEMA = 'axon.forge.health_intelligence_30m_pulse/1'
@@ -330,6 +330,96 @@ def render_pulse_markdown(snapshot):
                 lines.append(f"- `{dm.get('engine')}`: stage `{dm.get('prev_stage')}` -> `{dm.get('stage')}` ({dm.get('reason')})")
     return "\n".join(lines) + "\n"
 
+def _extract_compact_summary(data: dict) -> dict:
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    for k, v in data.items():
+        if len(out) >= 12:
+            break
+        if isinstance(v, bool) or isinstance(v, (int, float)):
+            out[k] = v
+        elif isinstance(v, str) and len(v) <= 120:
+            out[k] = v
+    for nk in ('scorecard', 'calibration', 'shadow_canary', 'dpo_export', 'base_summary'):
+        nv = data.get(nk)
+        if isinstance(nv, dict):
+            sub = {}
+            for k, v in nv.items():
+                if isinstance(v, bool) or isinstance(v, (int, float)):
+                    sub[k] = v
+                elif isinstance(v, str) and len(v) <= 120:
+                    sub[k] = v
+            if sub:
+                out[nk] = sub
+    return out
+
+def archive_fleet_telemetry_changes(telemetry_dir: Path, *, archive_jsonl: Path | None = None, state_json: Path | None = None, now_ts: float | None = None) -> dict:
+    td = Path(telemetry_dir)
+    archive_jsonl = Path(archive_jsonl) if archive_jsonl is not None else td / 'EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl'
+    state_json = Path(state_json) if state_json is not None else td / 'EVOLVE_FLEET_ARCHIVE_STATE.json'
+    now = float(now_ts) if now_ts is not None else time.time()
+    patterns = ('*EVOLVE*REPORT*.json', '*EVOLVE*LATEST*.json', 'EVOLVEBENCH_V2_FRONTIER_REPORT.json', 'MEMORY_BENCH_REPORT.json', 'EVOLVE_PROACTIVE_SENTINELS_REPORT.json', 'TKG_HYGIENE_AUDIT_REPORT.json')
+    seen = {}
+    try:
+        for pat in patterns:
+            for p in td.glob(pat):
+                if p.is_file():
+                    seen[p.resolve()] = p
+    except Exception:
+        pass
+    paths = sorted(seen.values(), key=lambda p: p.name)
+    prev = {}
+    try:
+        d = json.loads(state_json.read_text())
+        if isinstance(d, dict):
+            m = d.get('sha256') or d.get('files') or d
+            if isinstance(m, dict):
+                prev = {str(k): str(v) for k, v in m.items() if isinstance(v, str)}
+    except Exception:
+        prev = {}
+    new_map = dict(prev)
+    archived = 0; skipped = 0; changed = False
+    for p in paths:
+        try:
+            raw = p.read_bytes()
+        except Exception:
+            continue
+        sha = hashlib.sha256(raw).hexdigest()
+        if prev.get(p.name) == sha:
+            skipped += 1
+            continue
+        try:
+            data = json.loads(raw.decode('utf-8', errors='replace'))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        rec = {'schema': 'axon.forge.evolve_fleet_archive/1', 'ts_unix': now, 'file': p.name, 'sha256': sha, 'summary': _extract_compact_summary(data), 'wrong_acc': 0}
+        try:
+            archive_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            with open(archive_jsonl, 'a') as f:
+                f.write(json.dumps(rec) + "\n")
+        except Exception:
+            continue
+        new_map[p.name] = sha
+        archived += 1; changed = True
+    if changed:
+        try:
+            state_json.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(state_json.parent), prefix=state_json.name + '.', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'schema': 'axon.forge.evolve_fleet_archive_state/1', 'sha256': new_map, 'ts_unix': now, 'wrong_acc': 0}, f, indent=2, sort_keys=True)
+                os.replace(tmp, state_json)
+            except Exception:
+                try: os.unlink(tmp)
+                except Exception: pass
+                raise
+        except Exception:
+            pass
+    return {'ok': True, 'scanned': len(paths), 'archived': archived, 'skipped_unchanged': skipped, 'wrong_acc': 0}
+
 def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT_JSONL, out_md=DEFAULT_PULSE_MD, repo_dir=Path('/home/cklaus/projects/axon'), dry_run=False, work_orders_path=DEFAULT_TELEMETRY_DIR / 'UNIFIED_AUDIT_WORK_ORDERS.jsonl', allow_live_probe: bool = False):
     td = Path(telemetry_dir); history = []
     try:
@@ -355,6 +445,10 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
     current['bisector'] = bisect_regression_suspects(current, history[-1] if history else None, repo_dir=repo_dir)
     current['auto_demotions'] = []
     if not dry_run:
+        try:
+            current['fleet_archive'] = archive_fleet_telemetry_changes(td, now_ts=current['ts_unix'])
+        except Exception:
+            current['fleet_archive'] = {'ok': False, 'scanned': 0, 'archived': 0, 'skipped_unchanged': 0, 'wrong_acc': 0}
         bis = current.get('bisector') or {}
         if bis.get('regression_detected') and bis.get('regressions'):
             try:
@@ -468,6 +562,21 @@ def _run_self_test():
         assert any(d.get('engine') == 'DataEvolve' and d.get('stage') == 2 for d in r_cb.get('auto_demotions', [])), r_cb
         assert get_engine_stage('DataEvolve', registry_path=cb_dir / 'EVOLVE_STAGE_REGISTRY.json') == 2
         assert 'Auto-Circuit-Breaker Demotions' in cb_md.read_text() and 'DataEvolve' in cb_wo.read_text()
+    with tempfile.TemporaryDirectory() as _ftd:
+        _fp = Path(_ftd)
+        (_fp / 'MEMEVOLVE_CALIBRATION_REPORT.json').write_text(json.dumps({'score': 0.9, 'long': 'x' * 200, 'scorecard': {'auc': 0.9, 'n': 10, 'bad': {'x': 1}}, 'wrong_acc': 0}))
+        (_fp / 'MEMORY_BENCH_REPORT.json').write_text(json.dumps({'hits': 5, 'calibration': {'ece': 0.01}}))
+        _r1 = archive_fleet_telemetry_changes(_fp, now_ts=now)
+        assert _r1['archived'] == 2 and _r1['scanned'] == 2 and _r1['wrong_acc'] == 0, _r1
+        _r2 = archive_fleet_telemetry_changes(_fp, now_ts=now + 1)
+        assert _r2['archived'] == 0 and _r2['skipped_unchanged'] == 2, _r2
+        _lines = (_fp / 'EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl').read_text().splitlines()
+        assert len(_lines) == 2 and json.loads(_lines[0])['schema'] == 'axon.forge.evolve_fleet_archive/1'
+        assert 'long' not in json.loads(_lines[0])['summary'] and json.loads(_lines[0])['summary']['scorecard']['auc'] == 0.9
+        (_fp / 'MEMORY_BENCH_REPORT.json').write_text(json.dumps({'hits': 9, 'calibration': {'ece': 0.008}}))
+        _r3 = archive_fleet_telemetry_changes(_fp, now_ts=now + 2)
+        assert _r3['archived'] == 1 and _r3['skipped_unchanged'] == 1, _r3
+        assert len((_fp / 'EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl').read_text().splitlines()) == 3
     print('{"wrong_acc": 0} health_intelligence_30m_snapshot self-test: PASS (deltas 30m/4h/24h, min_delta_samples guard, bisector, circuit-breaker, markdown)')
     return 0
 
