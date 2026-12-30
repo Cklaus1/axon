@@ -677,6 +677,28 @@ def merge_lora_ema_soup(prev_dir: Path, new_dir: Path, alpha: float = 0.7) -> di
         return {"applied": False, "reason": f"{type(e).__name__}: {e}"}
 
 
+def sync_adapter_to_secondary_lane(adapter_name: str, lora_path: str, secondary_base_url: str | None = None, *, timeout_s: float = 15.0) -> dict[str, Any]:
+    base_url = (secondary_base_url or os.environ.get('CERE_SECONDARY_LORA_ENDPOINT', '') or '').strip().rstrip('/')
+    if not base_url:
+        return {'synced': False, 'reason': 'no_secondary_endpoint_configured'}
+    try:
+        import urllib.request, urllib.error, json as _json
+        unload_url = base_url + '/v1/unload_lora_adapter'
+        load_url = base_url + '/v1/load_lora_adapter'
+        try:
+            req = urllib.request.Request(unload_url, data=_json.dumps({'lora_name': adapter_name}).encode('utf-8'), headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(req, timeout=timeout_s):
+                pass
+        except Exception:
+            pass
+        req = urllib.request.Request(load_url, data=_json.dumps({'lora_name': adapter_name, 'lora_path': lora_path}).encode('utf-8'), headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status_code = resp.status
+        return {'synced': True, 'endpoint': base_url, 'adapter': adapter_name, 'status': status_code}
+    except Exception as e:
+        return {'synced': False, 'endpoint': base_url, 'error': str(e)}
+
+
 def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8) -> dict[str, Any]:
     """Fail-soft slot guard: evict 1 superseded v1/v35 adapter if GPU 0 is at max_adapters."""
     import urllib.request
@@ -894,7 +916,8 @@ def train_35b_gpu0(
             urllib.request.urlopen(_ld, timeout=30).read()
         except Exception:
             pass
-        abi_res = {**abi_res, "mirrored_to": str(mirror_dir)}
+        _sec = sync_adapter_to_secondary_lane(mirror_dir.name, str(mirror_dir))
+        abi_res = {**abi_res, "mirrored_to": str(mirror_dir), "secondary_lane_sync": _sec}
         if (mirror_dir / "adapter_model.safetensors").is_file() or (mirror_dir / "adapter_config.json").is_file():
             pointer_pub = publish_canary_active_adapter_pointer(
                 DEFAULT_ACTIVE_ADAPTER_POINTER, mirror_dir.name, promoted=True, wrong_acc=0,
@@ -1107,6 +1130,29 @@ def run_self_test() -> dict[str, Any]:
         _sf({"w": torch.ones(3,3)}, str(prev/"adapter_model.safetensors"))
         assert merge_lora_ema_soup(prev, new)["applied"] is False
         assert merge_lora_ema_soup(Path(td)/"nope", new)["applied"] is False
+    # 9. Secondary-lane sync: empty endpoint is a safe no-op; mocked HTTP 200 sync
+    _old_sec = os.environ.get("CERE_SECONDARY_LORA_ENDPOINT")
+    os.environ.pop("CERE_SECONDARY_LORA_ENDPOINT", None)
+    _r_skip = sync_adapter_to_secondary_lane("a1", "/tmp/a1", "   ")
+    assert _r_skip["synced"] is False and _r_skip["reason"] == "no_secondary_endpoint_configured", f"empty-endpoint skip failed: {_r_skip}"
+    _orig_urlopen = None
+    class _MockResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def _mock_urlopen(req, **kw):
+        return _MockResp()
+    try:
+        import urllib.request as _ur
+        _orig_urlopen = _ur.urlopen
+        _ur.urlopen = _mock_urlopen
+        _r_sync = sync_adapter_to_secondary_lane("a1", "/tmp/a1", "http://127.0.0.1:9999", timeout_s=0.5)
+    finally:
+        if _orig_urlopen is not None:
+            import urllib.request as _ur2
+            _ur2.urlopen = _orig_urlopen
+    if _old_sec is not None: os.environ["CERE_SECONDARY_LORA_ENDPOINT"] = _old_sec
+    assert _r_sync["synced"] is True and _r_sync["status"] == 200, f"mocked secondary sync failed: {_r_sync}"
     return {
             "ok": True,
             "self_test": "passed",

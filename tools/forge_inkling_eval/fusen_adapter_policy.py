@@ -248,6 +248,30 @@ def load_aif_concurrency_knee(knee_path: Path = DEFAULT_AIF_KNEE_PATH) -> dict:
     return _defaults
 
 
+def select_dual_lane_aif_regime(
+    primary_inflight: int, secondary_inflight: int,
+    *, primary_draining: bool = False, is_hard_prompt: bool = False,
+    prefix_home_lane: str | None = None, knee: dict | None = None,
+) -> dict[str, Any]:
+    
+    knee = knee or load_aif_concurrency_knee()
+    overflow_thr = int(knee.get("per_gpu_overflow_threshold", 8))
+    if primary_draining:
+        return {"mode": "drain_to_secondary", "targets": ["secondary"],
+                "overflow_threshold": overflow_thr, "k_candidates": 1}
+    if is_hard_prompt and primary_inflight < 4 and secondary_inflight < 4:
+        return {"mode": "parallel_k2_cow", "targets": ["primary", "secondary"],
+                "overflow_threshold": overflow_thr, "k_candidates": 2}
+    if (primary_inflight + secondary_inflight) <= 4 and prefix_home_lane in ("primary", "secondary"):
+        lane_inflight = primary_inflight if prefix_home_lane == "primary" else secondary_inflight
+        if lane_inflight < overflow_thr:
+            return {"mode": "prefix_sticky", "targets": [prefix_home_lane],
+                    "overflow_threshold": overflow_thr, "k_candidates": 1}
+    chosen = "primary" if primary_inflight <= secondary_inflight else "secondary"
+    return {"mode": "active_active_least_queue", "targets": [chosen],
+            "overflow_threshold": overflow_thr, "k_candidates": 1}
+
+
 class TraceReplayHarness:
     """Deterministic offline record/replay harness (zero GPU/network)."""
 
@@ -337,6 +361,15 @@ def _self_test() -> dict:
             f = base / "x.py"; f.write_text("x\n" * 3)
             r = audit_monolith_loc_budget([f, base / "nope.py"], warn_loc=2)
             assert r["total_checked"] == 1 and r["over_budget"][0]["loc"] == 3 and r["wrong_acc"] == 0
+            _k = {"per_gpu_overflow_threshold": 8}
+            assert select_dual_lane_aif_regime(0, 0, primary_draining=True, knee=_k) == \
+                {"mode": "drain_to_secondary", "targets": ["secondary"], "overflow_threshold": 8, "k_candidates": 1}
+            assert select_dual_lane_aif_regime(0, 0, is_hard_prompt=True, knee=_k) == \
+                {"mode": "parallel_k2_cow", "targets": ["primary", "secondary"], "overflow_threshold": 8, "k_candidates": 2}
+            assert select_dual_lane_aif_regime(1, 1, prefix_home_lane="secondary", knee=_k) == \
+                {"mode": "prefix_sticky", "targets": ["secondary"], "overflow_threshold": 8, "k_candidates": 1}
+            assert select_dual_lane_aif_regime(5, 1, knee=_k) == \
+                {"mode": "active_active_least_queue", "targets": ["secondary"], "overflow_threshold": 8, "k_candidates": 1}
             tp = base / "trace.json"
             TraceReplayHarness.record_trace(tp, prompt="p", repo_sha="abc",
                                             tool_outputs=[{"tool": "read", "out": "ok"}],

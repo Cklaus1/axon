@@ -10487,10 +10487,20 @@ class FusenRouterEngine:
             loaded = Path(path).is_file()
         except OSError:
             loaded = False
+        # Fail-open: expose shared AIF lane/adapter policy state; never crash /health if missing.
+        try:
+            from fusen_adapter_policy import load_aif_concurrency_knee, select_dual_lane_aif_regime
+            _aif_knee = load_aif_concurrency_knee()
+            _aif_regime = select_dual_lane_aif_regime(0, 0)
+        except Exception:
+            _aif_knee = {}
+            _aif_regime = {}   # Fail-open - never crashes /health or router startup
         return {
             "evo_offpeak": evo,
             "mode_selector_path": path,
             "mode_selector_loaded": loaded,
+            "aif_concurrency_knee": _aif_knee,
+            "aif_default_regime": _aif_regime,
             "prefix_canonicalized_count": int(self.stats.get("prefix_canonicalized_count", 0)),
             "prefix_keys_sorted_count": int(self.stats.get("prefix_keys_sorted_count", 0)),
             "fanout_runs": int(self.stats.get("fanout_runs", 0)),
