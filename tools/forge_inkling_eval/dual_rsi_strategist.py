@@ -93,12 +93,30 @@ def _load_mixer_consumed_sources() -> set[str]:
     except Exception:
         return set()
 
+_ENGINE_AUX_REPORTS: dict[str, tuple[str, ...]] = {
+    "archevolve": (
+        "ARCHEVOLVE_MAP_ELITES.json",
+        "archevolve_prm_verifier_report.json",
+        "ARCH_UPGRADE_IMPACT_SCORECARD.json",
+        "ARCH_UPGRADE_KERNELIZE_QUEUE.json",
+    ),
+    "compileevolve": ("COMPILEEVOLVE_RATCHET_STATE.json", "AXON_MATH_PERF_GAP_AUDIT.json"),
+    "dataevolve": ("DUAL_ANCHOR_DPO_MIX_REPORT.json",),
+    "distillcompileevolve": ("MOM_DECOMPILE_SCAN_REPORT.json",),
+    "memevolve": ("MEMORY_BENCH_REPORT.json", "MEMEVOLVE_WEIGHTCOMPILE_HEAD.json", "MEMEVOLVE_LIVE_CALIBRATOR.json"),
+    "momevolve": ("MOM_CAUSAL_ABLATION_MARKET_REPORT.json", "MOM_DECOMPILE_SCAN_REPORT.json"),
+    "proofevolve": ("AXON_MATH_HELD_OUT_BENCH.json", "AXON_MATH_IMPACT_SUMMARY.json"),
+}
+
 _ENGINE_SOURCE_FILES: dict[str, list[str]] = {
     "ActEvolve": ["tools/asi_pillars/actevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
     "ArchEvolve": [
         "tools/forge_inkling_eval/archevolve_llm_topology_synth.py",
         "tools/forge_inkling_eval/archevolve_macro_genome.py",
         "tools/forge_inkling_eval/archevolve_perf_rsi_audit.py",
+        "tools/forge_inkling_eval/archevolve_code.py",
+        "tools/forge_inkling_eval/archevolve_prm_verifier.py",
+        "tools/forge_inkling_eval/dual_anchor_dpo_mixer.py",
     ],
     "CogEvolve": ["tools/asi_pillars/cogevolve.py", "tools/forge_inkling_eval/cogevolve_live_bridge.py"],
     "CompileEvolve": ["tools/asi_pillars/compileevolve.py", "tools/forge_inkling_eval/audit_auto_remediator.py"],
@@ -141,7 +159,7 @@ def _truncate_dossier(dossier: dict) -> dict:
     blob = json.dumps(dossier, ensure_ascii=False, default=str)
     if len(blob) <= MAX_DOSSIER_BYTES:
         return dossier
-    order = ['trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'source_files', 'trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
+    order = ['trajectory_history', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'source_files', 'trajectory_history', 'aux_reports', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
     for key in order:
         if key in ("schema", "engine", "source_files") or key not in dossier:
             continue
@@ -492,21 +510,65 @@ def pack_engine_dossier(
         if unconsumed:
             dossier["unconsumed_domain_corpora"] = dict(unconsumed[:5])
     if td.is_dir():
-        for rp in sorted(td.glob("*.json")):
+        def _compact_report_summary(rep_obj: dict, max_keys: int = 8) -> dict:
+            out_s: dict = {}
+            for k in list(rep_obj)[:max_keys]:
+                v = rep_obj.get(k)
+                if isinstance(v, (int, float, bool, str)) or v is None:
+                    out_s[k] = v
+                elif isinstance(v, dict):
+                    out_s[k] = _summarize_nested_dict(v)
+            return out_s
+
+        def _safe_mtime(path: Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        primary_candidates: list[Path] = []
+        alias_candidates: list[Path] = []
+        for rp in td.glob("*.json"):
             rn = rp.name.lower()
-            if low_eng in rn and ("report" in rn or "league_latest" in rn) and "governor" not in rn and "registry" not in rn and "sentinel" not in rn:
-                rep = _load_json(rp)
-                if rep:
-                    summary = {}
-                    for k in list(rep)[:10]:
-                        v = rep.get(k)
-                        if isinstance(v, (int, float, bool, str)) or v is None:
-                            summary[k] = v
-                        elif isinstance(v, dict):
-                            summary[k] = _summarize_nested_dict(v)
-                    dossier["latest_report_file"] = rp.name
-                    dossier["latest_report"] = summary
-                    break
+            if any(skip in rn for skip in ("governor", "registry", "sentinel", "selftest", "archive_state")):
+                continue
+            if (rn.startswith(low_eng) or f"_{low_eng}" in rn) and ("report" in rn or "league_latest" in rn):
+                primary_candidates.append(rp)
+            elif any(a in rn for a in aliases) and any(tok in rn for tok in ("report", "scorecard", "queue", "elites", "head", "bench", "calibrator", "ratchet", "audit", "canary")):
+                alias_candidates.append(rp)
+        # Prefer freshest primary report (fixes uppercase-before-lowercase ASCII sort & single-report break blindspot)
+        primary_candidates.sort(key=lambda p: (-_safe_mtime(p), p.name.lower()))
+        picked_primary: str | None = None
+        for rp in primary_candidates:
+            rep = _load_json(rp)
+            if rep:
+                dossier["latest_report_file"] = rp.name
+                dossier["latest_report"] = _compact_report_summary(rep, max_keys=10)
+                picked_primary = rp.name
+                break
+        # Surface up to 4 pinned + freshest secondary reports across ALL 14 engines
+        aux_order: list[Path] = []
+        seen_names: set[str] = {picked_primary} if picked_primary else set()
+        for pinned_name in _ENGINE_AUX_REPORTS.get(low_eng, ()):
+            pp = td / pinned_name
+            if pp.is_file() and pp.name not in seen_names:
+                aux_order.append(pp)
+                seen_names.add(pp.name)
+        rem_candidates = [p for p in (primary_candidates + alias_candidates) if p.name not in seen_names]
+        rem_candidates.sort(key=lambda p: (-_safe_mtime(p), p.name.lower()))
+        for cp in rem_candidates:
+            if cp.name not in seen_names:
+                aux_order.append(cp)
+                seen_names.add(cp.name)
+        aux_reports: dict[str, dict] = {}
+        for ap in aux_order[:4]:
+            rep = _load_json(ap)
+            if rep:
+                aux_reports[ap.name] = _compact_report_summary(rep, max_keys=5)
+        if aux_reports:
+            dossier["aux_reports"] = aux_reports
+        if len(aux_order) > 4:
+            dossier["hidden_report_count"] = len(aux_order) - 4
     # trajectory_history: last 5 distinct-sha256 alias matches from fleet archive
     try:
         seen_sha: set = set(); traj: list[dict] = []
@@ -1385,13 +1447,19 @@ def _self_test() -> int:
         })
         rec_local_only = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: clean_rich_str, neon_fn=lambda p: "SHOULD_NOT_CALL", force_neon=False, history_path=h_off2, status_path=tel / "s_off2.json", report_md_path=tel / "r_off2.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
         assert rec_local_only["neon_called"] is False and rec_local_only["neon_trigger"] == "local_only_tapered", rec_local_only
-        # 3-Level Domain-Alias & Unconsumed-Corpora Unblinding check
+        # 3-Level Domain-Alias & Unconsumed-Corpora Unblinding check + Multi-Report aux_reports check
         (intake / "ui_os_world_dpo.jsonl").write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n' * 3, encoding="utf-8")
         wd = pack_engine_dossier("WorldEvolve", telemetry_dir=tel, intake_dir=intake)
         assert wd.get("dpo_intake_counts", {}).get("ui_os_world_dpo.jsonl") == 3, wd
         assert wd.get("unconsumed_domain_corpora", {}).get("ui_os_world_dpo.jsonl") == 3, wd
         assert wd.get("dpo_intake_total_files", 0) >= 1, wd
         assert len(json.dumps(wd, ensure_ascii=False, default=str)) <= MAX_DOSSIER_BYTES, wd
+        (tel / "ARCHEVOLVE_MACRO_GENOME_ASHA_REPORT.json").write_text(json.dumps({"winner": "m1"}), encoding="utf-8")
+        (tel / "archevolve_prm_verifier_report.json").write_text(json.dumps({"val_auc": 0.618, "promoted": False}), encoding="utf-8")
+        (tel / "ARCH_UPGRADE_KERNELIZE_QUEUE.json").write_text(json.dumps({"count": 8}), encoding="utf-8")
+        ad = pack_engine_dossier("ArchEvolve", telemetry_dir=tel, intake_dir=intake)
+        assert ad.get("aux_reports") and "ARCH_UPGRADE_KERNELIZE_QUEUE.json" in ad["aux_reports"], ad
+        assert len(json.dumps(ad, ensure_ascii=False, default=str)) <= MAX_DOSSIER_BYTES, ad
     print("dual_rsi_strategist self-test: PASS")
     return 0
 

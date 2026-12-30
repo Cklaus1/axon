@@ -44,6 +44,7 @@ FRONTIER_SOURCES = [
     "cerestrat_frontier_reasoning_dpo.jsonl",
     "strategic_architect_dpo.jsonl",
     "worldevolve_verified_dpo.jsonl",
+    "archevolve_invention_rlvr.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"

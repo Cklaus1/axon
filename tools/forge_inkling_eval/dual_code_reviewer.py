@@ -513,6 +513,7 @@ def _score_archevolve_prm_meta(
         from archevolve_prm_verifier import score_candidate_diff_calibrated
     except Exception:
         return None
+    _t0_ae = time.perf_counter()
     try:
         result = score_candidate_diff_calibrated(
             diff_text, static_ok=static_ok, verify_ok=verify_ok, base_prob=base_prob
@@ -520,6 +521,15 @@ def _score_archevolve_prm_meta(
     except Exception:
         return None
     if isinstance(result, dict) and result.get("available") is True:
+        try:
+            import evolve_stage_gate as _esg_ae  # type: ignore
+            _esg_ae.record_stage_consumption(
+                "ArchEvolve",
+                matched=True,
+                latency_ms=round((time.perf_counter() - _t0_ae) * 1000.0, 2),
+            )
+        except Exception:
+            pass
         # Fail-soft: consult the calibrated L39 hidden-critic to attach provenance
         # and, when live+well-calibrated, conservatively fuse its veto to lower
         # fastpath confidence (never raises prob, preserving zero false-approves).

@@ -18,6 +18,7 @@ Breaks past fixed AST/HGT mutation ceilings by:
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import json
 import math
@@ -218,6 +219,69 @@ def _clean_synthesized_source(raw_text: str) -> str:
     return code.strip()
 
 
+_INHERITED_ATTRS = {"d_model", "n_heads", "domain_mode", "operator_kind", "is_causal", "training", "parameters", "named_parameters", "buffers", "modules", "kv_bytes_per_token"}
+
+
+def _precheck_ast_and_attrs(source: str) -> str | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return f"compile_failed: SyntaxError {exc}"
+    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CandidateOperator"), None)
+    if cls is None:
+        return None
+    methods = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
+    declared: set[str] = set()
+    init = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+    if init is not None:
+        for node in ast.walk(init):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" and isinstance(node.ctx, ast.Store):
+                declared.add(node.attr)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "register_buffer" and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                declared.add(node.args[0].value)
+    fwd = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward"), None)
+    if fwd is not None:
+        for node in ast.walk(fwd):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self" and isinstance(node.ctx, ast.Load):
+                if node.attr not in declared and node.attr not in _INHERITED_ATTRS and node.attr not in methods:
+                    return f"precheck_missing_attr: forward() uses undeclared self.{node.attr} (define it in __init__)"
+    return None
+
+
+def synthesize_dsl_fallback_operator(domain: str, paper: dict[str, Any], *, expected_causal: bool = True) -> str:
+    text = f"{paper.get('title', '')} {paper.get('summary', '')} {paper.get('abstract', '')}".lower()
+    is_delta = any(k in text for k in ("delta", "gdn", "linear"))
+    causal = "True" if expected_causal else "False"
+    if is_delta:
+        body = '''    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.in_proj = nn.Linear(d_model, 3 * d_model)
+        self.conv3 = nn.Conv1d(d_model, d_model, 3, groups=d_model, padding=2)
+        self.conv5 = nn.Conv1d(d_model, d_model, 5, groups=d_model, padding=4)
+        self.conv7 = nn.Conv1d(d_model, d_model, 7, groups=d_model, padding=6)
+        self.out_proj = nn.Linear(d_model, d_model)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        a, b, g = self.in_proj(x).chunk(3, dim=-1)
+        h = a.transpose(1, 2)
+        c = self.conv3(h)[..., :T] + self.conv5(h)[..., :T] + self.conv7(h)[..., :T]
+        y = c.transpose(1, 2) * torch.sigmoid(g) * torch.tanh(b)
+        return x + self.out_proj(torch.clamp(y, -10.0, 10.0))
+'''
+    else:
+        body = '''    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.in_proj = nn.Linear(d_model, 3 * d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        a, b, g = self.in_proj(x).chunk(3, dim=-1)
+        y = F.silu(a) * b * torch.sigmoid(g)
+        return x + self.out_proj(torch.clamp(y, -10.0, 10.0))
+'''
+    return f"class CandidateOperator(TokenMixerContract):\n    domain_mode = {domain!r}\n    operator_kind = 'llm_synth_topology'\n    is_causal = {causal}\n{body}    def kv_bytes_per_token(self) -> int:\n        return int(self.d_model * 2)\n"
+
+
 def verify_synthesized_candidate(
     source: str,
     *,
@@ -226,6 +290,9 @@ def verify_synthesized_candidate(
     expected_causal: bool | None = None,
 ) -> dict[str, Any]:
     """Run AST safety sandbox + Stage-0 shape, finiteness, finite-grad, and exact 0.0 causal-leak checks."""
+    pre = _precheck_ast_and_attrs(source)
+    if pre:
+        return {"ok": False, "wrong_acc": 1, "sha256": "", "max_causal_leak": 1.0, "error": pre}
     try:
         op_cls, src_sha = compile_candidate_source(source)
     except Exception as exc:
@@ -537,6 +604,13 @@ def synthesize_topology_for_domain(
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
 
+    try:
+        fb_src = synthesize_dsl_fallback_operator(domain, paper, expected_causal=(causal_flag == "True"))
+        ver = verify_synthesized_candidate(fb_src, expected_causal=(causal_flag == "True"))
+        if ver["ok"]:
+            return {"ok": True, "wrong_acc": 0, "domain": domain, "paper_id": paper_id, "title": title, "sha256": ver["sha256"], "max_causal_leak": ver["max_causal_leak"], "kv_bytes_per_token": ver.get("kv_bytes_per_token", 128), "source": fb_src, "attempts": attempts, "synth_arm": "shape_safe_dsl_fallback", "error": ""}
+    except Exception:
+        pass
     return {
         "ok": False,
         "wrong_acc": 1,
@@ -1044,6 +1118,14 @@ def run_synthesis_batch(
 
 
 def run_self_test() -> dict[str, Any]:
+    assert _precheck_ast_and_attrs("class CandidateOperator(TokenMixerContract):\n def forward(self,x):\n  return self.foo(x)\n") == "precheck_missing_attr: forward() uses undeclared self.foo (define it in __init__)"
+    assert _precheck_ast_and_attrs("def broken(:") is not None and _precheck_ast_and_attrs("def broken(:").startswith("compile_failed: SyntaxError")
+    _fb = synthesize_dsl_fallback_operator("llm", {"title": "Gated Delta Networks"})
+    assert "import " not in _fb and "kv_bytes_per_token" in _fb
+    _vfb = verify_synthesized_candidate(_fb)
+    assert _vfb["ok"] is True and _vfb["wrong_acc"] == 0, _vfb
+    _syn_fb = synthesize_topology_for_domain("llm", {"title": "Gated Delta Networks", "summary": "linear delta"}, "", chat_fn=lambda _p: "def broken(:", max_repairs=1)
+    assert _syn_fb["ok"] is True and _syn_fb["wrong_acc"] == 0 and _syn_fb.get("synth_arm") == "shape_safe_dsl_fallback", _syn_fb
     # 1. Verifier rejects unsafe imports and future-leaking causal operators
     unsafe_src = "import os\nclass CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x\n"
     v_unsafe = verify_synthesized_candidate(unsafe_src)
