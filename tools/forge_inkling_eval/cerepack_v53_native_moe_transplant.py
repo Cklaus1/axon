@@ -260,9 +260,9 @@ def stage_v53_frontier_mom_transplant(
                 donor = packed_donors[(lnum * max_slots_per_layer + s_i) % n_donors]
                 for proj in ("gate", "up", "down"):
                     q, sc, gl = donor[proj]
-                    tensors[f"{pref}.{proj}_proj.weight"] = q
-                    tensors[f"{pref}.{proj}_proj.weight_scale"] = sc
-                    tensors[f"{pref}.{proj}_proj.weight_scale_2"] = gl
+                    tensors[f"{pref}.{proj}_proj.weight"] = q.clone()
+                    tensors[f"{pref}.{proj}_proj.weight_scale"] = sc.clone()
+                    tensors[f"{pref}.{proj}_proj.weight_scale_2"] = gl.clone()
                 transplanted += 1
         tmp_sf = dst_v53_dir / (sname + ".tmp")
         save_file(tensors, str(tmp_sf), metadata={"format": "pt"})
