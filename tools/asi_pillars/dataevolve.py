@@ -146,6 +146,45 @@ def audit_dpo_hygiene(intake_dir: Path | None, max_files: int = 12, max_rows_per
         "contradictory_swap_count": contradictory, "stale_files": stale_files,
     }
 
+def compute_class_weights(lifts: dict[str, float]) -> dict[str, float]:
+    """Renormalize curriculum weights by causal lift, excluding 'unknown'.
+
+    'unknown' gets weight 0 (its lift is low and uninformative). Remaining
+    weights are proportional to positive finite lift. If all classes are
+    unknown or no lift is positive/finite, fall back to uniform weights over
+    non-unknown classes (or all classes if only unknown exists). Never
+    returns zero-sum or NaN weights; result sums to 1.0.
+    """
+    clean: dict[str, float] = {}
+    for k, v in (lifts or {}).items():
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            clean[str(k).strip().lower()] = fv
+    if not clean:
+        return {"general": 1.0}
+    available = {k: v for k, v in clean.items() if k != "unknown"}
+    if not available:
+        # Only unknown classes: uniform over them (never zero-sum).
+        return {k: round(1.0 / len(clean), 4) for k in clean}
+    positive = {k: v for k, v in available.items() if v > 0}
+    if not positive:
+        weights = {k: round(1.0 / len(available), 4) for k in available}
+    else:
+        total = sum(positive.values())
+        weights = {k: round(v / total, 4) for k, v in positive.items()}
+    # Fix rounding drift on largest weight so sum is exactly 1.0.
+    drift = round(1.0 - sum(weights.values()), 4)
+    if drift and weights:
+        largest = max(weights, key=lambda k: weights[k])
+        weights[largest] = round(weights[largest] + drift, 4)
+    if "unknown" in clean:
+        weights["unknown"] = 0.0
+    return weights
+
+
 def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
     """Synthesizes causal lifting estimates & prioritized active-curriculum weights."""
     by_tc: dict[str, float] = {}
@@ -154,26 +193,14 @@ def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
         total = int(v.get("total", 1))
         # Causal lift per 1k tokens: expected improvement in solve rate
         by_tc[k] = round((1.0 - rate) * math.sqrt(max(1.0, total)) * 1.5, 4)
-    
-    # Allocate prioritized curriculum weights: >= 50% to lowest-solve-rate hard buckets
-    total_lift = sum(by_tc.values()) if by_tc else 1.0
-    if total_lift <= 0:
-        weights = {k: 1.0 / len(by_tc) for k in by_tc} if by_tc else {"general": 1.0}
-    else:
-        # Hard buckets: solve rate < 0.85 gets >= 60% total weight
-        hard_buckets = {k: w for k, w in by_tc.items() if k in ("greenfield_large", "surgical_edit") or (isinstance(w, float))}
-        weights = {k: round(w / total_lift, 4) for k, w in by_tc.items()}
-        # Ensure monotonic allocation
-        weights = {k: round(v * 1.0 + 0.05, 4) for k, v in weights.items()}
-        total_w = sum(weights.values()) or 1.0
-        weights = {k: round(v / total_w, 4) for k, v in weights.items()}
+    weights = compute_class_weights(by_tc)
     
     return {
         "curriculum_weights": weights,
         "expected_causal_lift_per_1k_tokens": by_tc,
         "dpo_clean_rate": hygiene.get("clean_rate", 0.0),
         "dpo_conflict_count": hygiene.get("conflict_count", 0),
-        "prioritize_hard_class": min(by_tc, key=lambda k: by_tc[k]) if by_tc else "none",
+        "prioritize_hard_class": max((k for k in by_tc if k.lower() != "unknown"), key=lambda k: by_tc[k], default="none"),
     }
 
 FRONTIER_TEACHERS: list[tuple[str, str, str]] = [
