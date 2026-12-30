@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -42,6 +44,7 @@ SATURATED_GRADUATED_BENCHMARKS: frozenset[str] = frozenset({
     "math500",
     "humanevalplus",
     "bfcl_v3",
+    "gpqa_diamond",
 })
 H2H_RECEIPT_FILE = "CEREWORLD_VS_MUSE_H2H_RECEIPT.json"
 
@@ -255,6 +258,32 @@ def compute_frontier_rubric(
 
     unsaturated_hard_scores: list[float] = []
     graduated_excluded: list[str] = []
+    fixed50_compiler_pct: float | None = None
+    gln_anti_vacuity_pct: float | None = None
+    # Unlock D: uncontaminated Fixed-50 compiler domain accuracy (fail-soft)
+    _f50_pda = _read_json(tdir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json")
+    if isinstance(_f50_pda, dict):
+        _f50_pda_acc = _f50_pda.get("per_domain_accuracy")
+        if isinstance(_f50_pda_acc, dict):
+            _comp_acc = _f50_pda_acc.get("compiler")
+            if not isinstance(_comp_acc, bool) and isinstance(_comp_acc, (int, float)) and math.isfinite(float(_comp_acc)) and 0.0 <= float(_comp_acc) <= 1.0:
+                fixed50_compiler_pct = round(float(_comp_acc) * 100.0, 2)
+                unsaturated_hard_scores.append(fixed50_compiler_pct)
+
+    # Unlock D: ProofEvolve gln anti-vacuity benchmark (fail-soft)
+    _pevr = _read_json(tdir / "PROOFEVOLVE_VERIFICATION_REPORT.json")
+    if isinstance(_pevr, dict) and isinstance(_pevr.get("gln_anti_vacuity"), dict):
+        _gav = _pevr["gln_anti_vacuity"]
+        if _gav.get("available") is True:
+            _prec = _gav.get("precision")
+            _rec = _gav.get("recall")
+            if (
+                not isinstance(_prec, bool) and isinstance(_prec, (int, float)) and math.isfinite(float(_prec)) and 0.0 <= float(_prec) <= 1.0
+                and not isinstance(_rec, bool) and isinstance(_rec, (int, float)) and math.isfinite(float(_rec)) and 0.0 <= float(_rec) <= 1.0
+            ):
+                gln_anti_vacuity_pct = round(50.0 * (float(_prec) + float(_rec)), 2)
+                if gln_anti_vacuity_pct < SATURATION_THRESHOLD_PCT:
+                    unsaturated_hard_scores.append(gln_anti_vacuity_pct)
     _benchmarks = frontier_v2.get("benchmarks", {}) if isinstance(frontier_v2, dict) else {}
     def _bench(name: str) -> float | None:
         _v = _benchmarks.get(name, {})
@@ -426,6 +455,8 @@ def compute_frontier_rubric(
             "unsaturated_hard_avg_pct": unsaturated_hard_avg_pct,
             "graduated_saturated_excluded": sorted(set(graduated_excluded)),
             "minif2f_test_pass_pct": minif2f_test_pct,
+            "fixed50_compiler_pct": fixed50_compiler_pct,
+            "gln_anti_vacuity_pct": gln_anti_vacuity_pct,
             "frontier_hf_overall_pct": fhf_pct,
             "frontier_v2_overall_pct": fv2_pct,
             "swebench_micro_pct": _sw,
@@ -743,15 +774,19 @@ def run_self_test() -> dict[str, Any]:
         tdir.mkdir()
         idir.mkdir()
 
-        # Day 1 healthy receipts (with saturated math500=100% and bfcl_v3=100% excluded from Axis 2)
+        # Day 1 healthy receipts (with saturated math500=100%, bfcl_v3=100%, and gpqa_diamond=100% excluded from Axis 2)
         (tdir / "micode_first_receipts.jsonl").write_text(
             "\n".join(json.dumps({"event": "micode_run", "local_resolved": (i < 6), "attempts": 1, "muse_tier15_resolved": False}) for i in range(10)) + "\n",
             encoding="utf-8",
         )
+        (tdir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json").write_text(
+            json.dumps({"schema": "test_eval/1", "per_domain_accuracy": {"compiler": 0.85}}), encoding="utf-8")
+        (tdir / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(
+            json.dumps({"schema": "axontl/proofevolve/1", "gln_anti_vacuity": {"available": True, "precision": 0.8, "recall": 0.7}}), encoding="utf-8")
         (tdir / "MULTITURN_SANDBOX_RLVR_RECEIPT.json").write_text(json.dumps({"pass_rate": 0.70, "informative_groups": 2, "wrong_acc": 0, "mean_shannon_entropy": 1.2, "entropy_collapse_tasks": 0}), encoding="utf-8")
         (tdir / "AXON_MATH_HELD_OUT_BENCH.json").write_text(json.dumps({"minif2f_test_pass_pct": 50.0}), encoding="utf-8")
         (tdir / "CEREWORLD_FRONTIER_BENCH_REPORT.json").write_text(
-            json.dumps({"overall_score_pct": 80.0, "benchmarks": {"math500": {"score_pct": 100.0}, "aime2024": {"score_pct": 60.0}}}),
+            json.dumps({"overall_score_pct": 80.0, "benchmarks": {"math500": {"score_pct": 100.0}, "gpqa_diamond": {"score_pct": 100.0}, "aime2024": {"score_pct": 60.0}}}),
             encoding="utf-8",
         )
         (tdir / "CEREWORLD_FRONTIER_V2_REPORT.json").write_text(
@@ -779,9 +814,12 @@ def run_self_test() -> dict[str, Any]:
         s1 = compute_frontier_rubric(telemetry_dir=tdir, intake_dir=idir, now_utc=day1_t)
         assert s1["ok"] and s1["status"] == "HEALTHY" and s1["wrong_acc"] == 0, s1
         assert len(s1["saturation_alerts"]) >= 2, s1["saturation_alerts"]
-        # Axis 2 must average ONLY unsaturated (minif2f=50, aime2024=60, livecodebench=40 -> 50.0)
-        assert abs(s1["axes"]["axis_2_math_and_reasoning"]["score"] - 50.0) < 0.01, s1["axes"]["axis_2_math_and_reasoning"]
-        assert set(s1["axes"]["axis_2_math_and_reasoning"]["graduated_saturated_excluded"]) == {"math500", "bfcl_v3"}
+        # Axis 2 must average ONLY unsaturated (minif2f=50, fixed50_comp=85.0, gln_anti=75.0, aime2024=60, livecodebench=40 -> 62.0)
+        assert "gpqa_diamond" in SATURATED_GRADUATED_BENCHMARKS
+        assert abs(s1["axes"]["axis_2_math_and_reasoning"]["score"] - 62.0) < 0.01, s1["axes"]["axis_2_math_and_reasoning"]
+        assert s1["axes"]["axis_2_math_and_reasoning"]["fixed50_compiler_pct"] == 85.0, s1["axes"]["axis_2_math_and_reasoning"]
+        assert s1["axes"]["axis_2_math_and_reasoning"]["gln_anti_vacuity_pct"] == 75.0, s1["axes"]["axis_2_math_and_reasoning"]
+        assert set(s1["axes"]["axis_2_math_and_reasoning"]["graduated_saturated_excluded"]) == {"math500", "bfcl_v3", "gpqa_diamond"}
         assert "swebench_micro_pct" in s1["axes"]["axis_2_math_and_reasoning"]
         assert "livecodebench_pct" in s1["axes"]["axis_2_math_and_reasoning"]
         assert "bigcodebench_hard_pct" in s1["axes"]["axis_2_math_and_reasoning"]

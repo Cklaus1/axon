@@ -135,7 +135,8 @@ def _read_valid_dpo_rows_with_source(
                 p = "\n".join(parts)
             if not p or not c or not j or c == j:
                 continue
-            out.append((src.name, {"prompt": p, "chosen": c, "rejected": j}))
+            _hfa = r.get("false_approve") is True or str(r.get("priority") or "") == "critical_false_approve"
+            out.append((src.name, {**{"prompt": p, "chosen": c, "rejected": j}, "_hfa": _hfa}))
     return out
 
 
@@ -265,8 +266,13 @@ def build_dual_anchor_dpo(
                 groups[s] = []
                 order.append(s)
             groups[s].append((s, r))
-        for g in groups.values():
-            rng.shuffle(g)
+        for s in order:
+            g = groups[s]
+            hfa = [x for x in g if x[1].get("_hfa")]
+            norm = [x for x in g if not x[1].get("_hfa")]
+            rng.shuffle(hfa)
+            rng.shuffle(norm)
+            g[:] = hfa + norm
         return order, groups
 
     def _fill(groups, order, chosen, need):
@@ -353,6 +359,7 @@ def build_dual_anchor_dpo(
     _atomic_write_jsonl(out_jsonl, mixed)
     total = len(mixed)
     ratio = round(len(a) / total, 4) if total else 0.0
+    hard_fa_selected = sum(1 for _, r in a if r.get("_hfa")) + sum(1 for _, r in f if r.get("_hfa"))
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -361,6 +368,7 @@ def build_dual_anchor_dpo(
         "frontier_rows": len(f),
         "anchor_source_counts": dict(Counter(s for s, _ in a)),
         "frontier_source_counts": dict(Counter(s for s, _ in f)),
+        "hard_false_approve_rows_selected": hard_fa_selected,
         "total_rows": total,
         "anchor_ratio": ratio,
         "curriculum_epoch": epoch,
@@ -425,6 +433,19 @@ def self_test() -> bool:
             "lane2_onpolicy_hard_negatives_dpo.jsonl": 1000,
             "big_frontier.jsonl": 700, "small_frontier.jsonl": 300}, rep3
         assert rep3["wrong_acc"] == 0 and rep3["anchor_ratio"] == 0.5, rep3
+        # Hard false-approve upsampling: 3 hard + 5 normal, target_each=3 -> all 3 hard selected first, zero internal keys leaked
+        hard_rows = [{"prompt": f"hard{i}", "chosen": "VERDICT: CHANGES_REQUESTED", "rejected": "VERDICT: APPROVE", "false_approve": True} for i in range(3)]
+        norm_rows = [{"prompt": f"norm{i}", "chosen": "VERDICT: APPROVE", "rejected": "VERDICT: CHANGES_REQUESTED"} for i in range(5)]
+        h_p = write("hfa_test.jsonl", hard_rows + norm_rows)
+        f_p = write("hfa_front.jsonl", mk("hf_", 5))
+        o_hfa = d / "hfa_out.jsonl"
+        rep_h = build_dual_anchor_dpo([h_p], [f_p], o_hfa, max_total=6, seed=7)
+        o_hfa_lines = [json.loads(x) for x in o_hfa.read_text(encoding="utf-8").splitlines() if x.strip()]
+        assert rep_h["hard_false_approve_rows_selected"] == 3, rep_h
+        assert all("_hfa" not in r and "false_approve" not in r and "priority" not in r for r in o_hfa_lines), "internal key leak"
+        selected_prompts = {r["prompt"] for r in o_hfa_lines}
+        assert {"hard0", "hard1", "hard2"}.issubset(selected_prompts), selected_prompts
+
         # Edge case: more anchor sources than target_each must never overshoot.
         many_a = [write(f"ma{k}.jsonl", mk(f"ma{k}_", 3)) for k in range(5)]
         o4 = d / "o4.jsonl"
