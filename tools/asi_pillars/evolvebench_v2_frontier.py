@@ -510,6 +510,57 @@ def run_evolvebench_v2(
     return report
 
 
+UNWIRED_STAGE0_ENGINES = frozenset({"EvalEvolve", "SciEvolve", "ProofEvolve", "NegotiateEvolve"})
+_GATED_STATUSES = frozenset({"SATURATED_AT_CEILING", "SATURATED_HOLD", "SATURATED"})
+_ELIGIBLE_STATUSES = frozenset({"STALLED_BELOW_CEILING", "ACTIVE"})
+
+
+def _engine_gated(name: str, info: dict[str, Any]) -> bool:
+    status = str(info.get("status", info.get("state", ""))).upper()
+    if status in _GATED_STATUSES:
+        return True
+    # Stage-0 unwired engines (explicit set, or any stage-0 engine flagged unwired).
+    try:
+        stage = int(info.get("stage", 0))
+    except Exception:
+        stage = 0
+    if stage == 0 and name in UNWIRED_STAGE0_ENGINES and info.get("wired") is not True:
+        return True
+    return stage == 0 and info.get("wired") is False
+
+
+def governor_allocate_voi(engines: dict[str, Any], *, total_budget: float = 1.0) -> dict[str, float]:
+    """Gate VOI: zero SATURATED/unwired stage-0 engines, redistribute freed budget
+    proportionally to STALLED_BELOW_CEILING/ACTIVE engines. Conserves total budget
+    when any eligible engine has positive raw weight; all-zero (no-op) otherwise."""
+    if total_budget <= 0 or not engines:
+        return {str(k): 0.0 for k in engines}
+    raw: dict[str, float] = {}
+    gated: dict[str, bool] = {}
+    for name, info in engines.items():
+        info = info if isinstance(info, dict) else {}
+        gated[str(name)] = _engine_gated(str(name), info)
+        w = _num(info.get("voi_weight", info.get("raw_voi", info.get("weight", 1.0))))
+        raw[str(name)] = max(0.0, w) if w is not None else 0.0
+    eligible = {k for k in raw if not gated[k] and (not str(engines[k].get("status", engines[k].get("state", ""))).strip() or str(engines[k].get("status", engines[k].get("state", ""))).upper() in _ELIGIBLE_STATUSES)}
+    if not eligible:
+        return {k: 0.0 for k in raw}
+    denom = sum(raw[k] for k in eligible)
+    if denom <= 0:
+        return {k: 0.0 for k in raw}
+    return {k: (round(total_budget * raw[k] / denom, 10) if k in eligible else 0.0) for k in raw}
+
+
+class MetaEvolveGovernor:
+    """CPU-only VOI allocator gating saturated / unwired stage-0 engines."""
+
+    @staticmethod
+    def compute_roi(engines: dict[str, Any], *, total_budget: float = 1.0) -> dict[str, float]:
+        return governor_allocate_voi(engines, total_budget=total_budget)
+
+    allocate_voi = compute_roi
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="eb_v2_test_") as td:
         root = Path(td)
@@ -606,6 +657,10 @@ def run_self_test() -> dict[str, Any]:
         assert rep["axes"]["cold_decode_throughput"]["score"] == 40.0 and rep["axes"]["cold_decode_throughput"]["max_tok_per_s"] == 200.0
         assert rep["axes"]["deterministic_compiler_coverage"]["score"] == 80.0
         assert rep["saturated"] is False and len(rep["headroom_gaps"]) >= 1, rep
+        _alloc = MetaEvolveGovernor.compute_roi({"Sat": {"status": "SATURATED_AT_CEILING", "voi_weight": 5.0}, "EvalEvolve": {"status": "ACTIVE", "stage": 0, "voi_weight": 5.0}, "Stalled": {"status": "STALLED_BELOW_CEILING", "voi_weight": 1.0}, "Active": {"status": "ACTIVE", "voi_weight": 3.0}}, total_budget=4.0)
+        assert _alloc["Sat"] == 0.0 and _alloc["EvalEvolve"] == 0.0, _alloc
+        assert abs(sum(_alloc.values()) - 4.0) < 1e-9 and _alloc["Active"] > _alloc["Stalled"] > 0, _alloc
+        assert all(v == 0.0 for v in MetaEvolveGovernor.compute_roi({"X": {"status": "SATURATED_HOLD", "voi_weight": 1.0}}).values())
         return {
             "schema": f"{SCHEMA}.selftest",
             "ok": True,
