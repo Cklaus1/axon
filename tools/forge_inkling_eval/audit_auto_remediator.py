@@ -41,7 +41,8 @@ MAX_CONSECUTIVE_FAILURES = 2
 TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine", "tmpfs_sandbox_leaks", "zombie_receipts", "orphan_selftest_zombies"}
 TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
-         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer"}
+         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer", "evolve_stage1_signal_only",
+         "zero_yield_dpo_source", "orphan_dpo_intake", "template_echo_dpo", "live_ate_vs_bench_gap"}
 
 EVOLVE_PRODUCTION_SEAM_TOKENS: dict[str, tuple[str, ...]] = {
     'ArchEvolve': ('archevolve_prm_verifier', 'l39_hidden_critic'),
@@ -116,7 +117,26 @@ def audit_orphan_evolve_producers(telemetry_dir: Path, prod_files: list[Path] | 
         blob = '\n'.join(texts)
         wired = [n for n in names if any(tok in blob for tok in EVOLVE_PRODUCTION_SEAM_TOKENS[n])]
         unwired = [n for n in names if n not in wired]
-        return {'wired': wired, 'unwired': unwired, 'wired_pct': round(100.0 * len(wired) / len(names), 2) if names else 0.0, 'wrong_acc': 0}
+        result = {'wired': wired, 'unwired': unwired, 'wired_pct': round(100.0 * len(wired) / len(names), 2) if names else 0.0, 'wrong_acc': 0}
+        try:
+            _reg = Path(telemetry_dir) / 'EVOLVE_STAGE_REGISTRY.json'
+            if _reg.is_file():
+                try:
+                    from evolve_stage_gate import compute_stage_weighted_wiring
+                except Exception:
+                    import sys as _sys; _sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from evolve_stage_gate import compute_stage_weighted_wiring
+                _sw = compute_stage_weighted_wiring(Path(telemetry_dir))
+                if _sw.get('available'):
+                    result.update({
+                        'stage_weighted_pct': _sw.get('stage_weighted_pct'),
+                        'stage_counts': _sw.get('stage_counts'),
+                        'stage_by_engine': _sw.get('engines'),
+                        'signal_only': _sw.get('signal_only'),
+                    })
+        except Exception:
+            pass
+        return result
     except Exception:
         return {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
 TIER_2_SEVERITY = {"CRITICAL", "P0", "HIGH", "MEDIUM"}
@@ -351,8 +371,100 @@ def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_rep
         _orph = audit_orphan_evolve_producers(telemetry_dir, prod_files=prod_files)
         if _orph.get('unwired'):
             out.append({'root_cause': 'orphan_evolve_producer', 'severity': 'HIGH', 'target': 'EVOLVE_GOVERNOR_STATE.json', 'detail': 'unwired_engines=' + ','.join(_orph['unwired']), 'auditor_source': 'orphan_evolve_producer'})
+        if _orph.get('signal_only'):
+            out.append({'root_cause': 'evolve_stage1_signal_only', 'severity': 'MEDIUM', 'target': 'EVOLVE_STAGE_REGISTRY.json', 'detail': 'signal_only_engines=' + ','.join(_orph['signal_only']), 'auditor_source': 'orphan_evolve_producer'})
+    except Exception: pass
+    try:
+        out.extend(audit_evolve_proactive_hygiene(telemetry_dir))
     except Exception: pass
     return out
+
+
+_TEMPLATE_ECHO_MARKERS = (
+    "what invariant must",
+    "what is verified for",
+    "how should metric",
+    "what does '",
+    "evolve benchmark:",
+)
+
+
+def audit_evolve_proactive_hygiene(
+    telemetry_dir: Path,
+    *,
+    intake_dir: Path | None = None,
+    mixer_path: Path | None = None,
+) -> list[dict]:
+    """Proactive sentinel catching silent 0-row DPO schemas, orphan DPO files,
+    self-referential template DPO echo, and high-bench-vs-low-live-ATE divergence."""
+    td = Path(telemetry_dir)
+    findings: list[dict] = []
+    # 1. Zero-yield DPO source check: file listed in mixer with >0 lines on disk but 0 rows in mix report
+    try:
+        mix_p = td / "DUAL_ANCHOR_DPO_MIX_REPORT.json"
+        idir = Path(intake_dir) if intake_dir is not None else Path("/var/lib/axon-forge/trainloop-intake")
+        mpath = Path(mixer_path) if mixer_path is not None else (Path(__file__).resolve().parent / "dual_anchor_dpo_mixer.py")
+        mixer_src = mpath.read_text(encoding="utf-8", errors="ignore") if mpath.is_file() else ""
+        if mix_p.is_file() and idir.is_dir():
+            mix = json.loads(mix_p.read_text(encoding="utf-8", errors="ignore"))
+            counts = {}
+            if isinstance(mix, dict):
+                counts.update(mix.get("anchor_source_counts") or {})
+                counts.update(mix.get("frontier_source_counts") or {})
+            zero_yield: list[str] = []
+            orphan_dpo: list[str] = []
+            template_echo: list[str] = []
+            for dp in sorted(idir.glob("*evolve*_dpo.jsonl")) + sorted(idir.glob("*strat*_dpo.jsonl")):
+                if dp.name.endswith(".tmp") or "shadow_log" in dp.name or "selftest" in dp.name:
+                    continue
+                lines = [l for l in dp.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+                if not lines:
+                    continue
+                in_mixer = dp.name in mixer_src
+                if in_mixer and int(counts.get(dp.name, 0)) == 0:
+                    zero_yield.append(dp.name)
+                if not in_mixer:
+                    orphan_dpo.append(dp.name)
+                sample = lines[:50]
+                tmpl = sum(1 for l in sample if any(m in l.lower() for m in _TEMPLATE_ECHO_MARKERS))
+                if len(sample) >= 5 and (tmpl / len(sample)) > 0.50:
+                    template_echo.append(f"{dp.name}({tmpl}/{len(sample)})")
+            if zero_yield:
+                findings.append({"root_cause": "zero_yield_dpo_source", "severity": "HIGH",
+                                 "target": "dual_anchor_dpo_mixer.py",
+                                 "detail": "zero_yield=" + ",".join(sorted(set(zero_yield))),
+                                 "auditor_source": "schema_contract_sentinel"})
+            if orphan_dpo:
+                findings.append({"root_cause": "orphan_dpo_intake", "severity": "MEDIUM",
+                                 "target": "dual_anchor_dpo_mixer.py",
+                                 "detail": "orphan_dpo=" + ",".join(sorted(set(orphan_dpo))),
+                                 "auditor_source": "orphan_evolve_producer"})
+            if template_echo:
+                findings.append({"root_cause": "template_echo_dpo", "severity": "MEDIUM",
+                                 "target": "trainloop-intake",
+                                 "detail": "template_echo=" + ",".join(sorted(set(template_echo))),
+                                 "auditor_source": "schema_contract_sentinel"})
+    except Exception:
+        pass
+    # 2. High synthetic MemoryBench score vs weak live powered A/B TKG ATE divergence
+    try:
+        mb_p = td / "MEMORY_BENCH_REPORT.json"
+        if mb_p.is_file():
+            mb = json.loads(mb_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(mb, dict):
+                sc = mb.get("scorecard") if isinstance(mb.get("scorecard"), dict) else mb
+                health = float(sc.get("memory_health_score", sc.get("health_score", 0.0)) or 0.0)
+                ab = sc.get("randomized_ab_tkg") if isinstance(sc.get("randomized_ab_tkg"), dict) else sc
+                ate = ab.get("ate")
+                powered = bool(ab.get("powered", False))
+                if health >= 85.0 and powered and isinstance(ate, (int, float)) and float(ate) < 0.02:
+                    findings.append({"root_cause": "live_ate_vs_bench_gap", "severity": "MEDIUM",
+                                     "target": "MEMORY_BENCH_REPORT.json",
+                                     "detail": f"health={health:.1f}_but_live_tkg_ate={float(ate):.4f}",
+                                     "auditor_source": "schema_contract_sentinel"})
+    except Exception:
+        pass
+    return findings
 
 def _parse_ps_procs(text: str) -> list[dict]:
     procs=[]
@@ -630,6 +742,36 @@ def _self_test() -> None:
         assert audit_orphan_evolve_producers(td / 'missing') == {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
         _bl2 = detect_schema_contract_and_evolve_blindspots(_od, now_ts=time.time(), prod_files=[_pf])
         assert any(f['root_cause'] == 'orphan_evolve_producer' and f['severity'] == 'HIGH' and 'SciEvolve' in f['detail'] for f in _bl2), _bl2
+        assert not any(f['root_cause'] == 'evolve_stage1_signal_only' for f in _bl2), _bl2
+        # hermetic registry-gated stage-weighted test: baseline 14 engines => 53.57%
+        _sd = td / 'staged'; _sd.mkdir()
+        _eng_all = list(EVOLVE_PRODUCTION_SEAM_TOKENS.keys())
+        (_sd / 'EVOLVE_GOVERNOR_STATE.json').write_text(json.dumps({'engines': {n: {} for n in _eng_all}}))
+        _spf = _sd / 'prod.py'; _spf.write_text('cogevolve_live_bridge actevolve_agency_dpo')
+        try:
+            from evolve_stage_gate import bootstrap_registry_from_telemetry
+        except Exception:
+            import sys as _sys; _sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from evolve_stage_gate import bootstrap_registry_from_telemetry
+        bootstrap_registry_from_telemetry(_sd, now_ts=time.time())
+        assert (_sd / 'EVOLVE_STAGE_REGISTRY.json').is_file()
+        _sr = audit_orphan_evolve_producers(_sd, prod_files=[_spf])
+        assert _sr['stage_weighted_pct'] == 53.57, _sr
+        assert 'ProofEvolve' in _sr['signal_only'] and 'MemEvolve' in _sr['signal_only'], _sr
+        _sbl = detect_schema_contract_and_evolve_blindspots(_sd, now_ts=time.time(), prod_files=[_spf])
+        assert any(f['root_cause'] == 'evolve_stage1_signal_only' and f['severity'] == 'MEDIUM' and f['target'] == 'EVOLVE_STAGE_REGISTRY.json' and 'ProofEvolve' in f['detail'] for f in _sbl), _sbl
+        assert 'evolve_stage1_signal_only' in TIER_2
+        # hermetic proactive hygiene sentinel tests (zero-yield, orphan, template echo, ATE divergence)
+        _hd = td / 'hygiene'; _hd.mkdir()
+        _hid = _hd / 'intake'; _hid.mkdir()
+        (_hd / 'DUAL_ANCHOR_DPO_MIX_REPORT.json').write_text(json.dumps({'anchor_source_counts': {}, 'frontier_source_counts': {}}))
+        _hmix = _hd / 'mixer.py'; _hmix.write_text('FRONTIER_SOURCES = ["cerestrat_evalevolve_dpo.jsonl"]\n')
+        (_hid / 'cerestrat_evalevolve_dpo.jsonl').write_text('{"observation": {"x": 1}, "chosen": "a", "rejected": "b"}\n')
+        (_hid / 'orphan_evolve_dpo.jsonl').write_text('\n'.join(json.dumps({'prompt': f"MemEvolve: how should metric 'k{i}' be verified?", 'chosen': 'a', 'rejected': 'b'}) for i in range(6)) + '\n')
+        (_hd / 'MEMORY_BENCH_REPORT.json').write_text(json.dumps({'scorecard': {'memory_health_score': 90.0, 'randomized_ab_tkg': {'ate': 0.0077, 'powered': True}}}))
+        _hf = audit_evolve_proactive_hygiene(_hd, intake_dir=_hid, mixer_path=_hmix)
+        _hrc = {f['root_cause'] for f in _hf}
+        assert {'zero_yield_dpo_source', 'orphan_dpo_intake', 'template_echo_dpo', 'live_ate_vs_bench_gap'} <= _hrc, _hf
         assert 'orphan_selftest_zombies' in TIER_1 and {'schema_contract_drift','stale_evolve_report','benchmark_hardening_needed'} <= TIER_2
         # hermetic blindspot tests
         _td2 = td / 'blind'; _td2.mkdir()

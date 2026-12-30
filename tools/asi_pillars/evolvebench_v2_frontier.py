@@ -330,6 +330,8 @@ def eval_production_seam_wiring(telemetry_dir: Path) -> dict[str, Any]:
         wired = list(r.get("wired") or [])
         unwired = list(r.get("unwired") or [])
         total = len(wired) + len(unwired)
+        if "stage_weighted_pct" in r and r.get("stage_weighted_pct") is not None:
+            return {"score": round(float(r["stage_weighted_pct"]), 2), "wired_count": len(wired), "total_engines": total, "unwired": unwired, "available": total > 0, "stage_weighted_pct": r.get("stage_weighted_pct"), "binary_wired_pct": r.get("wired_pct"), "stage_counts": r.get("stage_counts"), "signal_only": r.get("signal_only")}
         pct = _num(r.get("wired_pct"))
         score = round(pct, 2) if pct is not None else (round(100.0 * len(wired) / total, 2) if total else 0.0)
         return {"score": score, "wired_count": len(wired), "total_engines": total, "unwired": unwired, "available": total > 0}
