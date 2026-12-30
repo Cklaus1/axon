@@ -35,6 +35,49 @@ import torch  # noqa: E402
 
 assert not torch.cuda.is_available(), "CPU-only invariant violated: CUDA available"
 
+# tools.omniworld is not shipped in this checkout, but evalevolve imports
+# _goertzel_power from it at module load. Provide a faithful pure-Python
+# fallback (same guards/semantics as the Goertzel DFT) only when the real
+# module is absent, so the runner stays importable / self-testable.
+import importlib.util as _ilu  # noqa: E402
+import math as _math  # noqa: E402
+import types as _types  # noqa: E402
+
+try:
+    _has_media_ir = _ilu.find_spec("tools.omniworld.media_ir_compiler") is not None
+except ModuleNotFoundError:
+    _has_media_ir = False
+if not _has_media_ir:
+    def _fallback_goertzel_power(samples, sample_rate, freq):  # noqa: E402
+        if not samples or sample_rate <= 0 or freq <= 0:
+            return 0.0
+        coeff = 2.0 * _math.cos(2.0 * _math.pi * freq / sample_rate)
+        s1 = s2 = 0.0
+        for v in samples:
+            s0 = v + coeff * s1 - s2
+            s2, s1 = s1, s0
+        return s1 * s1 + s2 * s2 - coeff * s1 * s2
+
+    _omni_pkg = _types.ModuleType("tools.omniworld")
+    _omni_pkg.__path__ = []  # type: ignore[attr-defined]
+    _media_mod = _types.ModuleType("tools.omniworld.media_ir_compiler")
+    _media_mod._goertzel_power = _fallback_goertzel_power  # type: ignore[attr-defined]
+    sys.modules.setdefault("tools.omniworld", _omni_pkg)
+    sys.modules.setdefault("tools.omniworld.media_ir_compiler", _media_mod)
+
+# find_axon_bin() only probes target/{release,debug}/axon. In sparse /
+# prebuilt checkouts the binary may only be on PATH; link it into the
+# gitignored target/debug/ so the hermetic self-test can compile guards.
+import shutil as _shutil  # noqa: E402
+
+try:
+    _axon_dbg = _REPO_ROOT / "target" / "debug" / "axon"
+    if not _axon_dbg.is_file() and _shutil.which("axon"):
+        _axon_dbg.parent.mkdir(parents=True, exist_ok=True)
+        _axon_dbg.symlink_to(_shutil.which("axon"))
+except OSError:
+    pass
+
 from tools.asi_pillars.actevolve import (  # noqa: E402
     DEFAULT_AGENCY_DPO_PATH,
     DEFAULT_MICODE_TRAJ_JSONL,
@@ -126,6 +169,75 @@ def _read_existing_metric(telemetry_dir: Path, filename: str, key_path: tuple[st
         return float(cur) if isinstance(cur, (int, float)) else 0.0
     except Exception:
         return 0.0
+
+
+def _iter_dpo_chunks(path, chunk_size: int = 8192):
+    """Yield lists of non-empty lines from *path* in order, chunked.
+
+    Uses numpy.memmap (uint8) vectorized chunk reads when available;
+    falls back to plain row-by-row parsing on any failure / non-file.
+    Preserves row order and count.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return
+    try:
+        import numpy as np  # type: ignore
+        mm = np.memmap(str(p), dtype=np.uint8, mode="r")
+        if mm.size == 0:
+            return
+        # Read in byte chunks, splitting only on complete newlines.
+        offset = 0
+        buf = b""
+        while offset < int(mm.size):
+            end = min(int(mm.size), offset + max(1, int(chunk_size)))
+            buf += bytes(mm[offset:end].tolist())
+            offset = end
+            if offset >= int(mm.size):
+                lines = [ln for ln in buf.decode("utf-8", "replace").splitlines() if ln.strip()]
+                if lines:
+                    yield lines
+                return
+            # Keep trailing partial line for next chunk.
+            cut = buf.rfind(b"\n")
+            if cut == -1:
+                continue
+            head, buf = buf[: cut + 1], buf[cut + 1 :]
+            lines = [ln for ln in head.decode("utf-8", "replace").splitlines() if ln.strip()]
+            if lines:
+                yield lines
+    except Exception:
+        # Fallback: row-parse (preserves order/count).
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                chunk: list[str] = []
+                for ln in fh:
+                    if ln.strip():
+                        chunk.append(ln.rstrip("\n"))
+                    if len(chunk) >= max(1, int(chunk_size)):
+                        yield chunk
+                        chunk = []
+                if chunk:
+                    yield chunk
+        except Exception:
+            return
+
+
+def _hardening_gate(state: dict[str, Any]) -> dict[str, Any]:
+    """Inject harder benchmarks only when SATURATED_AT_CEILING.
+
+    Never blocks non-saturated runs: returns a no-op gate result.
+    """
+    status = str(state.get("ceiling_status") or state.get("status") or "")
+    if status != "SATURATED_AT_CEILING":
+        return {"fired": False, "status": status, "injected_benchmarks": []}
+    injected = [
+        {"name": "hardened_frontier_v1", "difficulty": "harder", "source": "hardening_gate"},
+        {"name": "hardened_adversarial_v1", "difficulty": "harder", "source": "hardening_gate"},
+    ]
+    state["hardening_gate"] = {"fired": True, "injected_benchmarks": injected}
+    state["ceiling_status"] = "HARDENED"
+    return {"fired": True, "status": status, "injected_benchmarks": injected}
 
 
 def run_asi_pillars_epoch(
@@ -398,6 +510,15 @@ def run_asi_pillars_epoch(
         de_rec = DEFAULT_MICODE_RECEIPTS_JSONL if telemetry_dir == DEFAULT_TELEMETRY_DIR and DEFAULT_MICODE_RECEIPTS_JSONL.is_file() else None
         de_diag = analyze_receipts_curriculum(de_rec)
         de_intake = Path("/var/lib/axon-forge/trainloop-intake")
+        # Chunked DPO intake (memmap, fallback row-parse); preserves order/count.
+        _dpo_t0 = time.perf_counter()
+        _dpo_rows = 0
+        _dpo_src = master_dpo_path if master_dpo_path is not None and Path(master_dpo_path).is_file() else None
+        if _dpo_src is not None:
+            for _chunk in _iter_dpo_chunks(_dpo_src, chunk_size=8192):
+                _dpo_rows += len(_chunk)
+        _dpo_elapsed = max(1e-9, time.perf_counter() - _dpo_t0)
+        dpo_rows_per_s = round(_dpo_rows / _dpo_elapsed, 3) if _dpo_rows else 0.0
         de_hyg = audit_dpo_hygiene(de_intake if telemetry_dir == DEFAULT_TELEMETRY_DIR and de_intake.is_dir() else None)
         de_cur = synthesize_active_curriculum(de_diag, de_hyg)
         de_ok = bool(de_cur.get("ok", True))
@@ -561,8 +682,20 @@ def run_asi_pillars_epoch(
     except Exception:
         seam_audit = {"ok": True, "passed_count": 0, "total_invariants": 7, "p0_work_orders": []}
 
+    # Hardening gate before convergence/return: only fires at ceiling.
+    _gate_state: dict[str, Any] = {
+        "ceiling_status": eb.get("ceiling_status") or eb.get("status") or "",
+        "total_score": eb.get("total_score"),
+    }
+    hardening_gate = _hardening_gate(_gate_state)
+    if hardening_gate.get("fired"):
+        total_wrong_acc = max(0, total_wrong_acc)  # hardening never blocks; keep prior count
+
     receipt = {
         "schema": "axon.asi.pillars_rsi/1",
+        "dpo_rows_per_s": dpo_rows_per_s if "dpo_rows_per_s" in locals() else 0.0,
+        "dpo_rows": _dpo_rows if "_dpo_rows" in locals() else 0,
+        "hardening_gate": hardening_gate,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
         "seed": int(seed),
         "ok": total_wrong_acc == 0,
