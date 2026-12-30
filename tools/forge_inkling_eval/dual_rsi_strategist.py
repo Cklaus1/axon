@@ -118,6 +118,98 @@ def pack_engine_dossier(
 ) -> dict:
     td = Path(telemetry_dir)
     idir = Path(intake_dir)
+    if engine.lower() == "metaevolvegovernor":
+        gov_state = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+        engines = gov_state.get("engines") if isinstance(gov_state.get("engines"), dict) else {}
+        mode_counts: dict = {}
+        ceiling_counts: dict = {}
+        compact: dict = {}
+        for name, st in sorted(engines.items()):
+            if not isinstance(st, dict):
+                continue
+            mode = str(st.get("mode", "unknown"))
+            mode_low = mode.lower()
+            mode_counts[mode] = mode_counts.get(mode, 0) + 1
+            ceil = str(st.get("ceiling_status", st.get("ceiling", "unknown")))
+            ceiling_counts[ceil] = ceiling_counts.get(ceil, 0) + 1
+            if any(tok in mode_low for tok in ("stalled", "backoff", "frontier", "saturated")) or "stalled" in ceil.lower():
+                compact[name] = {
+                    "mode": mode,
+                    "epochs": st.get("epochs"),
+                    "cadence_multiplier": st.get("cadence_multiplier"),
+                    "budget_multiplier": st.get("budget_multiplier"),
+                    "ceiling_status": ceil,
+                }
+        voi = gov_state.get("voi_allocation") or gov_state.get("voi") or []
+        if isinstance(voi, dict):
+            voi = [{"engine": k, **(v if isinstance(v, dict) else {"value": v})} for k, v in list(voi.items())[:8]]
+        elif isinstance(voi, list):
+            voi = voi[:8]
+        else:
+            voi = []
+        reg = _load_json(td / "EVOLVE_STAGE_REGISTRY.json")
+        stages = reg.get("engines") if isinstance(reg.get("engines"), dict) else (reg.get("stages") if isinstance(reg.get("stages"), dict) else {})
+        sc: dict = {}
+        unwired: list[str] = []
+        s4_list: list[str] = []
+        for k, v in sorted(stages.items()):
+            if not isinstance(v, dict):
+                continue
+            raw_stg = v.get("stage", v.get("s", 0))
+            stg = str(raw_stg)
+            sc[stg] = sc.get(stg, 0) + 1
+            try:
+                stg_int = int(raw_stg)
+            except (TypeError, ValueError):
+                stg_int = -1
+            if stg_int == 0 or v.get("wired") is False:
+                unwired.append(k)
+            if stg_int == 4 or stg.lower() == "s4":
+                s4_list.append(k)
+        eb = _load_json(td / "EVOLVEBENCH_V2_FRONTIER_REPORT.json")
+        overall_pct = eb.get("pct_of_frontier") if eb.get("pct_of_frontier") is not None else eb.get("overall_pct")
+        sent = _load_json(td / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json")
+        findings = sent.get("findings") if isinstance(sent.get("findings"), list) else []
+        rc: dict = {}
+        for f in findings:
+            if isinstance(f, dict):
+                k = str(f.get("root_cause", "unknown"))
+                rc[k] = rc.get(k, 0) + 1
+        seen_sha: set[str] = set()
+        hist: list[dict] = []
+        for row in _load_jsonl(td / "EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl"):
+            if not isinstance(row, dict):
+                continue
+            blob = json.dumps(row, sort_keys=True, default=str)
+            if "EVOLVEBENCH" in blob.upper() or "SENTINELS" in blob.upper():
+                sha = str(row.get("sha256") or hashlib.sha256(blob.encode()).hexdigest())
+                if sha in seen_sha:
+                    continue
+                seen_sha.add(sha)
+                hist.append({"ts_unix": row.get("ts_unix"), "file": row.get("file"), "summary": row.get("summary")})
+        dossier = {
+            "schema": SCHEMA,
+            "engine": engine,
+            "governor_fleet_summary": {
+                "tick_idx": gov_state.get("tick_idx"),
+                "total_engines": len(engines),
+                "mode_counts": mode_counts,
+                "ceiling_counts": ceiling_counts,
+                "voi_allocation": voi,
+                "engines": compact,
+            },
+            "stage_summary": {"stage_counts": sc, "unwired": unwired, "s4": s4_list},
+            "evolvebench": {
+                "pct_of_frontier": overall_pct,
+                "active_frontier_pct": eb.get("active_frontier_pct"),
+                "total_score": eb.get("total_score"),
+            },
+            "sentinel_summary": {"counts_by_root_cause": rc, "findings_count": len(findings)},
+            "valid_sibling_engines": sorted(engines.keys()),
+        }
+        if hist:
+            dossier["trajectory_history"] = hist[-5:]
+        return _truncate_dossier(dossier)
     dossier: dict = {"schema": SCHEMA, "engine": engine}
     g = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
     if isinstance(g.get("engines"), dict):
@@ -596,11 +688,24 @@ def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float
     return _call
 
 
+def _collect_live_baseline_metrics(telemetry_dir: Path) -> dict:
+    eb = _load_json(Path(telemetry_dir) / "EVOLVEBENCH_V2_FRONTIER_REPORT.json")
+    if not eb:
+        return {}
+    out: dict[str, float] = {}
+    eb_pct = eb.get("pct_of_frontier") if eb.get("pct_of_frontier") is not None else eb.get("overall_pct")
+    if isinstance(eb_pct, (int, float)):
+        out["evolvebench_pct"] = float(eb_pct)
+    af_pct = eb.get("active_frontier_pct")
+    if isinstance(af_pct, (int, float)):
+        out["active_frontier_pct"] = float(af_pct)
+    return out
+
 def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history_path: Path = DEFAULT_HISTORY_JSONL, *, count: int = 2, consume_priority: bool = True) -> list[str]:
     td = Path(telemetry_dir)
     gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
     eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
-    all_engines = sorted(eng_map.keys()) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve"]
+    all_engines = (sorted(eng_map.keys()) + ["MetaEvolveGovernor"]) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve", "MetaEvolveGovernor"]
     n_want = max(1, int(count))
     picked: list[str] = []
     qpath = td / "STRATEGIC_SIBLING_PRIORITY_QUEUE.json"
@@ -654,7 +759,7 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
     queued = 0
     prioritized_siblings: list[str] = []
     if apply_work_orders:
-        queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path)["queued"]
+        queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path, baseline_metrics=_collect_live_baseline_metrics(telemetry_dir))["queued"]
         fm = active_diag.get("fleet_meta_sweep") if isinstance(active_diag.get("fleet_meta_sweep"), dict) else {}
         if fm.get("auto_queue_siblings") and isinstance(fm.get("sibling_engines"), list) and active_g["hallucination_count"] == 0:
             sibs = [str(s) for s in fm["sibling_engines"] if str(s) and str(s) != engine]
@@ -787,6 +892,34 @@ def _self_test() -> int:
         rec2 = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: json.dumps({"patterns": neon["patterns"], "options": [], "recommendation": "y", "confidence": 0.9}), force_neon=True, history_path=tel / "h2.jsonl", status_path=tel / "s2.json", report_md_path=tel / "r2.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
         arch = _load_jsonl(tel / "STRATEGIC_ARCHITECT_ARCHIVE.jsonl")
         assert len(arch) == 2 and all(r.get("wrong_acc") == 0 and r.get("schema") == SCHEMA for r in arch), arch
+        # MetaEvolveGovernor dossier + rotation + baseline_metrics on proposals
+        (tel / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+            "tick_idx": 33,
+            "engines": {
+                "ArchEvolve": {"mode": "FRONTIER_MUTATE", "epochs": 32, "cadence_multiplier": 0.5, "budget_multiplier": 1.8, "ceiling_status": "STALLED_BELOW_CEILING"},
+                "MemEvolve": {"mode": "BACKOFF", "epochs": 31, "cadence_multiplier": 0.5, "budget_multiplier": 1.0, "ceiling_status": "AT_CEILING"},
+                "WorldEvolve": {"mode": "SATURATED_HOLD", "epochs": 15, "cadence_multiplier": 0.5, "budget_multiplier": 1.0, "ceiling_status": "AT_CEILING"},
+            },
+            "voi_allocation": {"ArchEvolve": 0.5, "MemEvolve": 0.3},
+        }))
+        (tel / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({
+            "schema": "axon.forge.evolve_stage_gate/1",
+            "engines": {"ArchEvolve": {"stage": 4}, "MemEvolve": {"stage": 3}, "WorldEvolve": {"stage": 0}},
+        }))
+        (tel / "EVOLVEBENCH_V2_FRONTIER_REPORT.json").write_text(json.dumps({"pct_of_frontier": 80.86, "active_frontier_pct": 68.11, "total_score": 1212.97}))
+        (tel / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json").write_text(json.dumps({"findings": [{"root_cause": "stall"}, {"root_cause": "stall"}, {"root_cause": "drift"}]}))
+        (tel / "EVOLVE_FLEET_TELEMETRY_ARCHIVE.jsonl").write_text("\n".join(json.dumps({"file": k, "sha256": f"s{i}", "ts_unix": 1000 + i, "summary": {}}) for i, k in enumerate(["EVOLVEBENCH.json", "SENTINELS.json", "OTHER.json", "EVOLVEBENCH.json", "SENTINELS.json"])))
+        gd = pack_engine_dossier("MetaEvolveGovernor", telemetry_dir=tel, intake_dir=intake)
+        assert "governor_fleet_summary" in gd and "stage_summary" in gd and "evolvebench" in gd and "sentinel_summary" in gd, gd
+        assert gd["evolvebench"]["pct_of_frontier"] == 80.86 and gd["sentinel_summary"]["findings_count"] == 3, gd
+        assert "ArchEvolve" in gd["governor_fleet_summary"]["engines"] and "WorldEvolve" in gd["stage_summary"]["unwired"], gd
+        assert "MetaEvolveGovernor" in select_rotation_engines(tel, tel / "h_empty.jsonl", count=10, consume_priority=False)
+        assert _collect_live_baseline_metrics(tel) == {"evolvebench_pct": 80.86, "active_frontier_pct": 68.11}
+        assert _collect_live_baseline_metrics(Path(tel) / "missing") == {}
+        prop_bm = tel / "prop_bm.jsonl"
+        run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: raw, apply_work_orders=True, force_neon=False, history_path=tel / "h_bm.jsonl", status_path=tel / "s_bm.json", report_md_path=tel / "r_bm.md", dpo_path=dpo, sft_path=sft, proposals_path=prop_bm, work_orders_path=tel / "wo_bm.jsonl")
+        bm_rows = _load_jsonl(prop_bm)
+        assert bm_rows and bm_rows[0]["baseline_metrics"].get("evolvebench_pct") == 80.86, bm_rows
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
@@ -801,17 +934,46 @@ def main(argv=None) -> int:
     ap.add_argument("--count", type=int, default=2)
     ap.add_argument("--force-neon", action="store_true")
     ap.add_argument("--apply-work-orders", action="store_true")
+    ap.add_argument("--all", dest="all_engines", action="store_true")
+    ap.add_argument("--score-outcomes", action="store_true")
     a = ap.parse_args(argv)
     if a.self_test:
         return _self_test()
     if a.status:
         print(json.dumps(_load_json(DEFAULT_STATUS_JSON), indent=2, default=str)); return 0
+    if a.score_outcomes and not a.run_live:
+        out_sc = score_counterfactual_outcomes(
+            DEFAULT_PROPOSALS_JSONL,
+            _collect_live_baseline_metrics(DEFAULT_TELEMETRY_DIR),
+            apply_rollback=True,
+            telemetry_dir=DEFAULT_TELEMETRY_DIR,
+            dpo_path=DEFAULT_DPO_PATH,
+        )
+        print(json.dumps(out_sc, indent=2, default=str)); return 0
     if a.run_live:
+        outcomes = None
+        if a.score_outcomes:
+            outcomes = score_counterfactual_outcomes(
+                DEFAULT_PROPOSALS_JSONL,
+                _collect_live_baseline_metrics(DEFAULT_TELEMETRY_DIR),
+                apply_rollback=True,
+                telemetry_dir=DEFAULT_TELEMETRY_DIR,
+                dpo_path=DEFAULT_DPO_PATH,
+            )
+        if a.all_engines:
+            gov = _load_json(DEFAULT_TELEMETRY_DIR / "EVOLVE_GOVERNOR_STATE.json")
+            eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
+            targets = sorted(eng_map.keys()) + ["MetaEvolveGovernor"]
+            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
+            print(json.dumps({"ok": True, "all_targets": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
         if a.rotate:
             targets = select_rotation_engines(DEFAULT_TELEMETRY_DIR, DEFAULT_HISTORY_JSONL, count=a.count)
             out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
-            print(json.dumps({"ok": True, "rotated": targets, "results": out, "wrong_acc": 0}, indent=2, default=str)); return 0
-        print(json.dumps(run_dual_strategic_diagnosis(a.engine, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders), indent=2, default=str)); return 0
+            print(json.dumps({"ok": True, "rotated": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
+        res = run_dual_strategic_diagnosis(a.engine, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders)
+        if outcomes is not None:
+            res["outcomes"] = outcomes
+        print(json.dumps(res, indent=2, default=str)); return 0
     ap.print_help(); return 0
 
 
