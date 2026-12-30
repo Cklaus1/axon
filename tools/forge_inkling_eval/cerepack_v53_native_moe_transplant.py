@@ -294,7 +294,7 @@ def stage_v53_frontier_mom_transplant(
                         q, sc, gl = qf, s2, g3
                     tensors[wkey] = q.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale"] = sc.clone()
-                    tensors[f"{pref}.{proj}_proj.weight_scale_2"] = gl.clone()
+                    tensors[f"{pref}.{proj}_proj.weight_scale_2"] = torch.tensor(float(gl), dtype=torch.float32)
                     wrote_any = True
                 if wrote_any and f"{pref}.gate_proj.weight" in tensors:
                     transplanted += 1
