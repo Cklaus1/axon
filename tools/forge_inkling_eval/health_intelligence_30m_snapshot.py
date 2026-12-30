@@ -322,6 +322,12 @@ def render_pulse_markdown(snapshot):
     if bis.get('regression_detected'):
         lines += ["", "## Regression suspects", f"- adapter_changed: {bis.get('adapter_changed')}", f"- regressions: {bis.get('regressions')}"]
         lines += [f"- suspect: `{c}`" for c in bis.get('suspect_commits', [])] or ["- suspect: (none)"]
+    demotions = snapshot.get('auto_demotions') or []
+    if demotions:
+        lines += ["", "## Auto-Circuit-Breaker Demotions"]
+        for dm in demotions:
+            if isinstance(dm, dict):
+                lines.append(f"- `{dm.get('engine')}`: stage `{dm.get('prev_stage')}` -> `{dm.get('stage')}` ({dm.get('reason')})")
     return "\n".join(lines) + "\n"
 
 def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT_JSONL, out_md=DEFAULT_PULSE_MD, repo_dir=Path('/home/cklaus/projects/axon'), dry_run=False, work_orders_path=DEFAULT_TELEMETRY_DIR / 'UNIFIED_AUDIT_WORK_ORDERS.jsonl', allow_live_probe: bool = False):
@@ -347,19 +353,40 @@ def run_pulse(*, telemetry_dir=DEFAULT_TELEMETRY_DIR, out_jsonl=DEFAULT_SNAPSHOT
         current['live_tok_per_s'] = compute_live_tok_per_s(current, history[-1] if history else None, fallback=current.get('live_tok_per_s'))
     current['deltas'] = compute_window_deltas(current, history, now_ts=current['ts_unix'])
     current['bisector'] = bisect_regression_suspects(current, history[-1] if history else None, repo_dir=repo_dir)
+    current['auto_demotions'] = []
     if not dry_run:
+        bis = current.get('bisector') or {}
+        if bis.get('regression_detected') and bis.get('regressions'):
+            try:
+                try:
+                    from evolve_stage_gate import auto_demote_recent_promotions
+                except Exception:
+                    if str(Path(__file__).resolve().parent) not in sys.path:
+                        sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from evolve_stage_gate import auto_demote_recent_promotions
+                dem_res = auto_demote_recent_promotions(
+                    bis['regressions'],
+                    window_h=24.0,
+                    demote_to_stage=2,
+                    now_ts=current['ts_unix'],
+                    registry_path=td / 'EVOLVE_STAGE_REGISTRY.json',
+                    ledger_path=td / 'EVOLVE_STAGE_TRANSITIONS.jsonl',
+                )
+                if isinstance(dem_res, dict):
+                    current['auto_demotions'] = list(dem_res.get('demoted') or [])
+            except Exception:
+                pass
         try:
             Path(out_jsonl).parent.mkdir(parents=True, exist_ok=True)
             with open(out_jsonl, 'a') as f: f.write(json.dumps(current) + "\n")
             Path(out_md).parent.mkdir(parents=True, exist_ok=True)
             Path(out_md).write_text(render_pulse_markdown(current))
         except Exception: pass
-        bis = current.get('bisector') or {}
-        if (not dry_run) and bis.get('regression_detected') and bis.get('finding') and work_orders_path is not None:
+        if bis.get('regression_detected') and bis.get('finding') and work_orders_path is not None:
             try:
                 Path(work_orders_path).parent.mkdir(parents=True, exist_ok=True)
                 with open(work_orders_path, 'a') as f:
-                    f.write(json.dumps({'schema': SCHEMA, 'type': 'auto_work_order', 'regression': bis['finding']}) + "\n")
+                    f.write(json.dumps({'schema': SCHEMA, 'type': 'auto_work_order', 'regression': bis['finding'], 'auto_demotions': current['auto_demotions']}) + "\n")
             except Exception: pass
     return current
 
@@ -421,7 +448,27 @@ def _run_self_test():
         assert 'Health & Intelligence Pulse' in md and 'prm_fused_auc' in md
         r = run_pulse(telemetry_dir=p, out_jsonl=p / 's.jsonl', out_md=p / 'p.md', dry_run=True)
         assert r['schema'] == SCHEMA
-    print('{"wrong_acc": 0} health_intelligence_30m_snapshot self-test: PASS (deltas 30m/4h/24h, min_delta_samples guard, bisector, markdown)')
+        # Hermetic auto-circuit-breaker test: recent promotion auto-demotes S4 -> S2 on regression
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from evolve_stage_gate import bootstrap_registry_from_telemetry, promote_engine, get_engine_stage
+        cb_dir = p / 'cb'; cb_dir.mkdir()
+        t_now = time.time()
+        bootstrap_registry_from_telemetry(cb_dir, now_ts=t_now - 7200.0)
+        promote_engine('DataEvolve', 4, reason='test_live', ate=0.05, evidence={'gate_passed': True},
+                       now_ts=t_now - 600.0, registry_path=cb_dir / 'EVOLVE_STAGE_REGISTRY.json',
+                       ledger_path=cb_dir / 'EVOLVE_STAGE_TRANSITIONS.jsonl')
+        assert get_engine_stage('DataEvolve', registry_path=cb_dir / 'EVOLVE_STAGE_REGISTRY.json') == 4
+        (cb_dir / 'REVIEW_DISTILL_CALIBRATION_REPORT.json').write_text(json.dumps({'prm_fused_auc': 0.80}))
+        cb_jsonl = cb_dir / 'snaps.jsonl'
+        cb_jsonl.write_text(json.dumps(snap(t_now - 1800.0, prm_fused_auc=0.95)) + "\n")
+        cb_md = cb_dir / 'pulse.md'
+        cb_wo = cb_dir / 'wo.jsonl'
+        r_cb = run_pulse(telemetry_dir=cb_dir, out_jsonl=cb_jsonl, out_md=cb_md, repo_dir=cb_dir, dry_run=False, work_orders_path=cb_wo)
+        assert any(d.get('engine') == 'DataEvolve' and d.get('stage') == 2 for d in r_cb.get('auto_demotions', [])), r_cb
+        assert get_engine_stage('DataEvolve', registry_path=cb_dir / 'EVOLVE_STAGE_REGISTRY.json') == 2
+        assert 'Auto-Circuit-Breaker Demotions' in cb_md.read_text() and 'DataEvolve' in cb_wo.read_text()
+    print('{"wrong_acc": 0} health_intelligence_30m_snapshot self-test: PASS (deltas 30m/4h/24h, min_delta_samples guard, bisector, circuit-breaker, markdown)')
     return 0
 
 def main(argv=None):

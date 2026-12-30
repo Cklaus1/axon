@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,9 +70,31 @@ def load_metacog_precheck(kernel_path: Path | None = None) -> dict:
     }
 
 
+def get_cogevolve_stage(registry_path: Path | None = None) -> int:
+    """Fail-open query of CogEvolve stage in EVOLVE_STAGE_REGISTRY.json (defaults to 4 when absent)."""
+    if registry_path is None:
+        return 4
+    try:
+        try:
+            from evolve_stage_gate import get_engine_stage
+        except Exception:
+            _here = str(Path(__file__).resolve().parent)
+            if _here not in sys.path:
+                sys.path.insert(0, _here)
+            from evolve_stage_gate import get_engine_stage
+        return int(get_engine_stage("CogEvolve", registry_path=Path(registry_path), default=4))
+    except Exception:
+        return 4
+
+
 def run_metacog_diff_precheck(diff_text: str, repeated_error_count: int = 0,
-                              kernel_path: Path | None = None) -> dict:
-    """Enforce crystallized rules; fail-open on missing/corrupt kernel."""
+                              kernel_path: Path | None = None,
+                              registry_path: Path | None = None) -> dict:
+    """Enforce crystallized rules; fail-open on missing/corrupt kernel and stage-gated."""
+    stage = get_cogevolve_stage(registry_path) if registry_path is not None else 4
+    if stage == 0:
+        return {"ok": True, "action": "ALLOW", "triggered_rules": [],
+                "stage_bypassed": "S0_OFF", "wrong_acc": 0}
     try:
         kernel = load_metacog_precheck(kernel_path)
         abort_at = kernel["thresholds"]["repeat_error_abort"]
@@ -88,6 +111,9 @@ def run_metacog_diff_precheck(diff_text: str, repeated_error_count: int = 0,
             triggered.append("repeat_error_sig_abort")
     except Exception:
         pass
+    if stage == 2:
+        return {"ok": True, "action": "ALLOW", "triggered_rules": [],
+                "shadow_would_trigger": triggered, "wrong_acc": 0}
     if "repeat_error_sig_abort" in triggered:
         action = "ABORT"
     elif triggered:
@@ -99,8 +125,13 @@ def run_metacog_diff_precheck(diff_text: str, repeated_error_count: int = 0,
 
 
 def lookup_cogevolve_repair_playbook(error_text: str, playbooks_path: Path | None = None,
-                                     max_chars: int = 400) -> dict:
-    """Match error_text against typed failure signatures; fail-open no-match."""
+                                     max_chars: int = 400,
+                                     registry_path: Path | None = None) -> dict:
+    """Match error_text against typed failure signatures; fail-open no-match and stage-gated."""
+    stage = get_cogevolve_stage(registry_path) if registry_path is not None else 4
+    if stage == 0:
+        return {"matched": False, "playbook_id": "", "hint": "",
+                "stage_bypassed": "S0_OFF", "wrong_acc": 0}
     try:
         cap = max(0, int(max_chars))
     except Exception:
@@ -112,6 +143,9 @@ def lookup_cogevolve_repair_playbook(error_text: str, playbooks_path: Path | Non
         return {"matched": False, "playbook_id": "", "hint": "", "wrong_acc": 0}
     for _sig, needles, pid, hint in _SIGNATURES:
         if any(n in text for n in needles):
+            if stage == 2:
+                return {"matched": False, "playbook_id": "", "hint": "",
+                        "shadow_playbook_id": pid, "wrong_acc": 0}
             return {"matched": True, "playbook_id": pid, "hint": hint[:cap], "wrong_acc": 0}
     return {"matched": False, "playbook_id": "", "hint": "", "wrong_acc": 0}
 
@@ -184,6 +218,28 @@ def _self_test() -> dict:
         assert rec["schema"] == SCHEMA and rec["consumed_total"] == 2 and rec["matched_total"] == 1
         assert rec["last_event"] == "playbook" and rec["wrong_acc"] == 0
         assert json.loads(receipt.read_text())["consumed_total"] == 2
+
+        # Stage-gate tests: S0_OFF, S2_SHADOW, S4_LIVE
+        _here = str(Path(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from evolve_stage_gate import bootstrap_registry_from_telemetry, rollback_engine, promote_engine
+        reg_p = root / "EVOLVE_STAGE_REGISTRY.json"
+        led_p = root / "EVOLVE_STAGE_TRANSITIONS.jsonl"
+        bootstrap_registry_from_telemetry(root, registry_path=reg_p, ledger_path=led_p, now_ts=1000.0)
+        assert run_metacog_diff_precheck("  ", registry_path=reg_p)["action"] == "BLOCK"
+        rollback_engine("CogEvolve", target_stage=2, reason="shadow", now_ts=1001.0, registry_path=reg_p, ledger_path=led_p)
+        sh_p = run_metacog_diff_precheck("  ", registry_path=reg_p)
+        assert sh_p["action"] == "ALLOW" and "empty_diff_block" in sh_p.get("shadow_would_trigger", []), sh_p
+        sh_m = lookup_cogevolve_repair_playbook("TypeError: arity", pb, registry_path=reg_p)
+        assert sh_m["matched"] is False and sh_m.get("shadow_playbook_id") == "pb_arity_type", sh_m
+        rollback_engine("CogEvolve", target_stage=0, reason="off", now_ts=1002.0, registry_path=reg_p, ledger_path=led_p)
+        off_p = run_metacog_diff_precheck("  ", registry_path=reg_p)
+        assert off_p["action"] == "ALLOW" and off_p.get("stage_bypassed") == "S0_OFF", off_p
+        off_m = lookup_cogevolve_repair_playbook("TypeError: arity", pb, registry_path=reg_p)
+        assert off_m["matched"] is False and off_m.get("stage_bypassed") == "S0_OFF", off_m
+        promote_engine("CogEvolve", 4, reason="restore", evidence={"gate_passed": True}, now_ts=1003.0, registry_path=reg_p, ledger_path=led_p)
+        assert lookup_cogevolve_repair_playbook("TypeError: arity", pb, registry_path=reg_p)["matched"] is True
     return {"self_test": "PASS", "wrong_acc": 0}
 
 
