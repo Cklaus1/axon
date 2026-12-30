@@ -16,6 +16,8 @@ DEFAULT_ACTIVE_ADAPTER_POINTER = Path("/var/lib/axon-forge/telemetry/CEREWORLD_A
 DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
 DEFAULT_MATH_SPECIALIST_ADAPTER = "qwen4-35b-axon-math-lora-v1"
 DEFAULT_MATH_CHIMERA_POINTER = Path("/var/lib/axon-forge/telemetry/REASONING_MATH_ACTIVE_ADAPTER.json")
+DEFAULT_RUST_SIMPLEQA_POINTER = Path("/var/lib/axon-forge/telemetry/RUST_SIMPLEQA_ACTIVE_ADAPTER.json")
+DEFAULT_REVIEW_CRITIC_POINTER = Path("/var/lib/axon-forge/telemetry/REVIEW_CRITIC_ACTIVE_ADAPTER.json")
 _ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
 _CEREWORLD_ALIASES = frozenset({
     "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
@@ -71,6 +73,41 @@ def _read_canary_math_adapter(pointer_path: Path | None = None) -> str:
     return ""
 
 
+def is_code_review_prompt(prompt: str) -> bool:
+    """Pure-stdlib classifier: True for code review / diff audit / PR review prompts."""
+    if not prompt or not prompt.strip():
+        return False
+    return bool(re.search(
+        r"\bVERDICT\s*:|CHANGES_REQUESTED|code review|diff --git|review the diff"
+        r"|audit this patch|static_findings\b", prompt, re.IGNORECASE))
+
+
+def is_rust_compiler_or_simpleqa_prompt(prompt: str) -> bool:
+    """Pure-stdlib classifier: True for Rust / Cargo / Axon compiler / borrow checker /
+    LLVM / PTX or SimpleQA factual abstention prompts."""
+    if not prompt or not prompt.strip():
+        return False
+    return bool(re.search(
+        r"\bcargo check\b|\brustc\b|borrow checker|\blifetime\b|axon-core|axon-os"
+        r"|\bimpl \b|\bfn \b|pub struct\b|unsafe \{|only answer if certain|abstain if unsure"
+        r"|\bsimpleqa\b", prompt, re.IGNORECASE))
+
+
+def _read_canary_domain_adapter(pointer_path: Path) -> str:
+    """Fail-closed read of a canary-approved domain specialist adapter pointer."""
+    try:
+        if pointer_path.is_file() and not pointer_path.is_symlink():
+            d = json.loads(pointer_path.read_text(encoding="utf-8", errors="replace"))
+            if (isinstance(d, dict) and d.get("ok") is True
+                    and int(d.get("wrong_acc", 1)) == 0 and d.get("canary_vault_passed") is True):
+                adapter = str(d.get("adapter", "")).strip()
+                if adapter:
+                    return adapter
+    except (OSError, ValueError, TypeError):
+        pass
+    return ""
+
+
 def is_gpu0_draining(flag_path: Path | None = None) -> bool:
     """Fail-safe GPU-0 hot-swap drain check: `True` only when a valid, non-symlink
     flag file exists with `draining is True` and an unexpired `expires_unix`."""
@@ -98,24 +135,38 @@ def normalize_prefix_for_radix_kv(system_prompt: str) -> str:
 
 
 def resolve_gpu0_target_model(requested_model: str, *, pointer_path: Path | None = None, prompt: str = "",
-                              math_pointer_path: Path | None = None) -> str:
+                              math_pointer_path: Path | None = None,
+                              rust_pointer_path: Path | None = None,
+                              review_pointer_path: Path | None = None) -> str:
     """Resolve the GPU-0 inkling target model from the requested model name.
 
-    Env var FUSEN_GPU0_CEREWORLD_ADAPTER takes priority; otherwise a fail-closed
+    Env var FUSEN_GPU0_CEREWORLD_ADAPTER takes priority; otherwise, when the prompt is
+    non-empty and domain specialist routing is enabled, canary-approved domain adapters
+    are checked first (code review > math proof > rust/simpleqa); else a fail-closed
     canary-approved live adapter pointer (CEREWORLD_ACTIVE_ADAPTER.json) is consulted.
     Falls back to the default Qwen4 model.
     """
     adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
-    if not adapter:
-        adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
     if adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
         return adapter
-    if (not adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES
-            and os.environ.get("FUSEN_MATH_SPECIALIST_ROUTING", "1") != "0"
-            and is_math_proof_prompt(prompt)):
-        math_adapter = _read_canary_math_adapter(pointer_path=math_pointer_path)
-        if math_adapter:
-            return math_adapter
+    if not adapter and requested_model.strip().lower() in _CEREWORLD_ALIASES:
+        if prompt and os.environ.get("FUSEN_DOMAIN_SPECIALIST_ROUTING", "1") != "0":
+            if is_code_review_prompt(prompt):
+                ra = _read_canary_domain_adapter(review_pointer_path or DEFAULT_REVIEW_CRITIC_POINTER)
+                if ra:
+                    return ra
+            if (is_math_proof_prompt(prompt)
+                    and os.environ.get("FUSEN_MATH_SPECIALIST_ROUTING", "1") != "0"):
+                math_adapter = _read_canary_math_adapter(pointer_path=math_pointer_path)
+                if math_adapter:
+                    return math_adapter
+            if is_rust_compiler_or_simpleqa_prompt(prompt):
+                rust_adapter = _read_canary_domain_adapter(rust_pointer_path or DEFAULT_RUST_SIMPLEQA_POINTER)
+                if rust_adapter:
+                    return rust_adapter
+        adapter = _read_canary_active_adapter(pointer_path=pointer_path, bypass_cache=pointer_path is not None)
+    if adapter:
+        return adapter
     return "Qwen4-35B-A3B"
 
 
@@ -178,6 +229,10 @@ def _self_test() -> dict:
         assert is_math_proof_prompt("Prove that sqrt(2) is irrational in Lean4") is True
         assert is_math_proof_prompt("Fix git status in fusen_router.py") is False
         assert is_math_proof_prompt("") is False
+        assert is_code_review_prompt("Please review the diff and give VERDICT: approve") is True
+        assert is_code_review_prompt("Just refactor this module normally") is False
+        assert is_rust_compiler_or_simpleqa_prompt("Run `cargo check` and fix borrow checker error") is True
+        assert is_rust_compiler_or_simpleqa_prompt("Plain prose without compiler markers") is False
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             good = base / "good.json"
@@ -197,6 +252,19 @@ def _self_test() -> dict:
             math_pointer.write_text(json.dumps({"ok": True, "wrong_acc": 0, "canary_vault_passed": True, "adapter": "math-adapter-v1"}))
             assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
                                              prompt="Prove that gcd(a, b) is unique (lemma)", math_pointer_path=math_pointer) == "math-adapter-v1"
+            review_pointer = base / "review.json"
+            review_pointer.write_text(json.dumps({"ok": True, "wrong_acc": 0, "canary_vault_passed": True, "adapter": "review-critic-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
+                                             prompt="CHANGES_REQUESTED: please audit this patch",
+                                             review_pointer_path=review_pointer) == "review-critic-v1"
+            rust_pointer = base / "rust.json"
+            rust_pointer.write_text(json.dumps({"ok": True, "wrong_acc": 0, "canary_vault_passed": True, "adapter": "rust-compiler-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=base / "missing.json",
+                                             prompt="Run `cargo check` on axon-core lib", rust_pointer_path=rust_pointer) == "rust-compiler-v1"
+            bad_review = base / "bad_review.json"
+            bad_review.write_text(json.dumps({"ok": True, "wrong_acc": 1, "canary_vault_passed": True, "adapter": "review-critic-v1"}))
+            assert resolve_gpu0_target_model("cereworld", pointer_path=good, prompt="code review this diff", review_pointer_path=bad_review) == "adapter-v1"
+            assert resolve_gpu0_target_model("cereworld", pointer_path=good, prompt="only answer if certain, abstain if unsure", rust_pointer_path=bad_review) == "adapter-v1"
             f = base / "x.py"; f.write_text("x\n" * 3)
             r = audit_monolith_loc_budget([f, base / "nope.py"], warn_loc=2)
             assert r["total_checked"] == 1 and r["over_budget"][0]["loc"] == 3 and r["wrong_acc"] == 0

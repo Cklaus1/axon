@@ -92,6 +92,73 @@ def probe_gpu0_live_tok_s(*, gpu0_util_pct, endpoint='http://127.0.0.1:18309/v1/
         pass
     return None
 
+def parse_cered_prometheus_metrics(text: str) -> dict:
+    import re
+    out: dict = {}
+    if not isinstance(text, str) or not text.strip():
+        return out
+    def _num(name):
+        v = 0.0; found = False
+        pat = re.compile(r'^' + re.escape(name) + r'\s*(?:\{[^}]*\})?\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)', re.M)
+        for m in pat.finditer(text):
+            try:
+                v += float(m.group(1)); found = True
+            except Exception:
+                pass
+        return v if found else None
+    def _num_with_label(name: str, label: str, val: str):
+        v = 0.0; found = False
+        pat = re.compile(r'^' + re.escape(name) + r'\{[^}]*' + re.escape(label) + r'\s*="' + re.escape(val) + r'"[^}]*\}\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)', re.M)
+        for m in pat.finditer(text):
+            try:
+                v += float(m.group(1)); found = True
+            except Exception:
+                pass
+        return v if found else None
+    t_in = _num_with_label('cere_tokens_total', 'kind', 'input')
+    t_cached = _num_with_label('cere_tokens_total', 'kind', 'cached')
+    if t_in and t_in > 0 and t_cached is not None:
+        out['prefix_cache_token_hit_pct'] = round(100.0 * t_cached / t_in, 2)
+    for key, metric in (('prefix_state_evictions', 'cere_prefix_cache_state_evictions_total'),
+                        ('prefix_host_spills', 'cere_prefix_cache_host_spills_total'),
+                        ('prefix_host_drops', 'cere_prefix_cache_host_drops_total'),
+                        ('prefix_shortfall_tokens', 'cere_prefix_cache_hit_shortfall_tokens_total'),
+                        ('sidecar_respawns', 'cere_sidecar_respawns_total')):
+        v = _num(metric)
+        if v is not None:
+            out[key] = int(v)
+    v = _num_with_label('cere_prefix_cache_capture_skipped_by_site_total', 'site', 'end_pair')
+    if v is not None:
+        out['prefix_capture_skipped_end_pair'] = int(v)
+    t_sum = _num('cere_ttft_seconds_sum')
+    t_cnt = _num('cere_ttft_seconds_count')
+    if t_cnt and t_cnt > 0 and t_sum is not None:
+        out['mean_ttft_ms'] = round(1000.0 * t_sum / t_cnt, 2)
+    return out
+
+def scrape_cered_metrics(url: str = 'http://127.0.0.1:18309/metrics', bearer_token=None, timeout: float = 2.0) -> dict:
+    try:
+        if bearer_token is None:
+            bearer_token = os.environ.get('CERE_OPERATOR_TOKEN')
+        headers = {}
+        if bearer_token:
+            headers['Authorization'] = f'Bearer {bearer_token}'
+        req = urllib.request.Request(url, headers=headers, method='GET')
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode('utf-8', errors='replace')
+        return parse_cered_prometheus_metrics(text)
+    except Exception:
+        return {}
+
+def probe_lora_slots_used(models_url: str, base_model_name: str, timeout: float = 3.0) -> int | None:
+    try:
+        with urllib.request.urlopen(models_url, timeout=timeout) as resp:
+            models = json.loads(resp.read())
+        ids = [m.get('id') for m in models.get('data', []) if isinstance(m, dict)]
+        return len([i for i in ids if i != base_model_name])
+    except Exception:
+        return None
+
 def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path('/home/cklaus/projects/axon'), allow_live_probe: bool = False):
     td = Path(telemetry_dir); repo_dir = Path(repo_dir)
     try: disk_free_gb = round(shutil.disk_usage('/').free / 1e9, 2)
@@ -131,17 +198,15 @@ def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path(
     ld = bridge.get('live_decode') if isinstance(bridge.get('live_decode'), dict) else {}
     snap['live_tok_per_s'] = bridge.get('live_tok_per_s') or ld.get('live_tok_per_s') or ld.get('tok_per_s')
     if allow_live_probe:
+        snap['cered_gpu0_metrics'] = scrape_cered_metrics()
         g0 = next((g.get('utilization_gpu') for g in gpu if g.get('index') == 0), None)
         probed = probe_gpu0_live_tok_s(gpu0_util_pct=g0)
         if probed is not None:
             snap['live_tok_per_s'] = probed
-        try:
-            with urllib.request.urlopen('http://127.0.0.1:18309/v1/models', timeout=3) as resp:
-                models = json.loads(resp.read())
-            ids = [m.get('id') for m in models.get('data', []) if isinstance(m, dict)]
-            snap['gpu0_lora_slots_used'] = len([i for i in ids if i != 'Qwen4-35B-A3B'])
-        except Exception:
-            snap['gpu0_lora_slots_used'] = None
+        snap['gpu0_lora_slots_used'] = probe_lora_slots_used('http://127.0.0.1:18309/v1/models', 'Qwen4-35B-A3B')
+        sec_url = os.environ.get('CERE_SECONDARY_MODELS_URL')
+        if sec_url:
+            snap['secondary_lora_slots_used'] = probe_lora_slots_used(sec_url, 'Qwen4-35B-A3B')
     return snap
 
 def _arrow(d):
@@ -243,6 +308,11 @@ def _run_self_test():
     assert d['30m']['live_tok_per_s']['delta'] == 10.0
     low = compute_window_deltas(snap(now, attempt1_pass_rate_pct=80.0), [snap(now - 3600, sample_count=4)], now_ts=now)
     assert low['30m']['attempt1_pass_rate_pct']['regression_flag'] is False
+    assert parse_cered_prometheus_metrics('') == {}
+    assert parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 0\n') == {}
+    m = parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 400\ncere_tokens_total{kind="cached"} 100\ncere_ttft_seconds_sum 1.5\ncere_ttft_seconds_count 3\ncere_prefix_cache_host_drops_total 2\ncere_prefix_cache_state_evictions_total 7\ncere_prefix_cache_capture_skipped_by_site_total{site="end_pair"} 3\ncere_prefix_cache_capture_skipped_by_site_total{site="other"} 99\ncere_prefix_cache_host_spills_total 4\ncere_prefix_cache_hit_shortfall_tokens_total 42\ncere_sidecar_respawns_total 1\n')
+    assert m == {'prefix_cache_token_hit_pct': 25.0, 'prefix_state_evictions': 7, 'prefix_host_spills': 4, 'prefix_host_drops': 2, 'prefix_shortfall_tokens': 42, 'sidecar_respawns': 1, 'prefix_capture_skipped_end_pair': 3, 'mean_ttft_ms': 500.0}, m
+    assert parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 0\ncere_tokens_total{kind="cached"} 0\ncere_ttft_seconds_sum 0\ncere_ttft_seconds_count 0\n') == {}
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
         (p / 'REVIEW_DISTILL_CALIBRATION_REPORT.json').write_text(json.dumps({'prm_fused_auc': 0.9}))
@@ -258,7 +328,7 @@ def _run_self_test():
         assert 'Health & Intelligence Pulse' in md and 'prm_fused_auc' in md
         r = run_pulse(telemetry_dir=p, out_jsonl=p / 's.jsonl', out_md=p / 'p.md', dry_run=True)
         assert r['schema'] == SCHEMA
-    print("health_intelligence_30m_snapshot self-test: PASS (deltas 30m/4h/24h, min_delta_samples guard, bisector, markdown)")
+    print('{"wrong_acc": 0} health_intelligence_30m_snapshot self-test: PASS (deltas 30m/4h/24h, min_delta_samples guard, bisector, markdown)')
     return 0
 
 def main(argv=None):
