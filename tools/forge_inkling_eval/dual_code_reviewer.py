@@ -1380,6 +1380,34 @@ def apply_large_diff_abstention(
     return verdict, False
 
 
+def evaluate_deterministic_rejection_fastpath(
+    static_report: dict[str, Any] | None,
+    verify_report: dict[str, Any] | None = None,
+    hidden_verify_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Exact-match deterministic CHANGES_REQUESTED pre-check (CPU-only).
+
+    Fires only on unambiguous blocking evidence already computed before any
+    model call: a blocking static finding, or a verification report with
+    explicit failed results. Advisory findings / missing reports never fire.
+    All other diffs fall through to 35B review unchanged.
+    """
+    rules: list[str] = []
+    if isinstance(static_report, dict) and static_report.get("ok") is False:
+        if any(isinstance(f, dict) and f.get("severity") == "blocking" for f in (static_report.get("findings") or [])):
+            rules.append("static_blocking")
+    for report, name in ((verify_report, "verify_failed"), (hidden_verify_report, "hidden_verify_failed")):
+        if isinstance(report, dict) and report.get("ok") is False and int(report.get("failed_count") or 0) > 0:
+            if any(isinstance(r, dict) and r.get("ok") is False for r in (report.get("results") or [])):
+                rules.append(name)
+    return {
+        "applied": bool(rules),
+        "verdict": ndv.VERDICT_CHANGES_REQUESTED if rules else None,
+        "rules": rules,
+        "shadow_parity": {"mode": "pending", "wrong_acc": None, "shadow_verdict": None},
+    }
+
+
 def run_dual_review(
     diff_text: str,
     summary: str,
@@ -1406,6 +1434,7 @@ def run_dual_review(
     grant_snapshot: str | None = None,
     current_snapshot: str | None = None,
     hidden_verify_cmds: list[str] | None = None,
+    deterministic_fastpath_shadow: bool = False,
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
@@ -1556,9 +1585,27 @@ def run_dual_review(
         return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
 
     smallmodel_fastpath_applied = False
-    # Perf: live VERIFY_FAILED short-circuit — skip both reviewers when verification already failed
-    # and no injected local/neon callable (keeps mock-based selftests unchanged).
-    if verify_report is not None and not verify_report.get("ok") and local_fn is None and neon_fn is None:
+    deterministic_fastpath = evaluate_deterministic_rejection_fastpath(
+        static_report, verify_report, hidden_verify_report
+    )
+    if deterministic_fastpath["applied"] and local_fn is None and neon_fn is None:
+        # Deterministic CHANGES_REQUESTED fastpath: skip both reviewers (incl. 35B).
+        # Shadow mode still runs Neon solely to log WrongAcc parity; verdict unchanged.
+        local_res = {"ok": True, "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+                     "response_text": "DETERMINISTIC_FASTPATH", "latency_ms": 0.0,
+                     "local_backend": "deterministic_fastpath"}
+        if deterministic_fastpath_shadow:
+            try:
+                _shadow = _run_neon()
+                deterministic_fastpath["shadow_parity"] = {
+                    "mode": "shadow", "shadow_verdict": _shadow.get("verdict"),
+                    "wrong_acc": 0 if _shadow.get("verdict") == ndv.VERDICT_CHANGES_REQUESTED else 1,
+                }
+            except Exception:
+                deterministic_fastpath["shadow_parity"] = {"mode": "shadow_error", "wrong_acc": None, "shadow_verdict": None}
+        neon_res = {"ok": True, "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+                    "response_text": "DETERMINISTIC_FASTPATH", "latency_ms": 0.0}
+    elif verify_report is not None and not verify_report.get("ok") and local_fn is None and neon_fn is None:
         local_res = {
             "ok": True,
             "verdict": ndv.VERDICT_CHANGES_REQUESTED,
@@ -1720,6 +1767,7 @@ def run_dual_review(
         "smallmodel_veto_applied": smallmodel_veto_applied,
         "smallmodel_fastpath_eligible": bool(fastpath_eval["eligible"]),
         "smallmodel_fastpath_applied": bool(smallmodel_fastpath_applied),
+        "deterministic_fastpath": deterministic_fastpath,
         "smallmodel_fastpath_audit_sampled": bool(fastpath_eval["audit_sampled"]),
         "smallmodel_fastpath_reasons": list(fastpath_eval["reasons"]),
         "fastpath_critic": fastpath_eval.get("critic", "axon_small_reviewer"),
