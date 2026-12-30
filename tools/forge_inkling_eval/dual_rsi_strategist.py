@@ -708,6 +708,72 @@ def evaluate_neon_graduation(history_rows: list[dict], *, window: int = 20) -> d
             "consecutive_zero_neon_value": consec, "outcome_delta_advantage": outcome_adv, "wrong_acc": 0}
 
 
+_DENSE_FLEET_TARGETS = frozenset({"MetaEvolveGovernor", "PerfSmeltArchitect", "ArchEvolve", "CompileEvolve", "DataEvolve"})
+
+
+def _target_bucket(engine: str) -> str:
+    return "dense_fleet_architect" if engine in _DENSE_FLEET_TARGETS else "routine_single_engine"
+
+
+def _row_bucket(row: dict) -> str:
+    if isinstance(row.get("bucket"), str) and row["bucket"]:
+        return row["bucket"]
+    return _target_bucket(str(row.get("engine") or row.get("name") or row.get("id") or ""))
+
+
+def evaluate_neon_graduation_for_target(history_rows: list[dict], engine: str, *, window: int = 20, min_target_n: int = 6) -> dict:
+    rows_all = history_rows or []
+    eng_low = str(engine or "").strip().lower()
+    target_rows = [r for r in rows_all if str(r.get("engine") or "").strip().lower() == eng_low]
+    target_dual = [r for r in target_rows if r.get("neon_called") is True]
+    if window and window > 0:
+        target_dual = target_dual[-window:]
+    n = len(target_dual)
+    pos = sum(1 for r in target_dual if r.get("neon_added_value") is True)
+    neon_value_posterior = round((pos + 1.0) / (n + 2.0), 4)
+    bucket = _target_bucket(engine)
+    if n < min_target_n:
+        bucket_rows = [r for r in rows_all if _row_bucket(r) == bucket]
+        bucket_dual = [r for r in bucket_rows if r.get("neon_called") is True]
+        if window and window > 0:
+            bucket_dual = bucket_dual[-window:]
+        b_pos = sum(1 for r in bucket_dual if r.get("neon_added_value") is True)
+        b_post = round((b_pos + 1.0) / (len(bucket_dual) + 2.0), 4)
+        result = evaluate_neon_graduation(bucket_rows, window=window)
+        result.update({"scope": f"bucket:{bucket}", "bucket": bucket, "neon_value_posterior": b_post, "target_n_dual": n, "wrong_acc": 0})
+        return result
+    def _avg(key):
+        vals = [float(r[key]) for r in target_dual if isinstance(r.get(key), (int, float))]
+        return round(sum(vals) / len(vals), 4) if vals else 0.0
+    lg = _avg("local_groundedness"); recall = _avg("local_catch_recall")
+    spec_vals = [float(r["local_specificity"]) for r in target_dual if isinstance(r.get("local_specificity"), (int, float))]
+    ls = round(sum(spec_vals) / len(spec_vals), 4) if spec_vals else None
+    spec_ok = ls is None or ls >= 0.75
+    mv = round(pos / n, 4) if n else 0.0
+    consec = 0
+    for r in reversed(target_dual):
+        if not r.get("neon_added_value"):
+            consec += 1
+        else:
+            break
+    outcome_reengage = any(r.get("outcome_regressed") is True for r in target_rows[-5:])
+    if outcome_reengage:
+        rate, mode, grad = 1.0, "DISTILL_FULL", False
+    elif n >= 15 and lg >= 0.98 and recall >= 0.85 and consec >= 15 and spec_ok and neon_value_posterior <= 0.08:
+        rate, mode, grad = 0.0, "GRADUATED_NEON_OFF", True
+    elif n >= 10 and lg >= 0.98 and recall >= 0.85 and mv <= 0.10 and spec_ok and neon_value_posterior <= 0.18:
+        rate, mode, grad = 0.05, "GRADUATED_CANARY_5PCT", True
+    elif n >= min_target_n and lg >= 0.95 and recall >= 0.75 and mv <= 0.25 and spec_ok and neon_value_posterior <= 0.30:
+        rate, mode, grad = 0.20, "TAPER_20PCT", False
+    else:
+        rate, mode, grad = 1.0, "DISTILL_FULL", False
+    return {"schema": SCHEMA, "neon_sample_rate": rate, "mode": mode, "neon_graduated": grad,
+            "reengaged": bool(outcome_reengage and mode == "DISTILL_FULL"), "n_dual": n,
+            "local_groundedness": lg, "local_catch_recall": recall, "neon_marginal_value_rate": mv,
+            "consecutive_zero_neon_value": consec, "scope": f"target:{engine}", "bucket": bucket,
+            "neon_value_posterior": neon_value_posterior, "wrong_acc": 0}
+
+
 def _append_jsonl(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
@@ -989,13 +1055,27 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
     work_orders_path = Path(work_orders_path) if work_orders_path else telemetry_dir / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
     dossier = pack_engine_dossier(engine, telemetry_dir, intake_dir)
     history_rows = _load_jsonl(history_path)
-    grad = evaluate_neon_graduation(history_rows)
+    grad = evaluate_neon_graduation_for_target(history_rows, engine)
     salt = f"{engine}:{len(history_rows)}"
-    call_neon = bool(force_neon) or (hashlib.sha256(salt.encode()).digest()[0] / 256.0 < grad["neon_sample_rate"])
     prompt = build_strategist_prompt(dossier)
     local_raw = (local_fn or _default_fn(DEFAULT_LOCAL_ENDPOINT, model="fusen-local"))(prompt)
     local_diag = parse_strategic_diagnosis(local_raw)
     lg = score_diagnosis_groundedness(local_diag, dossier)
+    ls = score_diagnosis_specificity(local_diag, dossier)
+    local_self_check_ok = (
+        bool(local_diag.get("ok"))
+        and lg["groundedness_rate"] >= 1.0
+        and lg["hallucination_count"] == 0
+        and ls >= 1.0
+    )
+    if force_neon:
+        call_neon, neon_trigger = True, "force_neon"
+    elif not local_self_check_ok:
+        call_neon, neon_trigger = True, "local_self_check_rescue"
+    elif hashlib.sha256(salt.encode()).digest()[0] / 256.0 < grad["neon_sample_rate"]:
+        call_neon, neon_trigger = True, "stratified_sample"
+    else:
+        call_neon, neon_trigger = False, "local_only_tapered"
     neon_raw, neon_diag, comparison = "", {}, None
     dpo_harvest = {"harvested": False, "dpo_appended": 0, "sft_appended": 0, "wrong_acc": 0}
     if call_neon:
@@ -1004,7 +1084,6 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
         comparison = score_local_vs_neon(local_diag, neon_diag, dossier)
         dpo_harvest = harvest_strategist_dpo_sft(prompt, local_raw, neon_raw, comparison, dpo_path=dpo_path, sft_path=sft_path)
     else:
-        ls = score_diagnosis_specificity(local_diag, dossier)
         comparison = {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": 0.0, "local_catch_recall": 0.0, "neon_exclusive_count": 0, "neon_added_value": False, "local_specificity": ls, "neon_specificity": 0.0, "wrong_acc": 0}
     active_diag = neon_diag if (call_neon and comparison.get("neon_added_value") and neon_diag.get("ok")) else local_diag
     active_g = score_diagnosis_groundedness(active_diag, dossier)
@@ -1016,8 +1095,9 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
         if fm.get("auto_queue_siblings") and isinstance(fm.get("sibling_engines"), list) and active_g["hallucination_count"] == 0:
             sibs = [str(s) for s in fm["sibling_engines"] if str(s) and str(s) != engine]
             prioritized_siblings = push_sibling_priority_queue(telemetry_dir, sibs, max_add=2)
-    receipt = {"schema": SCHEMA, "engine": engine, "ts": time.time(), "neon_called": bool(call_neon), "force_neon": bool(force_neon),
-               "neon_graduated": bool(grad["neon_graduated"]), "graduation": grad, "local_groundedness": lg["groundedness_rate"],
+    receipt = {"schema": SCHEMA, "engine": engine, "ts": time.time(), "neon_called": bool(call_neon), "neon_trigger": neon_trigger, "force_neon": bool(force_neon),
+               "neon_graduated": bool(grad["neon_graduated"]), "graduation_scope": grad.get("scope"), "neon_value_posterior": grad.get("neon_value_posterior"),
+               "graduation": grad, "local_groundedness": lg["groundedness_rate"],
                "local_specificity": comparison.get("local_specificity", 0.0), "neon_specificity": comparison.get("neon_specificity", 0.0),
                "local_catch_recall": comparison.get("local_catch_recall", 0.0),
                "neon_added_value": bool(comparison.get("neon_added_value")), "hallucination_count": lg["hallucination_count"],
@@ -1036,8 +1116,8 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
     tmp = report_md_path.with_suffix(".tmp")
     tmp.write_text(
         f"# Strategic Architect — {engine}\n\n"
-        f"- mode: `{grad['mode']}` (neon_sample_rate=`{grad['neon_sample_rate']}`)\n"
-        f"- neon_called: `{call_neon}` | neon_added_value: `{receipt['neon_added_value']}` | dpo_harvested: `{receipt['dpo_harvested']}`\n"
+        f"- mode: `{grad['mode']}` (scope=`{grad.get('scope')}`, neon_sample_rate=`{grad['neon_sample_rate']}`, posterior=`{grad.get('neon_value_posterior')}`)\n"
+        f"- neon_called: `{call_neon}` (trigger=`{neon_trigger}`) | neon_added_value: `{receipt['neon_added_value']}` | dpo_harvested: `{receipt['dpo_harvested']}`\n"
         f"- local_groundedness: `{lg['groundedness_rate']}` | local_catch_recall: `{receipt['local_catch_recall']}` | local_specificity: `{receipt['local_specificity']}` vs neon_specificity: `{receipt['neon_specificity']}`\n"
         f"- local_recommendation: {local_diag.get('recommendation', '')}\n"
         f"- neon_recommendation: {neon_diag.get('recommendation', '')}\n"
@@ -1205,6 +1285,41 @@ def _self_test() -> int:
         assert eq_g["queued"] == 1 and eq_g["skipped_missing_files"] == 1, eq_g
         assert eq_g["work_orders"][0]["option"]["verify_cmd"] == "CUDA_VISIBLE_DEVICES='' python3 tools/asi_pillars/memevolve.py --self-test", eq_g
         assert len(_load_jsonl(dpo_g)) == 1 and _load_jsonl(dpo_g)[0]["source"] == "hallucinated_target_file"
+        # Option A + D: Per-target Beta-posterior graduation + deterministic self-check 100% Neon rescue
+        strat_hist = (
+            [{"engine": "CogEvolve", "neon_called": True, "local_groundedness": 1.0, "local_catch_recall": 1.0, "local_specificity": 1.0, "neon_added_value": False} for _ in range(10)]
+            + [{"engine": "MetaEvolveGovernor", "neon_called": True, "local_groundedness": 0.5, "local_catch_recall": 0.5, "local_specificity": 0.5, "neon_added_value": True} for _ in range(6)]
+        )
+        g_cog = evaluate_neon_graduation_for_target(strat_hist, "CogEvolve")
+        g_gov = evaluate_neon_graduation_for_target(strat_hist, "MetaEvolveGovernor")
+        assert g_cog["mode"] == "GRADUATED_CANARY_5PCT" and g_cog["neon_sample_rate"] == 0.05 and g_cog["scope"] == "target:CogEvolve", g_cog
+        assert g_gov["mode"] == "DISTILL_FULL" and g_gov["neon_sample_rate"] == 1.0 and g_gov["scope"] == "target:MetaEvolveGovernor", g_gov
+        h_off = tel / "h_off.jsonl"
+        for _ in range(15):
+            _append_jsonl(h_off, {"engine": "MemEvolve", "neon_called": True, "local_groundedness": 1.0, "local_catch_recall": 1.0, "local_specificity": 1.0, "neon_added_value": False})
+        # On GRADUATED_NEON_OFF (rate=0.0): weak local diag rescues via Neon 100%, clean 1.0/1.0/0 runs local-only!
+        (tel / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {"MemEvolve": {"epochs": 31, "mode": "BACKOFF", "last_metric": 0.9567}}}))
+        rec_rescue = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: json.dumps(rich), force_neon=False, history_path=h_off, status_path=tel / "s_off.json", report_md_path=tel / "r_off.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
+        assert rec_rescue["neon_called"] is True and rec_rescue["neon_trigger"] == "local_self_check_rescue", rec_rescue
+        h_off2 = tel / "h_off2.jsonl"
+        for _ in range(15):
+            _append_jsonl(h_off2, {"engine": "MemEvolve", "neon_called": True, "local_groundedness": 1.0, "local_catch_recall": 1.0, "local_specificity": 1.0, "neon_added_value": False})
+        clean_rich_str = json.dumps({
+            "patterns": [
+                {"pattern": "backoff plateau", "evidence_keys": ["governor_state.mode", "epochs"]},
+                {"pattern": "dpo intake low", "evidence_keys": ["dpo_intake_line_count", "memevolve_epistemic_dpo"]},
+            ],
+            "options": [
+                {"id": "A", "title": "a", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest", "tier": "auto_safe"},
+                {"id": "B", "title": "b", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest", "tier": "auto_safe"},
+                {"id": "C", "title": "c", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest", "tier": "human_gated"},
+            ],
+            "proactive_sentinel": {"root_cause": "clean_test_rc", "detector_rule": "check x > 0", "severity": "HIGH"},
+            "fleet_meta_sweep": {"sibling_engines": ["ProofEvolve"], "check_pattern": "check seed=42", "auto_queue_siblings": True},
+            "recommendation": "do A+B", "confidence": 0.9,
+        })
+        rec_local_only = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: clean_rich_str, neon_fn=lambda p: "SHOULD_NOT_CALL", force_neon=False, history_path=h_off2, status_path=tel / "s_off2.json", report_md_path=tel / "r_off2.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
+        assert rec_local_only["neon_called"] is False and rec_local_only["neon_trigger"] == "local_only_tapered", rec_local_only
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
