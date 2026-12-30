@@ -931,6 +931,58 @@ def detect_timer_deferral_starvation(telemetry_dir: Path, *, min_events: int = 3
     return findings
 
 
+def detect_work_order_backlog_saturation(
+    telemetry_dir: Path,
+    *,
+    max_pending: int = 40,
+    max_idle_h: float = 2.0,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Flag when pending MEDIUM+ work orders >= max_pending while executor has been idle >= max_idle_h."""
+    td = Path(telemetry_dir)
+    qpath = td / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+    if not qpath.is_file():
+        return []
+    rpath = td / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
+    try:
+        if _THIS_DIR not in sys.path:
+            sys.path.insert(0, _THIS_DIR)
+        import work_order_executor as _woe  # type: ignore
+        pending = len(_woe.select_pending_work_orders(queue_path=qpath, receipts_path=rpath, max_items=200, min_severity="MEDIUM"))
+    except Exception:
+        return []
+    if pending < int(max_pending):
+        return []
+    now = float(now_ts) if now_ts is not None else time.time()
+    last_ts = 0.0
+    if rpath.is_file():
+        try:
+            for ln in rpath.read_text(encoding="utf-8", errors="ignore").splitlines()[-50:]:
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                if isinstance(row, dict):
+                    t_v = row.get("ts") or row.get("ts_unix") or 0
+                    try:
+                        last_ts = max(last_ts, float(t_v))
+                    except (TypeError, ValueError):
+                        pass
+            if last_ts <= 0.0:
+                last_ts = float(rpath.stat().st_mtime)
+        except Exception:
+            pass
+    idle_h = (now - last_ts) / 3600.0 if last_ts > 0.0 else float("inf")
+    if last_ts <= 0.0 or idle_h >= float(max_idle_h):
+        idle_str = "never_run" if last_ts <= 0.0 else f"{idle_h:.2f}h"
+        return [_finding(
+            "work_order_backlog_saturation",
+            "HIGH",
+            "UNIFIED_AUDIT_WORK_ORDERS.jsonl",
+            f"pending={pending}>={max_pending} executor_idle={idle_str}>={max_idle_h:g}h",
+        )]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -961,6 +1013,7 @@ def run_all_proactive_sentinels(
     findings += detect_adversarial_ceiling_dpo_dup_saturation(td)
     findings += detect_dossier_blindspot_unmapped_corpora(td, intake_dir=intake_dir)
     findings += detect_timer_deferral_starvation(td)
+    findings += detect_work_order_backlog_saturation(td, now_ts=now_ts)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1180,6 +1233,21 @@ def _self_test() -> dict[str, Any]:
         )
         f21 = detect_timer_deferral_starvation(td)
         assert len(f21) == 1 and f21[0]["target"] == "StarvedJob" and f21[0]["root_cause"] == "timer_deferral_starvation" and f21[0]["severity"] == "HIGH", f21
+        # 19. Work-order backlog saturation: fires when pending >= max_pending and idle >= max_idle_h; clears on fresh receipt.
+        sat_td = td / "sat_backlog"
+        sat_td.mkdir()
+        (sat_td / "UNIFIED_AUDIT_WORK_ORDERS.jsonl").write_text(
+            "\n".join(json.dumps({
+                "schema": "axon.forge.dual_rsi_strategist/1", "kind": "fix_option", "engine": "MemEvolve", "ts": 1000.0,
+                "groundedness": 1.0, "hallucination_count": 0,
+                "option": {"tier": "auto_safe", "title": f"fix_{i}", "target_file": "tools/forge_inkling_eval/evolve_proactive_sentinels.py", "verify_cmd": "CUDA_VISIBLE_DEVICES='' python3 tools/forge_inkling_eval/evolve_proactive_sentinels.py --self-test"},
+            }) for i in range(3)) + "\n",
+            encoding="utf-8",
+        )
+        (sat_td / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl").write_text(json.dumps({"ts": 1000.0, "status": "noop_no_eligible_orders"}) + "\n", encoding="utf-8")
+        f22 = detect_work_order_backlog_saturation(sat_td, max_pending=2, max_idle_h=2.0, now_ts=1000.0 + 3 * 3600.0)
+        assert len(f22) == 1 and f22[0]["root_cause"] == "work_order_backlog_saturation" and f22[0]["severity"] == "HIGH", f22
+        assert detect_work_order_backlog_saturation(sat_td, max_pending=2, max_idle_h=2.0, now_ts=1000.0 + 600.0) == []
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep

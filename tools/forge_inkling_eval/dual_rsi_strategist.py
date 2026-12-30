@@ -995,15 +995,36 @@ def push_sibling_priority_queue(telemetry_dir: Path, siblings: list[str], *, max
     return out
 
 
-def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, known_sentinels: set[str] | None = None, now_ts: float | None = None, repo_dir: Path | None = None, dpo_path: Path | None = None) -> dict:
+def _count_pending_backlog(work_orders_path: Path) -> int:
+    qpath = Path(work_orders_path)
+    if not qpath.is_file():
+        return 0
+    rpath = qpath.parent / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
+    try:
+        this_dir = str(Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        import work_order_executor as _woe  # type: ignore
+        return len(_woe.select_pending_work_orders(queue_path=qpath, receipts_path=rpath, max_items=200, min_severity="MEDIUM"))
+    except Exception:
+        q_n = len(_load_jsonl(qpath))
+        r_n = sum(1 for r in _load_jsonl(rpath) if r.get("status") not in ("noop_no_eligible_orders", None))
+        return max(0, q_n - r_n)
+
+
+def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, known_sentinels: set[str] | None = None, now_ts: float | None = None, repo_dir: Path | None = None, dpo_path: Path | None = None, max_pending_backlog: int = 40) -> dict:
     ts = float(now_ts if now_ts is not None else time.time())
     queued = []
     skipped_missing_files = 0
     sentinel_queued = False
+    pending_backlog = _count_pending_backlog(Path(work_orders_path)) if max_pending_backlog > 0 else 0
+    backpressure_paused = bool(max_pending_backlog > 0 and pending_backlog >= max_pending_backlog)
     if groundedness >= 0.95 and hallucination_count == 0:
         ps = diag.get("proactive_sentinel") if isinstance(diag.get("proactive_sentinel"), dict) else {}
         fm = diag.get("fleet_meta_sweep") if isinstance(diag.get("fleet_meta_sweep"), dict) else {}
         auto_opts = [opt for opt in (diag.get("options") or []) if isinstance(opt, dict) and opt.get("tier") == "auto_safe"]
+        if backpressure_paused:
+            auto_opts = [opt for opt in auto_opts if str(opt.get("severity") or ps.get("severity") or "").upper() == "CRITICAL"]
         accepted_opts = []
         for raw_opt in auto_opts:
             opt = dict(raw_opt)
@@ -1042,14 +1063,24 @@ def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: floa
             queued.append(row)
         rc = str(ps.get("root_cause") or "").strip()
         rule = str(ps.get("detector_rule") or "").strip()
+        ps_sev = str(ps.get("severity") or "").upper()
         known = _known_sentinel_causes() if known_sentinels is None else set(known_sentinels)
-        if rc and rule and rc not in known:
+        if rc and rule and rc not in known and (not backpressure_paused or ps_sev == "CRITICAL"):
             s_row = {"schema": SCHEMA, "kind": "proactive_sentinel", "engine": engine, "ts": ts,
                      "proactive_sentinel": ps, "groundedness": groundedness, "hallucination_count": 0, "wrong_acc": 0}
             _append_jsonl(Path(work_orders_path), s_row)
             queued.append(s_row)
             sentinel_queued = True
-    return {"queued": len(queued), "sentinel_queued": sentinel_queued, "skipped_missing_files": skipped_missing_files, "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
+    return {
+        "queued": len(queued),
+        "sentinel_queued": sentinel_queued,
+        "skipped_missing_files": skipped_missing_files,
+        "work_orders": queued,
+        "blocked": not queued,
+        "backpressure_paused": backpressure_paused,
+        "pending_backlog": pending_backlog,
+        "wrong_acc": 0,
+    }
 
 
 def score_counterfactual_outcomes(
@@ -1892,6 +1923,24 @@ def _self_test() -> int:
         assert len(det_res["tools_called"]) == 1 and det_res["tools_called"][0]["name"] == "read_file_lines" and det_res["tools_called"][0]["ok"], det_res
         assert det_res["blindspot_diff"]["blindspot_found"] is True and "tools/asi_pillars/memevolve.py" in det_res["blindspot_diff"]["newly_found_files"], det_res
         assert len(_load_jsonl(bs_path)) == 1 and len(_load_jsonl(bs_dpo)) == 1 and len(_load_jsonl(bs_sft)) == 1
+        # Option D: Queue-depth backpressure pauses non-CRITICAL when pending >= cap, allows CRITICAL
+        bp_wo = tel / "wo_bp.jsonl"
+        bp_pr = tel / "p_bp.jsonl"
+        _append_jsonl(bp_wo, {
+            "schema": SCHEMA, "kind": "fix_option", "engine": "MemEvolve", "ts": time.time(),
+            "groundedness": 1.0, "hallucination_count": 0,
+            "option": {"tier": "auto_safe", "title": "existing pending", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "CUDA_VISIBLE_DEVICES='' python3 tools/asi_pillars/memevolve.py --self-test"},
+        })
+        bp_high = enqueue_auto_safe_work_orders(
+            {"options": [{"tier": "auto_safe", "severity": "HIGH", "title": "skip_me", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest"}], "proactive_sentinel": {}},
+            engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=bp_wo, proposals_path=bp_pr, repo_dir=fake_repo, max_pending_backlog=1,
+        )
+        assert bp_high["backpressure_paused"] is True and bp_high["queued"] == 0, bp_high
+        bp_crit = enqueue_auto_safe_work_orders(
+            {"options": [{"tier": "auto_safe", "severity": "CRITICAL", "title": "allow_crit", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "pytest"}], "proactive_sentinel": {}},
+            engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=bp_wo, proposals_path=bp_pr, repo_dir=fake_repo, max_pending_backlog=1,
+        )
+        assert bp_crit["backpressure_paused"] is True and bp_crit["queued"] == 1, bp_crit
     print("dual_rsi_strategist self-test: PASS")
     return 0
 

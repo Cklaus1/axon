@@ -43,7 +43,7 @@ TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "lo
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
          "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer", "evolve_stage1_signal_only",
          "zero_yield_dpo_source", "orphan_dpo_intake", "template_echo_dpo", "live_ate_vs_bench_gap",
-         "fail_open_silent_crash", "hotpath_latency_budget_creep", "stagnant_output_wheelspin", "static_seed_bench_plateau", "universal_failure_cluster", "negative_marginal_ate", "governor_compute_roi_waste", "chaos_golden_probe_failed", "compileevolve_perf_backlog", "sentinel_coverage_gap", "frontier_cadence_budget_inversion", "write_only_work_order_queue", "dossier_blindspot_unmapped_corpora", "timer_deferral_starvation"}
+         "fail_open_silent_crash", "hotpath_latency_budget_creep", "stagnant_output_wheelspin", "static_seed_bench_plateau", "universal_failure_cluster", "negative_marginal_ate", "governor_compute_roi_waste", "chaos_golden_probe_failed", "compileevolve_perf_backlog", "sentinel_coverage_gap", "frontier_cadence_budget_inversion", "write_only_work_order_queue", "dossier_blindspot_unmapped_corpora", "timer_deferral_starvation", "work_order_backlog_saturation"}
 
 EVOLVE_PRODUCTION_SEAM_TOKENS: dict[str, tuple[str, ...]] = {
     'ArchEvolve': ('archevolve_prm_verifier', 'l39_hidden_critic'),

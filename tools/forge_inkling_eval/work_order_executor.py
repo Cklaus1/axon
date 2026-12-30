@@ -1047,6 +1047,8 @@ def _self_test() -> int:
         gate_res = execute_work_order_in_worktree({"fingerprint": "gate1", "engine": "t", "target_file": "tools/forge_inkling_eval/unwired_gate.py", "title": "unwired", "verify_cmd": "python3 tools/forge_inkling_eval/unwired_gate.py --self-test"}, repo_dir=repo, runner_fn=_hollow_runner, apply_to_main=True, commit=True)
         assert gate_res["status"] == "hollow_helper_unwired" and gate_res["applied_to_main"] is False and gate_res["committed"] is False, gate_res
         assert "def helper" not in (repo / "tools" / "forge_inkling_eval" / "unwired_gate.py").read_text(encoding="utf-8")
+        # Verify --push CLI flag parses cleanly in --dry-run mode
+        assert main(["--dry-run", "--push", "--queue-path", str(qpath), "--receipts-path", str(rpath), "--repo-dir", str(repo)]) == 0
     print('{"wrong_acc": 0} work_order_executor self-test: PASS')
     return 0
 
@@ -1060,6 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-severity", choices=("CRITICAL", "HIGH", "MEDIUM", "LOW"), default="MEDIUM")
     ap.add_argument("--no-coalesce", action="store_true")
     ap.add_argument("--commit", action="store_true")
+    ap.add_argument("--push", action="store_true", help="Push HEAD to origin when one or more batches commit")
     ap.add_argument("--queue-path", type=Path, default=DEFAULT_QUEUE_PATH)
     ap.add_argument("--receipts-path", type=Path, default=DEFAULT_RECEIPTS_PATH)
     ap.add_argument("--repo-dir", type=Path, default=DEFAULT_REPO_DIR)
@@ -1078,6 +1081,18 @@ def main(argv: list[str] | None = None) -> int:
             apply_to_main=True,
             commit=args.commit,
         )
+        if args.push and args.commit and not args.dry_run:
+            if any(r.get("status") == "committed" for r in (out.get("results") or [])):
+                try:
+                    pr = _git(args.repo_dir, ["push", "origin", "HEAD"], timeout=60)
+                    out["pushed"] = bool(pr.returncode == 0)
+                    if pr.returncode != 0:
+                        out["push_error"] = (pr.stderr or pr.stdout or "")[-200:]
+                except Exception as exc:
+                    out["pushed"] = False
+                    out["push_error"] = str(exc)[:200]
+            else:
+                out["pushed"] = False
         print(json.dumps(out, indent=2, default=str))
         return 0
     ap.print_help()
