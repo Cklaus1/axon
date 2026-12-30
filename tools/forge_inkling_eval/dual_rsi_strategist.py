@@ -152,22 +152,37 @@ def pack_engine_dossier(
     return _truncate_dossier(dossier)
 
 
+def _term_in_dossier(term: str, blob: str) -> bool:
+    t = str(term).lower()
+    if not t:
+        return False
+    if t in blob:
+        return True
+    if "." in t:
+        segs = [s for s in t.split(".") if len(s) >= 3]
+        return bool(segs) and all(s in blob for s in segs)
+    return False
+
+
 def build_strategist_prompt(dossier: dict) -> str:
     eng = str(dossier.get("engine") or "unknown")
     dossier_json = json.dumps(dossier, ensure_ascii=False, default=str)[:MAX_DOSSIER_BYTES]
     return (
         f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\n"
-        "Analyze cross-file patterns, plateaus, unused artifacts, or live gaps strictly backed by exact keys/numbers in the dossier.\n"
-        "Propose up to 4 options (A, B, C, and D unconventional), each with `id`, `title`, `target_file`, `strength`, `risk`, `tier` ('auto_safe' or 'human_gated'), and `verify_cmd`.\n"
+        "Enforce the 3-Level Meta-Process. L1 Fix Options: 4 concrete options (A, B, C, D unconventional) with id, title, target_file, strength, risk, tier ('auto_safe'|'human_gated'), verify_cmd.\n"
+        "L2 Proactive Sentinel: proactive_sentinel{root_cause snake_case, detector_rule exact deterministic check, target_file 'tools/forge_inkling_eval/evolve_proactive_sentinels.py', severity 'HIGH'|'MEDIUM'}.\n"
+        "L3 Fleet-Wide Sibling Meta-Sweep: fleet_meta_sweep{sibling_engines [...], check_pattern, auto_queue_siblings:true}.\n"
+        "patterns: >=2 concrete cross-file patterns, each with >=2 evidence_keys exactly from the dossier (dotted keys like governor_state.mode allowed).\n"
         "Return STRICT JSON ONLY:\n"
-        '{"patterns":[{"pattern":"...","evidence_keys":["exact_key_or_value_from_dossier"]}],"options":[{"id":"A","title":"...","target_file":"...","strength":"...","risk":"...","tier":"auto_safe","verify_cmd":"..."}],"recommendation":"...","confidence":0.85}\n\n'
+        '{"patterns":[{"pattern":"...","evidence_keys":["exact_key","second_key"]}],"options":[{"id":"A","title":"...","target_file":"...","strength":"...","risk":"...","tier":"auto_safe","verify_cmd":"..."}],"proactive_sentinel":{"root_cause":"snake_case","detector_rule":"...","target_file":"tools/forge_inkling_eval/evolve_proactive_sentinels.py","severity":"HIGH"},"fleet_meta_sweep":{"sibling_engines":["..."],"check_pattern":"...","auto_queue_siblings":true},"recommendation":"...","confidence":0.85}\n\n'
         f"TELEMETRY DOSSIER:\n{dossier_json}\n"
     )
 
 
 def parse_strategic_diagnosis(raw_text: str) -> dict:
+    _empty = {"ok": False, "patterns": [], "options": [], "proactive_sentinel": {}, "fleet_meta_sweep": {}, "recommendation": "", "confidence": 0.0, "wrong_acc": 0.0}
     if not isinstance(raw_text, str) or not raw_text.strip():
-        return {"ok": False, "patterns": [], "options": [], "recommendation": "", "confidence": 0.0, "wrong_acc": 0.0}
+        return dict(_empty)
     s = raw_text.strip()
     if "```" in s:
         parts = s.split("```")
@@ -184,11 +199,13 @@ def parse_strategic_diagnosis(raw_text: str) -> dict:
             except json.JSONDecodeError:
                 obj = None
     if not isinstance(obj, dict):
-        return {"ok": False, "patterns": [], "options": [], "recommendation": "", "confidence": 0.0, "wrong_acc": 0.0}
+        return dict(_empty)
     return {
         "ok": bool(obj.get("ok", True)) and len(str(obj.get("recommendation", ""))) > 0,
         "patterns": obj.get("patterns") if isinstance(obj.get("patterns"), list) else [],
         "options": obj.get("options") if isinstance(obj.get("options"), list) else [],
+        "proactive_sentinel": obj.get("proactive_sentinel") if isinstance(obj.get("proactive_sentinel"), dict) else {},
+        "fleet_meta_sweep": obj.get("fleet_meta_sweep") if isinstance(obj.get("fleet_meta_sweep"), dict) else {},
         "recommendation": str(obj.get("recommendation", ""))[:512],
         "confidence": float(obj.get("confidence", 0.0) or 0.0),
         "wrong_acc": 0.0,
@@ -215,7 +232,7 @@ def score_diagnosis_groundedness(diag: dict, dossier: dict) -> dict:
         hay = (text + " " + " ".join(str(e) for e in ev)).lower()
         if not hay:
             continue
-        if any(tok in blob for tok in re.split(r"[^a-z0-9]+", hay) if len(tok) >= 4):
+        if any(_term_in_dossier(e, blob) for e in ev) or any(_term_in_dossier(tok, blob) for tok in re.split(r"[^a-z0-9]+", hay) if len(tok) >= 4):
             grounded += 1
     rate = round(grounded / min(len(patterns), 12), 4)
     return {"groundedness_rate": rate, "hallucination_count": max(0, min(len(patterns), 12) - grounded), "evidence_keys": []}
@@ -244,9 +261,38 @@ def _verified_patterns(diag: dict, dossier: dict) -> list[dict]:
     out = []
     for p in diag.get("patterns") or []:
         terms = _pattern_terms(p)
-        if terms and any(t.lower() in blob for t in terms if len(t) >= 3):
+        if terms and any(_term_in_dossier(t, blob) for t in terms if len(t) >= 3):
             out.append(p)
     return out
+
+
+def score_diagnosis_specificity(diag: dict, dossier: dict) -> float:
+    if not isinstance(diag, dict):
+        return 0.0
+    blob = _dossier_text(dossier)
+    score = 0.0
+    # (a) >=2 grounded patterns with evidence_keys
+    grounded = 0
+    for p in diag.get("patterns") or []:
+        if isinstance(p, dict):
+            ev = p.get("evidence_keys") if isinstance(p.get("evidence_keys"), list) else []
+            if len(ev) >= 2 and any(_term_in_dossier(str(e), blob) for e in ev):
+                grounded += 1
+    if grounded >= 2:
+        score += 0.25
+    # (b) >=3 options with non-empty target_file & verify_cmd
+    opts = [o for o in (diag.get("options") or []) if isinstance(o, dict) and str(o.get("target_file") or "").strip() and str(o.get("verify_cmd") or "").strip()]
+    if len(opts) >= 3:
+        score += 0.25
+    # (c) proactive_sentinel
+    ps = diag.get("proactive_sentinel") if isinstance(diag.get("proactive_sentinel"), dict) else {}
+    if str(ps.get("root_cause") or "").strip() and str(ps.get("detector_rule") or "").strip():
+        score += 0.25
+    # (d) fleet_meta_sweep
+    fm = diag.get("fleet_meta_sweep") if isinstance(diag.get("fleet_meta_sweep"), dict) else {}
+    if isinstance(fm.get("sibling_engines"), list) and fm["sibling_engines"] and str(fm.get("check_pattern") or "").strip():
+        score += 0.25
+    return round(score, 4)
 
 
 _GENERIC_TOKENS = {"pattern", "evidence", "keys", "root", "cause", "name", "title", "terms", "evidence_keys", "evidence_terms", "pattern", "dict", "list"}
@@ -271,11 +317,14 @@ def score_local_vs_neon(local_diag: dict, neon_diag: dict, dossier: dict) -> dic
     if nv:
         caught = sum(1 for p in nv if _tokens(p) & local_toks)
         recall = round(caught / len(nv), 4)
-    added = len(excl_patterns) > 0 and ng["groundedness_rate"] >= lg["groundedness_rate"]
+    ls = score_diagnosis_specificity(local_diag, dossier)
+    ns = score_diagnosis_specificity(neon_diag, dossier)
+    added = (len(excl_patterns) > 0 or ns > ls) and ng["groundedness_rate"] >= lg["groundedness_rate"]
     return {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": ng["groundedness_rate"],
             "local_hallucination_count": lg["hallucination_count"], "neon_hallucination_count": ng["hallucination_count"],
             "local_catch_recall": recall, "neon_exclusive_count": len(excl_patterns),
-            "neon_added_value": bool(added), "local_verified_count": len(lv), "neon_verified_count": len(nv), "wrong_acc": 0}
+            "neon_added_value": bool(added), "local_verified_count": len(lv), "neon_verified_count": len(nv),
+            "local_specificity": ls, "neon_specificity": ns, "wrong_acc": 0}
 
 
 def evaluate_neon_graduation(history_rows: list[dict], *, window: int = 20) -> dict:
@@ -286,6 +335,9 @@ def evaluate_neon_graduation(history_rows: list[dict], *, window: int = 20) -> d
         vals = [float(r[key]) for r in rows if isinstance(r.get(key), (int, float))]
         return round(sum(vals) / len(vals), 4) if vals else 0.0
     lg = _avg("local_groundedness"); recall = _avg("local_catch_recall")
+    spec_vals = [float(r["local_specificity"]) for r in rows if isinstance(r.get("local_specificity"), (int, float))]
+    ls = round(sum(spec_vals) / len(spec_vals), 4) if spec_vals else None
+    spec_ok = ls is None or ls >= 0.75
     # neon_marginal_value_rate: fraction of dual rows where neon_added_value
     mv = round(sum(1 for r in rows if r.get("neon_added_value") is True) / n, 4) if n else 0.0
     consec = 0
@@ -305,9 +357,9 @@ def evaluate_neon_graduation(history_rows: list[dict], *, window: int = 20) -> d
     outcome_reengage = any(r.get("outcome_regressed") is True for r in (history_rows or [])[-5:])
     if outcome_reengage:
         rate, mode, grad = 1.0, "DISTILL_FULL", False
-    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and consec >= 20:
+    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and consec >= 20 and spec_ok:
         rate, mode, grad = 0.0, "GRADUATED_NEON_OFF", True
-    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and mv <= 0.10:
+    elif n >= 20 and lg >= 0.98 and recall >= 0.85 and mv <= 0.10 and spec_ok:
         rate, mode, grad = 0.05, "GRADUATED_CANARY_5PCT", True
     elif n >= 10 and lg >= 0.95 and recall >= 0.75:
         rate, mode, grad = 0.20, "TAPER_20PCT", False
@@ -333,18 +385,59 @@ def harvest_strategist_dpo_sft(prompt: str, local_raw: str, neon_raw: str, compa
     return {"harvested": True, "dpo_appended": 1, "sft_appended": 1, "wrong_acc": 0}
 
 
-def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, now_ts: float | None = None) -> dict:
+def _known_sentinel_causes() -> set[str]:
+    try:
+        _here = str(Path(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        import audit_auto_remediator as _aar
+        return set(getattr(_aar, "TIER_1", set())) | set(getattr(_aar, "TIER_2", set()))
+    except Exception:
+        return set()
+
+
+def push_sibling_priority_queue(telemetry_dir: Path, siblings: list[str], *, max_add: int = 2) -> list[str]:
+    qpath = Path(telemetry_dir) / "STRATEGIC_SIBLING_PRIORITY_QUEUE.json"
+    cur = _load_json(qpath).get("siblings") if qpath.is_file() else []
+    if not isinstance(cur, list):
+        cur = []
+    out = [str(s) for s in cur if isinstance(s, str) and s.strip()]
+    added = 0
+    for s in siblings or []:
+        name = str(s).strip()
+        if name and name not in out and added < max_add:
+            out.append(name)
+            added += 1
+    if added:
+        _atomic_write_json(qpath, {"schema": SCHEMA, "siblings": out[:14], "updated_ts": time.time(), "wrong_acc": 0})
+    return out
+
+
+def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, known_sentinels: set[str] | None = None, now_ts: float | None = None) -> dict:
     ts = float(now_ts if now_ts is not None else time.time())
     queued = []
+    sentinel_queued = False
     if groundedness >= 0.95 and hallucination_count == 0:
+        ps = diag.get("proactive_sentinel") if isinstance(diag.get("proactive_sentinel"), dict) else {}
+        fm = diag.get("fleet_meta_sweep") if isinstance(diag.get("fleet_meta_sweep"), dict) else {}
         auto_opts = [opt for opt in (diag.get("options") or []) if isinstance(opt, dict) and opt.get("tier") == "auto_safe"]
         for opt in auto_opts[:max_per_run]:
-            row = {"schema": SCHEMA, "engine": engine, "ts": ts, "option": opt, "groundedness": groundedness,
+            row = {"schema": SCHEMA, "kind": "fix_option", "engine": engine, "ts": ts, "option": opt,
+                   "proactive_sentinel": ps, "fleet_meta_sweep": fm, "groundedness": groundedness,
                    "hallucination_count": hallucination_count, "baseline_metrics": baseline_metrics or {}, "source": "local", "scored": False, "wrong_acc": 0}
             _append_jsonl(Path(work_orders_path), row)
             _append_jsonl(Path(proposals_path), row)
             queued.append(row)
-    return {"queued": len(queued), "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
+        rc = str(ps.get("root_cause") or "").strip()
+        rule = str(ps.get("detector_rule") or "").strip()
+        known = _known_sentinel_causes() if known_sentinels is None else set(known_sentinels)
+        if rc and rule and rc not in known:
+            s_row = {"schema": SCHEMA, "kind": "proactive_sentinel", "engine": engine, "ts": ts,
+                     "proactive_sentinel": ps, "groundedness": groundedness, "hallucination_count": 0, "wrong_acc": 0}
+            _append_jsonl(Path(work_orders_path), s_row)
+            queued.append(s_row)
+            sentinel_queued = True
+    return {"queued": len(queued), "sentinel_queued": sentinel_queued, "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
 
 
 def score_counterfactual_outcomes(
@@ -453,7 +546,7 @@ def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.1,
-                    "max_tokens": 700,
+                    "max_tokens": 4096,
                     "chat_template_kwargs": {"enable_thinking": False},
                 }
             req = urllib.request.Request(
@@ -473,18 +566,29 @@ def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float
     return _call
 
 
-def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history_path: Path = DEFAULT_HISTORY_JSONL, *, count: int = 2) -> list[str]:
-    gov = _load_json(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history_path: Path = DEFAULT_HISTORY_JSONL, *, count: int = 2, consume_priority: bool = True) -> list[str]:
+    td = Path(telemetry_dir)
+    gov = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
     eng_map = gov.get("engines") if isinstance(gov.get("engines"), dict) else {}
     all_engines = sorted(eng_map.keys()) if eng_map else ["MoMEvolve", "MemEvolve", "ArchEvolve", "StratEvolve", "CogEvolve"]
+    n_want = max(1, int(count))
+    picked: list[str] = []
+    qpath = td / "STRATEGIC_SIBLING_PRIORITY_QUEUE.json"
+    if qpath.is_file():
+        qdata = _load_json(qpath)
+        sibs = [str(s) for s in (qdata.get("siblings") or []) if str(s) in all_engines]
+        picked = sibs[:n_want]
+        if consume_priority and picked:
+            rem = [s for s in sibs if s not in picked]
+            _atomic_write_json(qpath, {"schema": SCHEMA, "siblings": rem, "updated_ts": time.time(), "wrong_acc": 0})
     hist = _load_jsonl(Path(history_path))
     last_ts: dict[str, float] = {e: 0.0 for e in all_engines}
     for r in hist:
         e = str(r.get("engine") or "")
         if e in last_ts:
             last_ts[e] = max(last_ts[e], float(r.get("ts") or 0.0))
-    ordered = sorted(all_engines, key=lambda e: (last_ts[e], e))
-    return ordered[:max(1, int(count))]
+    ordered = sorted((e for e in all_engines if e not in picked), key=lambda e: (last_ts[e], e))
+    return (picked + ordered)[:n_want]
 
 
 def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None) -> dict:
@@ -513,18 +617,30 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
         comparison = score_local_vs_neon(local_diag, neon_diag, dossier)
         dpo_harvest = harvest_strategist_dpo_sft(prompt, local_raw, neon_raw, comparison, dpo_path=dpo_path, sft_path=sft_path)
     else:
-        comparison = {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": 0.0, "local_catch_recall": 0.0, "neon_exclusive_count": 0, "neon_added_value": False, "wrong_acc": 0}
+        ls = score_diagnosis_specificity(local_diag, dossier)
+        comparison = {"local_groundedness": lg["groundedness_rate"], "neon_groundedness": 0.0, "local_catch_recall": 0.0, "neon_exclusive_count": 0, "neon_added_value": False, "local_specificity": ls, "neon_specificity": 0.0, "wrong_acc": 0}
+    active_diag = neon_diag if (call_neon and comparison.get("neon_added_value") and neon_diag.get("ok")) else local_diag
+    active_g = score_diagnosis_groundedness(active_diag, dossier)
     queued = 0
+    prioritized_siblings: list[str] = []
     if apply_work_orders:
-        active_diag = neon_diag if (call_neon and comparison.get("neon_added_value") and neon_diag.get("ok")) else local_diag
-        active_g = score_diagnosis_groundedness(active_diag, dossier)
         queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path)["queued"]
+        fm = active_diag.get("fleet_meta_sweep") if isinstance(active_diag.get("fleet_meta_sweep"), dict) else {}
+        if fm.get("auto_queue_siblings") and isinstance(fm.get("sibling_engines"), list) and active_g["hallucination_count"] == 0:
+            sibs = [str(s) for s in fm["sibling_engines"] if str(s) and str(s) != engine]
+            prioritized_siblings = push_sibling_priority_queue(telemetry_dir, sibs, max_add=2)
     receipt = {"schema": SCHEMA, "engine": engine, "ts": time.time(), "neon_called": bool(call_neon), "force_neon": bool(force_neon),
                "neon_graduated": bool(grad["neon_graduated"]), "graduation": grad, "local_groundedness": lg["groundedness_rate"],
+               "local_specificity": comparison.get("local_specificity", 0.0), "neon_specificity": comparison.get("neon_specificity", 0.0),
                "local_catch_recall": comparison.get("local_catch_recall", 0.0),
                "neon_added_value": bool(comparison.get("neon_added_value")), "hallucination_count": lg["hallucination_count"],
                "dpo_harvested": bool(dpo_harvest.get("harvested")),
-               "work_orders_queued": queued, "local_ok": local_diag.get("ok"), "neon_ok": neon_diag.get("ok"), "wrong_acc": 0}
+               "work_orders_queued": queued, "prioritized_siblings": prioritized_siblings,
+               "local_proactive_sentinel": local_diag.get("proactive_sentinel") or {},
+               "neon_proactive_sentinel": neon_diag.get("proactive_sentinel") or {},
+               "local_fleet_meta_sweep": local_diag.get("fleet_meta_sweep") or {},
+               "neon_fleet_meta_sweep": neon_diag.get("fleet_meta_sweep") or {},
+               "local_ok": local_diag.get("ok"), "neon_ok": neon_diag.get("ok"), "wrong_acc": 0}
     _append_jsonl(history_path, receipt)
     _atomic_write_json(status_path, receipt)
     report_md_path.parent.mkdir(parents=True, exist_ok=True)
@@ -533,9 +649,13 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
         f"# Strategic Architect — {engine}\n\n"
         f"- mode: `{grad['mode']}` (neon_sample_rate=`{grad['neon_sample_rate']}`)\n"
         f"- neon_called: `{call_neon}` | neon_added_value: `{receipt['neon_added_value']}` | dpo_harvested: `{receipt['dpo_harvested']}`\n"
-        f"- local_groundedness: `{lg['groundedness_rate']}` | local_catch_recall: `{receipt['local_catch_recall']}`\n"
+        f"- local_groundedness: `{lg['groundedness_rate']}` | local_catch_recall: `{receipt['local_catch_recall']}` | local_specificity: `{receipt['local_specificity']}` vs neon_specificity: `{receipt['neon_specificity']}`\n"
         f"- local_recommendation: {local_diag.get('recommendation', '')}\n"
-        f"- neon_recommendation: {neon_diag.get('recommendation', '')}\n",
+        f"- neon_recommendation: {neon_diag.get('recommendation', '')}\n"
+        f"- L2 proactive_sentinel (local): `{json.dumps(local_diag.get('proactive_sentinel') or {})}`\n"
+        f"- L2 proactive_sentinel (neon): `{json.dumps(neon_diag.get('proactive_sentinel') or {})}`\n"
+        f"- L3 fleet_meta_sweep (local): `{json.dumps(local_diag.get('fleet_meta_sweep') or {})}`\n"
+        f"- L3 fleet_meta_sweep (neon): `{json.dumps(neon_diag.get('fleet_meta_sweep') or {})}`\n",
         encoding="utf-8",
     )
     tmp.replace(report_md_path)
@@ -593,6 +713,32 @@ def _self_test() -> int:
         # run_dual hermetic
         rec = run_dual_strategic_diagnosis("MemEvolve", telemetry_dir=tel, intake_dir=intake, local_fn=lambda p: raw, neon_fn=lambda p: json.dumps({"patterns": neon["patterns"], "options": [], "recommendation": "y", "confidence": 0.9}), force_neon=True, history_path=tel / "h.jsonl", status_path=tel / "s.json", report_md_path=tel / "r.md", dpo_path=dpo, sft_path=sft, proposals_path=prop, work_orders_path=wo)
         assert rec["wrong_acc"] == 0 and rec["neon_called"] is True and "neon_graduated" in rec, rec
+        # Dotted-key matching + 3-level specificity + L2 dedup + L3 sibling priority rotation
+        assert _term_in_dossier("governor_state.mode", _dossier_text(d)) is True
+        rich = parse_strategic_diagnosis(json.dumps({
+            "patterns": [
+                {"pattern": "backoff plateau", "evidence_keys": ["governor_state.mode", "epochs"]},
+                {"pattern": "dpo intake low", "evidence_keys": ["dpo_intake_line_count", "memevolve_epistemic_dpo"]},
+            ],
+            "options": [
+                {"id": "A", "title": "a", "target_file": "a.py", "verify_cmd": "pytest", "tier": "auto_safe"},
+                {"id": "B", "title": "b", "target_file": "b.py", "verify_cmd": "pytest", "tier": "auto_safe"},
+                {"id": "C", "title": "c", "target_file": "c.py", "verify_cmd": "pytest", "tier": "human_gated"},
+            ],
+            "proactive_sentinel": {"root_cause": "brand_new_sentinel_xyz", "detector_rule": "check x > 0", "severity": "HIGH"},
+            "fleet_meta_sweep": {"sibling_engines": ["ProofEvolve", "SciEvolve"], "check_pattern": "check seed=42", "auto_queue_siblings": True},
+            "recommendation": "do A+B", "confidence": 0.9,
+        }))
+        assert score_diagnosis_specificity(rich, d) == 1.0
+        assert score_local_vs_neon(diag, rich, d)["neon_added_value"] is True
+        eq1 = enqueue_auto_safe_work_orders(rich, engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=tel / "wo2.jsonl", proposals_path=tel / "p2.jsonl", known_sentinels={"already_known"})
+        assert eq1["sentinel_queued"] is True
+        eq2 = enqueue_auto_safe_work_orders(rich, engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=tel / "wo2.jsonl", proposals_path=tel / "p2.jsonl", known_sentinels={"brand_new_sentinel_xyz"})
+        assert eq2["sentinel_queued"] is False
+        (tel / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {"ArchEvolve": {}, "MemEvolve": {}, "ProofEvolve": {}, "SciEvolve": {}}}))
+        push_sibling_priority_queue(tel, ["ProofEvolve", "SciEvolve"], max_add=2)
+        rot = select_rotation_engines(tel, tel / "h.jsonl", count=2)
+        assert rot == ["ProofEvolve", "SciEvolve"], rot
     print("dual_rsi_strategist self-test: PASS")
     return 0
 

@@ -439,6 +439,60 @@ def run_chaos_golden_probe(*, max_latency_ms: float = 20.0) -> dict[str, Any]:
     }
 
 
+def detect_sentinel_coverage_gaps(
+    telemetry_dir: Path,
+    *,
+    max_gap_h: float = 48.0,
+    known_sentinels: set[str] | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Option D Sentinel-Coverage Ratchet: flag any strategic bug proposal > 48h old
+    whose L2 proactive_sentinel.root_cause is still absent from TIER_1 / TIER_2."""
+    td = Path(telemetry_dir)
+    pp = td / "STRATEGIC_RSI_PROPOSALS.jsonl"
+    if not pp.is_file():
+        return []
+    now = float(now_ts) if now_ts is not None else time.time()
+    if known_sentinels is None:
+        try:
+            import audit_auto_remediator as _aar
+            known = set(getattr(_aar, "TIER_1", set())) | set(getattr(_aar, "TIER_2", set()))
+        except Exception:
+            known = set()
+    else:
+        known = set(known_sentinels)
+    out: list[dict[str, Any]] = []
+    seen_rc: set[str] = set()
+    try:
+        for ln in pp.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]:
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ts = float(rec.get("ts") or 0.0)
+            if ts <= 0 or (now - ts) < max_gap_h * 3600.0:
+                continue
+            ps = rec.get("proactive_sentinel")
+            if not isinstance(ps, dict):
+                continue
+            rc = str(ps.get("root_cause") or "").strip()
+            if rc and rc not in known and rc not in seen_rc:
+                seen_rc.add(rc)
+                out.append(_finding(
+                    "sentinel_coverage_gap",
+                    "MEDIUM",
+                    str(rec.get("engine") or rc),
+                    f"missing_sentinel={rc} age_h={(now - ts) / 3600.0:.1f} >= {max_gap_h}",
+                ))
+    except Exception:
+        pass
+    return out
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -456,6 +510,7 @@ def run_all_proactive_sentinels(
     findings += detect_universal_failure_clusters(td)
     findings += detect_negative_marginal_ate(td)
     findings += detect_governor_compute_roi_waste(td)
+    findings += detect_sentinel_coverage_gaps(td, now_ts=now_ts)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -543,11 +598,19 @@ def _self_test() -> dict[str, Any]:
         f6 = detect_negative_marginal_ate(td)
         assert len(f6) == 1 and f6[0]["target"] == "BadEngine" and f6[0]["root_cause"] == "negative_marginal_ate", f6
 
-        # 8. Chaos/Golden probe + aggregate runner
+        # 8. Sentinel-coverage ratchet (>48h proposal with unregistered sentinel root_cause)
+        (td / "STRATEGIC_RSI_PROPOSALS.jsonl").write_text(
+            json.dumps({"engine": "MemEvolve", "ts": 1000.0, "proactive_sentinel": {"root_cause": "unregistered_ratchet_test_rc"}}) + "\n",
+            encoding="utf-8",
+        )
+        f8 = detect_sentinel_coverage_gaps(td, max_gap_h=48.0, known_sentinels={"known_rc"}, now_ts=1000.0 + 50 * 3600.0)
+        assert len(f8) == 1 and f8[0]["root_cause"] == "sentinel_coverage_gap", f8
+
+        # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
         assert (td / "rep.json").is_file()
-        assert rep["findings_count"] >= 7, rep
+        assert rep["findings_count"] >= 8, rep
     return {"schema": SCHEMA, "self_test": "PASS", "probes": rep["chaos_golden"]["total"], "wrong_acc": 0}
 
 
