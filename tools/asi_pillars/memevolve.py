@@ -411,6 +411,25 @@ def run_epistemic_calibration_bench(seed: int = 42) -> Dict[str, Any]:
 DEFAULT_DUAL_REVIEW_HISTORY_JSONL = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 
 
+def _should_promote_calibrator(ece_new: float, ece_old: float, *, canary_passed: bool = True, eval_n: int = 0) -> bool:
+    """S3_AB_CANARY promotion gate: promote only on strict ECE improvement.
+
+    A prior rollback flag does not block promotion when the candidate strictly
+    improves ECE on the held-out canary/eval split. Never promote on missing,
+    NaN/infinite, or non-improving ECE, or when the canary gate fails.
+    """
+    if not canary_passed or eval_n < 1:
+        return False
+    if ece_new is None or ece_old is None:
+        return False
+    try:
+        if not (math.isfinite(float(ece_new)) and math.isfinite(float(ece_old))):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return float(ece_new) < float(ece_old)
+
+
 def _calibrate_stream_with_rollback(rows: List[Tuple[float, float]], recency_decay: float = 0.995) -> Dict[str, Any]:
     """Chronological 70/30 split; fit PAV isotonic + temperature/shift calibration on recent
     fit rows; strictly roll back to identity if calibration worsens ECE."""
@@ -458,9 +477,12 @@ def _calibrate_stream_with_rollback(rows: List[Tuple[float, float]], recency_dec
         cal_method = "isotonic_pav"
     elif ece_platt < ece_raw:
         cal_method = "temperature_logit_shift"
-    if best_cal >= ece_raw:  # strict ECE rollback guard
+    # Gated promotion: ECE improvement on held-out eval (canary) unblocks
+    # promotion despite any prior rollback; otherwise strict rollback preserved.
+    canary_passed = len(eval_rows) >= 1 and math.isfinite(ece_raw) and math.isfinite(best_cal)
+    if not _should_promote_calibrator(best_cal, ece_raw, canary_passed=canary_passed, eval_n=len(eval_rows)):
         cal_method = "identity_rollback"
-        deployed_ece = round(ece_raw, 4)
+        deployed_ece = round(ece_raw, 4) if math.isfinite(ece_raw) else 0.0
         ece_red = 0.0
         rollback_triggered = True
     else:
@@ -470,7 +492,8 @@ def _calibrate_stream_with_rollback(rows: List[Tuple[float, float]], recency_dec
     return {"available": True, "n_samples": len(rows), "raw_ece": round(ece_raw, 4),
             "isotonic_ece": round(ece_iso, 4), "platt_ece": round(ece_platt, 4),
             "deployed_ece": deployed_ece, "ece_reduction": ece_red,
-            "cal_method": cal_method, "rollback_triggered": rollback_triggered}
+            "cal_method": cal_method, "rollback_triggered": rollback_triggered,
+            "canary_passed": canary_passed}
 
 
 def run_live_dual_review_calibration_probe(history_jsonl: Path | None = None, max_rows: int = 1000) -> Dict[str, Any]:
