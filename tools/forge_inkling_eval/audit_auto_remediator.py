@@ -42,7 +42,8 @@ TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary
 TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
          "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer", "evolve_stage1_signal_only",
-         "zero_yield_dpo_source", "orphan_dpo_intake", "template_echo_dpo", "live_ate_vs_bench_gap"}
+         "zero_yield_dpo_source", "orphan_dpo_intake", "template_echo_dpo", "live_ate_vs_bench_gap",
+         "fail_open_silent_crash", "hotpath_latency_budget_creep", "stagnant_output_wheelspin", "static_seed_bench_plateau", "universal_failure_cluster", "negative_marginal_ate", "governor_compute_roi_waste", "chaos_golden_probe_failed"}
 
 EVOLVE_PRODUCTION_SEAM_TOKENS: dict[str, tuple[str, ...]] = {
     'ArchEvolve': ('archevolve_prm_verifier', 'l39_hidden_critic'),
@@ -376,6 +377,18 @@ def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_rep
     except Exception: pass
     try:
         out.extend(audit_evolve_proactive_hygiene(telemetry_dir))
+    except Exception: pass
+    try:
+        try:
+            from evolve_proactive_sentinels import run_all_proactive_sentinels
+        except Exception:
+            import sys as _sys
+            if str(Path(__file__).resolve().parent) not in _sys.path:
+                _sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from evolve_proactive_sentinels import run_all_proactive_sentinels
+        _ps = run_all_proactive_sentinels(Path(telemetry_dir), apply_demotions=False)
+        if isinstance(_ps, dict) and isinstance(_ps.get("findings"), list):
+            out.extend(_ps["findings"])
     except Exception: pass
     return out
 

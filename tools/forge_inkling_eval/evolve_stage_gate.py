@@ -242,6 +242,8 @@ def rollback_engine(engine: str, *, target_stage: int = 2,
 
 
 def record_stage_consumption(engine: str, *, matched: bool = True,
+                             error: bool = False,
+                             latency_ms: float | None = None,
                              now_ts: float | None = None,
                              registry_path: Path = DEFAULT_REGISTRY_PATH) -> dict:
     now = _now() if now_ts is None else now_ts
@@ -252,11 +254,25 @@ def record_stage_consumption(engine: str, *, matched: bool = True,
         reg["engines"][engine] = entry
     entry["consumed_total"] = int(entry.get("consumed_total", 0)) + 1
     entry["matched_total"] = int(entry.get("matched_total", 0)) + (1 if matched else 0)
+    entry["error_total"] = int(entry.get("error_total", 0)) + (1 if error else 0)
+    if latency_ms is not None:
+        try:
+            lat = max(0.0, float(latency_ms))
+            rec = list(entry.get("recent_latencies_ms") or [])
+            rec.append(round(lat, 3))
+            rec = rec[-50:]
+            entry["recent_latencies_ms"] = rec
+            s_rec = sorted(rec)
+            idx = min(len(s_rec) - 1, max(0, int(0.95 * (len(s_rec) - 1))))
+            entry["p95_ms"] = round(s_rec[idx], 3)
+        except Exception:
+            pass
     entry["last_consumed_ts"] = now
     entry["updated_utc"] = _utc_iso()
     _save_registry(reg, registry_path)
     return {"ok": True, "engine": engine, "consumed_total": entry["consumed_total"],
-            "matched_total": entry["matched_total"], "matched": matched, "wrong_acc": 0}
+            "matched_total": entry["matched_total"], "error_total": entry["error_total"],
+            "p95_ms": entry.get("p95_ms"), "matched": matched, "wrong_acc": 0}
 
 
 def _load_governor_state(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) -> List[str]:

@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Proactive Evolve Lifecycle Sentinels + Daily Chaos/Golden Probe.
+
+Pure stdlib, strictly CPU-only (CUDA_VISIBLE_DEVICES=''), atomic JSON writes, wrong_acc=0.
+Covers all 7 remaining lifecycle blindspots across the 14 Evolve systems:
+  1. fail_open_silent_crash        (error_total / consumed_total > 5% on live bridges)
+  2. hotpath_latency_budget_creep  (p95_ms > 20 ms on synchronous hot-path engines)
+  3. stagnant_output_wheelspin     (unchanged DPO artifact sha256 + row_count >= 48h)
+  4. static_seed_bench_plateau     (epochs >= 10 with flat_streak >= 6 or SATURATED_HOLD/BACKOFF)
+  5. universal_failure_cluster     (>= 30% of errors across *evolve*ledger*.jsonl share 1 signature)
+  6. negative_marginal_ate         (powered per-engine holdout ATE < -0.02 in micode receipts)
+  7. governor_compute_roi_waste    (epochs >= 10 with stage == 0 and consumed_total == 0)
+Plus run_chaos_golden_probe(): hermetic daily fault-injection + golden-case verification.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+SCHEMA = "axon.forge.evolve_proactive_sentinels/1"
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "EVOLVE_PROACTIVE_SENTINELS_REPORT.json"
+DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
+AUDITOR_SOURCE = "evolve_proactive_sentinels"
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+
+def _finding(root_cause: str, severity: str, target: str, detail: str) -> dict[str, Any]:
+    return {
+        "root_cause": root_cause,
+        "severity": severity,
+        "target": str(target),
+        "detail": str(detail),
+        "auditor_source": AUDITOR_SOURCE,
+    }
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return None
+
+
+def _engines(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    eng = data.get("engines")
+    if isinstance(eng, dict):
+        return eng
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _maybe_demote(telemetry_dir: Path, engine: str, stage: Any, reason: str, apply_demotions: bool) -> None:
+    if not apply_demotions or not isinstance(stage, int) or stage < 3:
+        return
+    try:
+        import evolve_stage_gate
+        td = Path(telemetry_dir)
+        evolve_stage_gate.rollback_engine(
+            engine,
+            target_stage=2,
+            reason=reason,
+            registry_path=td / "EVOLVE_STAGE_REGISTRY.json",
+            ledger_path=td / "EVOLVE_STAGE_TRANSITIONS.jsonl",
+        )
+    except Exception:
+        pass
+
+
+def detect_fail_open_silent_crashes(
+    telemetry_dir: Path,
+    *,
+    max_error_rate: float = 0.05,
+    min_samples: int = 5,
+    apply_demotions: bool = False,
+) -> list[dict[str, Any]]:
+    data = _load_json(Path(telemetry_dir) / "EVOLVE_STAGE_REGISTRY.json")
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(_engines(data).items()):
+        if not isinstance(e, dict):
+            continue
+        try:
+            consumed = int(e.get("consumed_total", 0) or 0)
+            errors = int(e.get("error_total", 0) or 0)
+        except Exception:
+            continue
+        if consumed >= min_samples and consumed > 0 and (errors / consumed) > max_error_rate:
+            rate = errors / consumed
+            out.append(_finding(
+                "fail_open_silent_crash",
+                "HIGH",
+                name,
+                f"error_rate={rate:.4f} ({errors}/{consumed} > {max_error_rate})",
+            ))
+            _maybe_demote(Path(telemetry_dir), name, e.get("stage"), f"fail_open_silent_crash:{rate:.4f}", apply_demotions)
+    return out
+
+
+def detect_hotpath_latency_creep(
+    telemetry_dir: Path,
+    *,
+    max_p95_ms: float = 20.0,
+    apply_demotions: bool = False,
+) -> list[dict[str, Any]]:
+    data = _load_json(Path(telemetry_dir) / "EVOLVE_STAGE_REGISTRY.json")
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(_engines(data).items()):
+        if not isinstance(e, dict):
+            continue
+        raw_p95 = e.get("p95_ms", e.get("hotpath_p95_ms"))
+        if raw_p95 is None:
+            continue
+        try:
+            p95 = float(raw_p95)
+        except Exception:
+            continue
+        if p95 > max_p95_ms:
+            out.append(_finding(
+                "hotpath_latency_budget_creep",
+                "HIGH",
+                name,
+                f"p95_ms={p95:.2f} > {max_p95_ms:.2f}",
+            ))
+            _maybe_demote(Path(telemetry_dir), name, e.get("stage"), f"hotpath_latency_creep:{p95:.2f}ms", apply_demotions)
+    return out
+
+
+def _sha256_and_rows(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    rows = 0
+    with path.open("rb") as fh:
+        for line in fh:
+            h.update(line)
+            if line.strip():
+                rows += 1
+    return h.hexdigest(), rows
+
+
+def detect_stagnant_output_wheelspin(
+    telemetry_dir: Path,
+    *,
+    intake_dir: Path | None = None,
+    stale_h: float = 48.0,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    idir = Path(intake_dir) if intake_dir is not None else DEFAULT_INTAKE_DIR
+    now = float(now_ts) if now_ts is not None else time.time()
+    fp_path = td / "EVOLVE_ARTIFACT_FINGERPRINTS.json"
+    prev = _load_json(fp_path)
+    if not isinstance(prev, dict):
+        prev = {}
+    current: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    if idir.is_dir():
+        for p in sorted(idir.glob("*evolve*_dpo.jsonl")):
+            if p.name.endswith(".tmp") or "shadow_log" in p.name or "selftest" in p.name:
+                continue
+            try:
+                sha, rows = _sha256_and_rows(p)
+            except Exception:
+                continue
+            old = prev.get(p.name)
+            if isinstance(old, dict) and old.get("sha256") == sha and int(old.get("row_count", -1)) == rows:
+                first_seen = float(old.get("first_seen_ts", now))
+            else:
+                first_seen = now
+            current[p.name] = {"sha256": sha, "row_count": rows, "first_seen_ts": first_seen, "last_seen_ts": now}
+            age_h = (now - first_seen) / 3600.0
+            if age_h >= stale_h:
+                out.append(_finding(
+                    "stagnant_output_wheelspin",
+                    "MEDIUM",
+                    p.name,
+                    f"unchanged sha256+rows({rows}) for {age_h:.1f}h >= {stale_h}h",
+                ))
+    if current:
+        try:
+            _atomic_write_json(fp_path, current)
+        except Exception:
+            pass
+    return out
+
+
+def detect_static_seed_bench_plateaus(
+    telemetry_dir: Path,
+    *,
+    min_flat: int = 6,
+    min_epochs: int = 10,
+) -> list[dict[str, Any]]:
+    data = _load_json(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(_engines(data).items()):
+        if not isinstance(e, dict):
+            continue
+        try:
+            epochs = int(e.get("epochs", 0) or 0)
+            flat = int(e.get("flat_streak", 0) or 0)
+        except Exception:
+            continue
+        mode = str(e.get("mode", "")).upper()
+        if epochs >= min_epochs and (flat >= min_flat or mode in ("SATURATED_HOLD", "BACKOFF")):
+            out.append(_finding(
+                "static_seed_bench_plateau",
+                "HIGH",
+                name,
+                f"epochs={epochs} flat_streak={flat} mode={mode or 'UNKNOWN'}",
+            ))
+    return out
+
+
+def _normalize_error_sig(err: str) -> str:
+    s = re.sub(r"\d+", "#", err.strip().splitlines()[0] if err.strip() else "")
+    s = re.sub(r"\s+", " ", s)
+    return s[:60]
+
+
+def detect_universal_failure_clusters(
+    telemetry_dir: Path,
+    *,
+    min_count: int = 4,
+    min_share: float = 0.30,
+) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    out: list[dict[str, Any]] = []
+    if not td.is_dir():
+        return out
+    seen_files: set[Path] = set()
+    for pattern in ("*evolve*ledger*.jsonl", "*EVOLVE*LEDGER*.jsonl"):
+        for lp in sorted(td.glob(pattern)):
+            rp = lp.resolve()
+            if rp in seen_files:
+                continue
+            seen_files.add(rp)
+            try:
+                lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+            except Exception:
+                continue
+            sigs: Counter[str] = Counter()
+            total_errs = 0
+            for ln in lines:
+                if not ln.strip():
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                err = rec.get("error") or rec.get("error_msg") or ""
+                if isinstance(err, str) and err.strip():
+                    total_errs += 1
+                    sigs[_normalize_error_sig(err)] += 1
+            if total_errs < min_count:
+                continue
+            top_sig, top_cnt = sigs.most_common(1)[0]
+            share = top_cnt / total_errs
+            if top_cnt >= min_count and share >= min_share:
+                out.append(_finding(
+                    "universal_failure_cluster",
+                    "HIGH",
+                    lp.name,
+                    f"top_sig={top_sig!r} count={top_cnt}/{total_errs} ({share:.0%})",
+                ))
+    return out
+
+
+def detect_negative_marginal_ate(
+    telemetry_dir: Path,
+    *,
+    min_treat: int = 20,
+    min_ctrl: int = 10,
+    min_ate: float = -0.02,
+) -> list[dict[str, Any]]:
+    rp = Path(telemetry_dir) / "micode_first_receipts.jsonl"
+    if not rp.is_file():
+        return []
+    stats: dict[str, dict[str, int]] = {}
+    try:
+        lines = rp.read_text(encoding="utf-8", errors="ignore").splitlines()[-1000:]
+    except Exception:
+        return []
+    for ln in lines:
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get("local_resolved"), bool):
+            continue
+        holdout = rec.get("evolve_holdout")
+        if not isinstance(holdout, dict):
+            continue
+        ok = 1 if rec["local_resolved"] else 0
+        for eng, arm in holdout.items():
+            if arm not in ("treatment", "control"):
+                continue
+            st = stats.setdefault(str(eng), {"t_n": 0, "t_ok": 0, "c_n": 0, "c_ok": 0})
+            if arm == "treatment":
+                st["t_n"] += 1
+                st["t_ok"] += ok
+            else:
+                st["c_n"] += 1
+                st["c_ok"] += ok
+    out: list[dict[str, Any]] = []
+    for eng, st in sorted(stats.items()):
+        if st["t_n"] >= min_treat and st["c_n"] >= min_ctrl:
+            t_rate = st["t_ok"] / st["t_n"]
+            c_rate = st["c_ok"] / st["c_n"]
+            ate = t_rate - c_rate
+            if ate < min_ate:
+                out.append(_finding(
+                    "negative_marginal_ate",
+                    "HIGH",
+                    eng,
+                    f"ate={ate:+.4f} (treat={t_rate:.3f} n={st['t_n']}, ctrl={c_rate:.3f} n={st['c_n']})",
+                ))
+    return out
+
+
+def detect_governor_compute_roi_waste(
+    telemetry_dir: Path,
+    *,
+    min_epochs: int = 10,
+) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    gov = _engines(_load_json(td / "EVOLVE_GOVERNOR_STATE.json"))
+    reg = _engines(_load_json(td / "EVOLVE_STAGE_REGISTRY.json"))
+    out: list[dict[str, Any]] = []
+    for name, g in sorted(gov.items()):
+        if not isinstance(g, dict):
+            continue
+        try:
+            epochs = int(g.get("epochs", 0) or 0)
+        except Exception:
+            continue
+        if epochs < min_epochs:
+            continue
+        r = reg.get(name) if isinstance(reg.get(name), dict) else {}
+        stage = int(r.get("stage", 0) or 0)
+        consumed = int(r.get("consumed_total", 0) or 0)
+        if stage == 0 and consumed == 0:
+            out.append(_finding(
+                "governor_compute_roi_waste",
+                "LOW",
+                name,
+                f"recommend=ON_DEMAND_HIBERNATE epochs={epochs} stage=0 consumed=0",
+            ))
+    return out
+
+
+def run_chaos_golden_probe(*, max_latency_ms: float = 20.0) -> dict[str, Any]:
+    """Daily hermetic fault-injection + golden-case probe for live Evolve bridges."""
+    probes: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        corrupt = td / "corrupt.json"
+        corrupt.write_text("{broken json", encoding="utf-8")
+
+        # 1. CogEvolve bridge chaos + golden
+        try:
+            import cogevolve_live_bridge as cb
+            t0 = time.perf_counter()
+            chaos_pre = cb.run_metacog_diff_precheck("ok diff", kernel_path=corrupt)
+            chaos_pb = cb.lookup_cogevolve_repair_playbook("", playbooks_path=corrupt)
+            golden_pb = cb.lookup_cogevolve_repair_playbook("TypeError: takes 2 positional arguments", playbooks_path=corrupt)
+            ms = (time.perf_counter() - t0) * 1000.0
+            ok = (
+                chaos_pre.get("wrong_acc") == 0
+                and chaos_pb.get("wrong_acc") == 0
+                and golden_pb.get("matched") is True
+                and golden_pb.get("playbook_id") == "pb_arity_type"
+                and ms <= max_latency_ms
+            )
+            probes.append({"bridge": "CogEvolve", "ok": ok, "latency_ms": round(ms, 3), "wrong_acc": 0})
+        except Exception as exc:
+            probes.append({"bridge": "CogEvolve", "ok": False, "error": str(exc)[:120], "wrong_acc": 0})
+
+        # 2. evolve_stage_gate fail-open chaos + golden
+        try:
+            import evolve_stage_gate as esg
+            t0 = time.perf_counter()
+            chaos_reg = esg.load_stage_registry(corrupt)
+            esg.bootstrap_registry_from_telemetry(td, now_ts=1000.0)
+            golden_stage = esg.get_engine_stage("ArchEvolve", registry_path=td / "EVOLVE_STAGE_REGISTRY.json")
+            ms = (time.perf_counter() - t0) * 1000.0
+            ok = (
+                chaos_reg.get("engines") == {}
+                and chaos_reg.get("wrong_acc") == 0
+                and golden_stage == 4
+                and ms <= max(max_latency_ms, 50.0)
+            )
+            probes.append({"bridge": "EvolveStageGate", "ok": ok, "latency_ms": round(ms, 3), "wrong_acc": 0})
+        except Exception as exc:
+            probes.append({"bridge": "EvolveStageGate", "ok": False, "error": str(exc)[:120], "wrong_acc": 0})
+
+    passed = sum(1 for p in probes if p.get("ok") is True)
+    return {
+        "ok": passed == len(probes) and len(probes) > 0,
+        "probes": probes,
+        "passed": passed,
+        "total": len(probes),
+        "wrong_acc": 0,
+    }
+
+
+def run_all_proactive_sentinels(
+    telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
+    *,
+    intake_dir: Path | None = None,
+    apply_demotions: bool = False,
+    report_path: Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    td = Path(telemetry_dir)
+    findings: list[dict[str, Any]] = []
+    findings += detect_fail_open_silent_crashes(td, apply_demotions=apply_demotions)
+    findings += detect_hotpath_latency_creep(td, apply_demotions=apply_demotions)
+    findings += detect_stagnant_output_wheelspin(td, intake_dir=intake_dir, now_ts=now_ts)
+    findings += detect_static_seed_bench_plateaus(td)
+    findings += detect_universal_failure_clusters(td)
+    findings += detect_negative_marginal_ate(td)
+    findings += detect_governor_compute_roi_waste(td)
+    chaos = run_chaos_golden_probe()
+    if not chaos.get("ok"):
+        findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
+    report = {
+        "schema": SCHEMA,
+        "ok": True,
+        "generated_ts": float(now_ts) if now_ts is not None else time.time(),
+        "telemetry_dir": str(td),
+        "findings": findings,
+        "findings_count": len(findings),
+        "chaos_golden": chaos,
+        "wrong_acc": 0,
+    }
+    if report_path is not None:
+        try:
+            _atomic_write_json(Path(report_path), report)
+        except Exception:
+            pass
+    return report
+
+
+def _self_test() -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        idir = td / "intake"
+        idir.mkdir()
+        import evolve_stage_gate as esg
+
+        # Setup registry + governor
+        esg.bootstrap_registry_from_telemetry(td, now_ts=1000.0)
+        reg_p = td / "EVOLVE_STAGE_REGISTRY.json"
+        reg = json.loads(reg_p.read_text(encoding="utf-8"))
+        # 1. Fail-open silent crash (CogEvolve: 2/10 = 20% > 5%) + clean (ArchEvolve: 0/10)
+        reg["engines"]["CogEvolve"].update({"consumed_total": 10, "error_total": 2, "p95_ms": 2.0})
+        # 2. Hotpath latency creep (MoMEvolve: p95_ms=35.0 > 20.0)
+        reg["engines"]["MoMEvolve"].update({"consumed_total": 10, "error_total": 0, "p95_ms": 35.0})
+        reg["engines"]["ArchEvolve"].update({"consumed_total": 10, "error_total": 0, "p95_ms": 1.5})
+        reg_p.write_text(json.dumps(reg), encoding="utf-8")
+
+        f1 = detect_fail_open_silent_crashes(td, apply_demotions=True)
+        assert len(f1) == 1 and f1[0]["target"] == "CogEvolve" and f1[0]["root_cause"] == "fail_open_silent_crash", f1
+        assert esg.get_engine_stage("CogEvolve", registry_path=reg_p) == 2
+
+        f2 = detect_hotpath_latency_creep(td, apply_demotions=True)
+        assert len(f2) == 1 and f2[0]["target"] == "MoMEvolve" and f2[0]["root_cause"] == "hotpath_latency_budget_creep", f2
+        assert esg.get_engine_stage("MoMEvolve", registry_path=reg_p) == 2
+
+        # 3. Stagnant output wheelspin: first seen at t=1000, still identical at t=1000+50h
+        dpo_f = idir / "memevolve_epistemic_dpo.jsonl"
+        dpo_f.write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n', encoding="utf-8")
+        assert detect_stagnant_output_wheelspin(td, intake_dir=idir, stale_h=48.0, now_ts=1000.0) == []
+        f3 = detect_stagnant_output_wheelspin(td, intake_dir=idir, stale_h=48.0, now_ts=1000.0 + 50 * 3600.0)
+        assert len(f3) == 1 and f3[0]["root_cause"] == "stagnant_output_wheelspin", f3
+
+        # 4. Static seed bench plateau + 7. Governor compute ROI waste
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+            "engines": {
+                "MemEvolve": {"epochs": 31, "flat_streak": 2, "mode": "BACKOFF"},
+                "WorldEvolve": {"epochs": 12, "flat_streak": 7, "mode": "SATURATED_HOLD"},
+                "ArchEvolve": {"epochs": 32, "flat_streak": 0, "mode": "ACTIVE"},
+            }
+        }), encoding="utf-8")
+        f4 = detect_static_seed_bench_plateaus(td)
+        assert {f["target"] for f in f4} == {"MemEvolve", "WorldEvolve"}, f4
+        f7 = detect_governor_compute_roi_waste(td)
+        assert len(f7) == 1 and f7[0]["target"] == "WorldEvolve" and f7[0]["root_cause"] == "governor_compute_roi_waste", f7
+
+        # 5. Universal failure cluster
+        (td / "strat_evolve_ledger.jsonl").write_text(
+            "\n".join(json.dumps({"error": f"RuntimeError: shape mismatch dim {i} vs 64"}) for i in range(5))
+            + "\n" + json.dumps({"error": "KeyError: foo"}) + "\n",
+            encoding="utf-8",
+        )
+        f5 = detect_universal_failure_clusters(td)
+        assert len(f5) == 1 and f5[0]["root_cause"] == "universal_failure_cluster", f5
+
+        # 6. Negative marginal ATE
+        rec_rows = []
+        for i in range(25):
+            rec_rows.append(json.dumps({"local_resolved": i < 10, "evolve_holdout": {"BadEngine": "treatment", "GoodEngine": "treatment"}}))
+        for i in range(15):
+            rec_rows.append(json.dumps({"local_resolved": i < 12, "evolve_holdout": {"BadEngine": "control"}}))
+            rec_rows.append(json.dumps({"local_resolved": i < 3, "evolve_holdout": {"GoodEngine": "control"}}))
+        (td / "micode_first_receipts.jsonl").write_text("\n".join(rec_rows) + "\n", encoding="utf-8")
+        f6 = detect_negative_marginal_ate(td)
+        assert len(f6) == 1 and f6[0]["target"] == "BadEngine" and f6[0]["root_cause"] == "negative_marginal_ate", f6
+
+        # 8. Chaos/Golden probe + aggregate runner
+        rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
+        assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
+        assert (td / "rep.json").is_file()
+        assert rep["findings_count"] >= 7, rep
+    return {"schema": SCHEMA, "self_test": "PASS", "probes": rep["chaos_golden"]["total"], "wrong_acc": 0}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Proactive Evolve Lifecycle Sentinels + Chaos/Golden Probe")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--apply-demotions", action="store_true")
+    ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
+    ap.add_argument("--report-path", type=Path, default=DEFAULT_REPORT_PATH)
+    args = ap.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(_self_test(), sort_keys=True))
+        return 0
+    if args.run_live:
+        rep = run_all_proactive_sentinels(
+            telemetry_dir=args.telemetry_dir,
+            apply_demotions=args.apply_demotions,
+            report_path=args.report_path,
+        )
+        print(json.dumps({"ok": rep["ok"], "findings_count": rep["findings_count"], "chaos_ok": rep["chaos_golden"]["ok"], "wrong_acc": 0}))
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
