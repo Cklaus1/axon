@@ -225,6 +225,7 @@ def stage_v53_frontier_mom_transplant(
             "gate": (gq, gs, torch.tensor(gg, dtype=torch.float32)),
             "up": (uq, us, torch.tensor(ug, dtype=torch.float32)),
             "down": (dq, ds, torch.tensor(dg, dtype=torch.float32)),
+            "f32": {"gate": wg, "up": wu, "down": wd},
             "router": donor_router[d_idx],
         })
 
@@ -287,11 +288,10 @@ def stage_v53_frontier_mom_transplant(
                     skey = f"{pref}.{proj}_proj.weight_scale"
                     s2key = f"{pref}.{proj}_proj.weight_scale_2"
                     if skey in tensors and s2key in tensors:
-                        q = frobenius_norm_match(
-                            q, tensors[wkey], tensors[skey], tensors[s2key], gain=gain
+                        matched = frobenius_norm_match(
+                            donor["f32"][proj], tensors[wkey], tensors[skey], tensors[s2key], gain=gain
                         )
-                        qf, s2, g3 = quantize_nvfp4_block16(q)
-                        q, sc, gl = qf, s2, g3
+                        q, sc, gl = quantize_nvfp4_block16(matched)
                     tensors[wkey] = q.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale"] = sc.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale_2"] = torch.tensor(float(gl), dtype=torch.float32)
