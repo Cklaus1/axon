@@ -1800,6 +1800,32 @@ def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry
     }
 
 
+CADENCE_FLOOR_STEADY = 5.0
+SINGLETON_MIN_CONFIDENCE = 0.5
+
+
+def _member_confidence(member: dict[str, Any]) -> float:
+    for key in ("confidence", "quality"):
+        if isinstance(member.get(key), (int, float)):
+            return float(member[key])
+    if isinstance(member.get("score"), (int, float)):
+        return max(0.0, min(1.0, float(member["score"]) / 100.0))
+    return 1.0
+
+
+def prune_singleton_niches(niches: dict[str, list[dict[str, Any]]], min_confidence: float = SINGLETON_MIN_CONFIDENCE) -> dict[str, list[dict[str, Any]]]:
+    """Drop size-1 niches below confidence threshold; never prune the last niche."""
+    if len(niches) <= 1:
+        return niches
+    kept = {k: v for k, v in niches.items() if not (len(v) == 1 and _member_confidence(v[0]) < min_confidence)}
+    return kept if kept else niches
+
+
+def steady_cadence_floor(cadence: float, max_cadence: float) -> float:
+    """STEADY-only floor: max(cadence, CADENCE_FLOOR_STEADY), never above max_cadence."""
+    return max(cadence, min(CADENCE_FLOOR_STEADY, max_cadence))
+
+
 def run_momevolve(
     registry_db: Path,
     *,
@@ -1828,6 +1854,7 @@ def run_momevolve(
     governor_mode = "STATIC"
     effective_budget_s = float(challenger_budget_s)
     effective_spawn = int(spawn_challengers)
+    effective_cadence_s = effective_budget_s / max(1, effective_spawn) if effective_spawn > 0 else effective_budget_s
     if use_governor_budget and governor_state_json is not None:
         gdata = _safe_json(Path(governor_state_json))
         mst = (gdata.get("engines") or {}).get("MoMEvolve") if isinstance(gdata.get("engines"), dict) else None
@@ -1837,6 +1864,10 @@ def run_momevolve(
             effective_budget_s = round(effective_budget_s * bmult, 2)
             if governor_mode == "FRONTIER_MUTATE" and effective_spawn > 0:
                 effective_spawn += 1
+            cadence = effective_budget_s / max(1, effective_spawn) if effective_spawn > 0 else effective_budget_s
+            if governor_mode == "STEADY":
+                cadence = steady_cadence_floor(cadence, effective_budget_s)
+            effective_cadence_s = cadence
 
     def _evaluate_once() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         cands = load_fleet_candidates(
@@ -1849,6 +1880,7 @@ def run_momevolve(
         for c in cands:
             base_niches.setdefault(c["base_niche"], []).append(c)
         final_niches, lineage = phylogenetic_self_split(base_niches)
+        final_niches = prune_singleton_niches(final_niches)
         leagues: dict[str, dict[str, Any]] = {}
         for nname, members in sorted(final_niches.items()):
             pf = pareto_frontier(members)
@@ -1962,6 +1994,7 @@ def run_momevolve(
         "pareto_hypervolume": pareto_hv,
         "governor_mode": governor_mode,
         "effective_budget_s": effective_budget_s,
+        "effective_cadence_s": round(effective_cadence_s, 4),
         "phylogenetic_splits": lineage,
         "challengers_queued": len(queue),
         "top_challengers": queue[:8],
