@@ -792,7 +792,7 @@ def sync_adapter_to_secondary_lane(adapter_name: str, lora_path: str, secondary_
 def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8, protected: set[str] | None = None) -> dict[str, Any]:
     """Fail-soft slot guard: evict 1 non-protected adapter if GPU 0 is at max_adapters."""
     import urllib.request
-    prot = {"Qwen4-35B-A3B", "cyber-ipi-defense-lora", "qwen4-35b-v52-dual-anchor-lora"}
+    prot = {"Qwen4-35B-A3B", "cyber-ipi-defense-lora", "qwen4-35b-v52-dual-anchor-lora", "qwen4-35b-axon-math-lora-v1", "qwen4-35b-v53-nullspace-graft-lora"}
     if protected:
         prot |= set(protected)
     try:
@@ -813,8 +813,8 @@ def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8, protected:
         if len(adapters) < max_slots:
             return {"evicted": None, "slots_before": len(adapters)}
         victim = None
-        if "qwen4-35b-axon-math-lora-v1" in adapters and "qwen4-35b-axon-math-lora-v1" not in prot:
-            victim = "qwen4-35b-axon-math-lora-v1"
+        if "qwen4-35b-v51-mom-unified-superlora" in adapters and "qwen4-35b-v51-mom-unified-superlora" not in prot:
+            victim = "qwen4-35b-v51-mom-unified-superlora"
         else:
             canaries = sorted(a for a in adapters if a.endswith("-canary") and a not in prot)
             if canaries:

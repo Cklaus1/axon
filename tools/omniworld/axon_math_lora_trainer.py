@@ -102,6 +102,42 @@ def query_gpu0_free_mib() -> int | None:
         return None
 
 
+
+def _select_gpu0_eviction_victim(
+    adapters: list[str],
+    target_name: str,
+    max_slots: int = 8,
+) -> str | None:
+    """Pure helper: return a safe victim adapter to evict on GPU0 if at capacity, else None."""
+    if len(adapters) < max_slots:
+        return None
+    protected = {
+        "Qwen4-35B-A3B",
+        "cyber-ipi-defense-lora",
+        "qwen4-35b-v52-dual-anchor-lora",
+        "qwen4-35b-v53-nullspace-graft-lora",
+        "qwen4-35b-v5-review-critic-lora",
+        "qwen4-35b-a3b-loopgate-council-dpo-v1",
+        target_name,
+    }
+    canary = [a for a in adapters if a.endswith("-canary") and a not in protected]
+    if canary:
+        return sorted(canary)[0]
+    if "qwen4-35b-v51-mom-unified-superlora" in adapters and "qwen4-35b-v51-mom-unified-superlora" not in protected:
+        return "qwen4-35b-v51-mom-unified-superlora"
+    cf = sorted(
+        a for a in adapters
+        if a.startswith("cyber-finder-v")
+        and "v83b" not in a and "ipi-defense" not in a
+        and a not in protected
+    )
+    if cf:
+        return cf[0]
+    if "qwen4-35b-v5-rust-simpleqa-lora" in adapters and "qwen4-35b-v5-rust-simpleqa-lora" not in protected:
+        return "qwen4-35b-v5-rust-simpleqa-lora"
+    return None
+
+
 def hotload_math_lora_on_gpu0(
     *,
     port: int = GPU0_CERED_PORT,
@@ -117,6 +153,32 @@ def hotload_math_lora_on_gpu0(
     import urllib.error
     import urllib.request
 
+    base = f"http://127.0.0.1:{GPU0_CERED_PORT}"
+    evicted_name: str | None = None
+    try:
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        loaded = [str(m.get("id", "")) for m in data.get("data", []) if isinstance(m, dict) and str(m.get("id", ""))]
+        if lora_name in loaded:
+            req_u = urllib.request.Request(
+                f"{base}/v1/unload_lora_adapter",
+                data=json.dumps({"lora_name": lora_name}).encode("utf-8"),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            urllib.request.urlopen(req_u, timeout=15)
+            evicted_name = None
+        else:
+            victim = _select_gpu0_eviction_victim(loaded, lora_name)
+            if victim:
+                req_u = urllib.request.Request(
+                    f"{base}/v1/unload_lora_adapter",
+                    data=json.dumps({"lora_name": victim}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                urllib.request.urlopen(req_u, timeout=15)
+                evicted_name = victim
+    except Exception:
+        pass
     url = f"http://127.0.0.1:{GPU0_CERED_PORT}/v1/load_lora_adapter"
     payload = json.dumps({"lora_name": lora_name, "lora_path": str(lora_path)}).encode("utf-8")
     req = urllib.request.Request(
@@ -128,7 +190,10 @@ def hotload_math_lora_on_gpu0(
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = resp.read().decode("utf-8", errors="ignore")
-            return {"ok": 200 <= resp.status < 300, "http_status": resp.status, "lora_name": lora_name, "body": body[:300]}
+            return {"ok": 200 <= resp.status < 300, "http_status": resp.status, "lora_name": lora_name, "evicted": evicted_name, "body": body[:300]}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:200] if hasattr(exc, "read") else ""
+        return {"ok": False, "status": "hotload_http_error", "lora_name": lora_name, "error": f"{str(exc)[:200]} {err_body[:200]}".strip()}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return {"ok": False, "status": "hotload_http_error", "lora_name": lora_name, "error": str(exc)[:240]}
 
@@ -1169,6 +1234,16 @@ def run_math_lora_pipeline(
 
 
 def self_test() -> int:
+    # Eviction victim helper
+    assert _select_gpu0_eviction_victim(["a", "b"], "c", max_slots=3) is None
+    assert _select_gpu0_eviction_victim(["Qwen4-35B-A3B", "qwen4-35b-v53-nullspace-graft-lora", "qwen4-35b-axon-math-lora-v1"], "qwen4-35b-axon-math-lora-v1", max_slots=3) is None
+    assert _select_gpu0_eviction_victim(
+        ["Qwen4-35B-A3B", "qwen4-35b-v51-mom-unified-superlora", "canary-1"], "target", max_slots=2
+    ) == "qwen4-35b-v51-mom-unified-superlora"
+    assert _select_gpu0_eviction_victim(
+        ["Qwen4-35B-A3B", "cyber-finder-v12b"], "target", max_slots=2
+    ) == "cyber-finder-v12b"
+
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         sft_src = root / "sft_in.jsonl"
