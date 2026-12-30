@@ -65,6 +65,16 @@ FORBIDDEN_CMD_TOKENS = (
 ALLOWED_ENV_KEYS = {"CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "PYTHONPATH"}
 SENTINELS_TARGET_FILE = "tools/forge_inkling_eval/evolve_proactive_sentinels.py"
 SENTINELS_VERIFY_CMD = "CUDA_VISIBLE_DEVICES='' python3 tools/forge_inkling_eval/evolve_proactive_sentinels.py --self-test"
+SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+
+
+def _extract_severity(row: dict[str, Any]) -> str:
+    opt = row.get("option") if isinstance(row.get("option"), dict) else {}
+    ps = row.get("proactive_sentinel") if isinstance(row.get("proactive_sentinel"), dict) else {}
+    for cand in (row.get("severity"), opt.get("severity"), ps.get("severity")):
+        if isinstance(cand, str) and cand.strip().upper() in SEVERITY_ORDER:
+            return cand.strip().upper()
+    return "MEDIUM"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -229,7 +239,7 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
             "risk": "pure read-only telemetry sentinel",
             "root_cause": rc,
             "detector_rule": rule[:240],
-            "severity": sev if sev in ("HIGH", "MEDIUM", "LOW") else "MEDIUM",
+            "severity": sev if sev in SEVERITY_ORDER else "MEDIUM",
             "groundedness": float(g),
             "ts": float(row.get("ts") or 0.0),
         }
@@ -255,6 +265,7 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
         "verify_cmd": verify_cmd,
         "strength": str(opt.get("strength") or "")[:240],
         "risk": str(opt.get("risk") or "")[:240],
+        "severity": _extract_severity(row),
         "groundedness": float(g),
         "ts": float(row.get("ts") or 0.0),
     }
@@ -267,6 +278,9 @@ def _seen_fingerprints(receipts_path: Path) -> set[str]:
         fp = r.get("fingerprint")
         if isinstance(fp, str) and fp:
             fps.add(fp)
+        for cfp in r.get("coalesced_fingerprints") or []:
+            if isinstance(cfp, str) and cfp:
+                fps.add(cfp)
     return fps
 
 
@@ -276,24 +290,73 @@ def select_pending_work_orders(
     *,
     repo_dir: Path = DEFAULT_REPO_DIR,
     max_items: int = 2,
+    min_severity: str = "LOW",
 ) -> list[dict[str, Any]]:
     if not isinstance(max_items, int) or max_items <= 0:
         return []
+    min_rank = SEVERITY_ORDER.get(str(min_severity or "LOW").upper(), 1)
     done = _seen_fingerprints(Path(receipts_path))
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for row in reversed(_read_jsonl(Path(queue_path))):
-        if len(out) >= max_items:
-            break
         fp = work_order_fingerprint(row)
         if not fp or fp in done or fp in seen:
             continue
         ok, _reason, spec = validate_work_order(row, repo_dir=Path(repo_dir))
         if not ok:
             continue
+        if SEVERITY_ORDER.get(spec.get("severity", "MEDIUM"), 2) < min_rank:
+            continue
         seen.add(fp)
         out.append(spec)
-    return out
+    out.sort(key=lambda s: (SEVERITY_ORDER.get(s.get("severity", "MEDIUM"), 2), float(s.get("ts") or 0.0)), reverse=True)
+    return out[:max_items]
+
+
+def coalesce_work_orders_by_file(
+    specs: list[dict[str, Any]],
+    *,
+    max_fix_per_file: int = 2,
+    max_sentinel_per_file: int = 3,
+    max_batches: int = 4,
+) -> list[dict[str, Any]]:
+    """Group validated pending work orders by (target_file, kind), max 1 batch per target_file per wave."""
+    if not specs or max_batches <= 0:
+        return []
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    file_used: set[str] = set()
+    order: list[tuple[str, str]] = []
+    for sp in specs:
+        tf = str(sp.get("target_file") or "")
+        kind = str(sp.get("kind") or "fix_option")
+        key = (tf, kind)
+        if key not in grouped:
+            if tf in file_used or len(order) >= max_batches:
+                continue
+            file_used.add(tf)
+            grouped[key] = []
+            order.append(key)
+        cap = max_sentinel_per_file if kind == "proactive_sentinel" else max_fix_per_file
+        if len(grouped[key]) < cap:
+            grouped[key].append(sp)
+    batches: list[dict[str, Any]] = []
+    for key in order:
+        items = grouped[key]
+        if len(items) == 1:
+            one = dict(items[0])
+            one["coalesced_specs"] = [items[0]]
+            one["coalesced_fingerprints"] = [items[0]["fingerprint"]]
+            batches.append(one)
+            continue
+        lead = dict(items[0])
+        lead["coalesced_specs"] = list(items)
+        lead["coalesced_fingerprints"] = [it["fingerprint"] for it in items]
+        lead["title"] = f"coalesced({len(items)}): " + " + ".join(str(it.get("title") or "")[:45] for it in items)
+        lead["strength"] = " | ".join(str(it.get("strength") or "")[:120] for it in items)
+        if lead.get("kind") == "proactive_sentinel":
+            lead["detector_rule"] = " | ".join(f"{it.get('root_cause')}: {it.get('detector_rule')}" for it in items)
+        batches.append(lead)
+    return batches
 
 
 def _run_verify_cmd(verify_cmd: str, *, cwd: Path, timeout_s: int = 120) -> tuple[bool, str]:
@@ -328,20 +391,43 @@ def _run_verify_cmd(verify_cmd: str, *, cwd: Path, timeout_s: int = 120) -> tupl
 
 def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int = 200) -> dict[str, Any]:
     runner_script = Path(__file__).resolve().parent / "micode_first_runner.py"
+    c_items = spec.get("coalesced_specs") if isinstance(spec.get("coalesced_specs"), list) else []
     if spec.get("kind") == "proactive_sentinel":
-        rc = spec.get("root_cause", "custom_sentinel")
-        prompt = (
-            f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
-            f"Add a pure-stdlib read-only proactive sentinel function detect_{rc}(telemetry_dir: Path) -> list[dict[str, Any]] "
-            f"emitting _finding({rc!r}, {spec.get('severity', 'MEDIUM')!r}, target, detail) implementing rule: {spec.get('detector_rule', '')}. "
-            f"Call it inside run_all_proactive_sentinels() and add a hermetic assertion in _self_test() inside TemporaryDirectory."
-        )
+        if len(c_items) > 1:
+            bullets = "; ".join(
+                f"{i + 1}) detect_{it.get('root_cause')}(telemetry_dir) ({it.get('severity', 'MEDIUM')}): {it.get('detector_rule', '')}"
+                for i, it in enumerate(c_items)
+            )
+            prompt = (
+                f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+                f"Add {len(c_items)} pure-stdlib read-only proactive sentinels: {bullets}. "
+                f"Wire all of them into run_all_proactive_sentinels() and add hermetic assertions in _self_test() inside TemporaryDirectory."
+            )
+        else:
+            rc = spec.get("root_cause", "custom_sentinel")
+            prompt = (
+                f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+                f"Add a pure-stdlib read-only proactive sentinel function detect_{rc}(telemetry_dir: Path) -> list[dict[str, Any]] "
+                f"emitting _finding({rc!r}, {spec.get('severity', 'MEDIUM')!r}, target, detail) implementing rule: {spec.get('detector_rule', '')}. "
+                f"Call it inside run_all_proactive_sentinels() and add a hermetic assertion in _self_test() inside TemporaryDirectory."
+            )
     else:
-        prompt = (
-            f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
-            f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
-            f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
-        )
+        if len(c_items) > 1:
+            bullets = "; ".join(
+                f"{i + 1}) [{it.get('engine')}] {it.get('title')}: {it.get('strength', '')}"
+                for i, it in enumerate(c_items)
+            )
+            prompt = (
+                f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+                f"Implement these {len(c_items)} coalesced strategic auto_safe improvements cleanly: {bullets}. "
+                f"Keep changes minimal, CPU-only, and pass verification."
+            )
+        else:
+            prompt = (
+                f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+                f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
+                f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
+            )
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
     cmd = [
@@ -518,23 +604,29 @@ def run_executor_cycle(
     receipts_path: Path = DEFAULT_RECEIPTS_PATH,
     repo_dir: Path = DEFAULT_REPO_DIR,
     max_per_cycle: int = 2,
+    min_severity: str = "MEDIUM",
+    coalesce: bool = True,
     dry_run: bool = False,
     apply_to_main: bool = True,
     commit: bool = False,
     timeout_s: int = 200,
     runner_fn: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    selected = select_pending_work_orders(
+    raw_selected = select_pending_work_orders(
         Path(queue_path),
         Path(receipts_path),
         repo_dir=Path(repo_dir),
-        max_items=max_per_cycle,
+        max_items=max_per_cycle * 3 if coalesce else max_per_cycle,
+        min_severity=min_severity,
     )
+    selected = coalesce_work_orders_by_file(raw_selected, max_batches=max_per_cycle) if coalesce else raw_selected[:max_per_cycle]
     if dry_run:
         return {
             "schema": SCHEMA,
             "ok": True,
             "dry_run": True,
+            "min_severity": min_severity,
+            "coalesce": coalesce,
             "selected_count": len(selected),
             "selected": selected,
             "executed": 0,
@@ -560,7 +652,9 @@ def run_executor_cycle(
             "wrong_acc": 0,
         }
     results: list[dict[str, Any]] = []
+    ok_statuses = {"committed", "applied_verified", "shadow_verified"}
     for spec in selected:
+        c_specs = spec.get("coalesced_specs") if isinstance(spec.get("coalesced_specs"), list) else [spec]
         rec = execute_work_order_in_worktree(
             spec,
             repo_dir=Path(repo_dir),
@@ -569,6 +663,28 @@ def run_executor_cycle(
             commit=commit,
             timeout_s=timeout_s,
         )
+        if len(c_specs) > 1 and rec.get("status") in ok_statuses:
+            rec["coalesced_fingerprints"] = [s["fingerprint"] for s in c_specs]
+            _append_jsonl(Path(receipts_path), rec)
+            results.append(rec)
+            continue
+        if len(c_specs) > 1 and rec.get("status") in {"runner_not_approved", "apply_failed", "main_verify_failed_reverted", "empty_diff"}:
+            # Automatic single-order fallback so coalescing never lowers solve rate
+            first_spec = dict(c_specs[0])
+            first_spec["coalesced_specs"] = [c_specs[0]]
+            first_spec["coalesced_fingerprints"] = [c_specs[0]["fingerprint"]]
+            fb = execute_work_order_in_worktree(
+                first_spec,
+                repo_dir=Path(repo_dir),
+                runner_fn=runner_fn,
+                apply_to_main=apply_to_main,
+                commit=commit,
+                timeout_s=timeout_s,
+            )
+            fb["fallback_from_coalesced"] = True
+            _append_jsonl(Path(receipts_path), fb)
+            results.append(fb)
+            continue
         _append_jsonl(Path(receipts_path), rec)
         results.append(rec)
     return {
@@ -702,6 +818,39 @@ def _self_test() -> int:
         )
         assert res2["ok"] and res2["selected_count"] == 0 and res2["results"][0]["status"] == "noop_no_eligible_orders", res2
         assert len(_read_jsonl(rpath)) == 2
+
+        # Option A + D: Severity ranking (CRITICAL > HIGH > MEDIUM), min_severity filtering, coalescing + single-order fallback
+        q2 = tel / "q2.jsonl"
+        r2 = tel / "r2.jsonl"
+        _append_jsonl(q2, {**good_row, "severity": "MEDIUM", "option": {**good_row["option"], "title": "med_fix"}})
+        _append_jsonl(q2, {**good_row, "severity": "CRITICAL", "option": {**good_row["option"], "title": "crit_fix"}})
+        _append_jsonl(q2, {**good_row, "severity": "HIGH", "option": {**good_row["option"], "title": "high_fix"}})
+        ranked = select_pending_work_orders(q2, r2, repo_dir=repo, max_items=10, min_severity="HIGH")
+        assert [s["severity"] for s in ranked] == ["CRITICAL", "HIGH"], ranked
+        batches = coalesce_work_orders_by_file(ranked, max_fix_per_file=2, max_batches=2)
+        assert len(batches) == 1 and len(batches[0]["coalesced_specs"]) == 2, batches
+
+        # Fallback test: reject coalesced (len > 1), approve individual fallback
+        def _fallback_runner(sp: dict[str, Any], wt: Path) -> dict[str, Any]:
+            if len(sp.get("coalesced_specs") or []) > 1:
+                return {"ok": False, "local_resolved": False, "review_verdict": "CHANGES_REQUESTED"}
+            tp = wt / sp["target_file"]
+            tp.write_text(tp.read_text(encoding="utf-8").replace("VALUE = 2", "VALUE = 3"), encoding="utf-8")
+            return {"ok": True, "local_resolved": True, "review_verdict": "APPROVE"}
+
+        fb_res = run_executor_cycle(
+            queue_path=q2,
+            receipts_path=r2,
+            repo_dir=repo,
+            max_per_cycle=2,
+            min_severity="HIGH",
+            coalesce=True,
+            apply_to_main=True,
+            commit=True,
+            runner_fn=_fallback_runner,
+        )
+        assert fb_res["ok"] and fb_res["executed"] == 1 and fb_res["results"][0].get("fallback_from_coalesced") is True and fb_res["results"][0]["status"] == "committed", fb_res
+        assert "VALUE = 3" in demo.read_text(encoding="utf-8")
     print('{"wrong_acc": 0} work_order_executor self-test: PASS')
     return 0
 
@@ -712,6 +861,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-per-cycle", type=int, default=2)
+    ap.add_argument("--min-severity", choices=("CRITICAL", "HIGH", "MEDIUM", "LOW"), default="MEDIUM")
+    ap.add_argument("--no-coalesce", action="store_true")
     ap.add_argument("--commit", action="store_true")
     ap.add_argument("--queue-path", type=Path, default=DEFAULT_QUEUE_PATH)
     ap.add_argument("--receipts-path", type=Path, default=DEFAULT_RECEIPTS_PATH)
@@ -725,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
             receipts_path=args.receipts_path,
             repo_dir=args.repo_dir,
             max_per_cycle=args.max_per_cycle,
+            min_severity=args.min_severity,
+            coalesce=not args.no_coalesce,
             dry_run=args.dry_run,
             apply_to_main=True,
             commit=args.commit,
