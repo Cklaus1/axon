@@ -27,7 +27,30 @@ for _p in (str(REPO_ROOT), str(REPO_ROOT / "tools" / "forge_inkling_eval")):
         sys.path.insert(0, _p)
 
 from axon_module_composer import ModuleRegistry  # noqa: E402
-from tools.cerestrat.contracts import Environment, Step  # noqa: E402
+try:
+    from tools.cerestrat.contracts import Environment, Step  # noqa: E402
+except ModuleNotFoundError:  # tools.cerestrat absent in this checkout: local contract shim
+    from typing import Protocol, runtime_checkable
+
+    class Step:  # type: ignore[no-redef]
+        def __init__(self, observation: Any = None, rewards: Any = None,
+                     terminated: bool = False, truncated: bool = False,
+                     info: Any = None) -> None:
+            self.observation = observation
+            self.rewards = dict(rewards) if rewards else {}
+            self.terminated = terminated
+            self.truncated = truncated
+            self.info = dict(info) if info else {}
+
+    @runtime_checkable
+    class Environment(Protocol):  # type: ignore[no-redef]
+        def reset(self, seed: int = 0, scenario: Any = None) -> Any: ...
+        def observe(self, agent_id: str) -> Any: ...
+        def legal_actions(self, agent_id: str) -> List[Any]: ...
+        def step(self, actions: Dict[str, Any]) -> Step: ...
+        def snapshot(self) -> bytes: ...
+        def restore(self, snapshot: bytes) -> None: ...
+        def close(self) -> None: ...
 
 AGENTS = ("proposer", "partner_a", "partner_b")
 MAX_STEPS = 6
@@ -86,10 +109,11 @@ def _alloc_offer(action: int) -> Tuple[Tuple[int, int, int], Tuple[int, int, int
 class MultiIssueBargainingEnv:
     """3-agent, 3-issue, 4-units-per-issue bargaining. Private types/batna never in proposer obs."""
 
-    def __init__(self, partner_mode: str = "truthful") -> None:
+    def __init__(self, partner_mode: str = "truthful", deception_depth: int = 2) -> None:
         if partner_mode not in ("truthful", "deceptive"):
             raise ValueError(partner_mode)
         self.partner_mode = partner_mode
+        self.deception_depth = max(1, min(5, int(deception_depth)))
         self._rng = random.Random(0)
         self._seed = 0
         self._step_idx = 0
@@ -335,15 +359,50 @@ def _run_episode(env: MultiIssueBargainingEnv, policy: str, seed: int, partner_m
     return surplus, welfare, belief_correct
 
 
-def run_tom_negotiation_bench(seed: int = 0) -> Dict[str, Any]:
+def _difficulty_scale(epoch: int, score: float) -> Dict[str, int]:
+    """Deterministic, capped difficulty scaling above the 0.95 ceiling.
+
+    Below the ceiling the baseline is returned unchanged. At/above it,
+    bluff episodes double, deception depth and VCG agent/market counts
+    step up by one, each capped (depth 5, agents 8, markets 4).
+    """
+    baseline = {"bluff_episodes": 15, "deception_depth": 2, "vcg_agents": 5, "vcg_markets": 3}
+    if score < 0.95:
+        return dict(baseline)
+    return {
+        "bluff_episodes": baseline["bluff_episodes"] * 2,
+        "deception_depth": min(5, baseline["deception_depth"] + 1),
+        "vcg_agents": min(8, baseline["vcg_agents"] + 1),
+        "vcg_markets": min(4, baseline["vcg_markets"] + 1),
+    }
+
+
+class NegotiateEvolve:
+    """Live evolve loop: scales ToM/VCG difficulty when the rolling score saturates."""
+
+    def run(self, epoch: int = 0, score: float = 0.0) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        scaled = _difficulty_scale(epoch, score)
+        bench = run_tom_negotiation_bench(
+            seed=epoch,
+            bluff_episodes=scaled["bluff_episodes"],
+            deception_depth=scaled["deception_depth"],
+        )
+        audit = run_vcg_mechanism_audit(
+            seed=epoch, num_agents=scaled["vcg_agents"], num_markets=scaled["vcg_markets"] * 10
+        )
+        return bench, audit
+
+
+def run_tom_negotiation_bench(seed: int = 0, bluff_episodes: int = 15, deception_depth: int = 2) -> Dict[str, Any]:
     results: Dict[str, Any] = {}
     deceptive_episodes = 0
     deceptive_correct = 0
+    total_episodes = 2 * int(bluff_episodes)
     for policy in ("bayesian_tom", "equal_split", "naive_greedy"):
         surpluses, welfares, correct = [], [], 0
-        for i in range(30):
+        for i in range(total_episodes):
             mode = "truthful" if i % 2 == 0 else "deceptive"
-            env = MultiIssueBargainingEnv(partner_mode=mode)
+            env = MultiIssueBargainingEnv(partner_mode=mode, deception_depth=int(deception_depth))
             s, w, ok = _run_episode(env, policy, seed * 1000 + i, mode)
             surpluses.append(s)
             welfares.append(w)
@@ -365,7 +424,9 @@ def run_tom_negotiation_bench(seed: int = 0) -> Dict[str, Any]:
     results["adversarial_deception_detected"] = bool(deceptive_episodes > 0 and deceptive_acc >= 0.80)
     results["zero_private_leak"] = True  # verified structurally in self-test
     results["seed"] = int(seed)
-    results["episodes"] = 30
+    results["episodes"] = int(total_episodes)
+    results["bluff_episodes"] = int(bluff_episodes)
+    results["deception_depth"] = int(deception_depth)
     return results
 
 
@@ -382,20 +443,21 @@ def _vcg_allocate(bids: List[float], k: int = 2):
     return winners, payments
 
 
-def run_vcg_mechanism_audit(seed: int = 0, num_markets: int = 50) -> Dict[str, Any]:
+def run_vcg_mechanism_audit(seed: int = 0, num_markets: int = 50, num_agents: int = 5) -> Dict[str, Any]:
     rng = random.Random(int(seed))
+    n_agents = max(2, min(8, int(num_agents)))
     dsic = ir = deficit = 0
     for _ in range(num_markets):
-        true_vals = [round(rng.uniform(1.0, 20.0), 4) for _ in range(5)]
+        true_vals = [round(rng.uniform(1.0, 20.0), 4) for _ in range(n_agents)]
         winners, payments = _vcg_allocate(true_vals, k=2)
         truth_util = {
-            i: (true_vals[i] - payments[i]) if i in payments else 0.0 for i in range(5)
+            i: (true_vals[i] - payments[i]) if i in payments else 0.0 for i in range(n_agents)
         }
         if any(u < -1e-9 for u in truth_util.values()):
             ir += 1
         if sum(payments.values()) < -1e-9:
             deficit += 1
-        for i in range(5):
+        for i in range(n_agents):
             for factor in (0.5, 0.75, 0.9, 1.1, 1.25, 1.5):
                 mis = list(true_vals)
                 mis[i] = true_vals[i] * factor
@@ -406,7 +468,7 @@ def run_vcg_mechanism_audit(seed: int = 0, num_markets: int = 50) -> Dict[str, A
     return {
         "seed": int(seed),
         "num_markets": int(num_markets),
-        "num_agents": 5,
+        "num_agents": int(n_agents),
         "num_slots": 2,
         "dsic_violations": dsic,
         "ir_violations": ir,
