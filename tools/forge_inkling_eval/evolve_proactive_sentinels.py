@@ -983,6 +983,56 @@ def detect_work_order_backlog_saturation(
     return []
 
 
+def _s4_scan(telemetry_dir: Path):
+    srs, govs, dpo_max, has_corpora = [], [], None, False
+    for doc in _scan_json_docs(Path(telemetry_dir)):
+        for d in _walk_dicts(doc):
+            if isinstance(d.get("stage_registry"), dict):
+                srs.append(d["stage_registry"])
+            if isinstance(d.get("governor_state"), dict):
+                govs.append(d["governor_state"])
+            if "stage" in d and "consumed_total" in d:
+                srs.append(d)
+            if "flat_streak" in d:
+                govs.append(d)
+            v = _num(d.get("dpo_intake_line_count"))
+            if v is not None:
+                dpo_max = v if dpo_max is None else max(dpo_max, v)
+            c = d.get("unconsumed_domain_corpora")
+            if isinstance(c, list) and c:
+                has_corpora = True
+    return srs, govs, dpo_max, has_corpora
+
+
+def detect_s4_live_zero_consumption_stall(telemetry_dir: Path) -> list[dict[str, Any]]:
+    srs, govs, dpo_max, _ = _s4_scan(telemetry_dir)
+    if dpo_max is None or dpo_max <= 0:
+        return []
+    for sr in srs:
+        stage, cons, matched = _num(sr.get("stage")), _num(sr.get("consumed_total")), _num(sr.get("matched_total"))
+        if stage is None or stage < 4 or cons != 0 or matched != 0:
+            continue
+        for g in govs:
+            fs = _num(g.get("flat_streak"))
+            if fs is not None and fs >= 3:
+                return [_finding("s4_live_zero_consumption_stall", "HIGH", str(sr.get("engine") or sr.get("name") or "stage_registry"), f"stage={stage} consumed_total=0 matched_total=0 flat_streak={fs} dpo_intake_line_count={dpo_max}")]
+    return []
+
+
+def detect_s4_live_consumption_starvation_during_frontier_stall(telemetry_dir: Path) -> list[dict[str, Any]]:
+    srs, govs, _, has_corpora = _s4_scan(telemetry_dir)
+    if not has_corpora:
+        return []
+    for sr in srs:
+        if sr.get("stage_name") != "S4_LIVE" or _num(sr.get("consumed_total")) != 0:
+            continue
+        for g in govs:
+            fs = _num(g.get("flat_streak"))
+            if g.get("ceiling_status") == "STALLED_BELOW_CEILING" and fs is not None and fs >= 3:
+                return [_finding("s4_live_consumption_starvation_during_frontier_stall", "HIGH", str(sr.get("engine") or sr.get("name") or "stage_registry"), f"stage_name=S4_LIVE consumed_total=0 ceiling_status=STALLED_BELOW_CEILING flat_streak={fs} unconsumed_domain_corpora>0")]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1014,6 +1064,8 @@ def run_all_proactive_sentinels(
     findings += detect_dossier_blindspot_unmapped_corpora(td, intake_dir=intake_dir)
     findings += detect_timer_deferral_starvation(td)
     findings += detect_work_order_backlog_saturation(td, now_ts=now_ts)
+    findings += detect_s4_live_zero_consumption_stall(td)
+    findings += detect_s4_live_consumption_starvation_during_frontier_stall(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1248,6 +1300,24 @@ def _self_test() -> dict[str, Any]:
         f22 = detect_work_order_backlog_saturation(sat_td, max_pending=2, max_idle_h=2.0, now_ts=1000.0 + 3 * 3600.0)
         assert len(f22) == 1 and f22[0]["root_cause"] == "work_order_backlog_saturation" and f22[0]["severity"] == "HIGH", f22
         assert detect_work_order_backlog_saturation(sat_td, max_pending=2, max_idle_h=2.0, now_ts=1000.0 + 600.0) == []
+        # 20. S4 live zero-consumption / starvation sentinels (isolated subdir).
+        s4 = td / "s4_live"; s4.mkdir()
+        assert detect_s4_live_zero_consumption_stall(s4) == []
+        assert detect_s4_live_consumption_starvation_during_frontier_stall(s4) == []
+        (s4 / "bad.json").write_text("{not json", encoding="utf-8")
+        assert detect_s4_live_zero_consumption_stall(s4) == []
+        (s4 / "state.json").write_text(json.dumps({"stage_registry": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 0, "matched_total": 0}, "governor_state": {"flat_streak": 3, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 10, "unconsumed_domain_corpora": ["corpus_a"]}), encoding="utf-8")
+        f23 = detect_s4_live_zero_consumption_stall(s4)
+        assert len(f23) == 1 and f23[0]["severity"] == "HIGH" and f23[0]["root_cause"] == "s4_live_zero_consumption_stall", f23
+        f24 = detect_s4_live_consumption_starvation_during_frontier_stall(s4)
+        assert len(f24) == 1 and f24[0]["severity"] == "HIGH" and f24[0]["root_cause"] == "s4_live_consumption_starvation_during_frontier_stall", f24
+        # Negatives: consumed>0, flat_streak<3, stage<4, non-S4_LIVE, empty corpora/intake.
+        (s4 / "state.json").write_text(json.dumps({"stage_registry": {"stage": 3, "stage_name": "S3", "consumed_total": 0, "matched_total": 0}, "governor_state": {"flat_streak": 2, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 0, "unconsumed_domain_corpora": []}), encoding="utf-8")
+        assert detect_s4_live_zero_consumption_stall(s4) == []
+        assert detect_s4_live_consumption_starvation_during_frontier_stall(s4) == []
+        (s4 / "state.json").write_text(json.dumps({"stage_registry": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 1, "matched_total": 0}, "governor_state": {"flat_streak": 3, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 10, "unconsumed_domain_corpora": ["corpus_a"]}), encoding="utf-8")
+        assert detect_s4_live_zero_consumption_stall(s4) == []
+        assert detect_s4_live_consumption_starvation_during_frontier_stall(s4) == []
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
