@@ -2717,4 +2717,82 @@ mod tests {
         let r_p_bad = prove_conjecture_mcts(&mut sess, &poly_bad, &MctsConfig::default());
         assert!(!r_p_bad.proved && r_p_bad.wrong_acc == 0);
     }
+
+    /// Step 4: lock-free atomic work-stealing multi-thread proving matches sequential proving with `WrongAcc == 0`.
+    #[test]
+    fn parallel_multi_thread_proving_matches_sequential_with_zero_false_acc() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cases = [
+            ("(x + y) ^ 2 >= 4 * x * y", true),
+            ("(x - y) ^ 2 >= 0", true),
+            ("x ^ 2 + y ^ 2 + 1 >= 1", true),
+            ("x ^ 2 + y ^ 2 >= 3 * x * y", false),
+            ("(x + y) ^ 2 == x ^ 2 + y ^ 2", false),
+        ];
+        let conjs: Vec<(Conjecture, bool)> = (0..50)
+            .map(|i| {
+                let (g, expected_true) = cases[i % cases.len()];
+                (
+                    Conjecture {
+                        name: format!("par{i}"),
+                        domain: "par".into(),
+                        vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+                        hypotheses: vec![],
+                        goal: parse_pred(g).unwrap(),
+                        description: g.into(),
+                    },
+                    expected_true,
+                )
+            })
+            .collect();
+
+        let fb = FalsifyBudget::default();
+        let mut seq = ProofSession::new_stateless();
+        let seq_verdicts: Vec<SearchVerdict> = conjs
+            .iter()
+            .map(|(c, _)| seq.prove_conjecture(c, &fb).verdict)
+            .collect();
+
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(2, 16);
+        let next = AtomicUsize::new(0);
+        let mut indexed: Vec<(usize, SearchVerdict)> = Vec::with_capacity(conjs.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let next = &next;
+                let conjs_ref = &conjs;
+                handles.push(s.spawn(move || {
+                    let mut sess = ProofSession::new_stateless();
+                    let fb_local = FalsifyBudget::default();
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= conjs_ref.len() {
+                            break;
+                        }
+                        local.push((idx, sess.prove_conjecture(&conjs_ref[idx].0, &fb_local).verdict));
+                    }
+                    local
+                }));
+            }
+            for h in handles {
+                indexed.extend(h.join().expect("worker thread"));
+            }
+        });
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let par_verdicts: Vec<SearchVerdict> = indexed.into_iter().map(|(_, v)| v).collect();
+        assert_eq!(par_verdicts, seq_verdicts, "parallel verdicts must match sequential exactly");
+        // Verify WrongAcc == 0: zero false conjectures proved!
+        for ((_, expected_true), v) in conjs.iter().zip(par_verdicts.iter()) {
+            if *expected_true {
+                assert_eq!(*v, SearchVerdict::Proved);
+            } else {
+                assert_ne!(*v, SearchVerdict::Proved, "WrongAcc violation: false conjecture proved!");
+            }
+        }
+    }
 }

@@ -1226,6 +1226,43 @@ pub fn run_frontier_math_bench(amdb_path: &Path) -> serde_json::Value {
     let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
     let checks_per_sec = 1_000.0 / (batch_ms / 1000.0).max(1e-6);
 
+    // 2b. Multi-core stateless parallel throughput benchmark (10,000 SOS/Farkas + C2 goals across CPU cores)
+    let parallel_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 24);
+    let par_total: usize = 10_000;
+    let par_cursor = std::sync::atomic::AtomicUsize::new(0);
+    let t_par = Instant::now();
+    let proved_parallel: usize = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(parallel_workers);
+        for _ in 0..parallel_workers {
+            let cursor = &par_cursor;
+            let conj_ref = &am_gm;
+            handles.push(s.spawn(move || {
+                let mut local_sess = ProofSession::new_stateless();
+                let fb = FalsifyBudget { random_samples: 32, refine_steps: 4, seed: 42 };
+                let mut local_proved = 0usize;
+                loop {
+                    let start = cursor.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+                    if start >= par_total {
+                        break;
+                    }
+                    let end = (start + 64).min(par_total);
+                    for _ in start..end {
+                        let rep = local_sess.prove_conjecture(conj_ref, &fb);
+                        if rep.verdict == SearchVerdict::Proved {
+                            local_proved += 1;
+                        }
+                    }
+                }
+                local_proved
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+    });
+    let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
     // 3. O1 Falsifier recall across 10 false conjectures (must catch 10/10!)
     let false_conjs = [
         "a^2 + b^2 >= 3 * a * b",
@@ -1284,6 +1321,10 @@ pub fn run_frontier_math_bench(amdb_path: &Path) -> serde_json::Value {
         "o1_falsify_avg_ms": (falsify_avg_ms * 1000.0).round() / 1000.0,
         "adversarial_false_proved": false_proved,
         "wrong_acc": false_proved,
+        "parallel_workers": parallel_workers,
+        "parallel_batch_10000_proved": proved_parallel,
+        "parallel_batch_10000_wall_ms": (par_ms * 100.0).round() / 100.0,
+        "parallel_checks_per_sec": (10_000.0 / (par_ms / 1000.0).max(1e-6)).round(),
         "amdb_merkle_root": loaded.merkle_root,
     })
 }

@@ -327,13 +327,34 @@ fn main() {
             }
 
             let parsed = parsed_conjs.len();
-            let n_workers = std::thread::available_parallelism()
+            // `--workers <N>` overrides; otherwise `AXON_PROOF_WORKERS`; else system parallelism clamped [1, 24].
+            let mut n_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .clamp(1, 8)
-                .min(parsed.max(1));
+                .clamp(1, 24);
+            if let Ok(s) = std::env::var("AXON_PROOF_WORKERS") {
+                if let Ok(n) = s.parse::<usize>() {
+                    if n >= 1 {
+                        n_workers = n.clamp(1, 64);
+                    }
+                }
+            }
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--workers" && i + 1 < args.len() {
+                    if let Ok(n) = args[i + 1].parse::<usize>() {
+                        if n >= 1 {
+                            n_workers = n.clamp(1, 64);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            n_workers = n_workers.min(parsed.max(1));
 
-            // Multi-threaded std::thread::scope batch execution (zero new deps, deterministic order!)
+            // Lock-free atomic work-stealing dispatch across `n_workers` threads (deterministic order!).
             let reports: Vec<(Conjecture, ProofSearchReport)> = if n_workers <= 1 || parsed < 8 {
                 let mut sess = ProofSession::new_stateless();
                 let fbudget = FalsifyBudget::default();
@@ -345,37 +366,39 @@ fn main() {
                     })
                     .collect()
             } else {
-                let chunk_size = parsed.div_ceil(n_workers);
-                let mut chunks: Vec<Vec<Conjecture>> = Vec::with_capacity(n_workers);
-                let mut iter = parsed_conjs.into_iter();
-                loop {
-                    let chunk: Vec<Conjecture> = iter.by_ref().take(chunk_size).collect();
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    chunks.push(chunk);
-                }
-                let mut chunk_outs: Vec<Vec<(Conjecture, ProofSearchReport)>> = Vec::with_capacity(chunks.len());
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let next = AtomicUsize::new(0);
+                let parsed_conjs_ref: &[Conjecture] = &parsed_conjs;
+                let mut indexed_outs: Vec<(usize, ProofSearchReport)> = Vec::with_capacity(parsed);
                 std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(chunks.len());
-                    for chunk in chunks {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for _ in 0..n_workers {
+                        let next = &next;
+                        let pc = parsed_conjs_ref;
                         handles.push(s.spawn(move || {
                             let mut sess = ProofSession::new_stateless();
                             let fbudget = FalsifyBudget::default();
-                            chunk
-                                .into_iter()
-                                .map(|conj| {
-                                    let rep = sess.prove_conjecture(&conj, &fbudget);
-                                    (conj, rep)
-                                })
-                                .collect::<Vec<_>>()
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                if idx >= parsed {
+                                    break;
+                                }
+                                let rep = sess.prove_conjecture(&pc[idx], &fbudget);
+                                local.push((idx, rep));
+                            }
+                            local
                         }));
                     }
                     for h in handles {
-                        chunk_outs.push(h.join().expect("prove-batch worker thread"));
+                        indexed_outs.extend(h.join().expect("prove-batch worker thread"));
                     }
                 });
-                chunk_outs.into_iter().flatten().collect()
+                indexed_outs.sort_by_key(|(idx, _)| *idx);
+                parsed_conjs
+                    .into_iter()
+                    .zip(indexed_outs.into_iter().map(|(_, rep)| rep))
+                    .collect()
             };
 
             let mut proved = 0usize;
