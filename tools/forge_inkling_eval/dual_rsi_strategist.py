@@ -65,6 +65,41 @@ def _load_json(path: Path) -> dict:
 
 _ENGINE_DPO_ALIASES = {'stratevolve': ('cerestrat', 'stratevolve')}
 
+_ENGINE_SOURCE_FILES: dict[str, list[str]] = {
+    "ActEvolve": ["tools/asi_pillars/actevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
+    "ArchEvolve": [
+        "tools/forge_inkling_eval/archevolve_llm_topology_synth.py",
+        "tools/forge_inkling_eval/archevolve_macro_genome.py",
+        "tools/forge_inkling_eval/archevolve_perf_rsi_audit.py",
+    ],
+    "CogEvolve": ["tools/asi_pillars/cogevolve.py", "tools/forge_inkling_eval/cogevolve_live_bridge.py"],
+    "CompileEvolve": ["tools/asi_pillars/compileevolve.py", "tools/forge_inkling_eval/audit_auto_remediator.py"],
+    "DataEvolve": ["tools/asi_pillars/dataevolve.py", "tools/forge_inkling_eval/dual_anchor_dpo_mixer.py"],
+    "DistillCompileEvolve": ["tools/asi_pillars/distillcompileevolve.py", "tools/forge_inkling_eval/dual_code_reviewer.py"],
+    "EvalEvolve": ["tools/asi_pillars/evalevolve.py", "tools/forge_inkling_eval/dual_anchor_dpo_mixer.py"],
+    "MemEvolve": ["tools/asi_pillars/memevolve.py", "tools/forge_inkling_eval/memevolve_live_bridge.py"],
+    "MoMEvolve": [
+        "tools/forge_inkling_eval/mom_causal_ablation_market.py",
+        "tools/forge_inkling_eval/mom_niche_league_tournament.py",
+    ],
+    "NegotiateEvolve": ["tools/asi_pillars/negotiateevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
+    "ProofEvolve": ["tools/asi_pillars/proofevolve.py", "tools/forge_inkling_eval/dual_code_reviewer.py"],
+    "SciEvolve": ["tools/asi_pillars/scievolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
+    "StratEvolve": ["tools/forge_inkling_eval/evolve_stage_gate.py", "tools/forge_inkling_eval/dual_rsi_strategist.py"],
+    "WorldEvolve": ["tools/asi_pillars/worldevolve.py", "tools/asi_pillars/asi_pillars_rsi_runner.py"],
+    "MetaEvolveGovernor": [
+        "tools/asi_pillars/asi_pillars_rsi_runner.py",
+        "tools/asi_pillars/evolvebench_v2_frontier.py",
+        "tools/forge_inkling_eval/evolve_stage_gate.py",
+    ],
+    "PerfSmeltArchitect": [
+        "tools/forge_inkling_eval/dual_code_reviewer.py",
+        "tools/forge_inkling_eval/mom_decompile_scanner.py",
+        "tools/forge_inkling_eval/memevolve_live_bridge.py",
+        "tools/asi_pillars/compileevolve.py",
+    ],
+}
+
 def _summarize_nested_dict(v: dict) -> dict:
     out: dict = {}
     for k, sv in list(v.items())[:6]:
@@ -78,9 +113,9 @@ def _truncate_dossier(dossier: dict) -> dict:
     blob = json.dumps(dossier, ensure_ascii=False, default=str)
     if len(blob) <= MAX_DOSSIER_BYTES:
         return dossier
-    order = ['trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
+    order = ['trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry'] + [k for k in dossier if k not in ('schema', 'engine', 'source_files', 'trajectory_history', 'latest_report', 'latest_report_file', 'sentinel_findings', 'governor_state', 'stage_registry')]
     for key in order:
-        if key in ("schema", "engine") or key not in dossier:
+        if key in ("schema", "engine", "source_files") or key not in dossier:
             continue
         if len(blob) <= MAX_DOSSIER_BYTES:
             break
@@ -249,6 +284,7 @@ def pack_engine_dossier(
         dossier = {
             "schema": SCHEMA,
             "engine": engine,
+            "source_files": list(_ENGINE_SOURCE_FILES.get(engine, _ENGINE_SOURCE_FILES["PerfSmeltArchitect"])),
             "neural_to_code_roi_sieve": {
                 "top_candidates": compute_neural_to_code_roi_sieve(td),
                 "mom_decompile": _summarize_nested_dict(mom.get("offload_then_prune_proof") or {}),
@@ -358,6 +394,7 @@ def pack_engine_dossier(
         dossier = {
             "schema": SCHEMA,
             "engine": engine,
+            "source_files": list(_ENGINE_SOURCE_FILES.get(engine, _ENGINE_SOURCE_FILES["MetaEvolveGovernor"])),
             "governor_fleet_summary": {
                 "tick_idx": gov_state.get("tick_idx"),
                 "total_engines": len(engines),
@@ -379,6 +416,8 @@ def pack_engine_dossier(
             dossier["trajectory_history"] = hist[-5:]
         return _truncate_dossier(dossier)
     dossier: dict = {"schema": SCHEMA, "engine": engine}
+    if engine in _ENGINE_SOURCE_FILES:
+        dossier["source_files"] = list(_ENGINE_SOURCE_FILES[engine])
     g = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
     if isinstance(g.get("engines"), dict):
         dossier["valid_sibling_engines"] = sorted(k for k in g["engines"].keys() if k != engine)
@@ -467,6 +506,7 @@ def build_strategist_prompt(dossier: dict) -> str:
     return (
         header
         + "Enforce the 3-Level Meta-Process. L1 Fix Options: 4 concrete options (A, B, C, D unconventional) with id, title, target_file, strength, risk, tier ('auto_safe'|'human_gated'), verify_cmd.\n"
+        "CRITICAL GROUNDING RULE: For every auto_safe option, target_file MUST be chosen verbatim from dossier.source_files (or 'tools/forge_inkling_eval/evolve_proactive_sentinels.py') and verify_cmd MUST be \"CUDA_VISIBLE_DEVICES='' python3 <target_file> --self-test\". Never invent nonexistent file paths.\n"
         "L2 Proactive Sentinel: proactive_sentinel{root_cause snake_case, detector_rule exact deterministic check, target_file 'tools/forge_inkling_eval/evolve_proactive_sentinels.py', severity 'HIGH'|'MEDIUM'}.\n"
         "L3 Fleet-Wide Sibling Meta-Sweep: fleet_meta_sweep{sibling_engines [...], check_pattern, auto_queue_siblings:true}.\n"
         "patterns: >=2 concrete cross-file patterns, each with >=2 evidence_keys exactly from the dossier (dotted keys like governor_state.mode allowed).\n"
@@ -713,15 +753,45 @@ def push_sibling_priority_queue(telemetry_dir: Path, siblings: list[str], *, max
     return out
 
 
-def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, known_sentinels: set[str] | None = None, now_ts: float | None = None) -> dict:
+def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: float, hallucination_count: int, work_orders_path: Path, proposals_path: Path, baseline_metrics: dict | None = None, max_per_run: int = 2, known_sentinels: set[str] | None = None, now_ts: float | None = None, repo_dir: Path | None = None, dpo_path: Path | None = None) -> dict:
     ts = float(now_ts if now_ts is not None else time.time())
     queued = []
+    skipped_missing_files = 0
     sentinel_queued = False
     if groundedness >= 0.95 and hallucination_count == 0:
         ps = diag.get("proactive_sentinel") if isinstance(diag.get("proactive_sentinel"), dict) else {}
         fm = diag.get("fleet_meta_sweep") if isinstance(diag.get("fleet_meta_sweep"), dict) else {}
         auto_opts = [opt for opt in (diag.get("options") or []) if isinstance(opt, dict) and opt.get("tier") == "auto_safe"]
-        for opt in auto_opts[:max_per_run]:
+        accepted_opts = []
+        for raw_opt in auto_opts:
+            opt = dict(raw_opt)
+            if repo_dir is not None:
+                tf = str(opt.get("target_file") or "").strip().lstrip("./")
+                repo_res = Path(repo_dir).resolve()
+                exists = False
+                if tf and not tf.startswith("/") and ".." not in Path(tf).parts:
+                    cand = (repo_res / tf).resolve()
+                    exists = (repo_res in cand.parents) and cand.is_file()
+                if not exists:
+                    skipped_missing_files += 1
+                    if dpo_path is not None:
+                        _append_jsonl(Path(dpo_path), {
+                            "schema": SCHEMA,
+                            "prompt": f"Select an existing repository file for {engine} auto_safe option '{opt.get('title', '')}'. Valid files: {_ENGINE_SOURCE_FILES.get(engine, [])}",
+                            "chosen": f"Use an existing file from dossier.source_files: {(_ENGINE_SOURCE_FILES.get(engine) or ['tools/forge_inkling_eval/evolve_proactive_sentinels.py'])[0]}",
+                            "rejected": f"Invented nonexistent target_file: {tf}",
+                            "source": "hallucinated_target_file",
+                            "wrong_acc": 0,
+                        })
+                    continue
+                opt["target_file"] = tf
+                vcmd = str(opt.get("verify_cmd") or "").strip()
+                if "--self-test" not in vcmd and "pytest" not in vcmd:
+                    opt["verify_cmd"] = f"CUDA_VISIBLE_DEVICES='' python3 {tf} --self-test"
+            accepted_opts.append(opt)
+            if len(accepted_opts) >= max_per_run:
+                break
+        for opt in accepted_opts:
             row = {"schema": SCHEMA, "kind": "fix_option", "engine": engine, "ts": ts, "option": opt,
                    "proactive_sentinel": ps, "fleet_meta_sweep": fm, "groundedness": groundedness,
                    "hallucination_count": hallucination_count, "baseline_metrics": baseline_metrics or {}, "source": "local", "scored": False, "wrong_acc": 0}
@@ -737,7 +807,7 @@ def enqueue_auto_safe_work_orders(diag: dict, *, engine: str, groundedness: floa
             _append_jsonl(Path(work_orders_path), s_row)
             queued.append(s_row)
             sentinel_queued = True
-    return {"queued": len(queued), "sentinel_queued": sentinel_queued, "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
+    return {"queued": len(queued), "sentinel_queued": sentinel_queued, "skipped_missing_files": skipped_missing_files, "work_orders": queued, "blocked": not queued, "wrong_acc": 0}
 
 
 def score_counterfactual_outcomes(
@@ -830,7 +900,7 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8"); tmp.replace(path)
 
 
-def _default_fn(endpoint: str, *, model: str = "Qwen4-35B-A3B", timeout_s: float = 90.0):
+def _default_fn(endpoint: str, *, model: str = "fusen-local", timeout_s: float = 90.0):
     def _call(prompt: str) -> str:
         import urllib.request
         try:
@@ -908,7 +978,7 @@ def select_rotation_engines(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, history
     return (picked + ordered)[:n_want]
 
 
-def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None) -> dict:
+def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY_DIR, intake_dir=DEFAULT_INTAKE_DIR, local_fn=None, neon_fn=None, apply_work_orders=False, force_neon=False, history_path=None, status_path=None, report_md_path=None, dpo_path=None, sft_path=None, proposals_path=None, work_orders_path=None, repo_dir=None) -> dict:
     telemetry_dir = Path(telemetry_dir); intake_dir = Path(intake_dir)
     history_path = Path(history_path) if history_path else telemetry_dir / "STRATEGIC_ARCHITECT_HISTORY.jsonl"
     status_path = Path(status_path) if status_path else telemetry_dir / "STRATEGIC_ARCHITECT_STATUS.json"
@@ -923,7 +993,7 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
     salt = f"{engine}:{len(history_rows)}"
     call_neon = bool(force_neon) or (hashlib.sha256(salt.encode()).digest()[0] / 256.0 < grad["neon_sample_rate"])
     prompt = build_strategist_prompt(dossier)
-    local_raw = (local_fn or _default_fn(DEFAULT_LOCAL_ENDPOINT, model="Qwen4-35B-A3B"))(prompt)
+    local_raw = (local_fn or _default_fn(DEFAULT_LOCAL_ENDPOINT, model="fusen-local"))(prompt)
     local_diag = parse_strategic_diagnosis(local_raw)
     lg = score_diagnosis_groundedness(local_diag, dossier)
     neon_raw, neon_diag, comparison = "", {}, None
@@ -941,7 +1011,7 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
     queued = 0
     prioritized_siblings: list[str] = []
     if apply_work_orders:
-        queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path, baseline_metrics=_collect_live_baseline_metrics(telemetry_dir))["queued"]
+        queued = enqueue_auto_safe_work_orders(active_diag, engine=engine, groundedness=active_g["groundedness_rate"], hallucination_count=active_g["hallucination_count"], work_orders_path=work_orders_path, proposals_path=proposals_path, baseline_metrics=_collect_live_baseline_metrics(telemetry_dir), repo_dir=repo_dir, dpo_path=dpo_path)["queued"]
         fm = active_diag.get("fleet_meta_sweep") if isinstance(active_diag.get("fleet_meta_sweep"), dict) else {}
         if fm.get("auto_queue_siblings") and isinstance(fm.get("sibling_engines"), list) and active_g["hallucination_count"] == 0:
             sibs = [str(s) for s in fm["sibling_engines"] if str(s) and str(s) != engine]
@@ -1118,6 +1188,23 @@ def _self_test() -> int:
         pp = build_strategist_prompt(pd)
         assert "Neural Weights -> Deterministic Code" in pp and "Weight Smelting" in pp, pp
         assert "PerfSmeltArchitect" in select_rotation_engines(tel, tel / "h_empty.jsonl", count=20, consume_priority=False)
+        assert d.get("source_files") and gd.get("source_files") and pd.get("source_files")
+        # Option D: enqueue-time grounding rejects nonexistent file + logs DPO, canonicalizes verify_cmd on real file
+        fake_repo = Path(td) / "repo"
+        (fake_repo / "tools" / "asi_pillars").mkdir(parents=True)
+        (fake_repo / "tools" / "asi_pillars" / "memevolve.py").write_text("# ok\n", encoding="utf-8")
+        dpo_g = intake / "dpo_g.jsonl"
+        g_diag = {
+            "options": [
+                {"tier": "auto_safe", "title": "ghost", "target_file": "tools/forge_inkling_eval/does_not_exist.py", "verify_cmd": "pytest"},
+                {"tier": "auto_safe", "title": "real", "target_file": "tools/asi_pillars/memevolve.py", "verify_cmd": "python3 tools/asi_pillars/memevolve.py --verify"},
+            ],
+            "proactive_sentinel": {},
+        }
+        eq_g = enqueue_auto_safe_work_orders(g_diag, engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=tel / "wo_g.jsonl", proposals_path=tel / "p_g.jsonl", repo_dir=fake_repo, dpo_path=dpo_g)
+        assert eq_g["queued"] == 1 and eq_g["skipped_missing_files"] == 1, eq_g
+        assert eq_g["work_orders"][0]["option"]["verify_cmd"] == "CUDA_VISIBLE_DEVICES='' python3 tools/asi_pillars/memevolve.py --self-test", eq_g
+        assert len(_load_jsonl(dpo_g)) == 1 and _load_jsonl(dpo_g)[0]["source"] == "hallucinated_target_file"
     print("dual_rsi_strategist self-test: PASS")
     return 0
 
@@ -1166,14 +1253,16 @@ def main(argv=None) -> int:
             for extra in ("MetaEvolveGovernor", "PerfSmeltArchitect"):
                 if extra not in targets:
                     targets.append(extra)
-            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
+            live_repo = Path(__file__).resolve().parents[2]
+            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders, repo_dir=live_repo) for eng in targets]
             print(json.dumps({"ok": True, "all_targets": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
         if a.rotate:
             targets = select_rotation_engines(DEFAULT_TELEMETRY_DIR, DEFAULT_HISTORY_JSONL, count=a.count)
-            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders) for eng in targets]
+            live_repo = Path(__file__).resolve().parents[2]
+            out = [run_dual_strategic_diagnosis(eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders, repo_dir=live_repo) for eng in targets]
             print(json.dumps({"ok": True, "rotated": targets, "results": out, "outcomes": outcomes, "wrong_acc": 0}, indent=2, default=str)); return 0
         target_eng = "PerfSmeltArchitect" if a.lens == "perf" else a.engine
-        res = run_dual_strategic_diagnosis(target_eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders)
+        res = run_dual_strategic_diagnosis(target_eng, force_neon=a.force_neon, apply_work_orders=a.apply_work_orders, repo_dir=Path(__file__).resolve().parents[2])
         if outcomes is not None:
             res["outcomes"] = outcomes
         print(json.dumps(res, indent=2, default=str)); return 0

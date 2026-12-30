@@ -53,7 +53,6 @@ FORBIDDEN_CMD_TOKENS = (
     "chmod ",
     "chown ",
     ";",
-    "&&",
     "||",
     ">",
     "<",
@@ -64,6 +63,8 @@ FORBIDDEN_CMD_TOKENS = (
     "\r",
 )
 ALLOWED_ENV_KEYS = {"CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "PYTHONPATH"}
+SENTINELS_TARGET_FILE = "tools/forge_inkling_eval/evolve_proactive_sentinels.py"
+SENTINELS_VERIFY_CMD = "CUDA_VISIBLE_DEVICES='' python3 tools/forge_inkling_eval/evolve_proactive_sentinels.py --self-test"
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -120,7 +121,7 @@ def _normalize_target(raw_target: str, repo_dir: Path) -> str:
     return t
 
 
-def _is_allowed_path(rel_path: str, repo_dir: Path) -> tuple[bool, str]:
+def _is_allowed_path(rel_path: str, repo_dir: Path, *, require_exists: bool = False) -> tuple[bool, str]:
     if not isinstance(rel_path, str) or not rel_path.strip():
         return False, "empty_target_file"
     t = _normalize_target(rel_path, repo_dir)
@@ -137,15 +138,17 @@ def _is_allowed_path(rel_path: str, repo_dir: Path) -> tuple[bool, str]:
         cand = (repo_res / t).resolve()
         if cand != repo_res and repo_res not in cand.parents:
             return False, "target_resolves_outside_repo"
+        if require_exists and not cand.is_file():
+            return False, "target_file_missing"
     except Exception as exc:
         return False, f"target_resolve_error:{exc}"
     return True, t
 
 
-def _parse_safe_verify_cmd(verify_cmd: str) -> tuple[bool, str, dict[str, str], list[str]]:
-    if not isinstance(verify_cmd, str) or not verify_cmd.strip():
-        return False, "missing_verify_cmd", {}, []
-    cmd = verify_cmd.strip()
+def _parse_single_verify_cmd(sub_cmd: str) -> tuple[bool, str, dict[str, str], list[str]]:
+    cmd = sub_cmd.strip()
+    if not cmd:
+        return False, "empty_subcmd", {}, []
     low = cmd.lower()
     for tok in FORBIDDEN_CMD_TOKENS:
         if tok in low:
@@ -168,9 +171,26 @@ def _parse_safe_verify_cmd(verify_cmd: str) -> tuple[bool, str, dict[str, str], 
     exe = Path(argv[0]).name
     if exe not in ("python3", "pytest"):
         return False, f"disallowed_executable:{exe}", {}, []
+    if "-c" in argv:
+        return False, "disallowed_python_dash_c", {}, []
     if not ("--self-test" in argv or exe == "pytest" or "pytest" in argv):
         return False, "verify_cmd_missing_self_test_or_pytest", {}, []
     return True, "ok", env_overrides, argv
+
+
+def _parse_safe_verify_cmd(verify_cmd: str) -> tuple[bool, str, list[tuple[dict[str, str], list[str]]]]:
+    if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+        return False, "missing_verify_cmd", []
+    parts = [p.strip() for p in verify_cmd.split("&&")]
+    if not parts or len(parts) > 3:
+        return False, "too_many_chained_commands", []
+    parsed: list[tuple[dict[str, str], list[str]]] = []
+    for p in parts:
+        ok, reason, env_ov, argv = _parse_single_verify_cmd(p)
+        if not ok:
+            return False, reason, []
+        parsed.append((env_ov, argv))
+    return True, "ok", parsed
 
 
 def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DIR) -> tuple[bool, str, dict[str, Any]]:
@@ -178,28 +198,57 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
         return False, "row_not_dict", {}
     if row.get("schema") != "axon.forge.dual_rsi_strategist/1":
         return False, "bad_schema", {}
-    if row.get("kind") != "fix_option":
+    kind = str(row.get("kind") or "")
+    if kind not in ("fix_option", "proactive_sentinel"):
         return False, "bad_kind", {}
     g = row.get("groundedness")
     if not isinstance(g, (int, float)) or isinstance(g, bool) or float(g) < 0.95:
         return False, "groundedness_below_0.95", {}
     if row.get("hallucination_count") != 0:
         return False, "hallucination_count_nonzero", {}
+    if kind == "proactive_sentinel":
+        ps = row.get("proactive_sentinel")
+        if not isinstance(ps, dict):
+            return False, "missing_proactive_sentinel", {}
+        rc = str(ps.get("root_cause") or "").strip()
+        rule = str(ps.get("detector_rule") or "").strip()
+        sev = str(ps.get("severity") or "MEDIUM").strip().upper()
+        if not rc or not rule or not all(ch.isalnum() or ch == "_" for ch in rc):
+            return False, "invalid_sentinel_spec", {}
+        ok_path, norm_or_reason = _is_allowed_path(SENTINELS_TARGET_FILE, Path(repo_dir), require_exists=True)
+        if not ok_path:
+            return False, norm_or_reason, {}
+        return True, "ok", {
+            "fingerprint": work_order_fingerprint(row),
+            "kind": "proactive_sentinel",
+            "engine": str(row.get("engine") or "unknown"),
+            "title": f"add proactive sentinel {rc}",
+            "target_file": norm_or_reason,
+            "verify_cmd": SENTINELS_VERIFY_CMD,
+            "strength": f"Implement detect_{rc}(telemetry_dir) ({sev}): {rule}"[:240],
+            "risk": "pure read-only telemetry sentinel",
+            "root_cause": rc,
+            "detector_rule": rule[:240],
+            "severity": sev if sev in ("HIGH", "MEDIUM", "LOW") else "MEDIUM",
+            "groundedness": float(g),
+            "ts": float(row.get("ts") or 0.0),
+        }
     opt = row.get("option")
     if not isinstance(opt, dict):
         return False, "missing_option", {}
     if opt.get("tier") != "auto_safe":
         return False, "bad_tier", {}
     raw_target = str(opt.get("target_file") or row.get("target_file") or "")
-    ok_path, norm_or_reason = _is_allowed_path(raw_target, Path(repo_dir))
+    ok_path, norm_or_reason = _is_allowed_path(raw_target, Path(repo_dir), require_exists=True)
     if not ok_path:
         return False, norm_or_reason, {}
     verify_cmd = str(opt.get("verify_cmd") or row.get("verify_cmd") or "").strip()
-    ok_cmd, cmd_reason, _, _ = _parse_safe_verify_cmd(verify_cmd)
+    ok_cmd, cmd_reason, _ = _parse_safe_verify_cmd(verify_cmd)
     if not ok_cmd:
         return False, cmd_reason, {}
     spec = {
         "fingerprint": work_order_fingerprint(row),
+        "kind": "fix_option",
         "engine": str(row.get("engine") or "unknown"),
         "title": str(opt.get("title") or "auto_safe_fix")[:160],
         "target_file": norm_or_reason,
@@ -248,37 +297,51 @@ def select_pending_work_orders(
 
 
 def _run_verify_cmd(verify_cmd: str, *, cwd: Path, timeout_s: int = 120) -> tuple[bool, str]:
-    ok_cmd, reason, env_overrides, argv = _parse_safe_verify_cmd(verify_cmd)
+    ok_cmd, reason, steps = _parse_safe_verify_cmd(verify_cmd)
     if not ok_cmd:
         return False, reason
-    env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    env.update(env_overrides)
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            shell=False,
-        )
-        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
-        return proc.returncode == 0, tail
-    except subprocess.TimeoutExpired:
-        return False, "verify_timeout"
-    except Exception as exc:
-        return False, f"verify_exception:{exc}"
+    tails: list[str] = []
+    for env_overrides, argv in steps:
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env.update(env_overrides)
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                shell=False,
+            )
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
+            tails.append(tail)
+            if proc.returncode != 0:
+                return False, tail
+        except subprocess.TimeoutExpired:
+            return False, "verify_timeout"
+        except Exception as exc:
+            return False, f"verify_exception:{exc}"
+    return True, "\n".join(tails)[-600:]
 
 
 def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int = 200) -> dict[str, Any]:
     runner_script = Path(__file__).resolve().parent / "micode_first_runner.py"
-    prompt = (
-        f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
-        f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
-        f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
-    )
+    if spec.get("kind") == "proactive_sentinel":
+        rc = spec.get("root_cause", "custom_sentinel")
+        prompt = (
+            f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+            f"Add a pure-stdlib read-only proactive sentinel function detect_{rc}(telemetry_dir: Path) -> list[dict[str, Any]] "
+            f"emitting _finding({rc!r}, {spec.get('severity', 'MEDIUM')!r}, target, detail) implementing rule: {spec.get('detector_rule', '')}. "
+            f"Call it inside run_all_proactive_sentinels() and add a hermetic assertion in _self_test() inside TemporaryDirectory."
+        )
+    else:
+        prompt = (
+            f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+            f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
+            f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
+        )
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
     cmd = [
@@ -349,12 +412,12 @@ def execute_work_order_in_worktree(
         "error": "",
         "wrong_acc": 0,
     }
-    ok_path, norm_or_reason = _is_allowed_path(base_receipt["target_file"], repo)
+    ok_path, norm_or_reason = _is_allowed_path(base_receipt["target_file"], repo, require_exists=True)
     if not ok_path:
         base_receipt["status"] = "rejected"
         base_receipt["error"] = norm_or_reason
         return base_receipt
-    ok_cmd, cmd_reason, _, _ = _parse_safe_verify_cmd(str(spec.get("verify_cmd") or ""))
+    ok_cmd, cmd_reason, _ = _parse_safe_verify_cmd(str(spec.get("verify_cmd") or ""))
     if not ok_cmd:
         base_receipt["status"] = "rejected"
         base_receipt["error"] = cmd_reason
@@ -556,20 +619,43 @@ def _self_test() -> int:
         ok, reason, spec = validate_work_order(good_row, repo_dir=repo)
         assert ok and spec["target_file"] == "tools/forge_inkling_eval/demo_mod.py", (ok, reason, spec)
 
-        # Rejections: hallucination, bad tier, frozen baseline, path traversal, shell injection, disallowed prefix
+        # Rejections: hallucination, bad tier, frozen baseline, path traversal, shell injection, python -c, missing file, disallowed prefix
         bad_cases = [
             {**good_row, "hallucination_count": 1},
             {**good_row, "groundedness": 0.5},
             {**good_row, "option": {**good_row["option"], "tier": "human_gated"}},
             {**good_row, "option": {**good_row["option"], "target_file": "tools/forge_inkling_eval/trainbench_baseline.json"}},
+            {**good_row, "option": {**good_row["option"], "target_file": "tools/forge_inkling_eval/does_not_exist.py"}},
             {**good_row, "option": {**good_row["option"], "target_file": "tools/forge_inkling_eval/../../etc/passwd"}},
             {**good_row, "option": {**good_row["option"], "target_file": "crates/axon-core/src/lib.rs"}},
             {**good_row, "option": {**good_row["option"], "verify_cmd": "python3 x.py --self-test; rm -rf /"}},
             {**good_row, "option": {**good_row["option"], "verify_cmd": "python3 x.py --self-test | cat"}},
+            {**good_row, "option": {**good_row["option"], "verify_cmd": "python3 -c 'print(1)' --self-test"}},
         ]
         for bc in bad_cases:
             bok, _, _ = validate_work_order(bc, repo_dir=repo)
             assert not bok, bc
+
+        # Safe &&-chained self-tests pass validation & execution
+        chained_cmd = "CUDA_VISIBLE_DEVICES='' python3 tools/forge_inkling_eval/demo_mod.py --self-test && python3 tools/forge_inkling_eval/demo_mod.py --self-test"
+        ok_ch, _, _ = _parse_safe_verify_cmd(chained_cmd)
+        assert ok_ch
+        run_ch_ok, _ = _run_verify_cmd(chained_cmd, cwd=repo)
+        assert run_ch_ok
+
+        # proactive_sentinel kind validates cleanly when evolve_proactive_sentinels.py exists
+        (repo / "tools" / "forge_inkling_eval" / "evolve_proactive_sentinels.py").write_text("print('PASS')\n", encoding="utf-8")
+        ps_row = {
+            "schema": "axon.forge.dual_rsi_strategist/1",
+            "kind": "proactive_sentinel",
+            "engine": "ArchEvolve",
+            "ts": time.time(),
+            "groundedness": 1.0,
+            "hallucination_count": 0,
+            "proactive_sentinel": {"root_cause": "phantom_live_stage", "detector_rule": "stage==4 and consumed_total==0", "severity": "HIGH"},
+        }
+        ok_ps, r_ps, sp_ps = validate_work_order(ps_row, repo_dir=repo)
+        assert ok_ps and sp_ps["kind"] == "proactive_sentinel" and sp_ps["target_file"] == SENTINELS_TARGET_FILE, (ok_ps, r_ps, sp_ps)
 
         qpath = tel / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
         rpath = tel / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
