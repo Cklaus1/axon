@@ -314,6 +314,34 @@ def compute_neural_to_code_roi_sieve(telemetry_dir: Path) -> list[dict]:
     return candidates[:5]
 
 
+def aux_staleness_penalty(path, now=None, threshold_h=24):
+    """Age/penalty for an aux report or .jsonl corpus. Missing/unreadable -> age None, penalty 0.0 (capped at 1.0)."""
+    try:
+        p = Path(path)
+        if now is None:
+            now = time.time()
+        try:
+            age_h = round(max(0.0, (float(now) - p.stat().st_mtime) / 3600.0), 2)
+        except OSError:
+            return {"name": p.name, "age_h": None, "stale": False, "penalty": 0.0, "unconsumed_lines": 0, "shadow_canary": False}
+        unconsumed = 0
+        if p.suffix == ".jsonl":
+            try:
+                unconsumed = sum(1 for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+            except OSError:
+                unconsumed = 0
+        stale = age_h > float(threshold_h)
+        penalty = 0.0
+        if stale:
+            penalty = min(1.0, 0.5 + 0.5 * min(1.0, (age_h - float(threshold_h)) / max(float(threshold_h), 1.0)))
+        if unconsumed:
+            penalty = min(1.0, max(penalty, 0.25))
+        is_canary = "shadow" in p.name.lower() or "canary" in p.name.lower()
+        return {"name": p.name, "age_h": age_h, "stale": stale, "penalty": round(penalty, 4), "unconsumed_lines": unconsumed, "shadow_canary": bool(is_canary and (stale or unconsumed))}
+    except Exception:
+        return {"name": str(path), "age_h": None, "stale": False, "penalty": 0.0, "unconsumed_lines": 0, "shadow_canary": False}
+
+
 def pack_engine_dossier(
     engine: str,
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
@@ -651,6 +679,14 @@ def pack_engine_dossier(
             _pp["dpo_rows_per_s"] = round(_dpo_rows / max(_elapsed, 0.001), 2)
     if _pp:
         dossier["perf_profile"] = _pp
+    # Stale aux / unconsumed-corpus lag: boost priority so stale shadow_canary disagreements cannot mask regressions.
+    _now = time.time()
+    _aux_checks = [aux_staleness_penalty(td / "CERESTRAT_GATEWAY_REPORT.json", _now), aux_staleness_penalty(idir / "cerestrat_shadow_dpo.jsonl", _now), aux_staleness_penalty(td / "cerestrat_shadow_dpo.jsonl", _now)]
+    _stale = [c for c in _aux_checks if c.get("stale") or c.get("unconsumed_lines")]
+    if _stale:
+        dossier["stale_aux_reports"] = _stale
+        dossier["intake_lag"] = {"stale_count": len(_stale), "max_age_h": max((c["age_h"] for c in _stale if c.get("age_h") is not None), default=None), "unconsumed_lines": sum(c.get("unconsumed_lines", 0) for c in _stale), "shadow_canary_disagreement": any(c.get("shadow_canary") for c in _stale)}
+        dossier["priority_boost"] = round(min(1.0, max(c.get("penalty", 0.0) for c in _stale)), 4)
     return _truncate_dossier(dossier)
 
 
