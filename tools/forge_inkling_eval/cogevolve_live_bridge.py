@@ -170,6 +170,13 @@ def record_live_consumption(receipt_path: Path, event: str, matched: bool) -> di
         "updated_utc": datetime.now(timezone.utc).isoformat(),
         "wrong_acc": 0,
     }
+    # Strategic auto-safe: consume the frontier_mutation_applied flag once per
+    # mutation, resetting flat_streak so continued evolution is not prematurely
+    # halted by SATURATED_HOLD, and clearing the flag so the next flat cycle can
+    # still trigger the hold.
+    if bool(data.get("frontier_mutation_applied", False)):
+        record["frontier_mutation_applied"] = False
+        record["flat_streak"] = 0
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
@@ -217,7 +224,13 @@ def _self_test() -> dict:
         rec = record_live_consumption(receipt, "playbook", True)
         assert rec["schema"] == SCHEMA and rec["consumed_total"] == 2 and rec["matched_total"] == 1
         assert rec["last_event"] == "playbook" and rec["wrong_acc"] == 0
-        assert json.loads(receipt.read_text())["consumed_total"] == 2
+        # Frontier mutation must reset flat_streak exactly once and clear the flag so a later flat cycle can still halt.
+        receipt.write_text(json.dumps({"consumed_total": 3, "matched_total": 0, "frontier_mutation_applied": True, "flat_streak": 4}), encoding="utf-8")
+        rec = record_live_consumption(receipt, "frontier_mutation", False)
+        assert rec["frontier_mutation_applied"] is False and rec["flat_streak"] == 0
+        rec = record_live_consumption(receipt, "playbook", False)
+        assert rec.get("frontier_mutation_applied") is not True and rec.get("flat_streak", 0) == 0
+        assert json.loads(receipt.read_text())["consumed_total"] == 5
 
         # Stage-gate tests: S0_OFF, S2_SHADOW, S4_LIVE
         _here = str(Path(__file__).resolve().parent)
