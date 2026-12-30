@@ -109,6 +109,8 @@ def pack_engine_dossier(
     idir = Path(intake_dir)
     dossier: dict = {"schema": SCHEMA, "engine": engine}
     g = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+    if isinstance(g.get("engines"), dict):
+        dossier["valid_sibling_engines"] = sorted(k for k in g["engines"].keys() if k != engine)
     gov_entry = _lookup_engine_dict_or_list(g.get("engines") or g.get("rows") or g, engine)
     if gov_entry:
         dossier["governor_state"] = gov_entry
@@ -378,11 +380,14 @@ def _append_jsonl(path: Path, row: dict) -> None:
 
 
 def harvest_strategist_dpo_sft(prompt: str, local_raw: str, neon_raw: str, comparison: dict, *, dpo_path=DEFAULT_DPO_PATH, sft_path=DEFAULT_SFT_PATH) -> dict:
-    if not comparison.get("neon_added_value") or not local_raw or not neon_raw or local_raw == neon_raw:
+    if not comparison.get("neon_added_value") or not neon_raw:
         return {"harvested": False, "dpo_appended": 0, "sft_appended": 0, "wrong_acc": 0}
-    _append_jsonl(Path(dpo_path), {"schema": SCHEMA, "prompt": prompt, "chosen": neon_raw, "rejected": local_raw, "source": "neon", "wrong_acc": 0})
+    dpo_appended = 0
+    if local_raw and local_raw != neon_raw:
+        _append_jsonl(Path(dpo_path), {"schema": SCHEMA, "prompt": prompt, "chosen": neon_raw, "rejected": local_raw, "source": "neon", "wrong_acc": 0})
+        dpo_appended = 1
     _append_jsonl(Path(sft_path), {"schema": SCHEMA, "prompt": prompt, "completion": neon_raw, "source": "neon", "wrong_acc": 0})
-    return {"harvested": True, "dpo_appended": 1, "sft_appended": 1, "wrong_acc": 0}
+    return {"harvested": True, "dpo_appended": dpo_appended, "sft_appended": 1, "wrong_acc": 0}
 
 
 def _known_sentinel_causes() -> set[str]:
@@ -643,6 +648,7 @@ def run_dual_strategic_diagnosis(engine: str, *, telemetry_dir=DEFAULT_TELEMETRY
                "local_ok": local_diag.get("ok"), "neon_ok": neon_diag.get("ok"), "wrong_acc": 0}
     _append_jsonl(history_path, receipt)
     _atomic_write_json(status_path, receipt)
+    _atomic_write_json(telemetry_dir / "STRATEGIC_ARCHITECT_LAST_COMPARE.json", {"engine": engine, "dossier": dossier, "local_diag": local_diag, "neon_diag": neon_diag, "comparison": comparison, "receipt": receipt, "wrong_acc": 0})
     report_md_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = report_md_path.with_suffix(".tmp")
     tmp.write_text(
