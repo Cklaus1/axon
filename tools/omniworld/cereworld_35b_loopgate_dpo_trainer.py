@@ -739,6 +739,93 @@ def _ensure_free_gpu0_lora_slot(base_url: str, *, max_slots: int = 8) -> dict[st
         return {"evicted": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _resolve_cered_adapter_dir(target_dir: Path, adapter_root: Path = Path('/root/cere/lora')) -> Path:
+    try:
+        Path(target_dir).resolve().relative_to(Path(adapter_root).resolve())
+        return Path(target_dir)
+    except Exception:
+        return Path(adapter_root) / Path(target_dir).name
+
+
+def _default_unload_lora_adapter(base_url: str, lora_name: str) -> None:
+    import urllib.request
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/unload_lora_adapter",
+        data=json.dumps({"lora_name": lora_name}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15):
+        pass
+
+
+def _default_load_lora_adapter(base_url: str, lora_name: str, lora_path: str) -> int:
+    import urllib.request
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/load_lora_adapter",
+        data=json.dumps({"lora_name": lora_name, "lora_path": lora_path}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return int(resp.status)
+
+
+def reload_adapter_with_rollback(adapter_dir: Path, mirror_dir: Path, base_url: str, pointer_path: Path, *, adapter_root: Path = Path('/root/cere/lora'), unload_fn=None, load_fn=None, slot_fn=None) -> dict:
+    cered_dir = _resolve_cered_adapter_dir(mirror_dir, adapter_root=adapter_root)
+    backup_dir = cered_dir.parent / (cered_dir.name + '.prev_backup')
+    had_backup = False
+    if cered_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        shutil.copytree(cered_dir, backup_dir, dirs_exist_ok=True)
+        had_backup = True
+    prev_pointer_text = pointer_path.read_text(encoding='utf-8') if pointer_path.is_file() else None
+    _atomic_mirror_adapter_dir(Path(adapter_dir), cered_dir)
+    if unload_fn is None:
+        unload_fn = lambda name: _default_unload_lora_adapter(base_url, name)  # noqa: E731
+    if load_fn is None:
+        load_fn = lambda name, path: _default_load_lora_adapter(base_url, name, path)  # noqa: E731
+    try:
+        unload_fn(cered_dir.name)
+    except Exception:
+        pass
+    try:
+        if slot_fn is not None:
+            slot_fn(base_url)
+        else:
+            _ensure_free_gpu0_lora_slot(base_url)
+    except Exception:
+        pass
+    try:
+        status = load_fn(cered_dir.name, str(cered_dir))
+    except Exception as exc:
+        status, err = None, str(exc)
+    else:
+        if status == 200:
+            if had_backup:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            return {'ok': True, 'rolled_back': False, 'adapter': cered_dir.name, 'cered_dir': str(cered_dir), 'status': 200, 'wrong_acc': 0}
+        err = f"load_lora_adapter returned HTTP {status}"
+    # Rollback only on load failure / non-200.
+    if had_backup and backup_dir.exists():
+        try:
+            _atomic_mirror_adapter_dir(backup_dir, cered_dir)
+        except Exception:
+            pass
+        try:
+            load_fn(cered_dir.name, str(cered_dir))
+        except Exception:
+            pass
+    if prev_pointer_text is not None:
+        try:
+            pointer_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = pointer_path.with_name(pointer_path.name + '.tmp')
+            tmp.write_text(prev_pointer_text, encoding='utf-8')
+            os.replace(tmp, pointer_path)
+        except Exception:
+            pass
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    return {'ok': False, 'rolled_back': True, 'adapter': cered_dir.name, 'cered_dir': str(cered_dir), 'error': err, 'wrong_acc': 0}
+
+
 def train_35b_gpu0(
     *,
     dataset_path: Path = DEFAULT_MASTER_DPO,
@@ -847,18 +934,16 @@ def train_35b_gpu0(
         import urllib.request
         base_url = behavioral_endpoint.split("/v1/")[0]
         canary_name = f"{mirror_dir.name}-canary"
-        canary_dir = mirror_dir.parent / canary_name
+        canary_dir = _resolve_cered_adapter_dir(mirror_dir.parent / canary_name)
         canary_loaded = False
         try:
             _atomic_mirror_adapter_dir(adapter_dir, canary_dir)
+            try:
+                _default_unload_lora_adapter(base_url, canary_name)
+            except Exception:
+                pass
             _ensure_free_gpu0_lora_slot(base_url)
-            load_req = urllib.request.Request(
-                f"{base_url}/v1/load_lora_adapter",
-                data=json.dumps({"lora_name": canary_name, "lora_path": str(canary_dir)}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(load_req, timeout=30) as _lr:
-                canary_loaded = (_lr.status == 200)
+            canary_loaded = (_default_load_lora_adapter(base_url, canary_name, str(canary_dir)) == 200)
             from cereworld_live_behavioral_gate import run_live_behavioral_gate  # type: ignore[import-not-found]
             beh_res = run_live_behavioral_gate(
                 endpoint=behavioral_endpoint,
@@ -894,36 +979,26 @@ def train_35b_gpu0(
                     urllib.request.urlopen(ul_req, timeout=15).read()
                 except Exception:
                     pass
+    reload_res: dict[str, Any] = {"ok": False, "skipped": True, "wrong_acc": 0}
     if gate["promoted"]:
-        _atomic_mirror_adapter_dir(adapter_dir, mirror_dir)
-        try:
-            base_url = str(behavioral_endpoint).split("/v1/")[0] if behavioral_endpoint else "http://127.0.0.1:18309"
-            try:
-                _ul = urllib.request.Request(
-                    f"{base_url}/v1/unload_lora_adapter",
-                    data=json.dumps({"lora_name": mirror_dir.name}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                )
-                urllib.request.urlopen(_ul, timeout=15).read()
-            except Exception:
-                pass
-            _ensure_free_gpu0_lora_slot(base_url)
-            _ld = urllib.request.Request(
-                f"{base_url}/v1/load_lora_adapter",
-                data=json.dumps({"lora_name": mirror_dir.name, "lora_path": str(mirror_dir)}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            urllib.request.urlopen(_ld, timeout=30).read()
-        except Exception:
-            pass
-        _sec = sync_adapter_to_secondary_lane(mirror_dir.name, str(mirror_dir))
-        abi_res = {**abi_res, "mirrored_to": str(mirror_dir), "secondary_lane_sync": _sec}
-        if (mirror_dir / "adapter_model.safetensors").is_file() or (mirror_dir / "adapter_config.json").is_file():
-            pointer_pub = publish_canary_active_adapter_pointer(
-                DEFAULT_ACTIVE_ADAPTER_POINTER, mirror_dir.name, promoted=True, wrong_acc=0,
-            )
+        base_url = str(behavioral_endpoint).split("/v1/")[0] if behavioral_endpoint else "http://127.0.0.1:18309"
+        reload_res = reload_adapter_with_rollback(
+            adapter_dir, mirror_dir, base_url, DEFAULT_ACTIVE_ADAPTER_POINTER,
+        )
+        if not reload_res.get("ok"):
+            gate["promoted"] = False
+            gate["reasons"] = list(gate.get("reasons") or []) + ["live_reload_rollback"]
+            pointer_pub = {"published": False, "rolled_back": True}
         else:
-            pointer_pub = {"published": False}
+            cered_dir = Path(str(reload_res["cered_dir"]))
+            _sec = sync_adapter_to_secondary_lane(cered_dir.name, str(cered_dir))
+            abi_res = {**abi_res, "mirrored_to": str(cered_dir), "secondary_lane_sync": _sec}
+            if (cered_dir / "adapter_model.safetensors").is_file() or (cered_dir / "adapter_config.json").is_file():
+                pointer_pub = publish_canary_active_adapter_pointer(
+                    DEFAULT_ACTIVE_ADAPTER_POINTER, cered_dir.name, promoted=True, wrong_acc=0,
+                )
+            else:
+                pointer_pub = {"published": False}
     else:
         pointer_pub = {"published": False}
 
@@ -935,6 +1010,7 @@ def train_35b_gpu0(
         "cered_abi": abi_res,
         "promotion_gate": gate,
         "live_behavioral_gate": beh_gate,
+        "live_reload_gate": reload_res,
         "active_adapter_pointer": pointer_pub,
         "ema_soup": ema_soup,
         "lora_rank": lora_rank,
@@ -1153,6 +1229,36 @@ def run_self_test() -> dict[str, Any]:
             _ur2.urlopen = _orig_urlopen
     if _old_sec is not None: os.environ["CERE_SECONDARY_LORA_ENDPOINT"] = _old_sec
     assert _r_sync["synced"] is True and _r_sync["status"] == 200, f"mocked secondary sync failed: {_r_sync}"
+    # 10. Adapter root resolution + live reload auto-rollback
+    assert _resolve_cered_adapter_dir(Path("/var/lib/axon-forge/adapters/foo"), adapter_root=Path("/root/cere/lora")) == Path("/root/cere/lora/foo")
+    with tempfile.TemporaryDirectory() as _rtd:
+        _rbase = Path(_rtd)
+        _root_lora = _rbase / "lora"; _root_lora.mkdir()
+        _live_dir = _root_lora / "cand_lora"; _live_dir.mkdir()
+        (_live_dir / "adapter_config.json").write_text('{"ver": "old"}\n', encoding="utf-8")
+        _new_dir = _rbase / "stage" / "cand_lora"; _new_dir.mkdir(parents=True)
+        (_new_dir / "adapter_config.json").write_text('{"ver": "new"}\n', encoding="utf-8")
+        _ptr = _rbase / "ACTIVE_ADAPTER.json"
+        _ptr.write_text('{"adapter": "old_adapter"}\n', encoding="utf-8")
+        _rb = reload_adapter_with_rollback(
+            _new_dir, _live_dir, "http://127.0.0.1:9999", _ptr,
+            adapter_root=_root_lora,
+            unload_fn=lambda n: None,
+            slot_fn=lambda u: {"evicted": None},
+            load_fn=lambda n, p: 400,
+        )
+        assert _rb["ok"] is False and _rb["rolled_back"] is True and _rb["wrong_acc"] == 0, _rb
+        assert json.loads((_live_dir / "adapter_config.json").read_text())["ver"] == "old"
+        assert json.loads(_ptr.read_text())["adapter"] == "old_adapter"
+        _ok_rb = reload_adapter_with_rollback(
+            _new_dir, _live_dir, "http://127.0.0.1:9999", _ptr,
+            adapter_root=_root_lora,
+            unload_fn=lambda n: None,
+            slot_fn=lambda u: {"evicted": None},
+            load_fn=lambda n, p: 200,
+        )
+        assert _ok_rb["ok"] is True and _ok_rb["rolled_back"] is False, _ok_rb
+        assert json.loads((_live_dir / "adapter_config.json").read_text())["ver"] == "new"
     return {
             "ok": True,
             "self_test": "passed",
