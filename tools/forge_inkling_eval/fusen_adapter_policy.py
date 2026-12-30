@@ -18,6 +18,7 @@ DEFAULT_MATH_SPECIALIST_ADAPTER = "qwen4-35b-axon-math-lora-v1"
 DEFAULT_MATH_CHIMERA_POINTER = Path("/var/lib/axon-forge/telemetry/REASONING_MATH_ACTIVE_ADAPTER.json")
 DEFAULT_RUST_SIMPLEQA_POINTER = Path("/var/lib/axon-forge/telemetry/RUST_SIMPLEQA_ACTIVE_ADAPTER.json")
 DEFAULT_REVIEW_CRITIC_POINTER = Path("/var/lib/axon-forge/telemetry/REVIEW_CRITIC_ACTIVE_ADAPTER.json")
+DEFAULT_AIF_KNEE_PATH = Path("/var/lib/axon-forge/telemetry/AIF_CONCURRENCY_KNEE.json")
 _ACTIVE_ADAPTER_CACHE: dict[str, Any] = {"ts": 0.0, "adapter": "", "path": ""}
 _CEREWORLD_ALIASES = frozenset({
     "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
@@ -218,6 +219,35 @@ def audit_monolith_loc_budget(paths: list[Path], *, warn_loc: int = 5000) -> dic
             "total_checked": len(checked), "wrong_acc": 0}
 
 
+def load_aif_concurrency_knee(knee_path: Path = DEFAULT_AIF_KNEE_PATH) -> dict:
+    """Load empirical AIF concurrency knee params (fail-open to safe defaults)."""
+    _defaults = {
+        "source": "default",
+        "per_gpu_overflow_threshold": 8,
+        "dual_gpu_interactive_cap": 16,
+        "dual_gpu_max_batch_cap": 32,
+    }
+    if not Path(knee_path).is_file():
+        return dict(_defaults)
+    try:
+        data = json.loads(Path(knee_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return dict(_defaults)
+    if not isinstance(data, dict):
+        return dict(_defaults)
+
+    def _clamp_key(src_key: str, dst_key: str, lo: int, hi: int) -> None:
+        v = data.get(src_key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            _defaults[dst_key] = max(lo, min(hi, int(v)))
+
+    _clamp_key("recommended_per_gpu_overflow_threshold", "per_gpu_overflow_threshold", 2, 16)
+    _clamp_key("recommended_dual_gpu_interactive_cap", "dual_gpu_interactive_cap", 4, 32)
+    _clamp_key("recommended_dual_gpu_max_batch_cap", "dual_gpu_max_batch_cap", 8, 64)
+    _defaults["source"] = "empirical_sweep"
+    return _defaults
+
+
 class TraceReplayHarness:
     """Deterministic offline record/replay harness (zero GPU/network)."""
 
@@ -329,6 +359,22 @@ def _self_test() -> dict:
             assert normalize_prefix_for_radix_kv(
                 "on 2025-01-01T12:34:56Z id=123e4567-e12b-4c2a-8b1a-23f5c6d7e8f9"
             ) == "on <TS> id=<UUID>"
+            k = base / "knee.json"
+            assert load_aif_concurrency_knee(base / "missing_knee.json")["source"] == "default"
+            k.write_text(json.dumps({
+                "recommended_per_gpu_overflow_threshold": 12,
+                "recommended_dual_gpu_interactive_cap": 18,
+                "recommended_dual_gpu_max_batch_cap": 32,
+            }), encoding="utf-8")
+            _k1 = load_aif_concurrency_knee(k)
+            assert _k1["source"] == "empirical_sweep" and _k1["per_gpu_overflow_threshold"] == 12 and _k1["dual_gpu_interactive_cap"] == 18
+            k.write_text(json.dumps({
+                "recommended_per_gpu_overflow_threshold": 1000,
+                "recommended_dual_gpu_interactive_cap": -50,
+                "recommended_dual_gpu_max_batch_cap": 999,
+            }), encoding="utf-8")
+            _k2 = load_aif_concurrency_knee(k)
+            assert _k2["source"] == "empirical_sweep" and _k2["per_gpu_overflow_threshold"] == 16 and _k2["dual_gpu_interactive_cap"] == 4 and _k2["dual_gpu_max_batch_cap"] == 64
         return {"ok": True, "wrong_acc": 0}
     finally:
         if saved is not None:
