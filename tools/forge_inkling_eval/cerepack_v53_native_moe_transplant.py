@@ -255,15 +255,19 @@ def stage_v53_frontier_mom_transplant(
                 tensors[rkey] = rmat
             for s_i, e_id in enumerate(slots):
                 pref = f"model.language_model.layers.{lnum}.mlp.experts.{e_id}"
-                if f"{pref}.gate_proj.weight" not in tensors:
-                    continue
                 donor = packed_donors[(lnum * max_slots_per_layer + s_i) % n_donors]
+                wrote_any = False
                 for proj in ("gate", "up", "down"):
+                    wkey = f"{pref}.{proj}_proj.weight"
+                    if wkey not in tensors:
+                        continue
                     q, sc, gl = donor[proj]
-                    tensors[f"{pref}.{proj}_proj.weight"] = q.clone()
+                    tensors[wkey] = q.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale"] = sc.clone()
                     tensors[f"{pref}.{proj}_proj.weight_scale_2"] = gl.clone()
-                transplanted += 1
+                    wrote_any = True
+                if wrote_any and f"{pref}.gate_proj.weight" in tensors:
+                    transplanted += 1
         tmp_sf = dst_v53_dir / (sname + ".tmp")
         save_file(tensors, str(tmp_sf), metadata={"format": "pt"})
         os.replace(tmp_sf, dst_v53_dir / sname)
