@@ -145,6 +145,7 @@ class EvolveGovernor:
         elif float(metric_delta) >= 0.005 or (last_metric is not None and float(last_metric) >= 0.95):
             st["low_gain_streak"] = 0
         exhaustion_eps = 0.002 if (last_metric is not None and float(last_metric) < 0.95) else 1e-4
+        prev_mode = str(st.get("mode", "STEADY"))
         if wrong_acc > 0:  # safety brake strictly dominates
             st.update(_SAFETY_BRAKE)
         elif metric_delta > 0.01:  # surge
@@ -168,7 +169,7 @@ class EvolveGovernor:
                     # Unsaturated stalled engine: never throttle it into BACKOFF
                     st["mode"] = "FRONTIER_MUTATE"
                     st["trigger_frontier_discovery"] = True
-                    st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"]) * 0.5), 4)
+                    st["cadence_multiplier"] = round(max(0.25, min(1.0, float(st["cadence_multiplier"]) * 0.5)), 4)
                     st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
                 else:
                     st["cadence_multiplier"] = min(4.0, float(st["cadence_multiplier"]) * 2.0)
@@ -192,7 +193,10 @@ class EvolveGovernor:
         if wrong_acc == 0 and int(st.get("low_gain_streak", 0)) >= 4:
             st["mode"] = "FRONTIER_MUTATE"
             st["trigger_frontier_discovery"] = True
-            st["cadence_multiplier"] = round(min(1.0, float(st["cadence_multiplier"]) * 0.5), 4)
+            st["cadence_multiplier"] = round(max(0.25, min(1.0, float(st["cadence_multiplier"]) * 0.5)), 4)
+            st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
+        if st.get("mode") == "FRONTIER_MUTATE":
+            st["cadence_multiplier"] = round(max(0.25, min(0.5, float(st["cadence_multiplier"]) * 0.5)), 4)
             st["budget_multiplier"] = round(min(2.0, max(1.25, float(st["budget_multiplier"]) * 1.25)), 4)
         st["benchmark_hardening_recommended"] = bool(
             st.get("mode") == "SATURATED_HOLD" and int(st.get("flat_streak", 0)) >= 6
@@ -322,7 +326,7 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
     assert s["mode"] == "BOOST" and s["cadence_multiplier"] <= 0.5 and s["budget_multiplier"] >= 1.5
     for _ in range(4):
         s = gov.record_epoch("e", 0.0, 2.0)
-    assert s["mode"] == "FRONTIER_MUTATE" and s["cadence_multiplier"] >= 2.0 and s["trigger_frontier_discovery"] is True
+    assert s["mode"] == "FRONTIER_MUTATE" and 0.25 <= s["cadence_multiplier"] <= 0.5 and s["budget_multiplier"] >= 1.25 and s["trigger_frontier_discovery"] is True
     s = gov.record_epoch("e", 0.0, 2.0, wrong_acc=1)
     assert s["mode"] == "BACKOFF" and s["cadence_multiplier"] == 4.0 and s["trigger_frontier_discovery"] is False
     # STEADY relaxes sticky multipliers back toward 1.0
@@ -343,6 +347,12 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
         s_stall = gov.record_epoch("s87", 0.0, 2.0, last_metric=0.87)
     assert s_stall["ceiling_status"] == "STALLED_BELOW_CEILING" and s_stall["mode"] == "FRONTIER_MUTATE"
     assert s_stall["cadence_multiplier"] <= 1.0 and s_stall["budget_multiplier"] >= 1.25
+    # DistillCompileEvolve stall at 0.9625: FRONTIER_MUTATE must explore (cad 0.25-0.5, bud>=1.25), never cad=4.0/bud=0.5
+    for _ in range(4):
+        s9625 = gov.record_epoch("d9625", 0.0, 2.0, last_metric=0.9625)
+    assert s9625["mode"] == "FRONTIER_MUTATE", s9625
+    assert 0.25 <= s9625["cadence_multiplier"] <= 0.5, s9625
+    assert s9625["budget_multiplier"] >= 1.25, s9625
     if state_path.exists():
         state_path.unlink()  # discard throwaway state used by this verification pass
     # Heartbeat floor over 20 consecutive ticks at ceiling: never > max_skip_ticks consecutive skips

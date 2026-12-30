@@ -1033,6 +1033,27 @@ def detect_s4_live_consumption_starvation_during_frontier_stall(telemetry_dir: P
     return []
 
 
+def detect_micode_model_alias_invalid(telemetry_dir: Path, *, window: int = 30, min_hits: int = 3) -> list[dict[str, Any]]:
+    path = Path(telemetry_dir) / "micode_first_receipts.jsonl"
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[-window:]
+    except OSError:
+        return []
+    hits = 0; sample = ""
+    for line in lines:
+        try: rec = json.loads(line)
+        except Exception: continue
+        if not isinstance(rec, dict): continue
+        for k in ("error", "attempt_1_error", "attempt_2_error"):
+            v = rec.get(k)
+            if isinstance(v, str) and "not found" in v and "Model" in v:
+                hits += 1; sample = sample or v; break
+    if hits < min_hits:
+        return []
+    return [_finding("micode_model_alias_invalid", "HIGH", "MiCodeRunner", f"{hits} receipts in last {window} with invalid model alias (sample: {sample})")]
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1066,6 +1087,7 @@ def run_all_proactive_sentinels(
     findings += detect_work_order_backlog_saturation(td, now_ts=now_ts)
     findings += detect_s4_live_zero_consumption_stall(td)
     findings += detect_s4_live_consumption_starvation_during_frontier_stall(td)
+    findings += detect_micode_model_alias_invalid(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1318,6 +1340,14 @@ def _self_test() -> dict[str, Any]:
         (s4 / "state.json").write_text(json.dumps({"stage_registry": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 1, "matched_total": 0}, "governor_state": {"flat_streak": 3, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 10, "unconsumed_domain_corpora": ["corpus_a"]}), encoding="utf-8")
         assert detect_s4_live_zero_consumption_stall(s4) == []
         assert detect_s4_live_consumption_starvation_during_frontier_stall(s4) == []
+        # 21. MiCode model alias invalid: absent/<min_hits no-op, >=min_hits HIGH.
+        mc = td / "micode_alias"; mc.mkdir()
+        assert detect_micode_model_alias_invalid(mc) == []
+        (mc / "micode_first_receipts.jsonl").write_text("\n".join(json.dumps({"attempt_1_error": 'Error: Model "muse-1.5" not found'}) for _ in range(2)) + "\n", encoding="utf-8")
+        assert detect_micode_model_alias_invalid(mc) == []
+        (mc / "micode_first_receipts.jsonl").write_text("\n".join(json.dumps({"attempt_2_error": 'Error: Model "muse-1.5" not found'}) for _ in range(3)) + "\n", encoding="utf-8")
+        f25 = detect_micode_model_alias_invalid(mc)
+        assert len(f25) == 1 and f25[0]["root_cause"] == "micode_model_alias_invalid" and f25[0]["severity"] == "HIGH" and f25[0]["target"] == "MiCodeRunner", f25
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
