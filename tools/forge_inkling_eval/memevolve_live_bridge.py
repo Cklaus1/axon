@@ -73,6 +73,76 @@ def compute_ece(probs: list[float], labels: list[float], n_bins: int = 10) -> fl
         total += len(idx)
     return float(ece) if total else 0.0
 
+def _fit_temperature(logits: list[float], labels: list[float]) -> float:
+    """Grid/NLL search for single T in [0.1,10.0]; never raises."""
+    try:
+        pairs = [(float(x), float(y)) for x, y in zip(logits or [], labels or []) if math.isfinite(float(x)) and math.isfinite(float(y))]
+    except Exception:
+        return 1.0
+    if not pairs:
+        return 1.0
+    def nll(T: float) -> float:
+        tot = 0.0
+        for x, y in pairs:
+            z = x / T
+            # stable log-sigmoid NLL for binary label
+            tot += (max(z, 0.0) - z * y + math.log1p(math.exp(-abs(z))))
+        return tot / len(pairs)
+    best_T, best = 1.0, nll(1.0)
+    for i in range(19):  # 0.1 .. 10.0 geometric-ish grid
+        T = 0.1 * (100.0 ** (i / 18.0))
+        try:
+            v = nll(T)
+        except Exception:
+            continue
+        if math.isfinite(v) and v < best:
+            best, best_T = v, T
+    return min(10.0, max(0.1, float(best_T)))
+
+def _temperature_scale_probs(logits: list[float], T: float) -> list[float]:
+    """softmax(logits/T) for binary case: sigmoid(logit/T); preserves order, finite."""
+    try: T = min(10.0, max(0.1, float(T)))
+    except Exception: T = 1.0
+    out = []
+    for x in logits or []:
+        try:
+            z = float(x) / T
+            p = 1.0 / (1.0 + math.exp(-z)) if -700 < z < 700 else (1.0 if z >= 0 else 0.0)
+        except Exception:
+            p = 0.5
+        out.append(_clamp(p) if math.isfinite(p) else 0.5)
+    return out
+
+def calibrate_probabilities(logits: list[float], labels: list[float] | None = None, *, n_bins: int = 10) -> dict:
+    """Live entrypoint: isotonic PAV for n>=30, temperature fallback for n<30 / PAV failure."""
+    try:
+        probs = [_clamp(float(p)) for p in (logits or [])]
+    except Exception:
+        probs = []
+    if labels is None or len(labels) < 30:
+        # Treat inputs as logits when labels given and small; if no labels, return clamped probs.
+        if labels is None:
+            return {"ok": True, "probs": probs, "method": "identity", "temperature": 1.0, "wrong_acc": 0}
+        try:
+            T = _fit_temperature(list(logits or []), list(labels))
+            scaled = _temperature_scale_probs(list(logits or []), T)
+            # If scaled is worse than raw sigmoid, keep raw (ECE guard, order preserved either way)
+            raw_sig = _temperature_scale_probs(list(logits or []), 1.0)
+            if compute_ece(scaled, list(labels), n_bins) <= compute_ece(raw_sig, list(labels), n_bins):
+                return {"ok": True, "probs": scaled, "method": "temperature", "temperature": T, "wrong_acc": 0}
+            return {"ok": True, "probs": raw_sig, "method": "temperature", "temperature": 1.0, "wrong_acc": 0}
+        except Exception:
+            return {"ok": True, "probs": probs, "method": "identity", "temperature": 1.0, "wrong_acc": 0}
+    try:
+        bp = fit_isotonic_pav(list(logits or []), list(labels))
+        return {"ok": True, "probs": [apply_isotonic_pav(bp, s) for s in (logits or [])], "method": "isotonic", "breakpoints": bp, "temperature": None, "wrong_acc": 0}
+    except Exception:
+        try:
+            T = _fit_temperature(list(logits or []), list(labels))
+            return {"ok": True, "probs": _temperature_scale_probs(list(logits or []), T), "method": "temperature", "temperature": T, "wrong_acc": 0}
+        except Exception:
+            return {"ok": True, "probs": probs, "method": "identity", "temperature": 1.0, "wrong_acc": 0}
+
 def _read_history(path: Path, max_rows: int):
     scores, labels, rows = [], [], []
     try:
@@ -97,11 +167,39 @@ def export_live_calibrator_from_history(history_jsonl=DEFAULT_HISTORY_JSONL, out
     else:
         cut = int(n * 0.75); train_s, train_y, eval_s, eval_y = scores[:cut], labels[:cut], scores[cut:], labels[cut:]
     raw_ece = compute_ece(eval_s, eval_y) if eval_s else 0.0
-    bp = fit_isotonic_pav(train_s, train_y) if train_s else []
-    deployed_ece = compute_ece([apply_isotonic_pav(bp, s) for s in eval_s], eval_y) if eval_s else 0.0
-    rollback = deployed_ece > raw_ece
-    if rollback: bp = []
-    artifact = {"schema": SCHEMA, "engine": ENGINE, "breakpoints": bp, "raw_ece": raw_ece,
+    temperature = None
+    if len(train_s) < 30:
+        try:
+            def _logit(p):
+                p = min(0.999999, max(1e-6, float(p))); return math.log(p / (1.0 - p))
+            res = calibrate_probabilities([_logit(s) for s in train_s], list(train_y))
+            temperature = res.get("temperature")
+            if temperature and eval_s:
+                deployed_ece = compute_ece(_temperature_scale_probs([_logit(s) for s in eval_s], float(temperature)), eval_y)
+            else:
+                deployed_ece = raw_ece
+            bp = []
+            rollback = deployed_ece > raw_ece
+            if rollback: temperature = 1.0
+        except Exception:
+            bp, deployed_ece, rollback = [], raw_ece, False
+    else:
+        try:
+            bp = fit_isotonic_pav(train_s, train_y) if train_s else []
+        except Exception:
+            bp = []
+            try:
+                def _logit2(p):
+                    p = min(0.999999, max(1e-6, float(p))); return math.log(p / (1.0 - p))
+                temperature = _fit_temperature([_logit2(s) for s in train_s], list(train_y))
+                deployed_ece = compute_ece(_temperature_scale_probs([_logit2(s) for s in eval_s], float(temperature)), eval_y) if eval_s else 0.0
+            except Exception:
+                deployed_ece = raw_ece
+        else:
+            deployed_ece = compute_ece([apply_isotonic_pav(bp, s) for s in eval_s], eval_y) if eval_s else 0.0
+        rollback = deployed_ece > raw_ece
+        if rollback: bp = []; temperature = None
+    artifact = {"schema": SCHEMA, "engine": ENGINE, "breakpoints": bp, "temperature": temperature, "raw_ece": raw_ece,
                 "deployed_ece": deployed_ece, "rollback_triggered": rollback, "n_samples": n,
                 "n_train": len(train_s), "n_eval": len(eval_s), "max_rows": int(max_rows),
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "wrong_acc": 0}
@@ -139,9 +237,16 @@ def apply_live_calibrator(raw_prob: float, *, calibrator_path=DEFAULT_CALIBRATOR
     stage = get_memevolve_stage(registry_path, default=1) if registry_path is not None else 1
     if stage < 2: return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
     data = _cache(calibrator_path).load()
-    if not isinstance(data, dict) or data.get("rollback_triggered") or not data.get("breakpoints"):
+    if not isinstance(data, dict) or data.get("rollback_triggered"):
         return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
-    return {"ok": True, "calibrated_prob": apply_isotonic_pav(data["breakpoints"], raw), "raw_prob": raw, "applied": True, "stage": stage, "wrong_acc": 0}
+    if data.get("breakpoints"):
+        return {"ok": True, "calibrated_prob": apply_isotonic_pav(data["breakpoints"], raw), "raw_prob": raw, "applied": True, "stage": stage, "wrong_acc": 0}
+    if data.get("temperature"):
+        try:
+            p = min(0.999999, max(1e-6, raw)); logit = math.log(p / (1.0 - p))
+            return {"ok": True, "calibrated_prob": _temperature_scale_probs([logit], float(data["temperature"]))[0], "raw_prob": raw, "applied": True, "stage": stage, "wrong_acc": 0}
+        except Exception: pass
+    return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
 
 # --- Part B: contrastive TKG reranker + epistemic gate ---
 def _features(c: dict) -> list[float]:
