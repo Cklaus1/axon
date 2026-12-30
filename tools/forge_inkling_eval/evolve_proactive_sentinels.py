@@ -984,6 +984,25 @@ def detect_work_order_backlog_saturation(
 
 
 def _s4_scan(telemetry_dir: Path):
+    td = Path(telemetry_dir)
+    reg_path, gov_path = td / "EVOLVE_STAGE_REGISTRY.json", td / "EVOLVE_GOVERNOR_STATE.json"
+    if reg_path.is_file() and gov_path.is_file():
+        srs, govs, dpo_max, has_corpora = [], [], None, False
+        for name, entry in _engines(_load_json(reg_path)).items():
+            if isinstance(entry, dict):
+                srs.append({**entry, "engine": name})
+        for name, entry in _engines(_load_json(gov_path)).items():
+            if isinstance(entry, dict):
+                govs.append({**entry, "engine": name})
+        for doc in _scan_json_docs(td):
+            for d in _walk_dicts(doc):
+                v = _num(d.get("dpo_intake_line_count"))
+                if v is not None:
+                    dpo_max = v if dpo_max is None else max(dpo_max, v)
+                c = d.get("unconsumed_domain_corpora")
+                if isinstance(c, list) and c:
+                    has_corpora = True
+        return srs, govs, dpo_max, has_corpora
     srs, govs, dpo_max, has_corpora = [], [], None, False
     for doc in _scan_json_docs(Path(telemetry_dir)):
         for d in _walk_dicts(doc):
@@ -1013,6 +1032,8 @@ def detect_s4_live_zero_consumption_stall(telemetry_dir: Path) -> list[dict[str,
         if stage is None or stage < 4 or cons != 0 or matched != 0:
             continue
         for g in govs:
+            if "engine" in sr and "engine" in g and sr["engine"] != g["engine"]:
+                continue
             fs = _num(g.get("flat_streak"))
             if fs is not None and fs >= 3:
                 return [_finding("s4_live_zero_consumption_stall", "HIGH", str(sr.get("engine") or sr.get("name") or "stage_registry"), f"stage={stage} consumed_total=0 matched_total=0 flat_streak={fs} dpo_intake_line_count={dpo_max}")]
@@ -1027,6 +1048,8 @@ def detect_s4_live_consumption_starvation_during_frontier_stall(telemetry_dir: P
         if sr.get("stage_name") != "S4_LIVE" or _num(sr.get("consumed_total")) != 0:
             continue
         for g in govs:
+            if "engine" in sr and "engine" in g and sr["engine"] != g["engine"]:
+                continue
             fs = _num(g.get("flat_streak"))
             if g.get("ceiling_status") == "STALLED_BELOW_CEILING" and fs is not None and fs >= 3:
                 return [_finding("s4_live_consumption_starvation_during_frontier_stall", "HIGH", str(sr.get("engine") or sr.get("name") or "stage_registry"), f"stage_name=S4_LIVE consumed_total=0 ceiling_status=STALLED_BELOW_CEILING flat_streak={fs} unconsumed_domain_corpora>0")]
@@ -1333,6 +1356,18 @@ def _self_test() -> dict[str, Any]:
         assert len(f23) == 1 and f23[0]["severity"] == "HIGH" and f23[0]["root_cause"] == "s4_live_zero_consumption_stall", f23
         f24 = detect_s4_live_consumption_starvation_during_frontier_stall(s4)
         assert len(f24) == 1 and f24[0]["severity"] == "HIGH" and f24[0]["root_cause"] == "s4_live_consumption_starvation_during_frontier_stall", f24
+        # Authoritative live files: stale aux snapshot (consumed_total=0) must not false-positive.
+        s4b = td / "s4_live_authoritative"; s4b.mkdir()
+        (s4b / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({"engines": {"ProofEvolve": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 5, "matched_total": 5}, "MemEvolve": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 3, "matched_total": 3}}}), encoding="utf-8")
+        (s4b / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {"ProofEvolve": {"flat_streak": 5, "ceiling_status": "STALLED_BELOW_CEILING"}, "MemEvolve": {"flat_streak": 5, "ceiling_status": "STALLED_BELOW_CEILING"}}}), encoding="utf-8")
+        (s4b / "stale_aux.json").write_text(json.dumps({"stage_registry": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 0, "matched_total": 0}, "governor_state": {"flat_streak": 9, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 10, "unconsumed_domain_corpora": ["corpus_a"]}), encoding="utf-8")
+        assert detect_s4_live_zero_consumption_stall(s4b) == [], "stale snapshot false-positive"
+        assert detect_s4_live_consumption_starvation_during_frontier_stall(s4b) == []
+        # Cross-engine: only EngineA stalled, EngineB zero-consumption -> no blame.
+        (s4b / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({"engines": {"EngineA": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 5, "matched_total": 5}, "EngineB": {"stage": 4, "stage_name": "S4_LIVE", "consumed_total": 0, "matched_total": 0}}}), encoding="utf-8")
+        (s4b / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({"engines": {"EngineA": {"flat_streak": 5, "ceiling_status": "STALLED_BELOW_CEILING"}, "EngineB": {"flat_streak": 0, "ceiling_status": "OK"}}}), encoding="utf-8")
+        assert detect_s4_live_zero_consumption_stall(s4b) == [], "cross-engine flat_streak attribution"
+        assert detect_s4_live_consumption_starvation_during_frontier_stall(s4b) == []
         # Negatives: consumed>0, flat_streak<3, stage<4, non-S4_LIVE, empty corpora/intake.
         (s4 / "state.json").write_text(json.dumps({"stage_registry": {"stage": 3, "stage_name": "S3", "consumed_total": 0, "matched_total": 0}, "governor_state": {"flat_streak": 2, "ceiling_status": "STALLED_BELOW_CEILING"}, "dpo_intake_line_count": 0, "unconsumed_domain_corpora": []}), encoding="utf-8")
         assert detect_s4_live_zero_consumption_stall(s4) == []

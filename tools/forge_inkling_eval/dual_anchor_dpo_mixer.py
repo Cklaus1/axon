@@ -41,6 +41,7 @@ FRONTIER_SOURCES = [
     "dataevolve_pillar_synced_dpo.jsonl",
     "memevolve_epistemic_dpo.jsonl",
     "proofevolve_formal_dpo.jsonl",
+    "negotiateevolve_tom_dpo.jsonl",
     "cerestrat_frontier_reasoning_dpo.jsonl",
     "strategic_architect_dpo.jsonl",
     "worldevolve_verified_dpo.jsonl",
@@ -436,7 +437,7 @@ def self_test() -> bool:
         assert "cerestrat_evalevolve_dpo.jsonl" in FRONTIER_SOURCES
         assert "cerestrat_llm_dpo.jsonl" in FRONTIER_SOURCES
         assert "cerestrat_mined_dpo.jsonl" in FRONTIER_SOURCES
-        for _new_src in ("dataevolve_pillar_synced_dpo.jsonl", "memevolve_epistemic_dpo.jsonl", "proofevolve_formal_dpo.jsonl", "cerestrat_frontier_reasoning_dpo.jsonl"):
+        for _new_src in ("dataevolve_pillar_synced_dpo.jsonl", "memevolve_epistemic_dpo.jsonl", "proofevolve_formal_dpo.jsonl", "negotiateevolve_tom_dpo.jsonl", "cerestrat_frontier_reasoning_dpo.jsonl"):
             assert _new_src in FRONTIER_SOURCES, _new_src
         # Observation-schema fallback + falsy chosen=0 preservation (cerestrat_evalevolve_dpo.jsonl format)
         obs_p = write("obs.jsonl", [
@@ -472,7 +473,7 @@ def run_live(max_total: int = 4000) -> int:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
         from evolve_stage_gate import record_stage_consumption
         record_stage_consumption("DataEvolve", matched=bool(rep["dataevolve_curriculum"].get("loaded")))
-        for _eng, _src_name in (("ProofEvolve", "proofevolve_formal_dpo.jsonl"), ("MemEvolve", "memevolve_epistemic_dpo.jsonl"), ("EvalEvolve", "cerestrat_evalevolve_dpo.jsonl")):
+        for _eng, _src_name in (("ProofEvolve", "proofevolve_formal_dpo.jsonl"), ("MemEvolve", "memevolve_epistemic_dpo.jsonl"), ("NegotiateEvolve", "negotiateevolve_tom_dpo.jsonl"), ("EvalEvolve", "cerestrat_evalevolve_dpo.jsonl")):
             if int(rep.get("frontier_source_counts", {}).get(_src_name, 0)) > 0:
                 record_stage_consumption(_eng, matched=True)
     except Exception:
