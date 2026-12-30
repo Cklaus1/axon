@@ -173,6 +173,35 @@ def probe_lora_slots_used(models_url: str, base_model_name: str, timeout: float 
     except Exception:
         return None
 
+def ensure_active_adapter_loaded(pointer_path: Path, models_url: str, load_url: str, *,
+                                adapter_root: Path = Path('/root/cere/lora'),
+                                http_get=None, http_post=None) -> dict:
+    _get = http_get or (lambda u: json.loads(urllib.request.urlopen(u, timeout=3.0).read().decode('utf-8', 'replace')))
+    _post = http_post or (lambda u, p: urllib.request.urlopen(
+        urllib.request.Request(u, data=json.dumps(p).encode('utf-8'),
+                               headers={'Content-Type': 'application/json'}), timeout=30).read())
+    try:
+        ptr = _read_json(pointer_path) or {}
+    except Exception:
+        return {'ok': False, 'reason': 'pointer_unreadable', 'action': 'skipped'}
+    if not (ptr.get('ok') is True and ptr.get('wrong_acc', -1) == 0):
+        return {'ok': False, 'reason': 'pointer_fail_closed', 'action': 'skipped', 'wrong_acc': -1}
+    adapter = str(ptr.get('adapter', '')).strip()
+    if not adapter:
+        return {'ok': False, 'reason': 'pointer_missing_adapter', 'action': 'skipped', 'wrong_acc': 0}
+    loaded: set[str] = set()
+    try:
+        models = _get(models_url) or {}
+        loaded = {m.get('id') for m in models.get('data', []) if isinstance(m, dict) and m.get('id')}
+    except Exception:
+        pass
+    if adapter in loaded:
+        return {'ok': True, 'adapter': adapter, 'action': 'already_loaded', 'wrong_acc': 0}
+    if not (adapter_root / adapter).is_dir():
+        return {'ok': True, 'adapter': adapter, 'action': 'skipped', 'wrong_acc': 0}
+    _post(load_url, {'lora_name': adapter, 'lora_path': str(adapter_root / adapter)})
+    return {'ok': True, 'adapter': adapter, 'action': 'auto_loaded', 'wrong_acc': 0}
+
 def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path('/home/cklaus/projects/axon'), allow_live_probe: bool = False):
     td = Path(telemetry_dir); repo_dir = Path(repo_dir)
     try: disk_free_gb = round(shutil.disk_usage('/').free / 1e9, 2)
@@ -221,6 +250,13 @@ def collect_pulse_metrics(telemetry_dir=DEFAULT_TELEMETRY_DIR, *, repo_dir=Path(
         sec_url = os.environ.get('CERE_SECONDARY_MODELS_URL')
         if sec_url:
             snap['secondary_lora_slots_used'] = probe_lora_slots_used(sec_url, 'Qwen4-35B-A3B')
+        try:
+            snap['active_adapter_residency'] = ensure_active_adapter_loaded(
+                Path('/root/cere/active_lora/ACTIVE_ADAPTER.json'),
+                'http://127.0.0.1:18309/v1/models', 'http://127.0.0.1:18309/v1/load_lora_adapter',
+            )
+        except Exception as e:
+            snap['active_adapter_residency'] = {'ok': False, 'reason': f'{type(e).__name__}'}
     return snap
 
 def _arrow(d):
@@ -327,6 +363,20 @@ def _run_self_test():
     m = parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 400\ncere_tokens_total{kind="cached"} 100\ncere_ttft_seconds_sum 1.5\ncere_ttft_seconds_count 3\ncere_prefix_cache_host_drops_total 2\ncere_prefix_cache_state_evictions_total 7\ncere_prefix_cache_capture_skipped_by_site_total{site="end_pair"} 3\ncere_prefix_cache_capture_skipped_by_site_total{site="other"} 99\ncere_prefix_cache_host_spills_total 4\ncere_prefix_cache_hit_shortfall_tokens_total 42\ncere_sidecar_respawns_total 1\n')
     assert m == {'prefix_cache_token_hit_pct': 25.0, 'prefix_state_evictions': 7, 'prefix_host_spills': 4, 'prefix_host_drops': 2, 'prefix_shortfall_tokens': 42, 'sidecar_respawns': 1, 'prefix_capture_skipped_end_pair': 3, 'mean_ttft_ms': 500.0}, m
     assert parse_cered_prometheus_metrics('cere_tokens_total{kind="input"} 0\ncere_tokens_total{kind="cached"} 0\ncere_ttft_seconds_sum 0\ncere_ttft_seconds_count 0\n') == {}
+    with tempfile.TemporaryDirectory() as tdir2:
+        _ptr = Path(tdir2) / 'pointer.json'
+        _root = Path(tdir2) / 'adapters' / 'cand'
+        _root.mkdir(parents=True)
+        _ptr.write_text(json.dumps({'ok': True, 'wrong_acc': 0, 'adapter': 'cand'}))
+        _r = ensure_active_adapter_loaded(_ptr, 'm', 'l', adapter_root=Path(tdir2) / 'adapters',
+                                          http_get=lambda u: {'data': [{'id': 'cand'}]},
+                                          http_post=lambda u, p: (_ for _ in ()).throw(AssertionError('should not load')))
+        assert _r == {'ok': True, 'adapter': 'cand', 'action': 'already_loaded', 'wrong_acc': 0}, _r
+        _posted = []
+        _r2 = ensure_active_adapter_loaded(_ptr, 'm', 'l', adapter_root=Path(tdir2) / 'adapters',
+                                           http_get=lambda u: {'data': [{'id': 'other'}]},
+                                           http_post=lambda u, p: _posted.append(p))
+        assert _r2['action'] == 'auto_loaded' and _posted and _posted[0]['lora_name'] == 'cand', _r2
     with tempfile.TemporaryDirectory() as td:
         envf = Path(td) / 'env'
         envf.write_text('CERE_OPERATOR_TOKEN="tok123"\n')

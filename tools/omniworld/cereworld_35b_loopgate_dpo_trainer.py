@@ -874,6 +874,26 @@ def train_35b_gpu0(
                     pass
     if gate["promoted"]:
         _atomic_mirror_adapter_dir(adapter_dir, mirror_dir)
+        try:
+            base_url = str(behavioral_endpoint).split("/v1/")[0] if behavioral_endpoint else "http://127.0.0.1:18309"
+            try:
+                _ul = urllib.request.Request(
+                    f"{base_url}/v1/unload_lora_adapter",
+                    data=json.dumps({"lora_name": mirror_dir.name}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(_ul, timeout=15).read()
+            except Exception:
+                pass
+            _ensure_free_gpu0_lora_slot(base_url)
+            _ld = urllib.request.Request(
+                f"{base_url}/v1/load_lora_adapter",
+                data=json.dumps({"lora_name": mirror_dir.name, "lora_path": str(mirror_dir)}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(_ld, timeout=30).read()
+        except Exception:
+            pass
         abi_res = {**abi_res, "mirrored_to": str(mirror_dir)}
         if (mirror_dir / "adapter_model.safetensors").is_file() or (mirror_dir / "adapter_config.json").is_file():
             pointer_pub = publish_canary_active_adapter_pointer(

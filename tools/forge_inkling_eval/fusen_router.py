@@ -5754,6 +5754,16 @@ class FusenRouterEngine:
                 hdrs_out["X-Fusen-Thinking-Budget"] = "2048"
             elif isinstance(ctk, dict) and ctk.get("enable_thinking") is True:
                 tb_val = min(soft_think, max(128, int(effective_max) - reserve))
+                if updated.get("thinking_budget") is None:
+                    try:
+                        from .fusen_adapter_policy import resolve_adaptive_route_and_budget
+                        _ar, _mode = resolve_adaptive_route_and_budget(
+                            str(updated.get("model") or ""), _last_user, thinking_budget=tb_val,
+                        )
+                        if _mode in ("system1_fast", "system2_voi"):
+                            hdrs_out["X-Fusen-System2-Mode"] = _mode
+                    except Exception:
+                        pass
                 if tb_val > 0:
                     updated["thinking_budget"] = tb_val
                     hdrs_out["X-Fusen-Thinking-Budget"] = str(tb_val)
