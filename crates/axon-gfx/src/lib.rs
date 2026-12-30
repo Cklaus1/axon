@@ -36,6 +36,7 @@ pub mod tier2;
 pub mod cerebuild;
 pub mod cerecore_gpu;
 pub mod cerecore_tier2;
+pub mod clay_sdf;
 pub use axon_gfx_mock::omnisurface_compositor;
 use axon_gfx_mock::{pack_rgba8, GfxArg, GfxResult, GfxValue};
 

@@ -17,7 +17,8 @@
 //!      Line protocol: `<world_or_style> <w> <h> <ex> <ey> <ez> <yaw> <pitch> <out_dir> [season]`
 
 use axon_gfx::cerebuild::{
-    compile_spline_streetscape, generate_parametric_building, make_look_at_view_proj, ArchStyle,
+    claymation_diorama_mesh, compile_spline_streetscape, generate_parametric_building,
+    make_look_at_view_proj, ArchStyle,
 };
 use axon_gfx::cerecore_gpu::{
     stamp_deferred_decals_rgba, step_niagara_gpu_particles, DeferredDecal, NiagaraGpuRunner,
@@ -51,6 +52,7 @@ fn normalize_world_key(raw: &str) -> (&'static str, ArchStyle) {
         "sunset_speedway" | "coastal" | "speedway" => ("sunset_speedway", ArchStyle::CoastalGlass),
         "zen_sanctuary" | "kyoto" | "zen" => ("zen_sanctuary", ArchStyle::KyotoPagoda),
         "taste_arena" | "mediterranean" | "arena" => ("taste_arena", ArchStyle::MediterraneanArena),
+        "claymation_diorama" | "claymation" | "clay" | "stopmotion" | "diorama" => ("claymation_diorama", ArchStyle::ClaymationDiorama),
         "chat_sandbox" | "salon" | "sandbox" => ("chat_sandbox", ArchStyle::KyotoPagoda),
         _ => ("aethergate_frontier", ArchStyle::MedievalTimber),
     }
@@ -308,6 +310,7 @@ fn world_ground_palette(world_id: &str) -> ([f32; 3], [f32; 3]) {
         "zen_sanctuary" => ([0.26, 0.34, 0.22], [0.07, 0.72, 0.94]),    // moss gravel + Still Water koi pond
         "taste_arena" => ([0.66, 0.56, 0.42], [0.06, 0.74, 0.96]),      // warm limestone + Mediterranean canal
         "chat_sandbox" => ([0.34, 0.29, 0.24], [0.07, 0.70, 0.94]),     // cedar courtyard + garden pond
+        "claymation_diorama" => ([0.82, 0.67, 0.48], [0.12, 0.72, 0.94]), // warm tabletop studio clay + diorama pond
         _ => ([0.44, 0.41, 0.36], [0.08, 0.73, 0.96]),                  // alpine cobblestone + aqueduct canal
     }
 }
@@ -340,6 +343,7 @@ fn push_horizon_ring(verts: &mut Vec<Vertex3D>, indices: &mut Vec<u32>, world_id
         "sunset_speedway" => ([0.14, 0.36, 0.56], [0.38, 0.35, 0.26], [0.46, 0.44, 0.34], 10.5, false),
         "founders_campus" => ([0.26, 0.40, 0.24], [0.42, 0.46, 0.36], [0.54, 0.58, 0.48], 9.5, false),
         "zen_sanctuary" | "chat_sandbox" => ([0.16, 0.28, 0.20], [0.22, 0.32, 0.30], [0.42, 0.50, 0.56], 13.0, false),
+        "claymation_diorama" => ([0.72, 0.56, 0.38], [0.85, 0.68, 0.46], [0.95, 0.80, 0.55], 7.5, false),
         _ => ([0.34, 0.42, 0.24], [0.52, 0.46, 0.34], [0.68, 0.60, 0.48], 11.5, false), // taste_arena
     };
     let mut ring_pts: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::with_capacity(rings.len());
@@ -569,6 +573,14 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v2.join("chat_sandbox_tree.glb"), trees.join("tree_chat_sandbox_courtyard_maple.glb")]), [-5.6, 0.05, 2.2], 6.2, 0.4),
             (pick_first_existing(&[sculpted_v2.join("chat_sandbox_tree.glb"), trees.join("tree_chat_sandbox_lakeside_willow.glb")]), [6.0, 0.05, 1.4], 6.4, -0.9),
         ],
+        "claymation_diorama" => {
+            let clay_dir = media.join("claymation_sculpted");
+            vec![
+                (clay_dir.join("clay_totem_landmark.glb"), [-2.8, 0.05, -4.6], 5.4, 0.18),
+                (clay_dir.join("clay_pine_tree.glb"), [-6.4, 0.05, -0.6], 4.6, 0.35),
+                (clay_dir.join("clay_pine_tree.glb"), [6.2, 0.05, -1.2], 4.3, -0.45),
+            ]
+        }
         _ => vec![
             // aethergate_frontier
             (pick_first_existing(&[sculpted_v2.join("aethergate_frontier_landmark.glb"), kits.join("mod_aethergate_frontier_arch_grand_span.glb")]), [0.0, 0.02, -3.5], 8.6, 0.0),
@@ -611,6 +623,7 @@ pub fn build_world_scene_mesh_for_world(
             (media.join("hana_keeper_npc.glb"), [2.2, 0.16, 4.8], 1.95, -0.45),
             (media.join("kenji_artisan_npc.glb"), [0.2, 0.16, 2.6], 2.00, -0.10),
         ],
+        "claymation_diorama" => vec![],
         _ => vec![
             // aethergate_frontier
             (media.join("orion_npc_3d.glb"), [2.4, 0.16, 4.8], 2.10, -0.42),
@@ -675,6 +688,12 @@ pub fn build_world_scene_mesh_for_world(
         }
     }
 
+    // Phase C4: Always embed pure-native Rust Surface Nets clay diorama sculptures for claymation_diorama
+    if world_id == "claymation_diorama" {
+        let (clay_v, clay_i) = claymation_diorama_mesh();
+        append_mesh(&mut verts, &mut indices, &clay_v, &clay_i);
+    }
+
     // Fallback to procedural building ONLY if zero GLBs were found on disk (e.g. unit test sandbox)
     if glb_loaded == 0 {
         let mut bldg = generate_parametric_building(2026, style, 3, 8.5, 6.5);
@@ -700,6 +719,7 @@ pub fn build_world_scene_mesh_for_world(
         "zen_sanctuary" => pick_first_existing(&[media.join("sora_zen_hero.glb"), media.join("melete_guardian_rigged.glb")]),
         "taste_arena" => pick_first_existing(&[media.join("sable_npc_3d.glb"), media.join("melete_guardian_rigged.glb")]),
         "chat_sandbox" => pick_first_existing(&[media.join("lyra_npc_3d.glb"), media.join("melete_guardian_rigged.glb")]),
+        "claymation_diorama" => pick_first_existing(&[media.join("claymation_sculpted").join("clay_hero_character.glb"), media.join("melete_guardian_rigged.glb")]),
         _ => media.join("melete_guardian_rigged.glb"),
     };
     let (ok, tx) = append_glb_placed(
@@ -756,6 +776,7 @@ pub fn build_world_scene_mesh(style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>) {
         ArchStyle::CoastalGlass => "sunset_speedway",
         ArchStyle::MediterraneanArena => "taste_arena",
         ArchStyle::MedievalTimber => "aethergate_frontier",
+        ArchStyle::ClaymationDiorama => "claymation_diorama",
     };
     let (v, i, _, _, _, _) = build_world_scene_mesh_for_world(wk, style);
     (v, i)
@@ -1233,6 +1254,7 @@ fn particle_color_for_world(world_id: &str) -> [f32; 3] {
         "founders_campus" => [0.80, 0.93, 1.00],   // fountain mist droplets
         "sunken_catacombs" => [1.00, 0.56, 0.18],  // warm brazier embers
         "taste_arena" => [1.00, 0.66, 0.22],       // wok sparks & hearth embers
+        "claymation_diorama" => [1.00, 0.88, 0.64], // warm miniature studio dust motes
         _ => [1.00, 0.80, 0.34],                   // forge sparks & alpine sun motes
     }
 }
@@ -1572,6 +1594,11 @@ fn world_dynamic_lights(world_id: &str, season: &str) -> Vec<DynamicLight> {
             DynamicLight { pos_radius: [-2.6, 2.1, 6.2, 11.0], color_intensity: [1.0, 0.56, 0.16, 1.7 * night_boost] },
             DynamicLight { pos_radius: [2.8, 2.1, 6.2, 11.0], color_intensity: [1.0, 0.62, 0.22, 1.7 * night_boost] },
             DynamicLight { pos_radius: [0.0, 5.2, 1.0, 16.0], color_intensity: [1.0, 0.84, 0.58, 1.0 * night_boost] },
+        ],
+        "claymation_diorama" => vec![
+            DynamicLight { pos_radius: [-3.0, 5.2, 5.4, 15.0], color_intensity: [1.00, 0.88, 0.68, 1.55 * night_boost] },
+            DynamicLight { pos_radius: [3.6, 3.8, 4.8, 13.0], color_intensity: [1.00, 0.74, 0.50, 1.25 * night_boost] },
+            DynamicLight { pos_radius: [0.0, 4.6, -2.0, 14.0], color_intensity: [0.96, 0.82, 0.60, 1.05 * night_boost] },
         ],
         _ => vec![
             DynamicLight { pos_radius: [-3.2, 2.8, 5.2, 12.0], color_intensity: [1.0, 0.82, 0.52, 1.4 * night_boost] },
@@ -2294,5 +2321,15 @@ mod tests {
         let drawn = composite_niagara_particles_depth_tested(&mut alb, &dm, w, h, &vp, [0.0, 3.6, 12.2], 150.0, &parts, "neon_harbor");
         assert!(drawn > 0);
         assert!(alb.iter().any(|&b| b > 0));
+    }
+
+    #[test]
+    fn test_claymation_diorama_world_key_and_native_sdf_mesh() {
+        assert_eq!(normalize_world_key("claymation"), ("claymation_diorama", ArchStyle::ClaymationDiorama));
+        assert_eq!(normalize_world_key("stopmotion"), ("claymation_diorama", ArchStyle::ClaymationDiorama));
+        let (verts, indices, _glbs, _atlas, _tiles, _tex) =
+            build_world_scene_mesh_for_world("claymation_diorama", ArchStyle::ClaymationDiorama);
+        assert!(verts.len() >= 500, "expected native clay SDF diorama vertices >= 500, got {}", verts.len());
+        assert!(indices.len() >= 1500 && indices.len() % 3 == 0);
     }
 }

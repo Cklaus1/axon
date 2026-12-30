@@ -87,6 +87,7 @@ pub enum ArchStyle {
     KyotoPagoda,
     CoastalGlass,
     MediterraneanArena,
+    ClaymationDiorama,
 }
 
 impl ArchStyle {
@@ -123,8 +124,19 @@ impl ArchStyle {
                 [0.72, 0.34, 0.22],
                 [1.00, 0.72, 0.32],
             ),
+            ArchStyle::ClaymationDiorama => (
+                [0.91, 0.72, 0.56],
+                [0.76, 0.39, 0.28],
+                [0.85, 0.52, 0.31],
+                [1.00, 0.86, 0.52],
+            ),
         }
     }
+}
+
+/// Claymation diorama: pure-native Rust Surface Nets clay sculpture cluster (zero Node.js).
+pub fn claymation_diorama_mesh() -> (Vec<crate::gbuffer3d::Vertex3D>, Vec<u32>) {
+    crate::clay_sdf::build_claymation_diorama_meshes()
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -513,6 +525,7 @@ pub fn generate_parametric_building(
         match style {
             ArchStyle::CyberMegatower => "cyber_alley_interior",
             ArchStyle::MedievalTimber => "tavern_timber_hall",
+            ArchStyle::ClaymationDiorama => "clay_workshop_diorama",
             _ => "stone_chamber",
         },
         [0.0, 0.36, d * 0.5],
