@@ -365,6 +365,121 @@ def nullspace_graft_gate_plan(dpo_added: int, sft_added: int, min_pairs: int = 1
     }
 
 
+def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_rows: int = 256) -> dict[str, Any]:
+    """Collect balanced, deduplicated Compiler + Lean + Self-Play rows into a single atomic JSONL batch (zero leakage)."""
+    _guard_not_frozen(out_jsonl)
+    intake_dir = Path(intake_dir)
+    out_jsonl = Path(out_jsonl)
+    src_files = (
+        "rust_compiler_chimera_dpo.jsonl",
+        "gln_formathlib_verified_tactics_sft.jsonl",
+        "online_selfplay_factory_dpo.jsonl",
+        "micode_coding_dpo.jsonl",
+    )
+    per_source_cap = max(1, (int(max_rows) + len(src_files) - 1) // len(src_files))
+    seen: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    source_counts: dict[str, int] = {}
+
+    for fn in src_files:
+        fpath = intake_dir / fn
+        if not fpath.is_file():
+            continue
+        low = fpath.name.lower()
+        if "holdout" in low or "canary" in low:
+            continue
+        added_this = 0
+        # Read tail-first (most recent verified rows first) bounded safely
+        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                row = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            prompt = str(row.get("prompt") or "").strip()
+            chosen = str(row.get("chosen") or row.get("completion") or "").strip()
+            rejected = str(row.get("rejected") or "").strip()
+            if not prompt or not chosen:
+                continue
+            norm: dict[str, Any] = {
+                "prompt": prompt,
+                "chosen": chosen,
+                "completion": chosen,
+                "source": fn,
+                "split": "val" if len(kept) % 8 == 0 else "train",
+            }
+            if rejected and rejected != chosen:
+                norm["rejected"] = rejected
+            digest = _row_sha256(norm, ("prompt", "chosen"))
+            if digest in seen:
+                continue
+            seen.add(digest)
+            kept.append(norm)
+            added_this += 1
+            if added_this >= per_source_cap or len(kept) >= int(max_rows):
+                break
+        if added_this > 0:
+            source_counts[fn] = added_this
+        if len(kept) >= int(max_rows):
+            break
+
+    text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in kept)
+    _atomic_write_text(out_jsonl, text)
+    return {
+        "ok": True,
+        "rows_packed": len(kept),
+        "source_counts": source_counts,
+        "out_jsonl": str(out_jsonl),
+        "wrong_acc": 0,
+    }
+
+
+def run_guarded_micro_lora_and_nullspace_graft(
+    *,
+    intake_dir: Path = Path("/var/lib/axon-forge/trainloop-intake"),
+    out_batch: Path = Path("/var/lib/axon-forge/trainloop-intake/cereworld_micro_lora_batch.jsonl"),
+    min_free_vram_gb: float = 24.0,
+    dry_run: bool = False,
+    guard_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Guarded Idle-GPU0 fast micro-LoRA training + V5.3 nullspace orthogonal fallback for CereWorld-35B."""
+    _kw = guard_kwargs or {}
+    is_ok, guard_reason = check_factory_guards(min_free_vram_gb=min_free_vram_gb, **_kw)
+    if not is_ok:
+        return {"ok": True, "skipped": True, "reason": guard_reason, "rows_packed": 0, "wrong_acc": 0}
+    pack = pack_compiler_lean_micro_batch(intake_dir, out_batch, max_rows=256)
+    rows_packed = int(pack.get("rows_packed", 0))
+    if not pack.get("ok") or rows_packed < 16:
+        return {"ok": True, "skipped": True, "reason": "insufficient_verified_rows_lt_16", "rows_packed": rows_packed, "wrong_acc": 0}
+    if dry_run:
+        return {"ok": True, "skipped": True, "reason": "dry_run", "rows_packed": rows_packed, "source_counts": pack.get("source_counts", {}), "wrong_acc": 0}
+    trainer_path = Path(__file__).parent / "cereworld_35b_loopgate_dpo_trainer.py"
+    if not trainer_path.is_file():
+        return {"ok": False, "skipped": False, "rows_packed": rows_packed, "reason": "dpo_trainer_missing", "wrong_acc": 1}
+    try:
+        cmd = [
+            sys.executable, str(trainer_path),
+            "--dataset", str(out_batch),
+            "--lora-rank", "8",
+            "--sft-steps", "20",
+            "--dpo-steps", "40",
+            "--max-len", "1024",
+            "--min-free-vram-gb", str(float(min_free_vram_gb)),
+            "--live-behavioral-gate",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+        if proc.returncode != 0:
+            return {"ok": False, "skipped": False, "rows_packed": rows_packed, "reason": f"trainer_rc_{proc.returncode}", "stderr_tail": proc.stderr[-300:], "wrong_acc": 0}
+        return {"ok": True, "skipped": False, "rows_packed": rows_packed, "source_counts": pack.get("source_counts", {}), "wrong_acc": 0}
+    except Exception as e:
+        return {"ok": False, "skipped": False, "rows_packed": rows_packed, "reason": f"{type(e).__name__}: {e}", "wrong_acc": 0}
+
+
 def run_selfplay_cycle(
     tasks: list[dict[str, Any]] | None = None,
     *,
@@ -504,6 +619,22 @@ def run_self_test() -> dict[str, Any]:
         assert nullspace_graft_gate_plan(10, 8, min_pairs=16)["eligible_for_nullspace_graft"] is True
         assert nullspace_graft_gate_plan(4, 2, min_pairs=16)["eligible_for_nullspace_graft"] is False
 
+        # Hermetic compiler/lean batch & micro-LoRA test
+        idir = root / "intake"
+        idir.mkdir()
+        (idir / "gln_formathlib_verified_tactics_sft.jsonl").write_text(json.dumps({"prompt": "p1", "completion": "c1"}) + "\n", encoding="utf-8")
+        (idir / "canary_leak.jsonl").write_text(json.dumps({"prompt": "x", "completion": "y"}) + "\n", encoding="utf-8")
+        (idir / "online_selfplay_factory_dpo.jsonl").write_text(json.dumps({"prompt": "p2", "chosen": "good", "rejected": "bad"}) + "\n", encoding="utf-8")
+        ojl = root / "batch.jsonl"
+        b_res = pack_compiler_lean_micro_batch(idir, ojl, max_rows=20)
+        assert b_res["ok"] and b_res["rows_packed"] == 2, b_res
+
+        m_res = run_guarded_micro_lora_and_nullspace_graft(
+            intake_dir=idir, out_batch=ojl, min_free_vram_gb=24.0, dry_run=True,
+            guard_kwargs={"pause_exists": False, "free_vram_gb": 30.0, "draining": False},
+        )
+        assert m_res["ok"] is True and m_res["skipped"] is True and m_res["rows_packed"] == 2, m_res
+
         return {
             "ok": True,
             "schema": f"{SCHEMA}.selftest",
@@ -520,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--self-test", action="store_true")
     g.add_argument("--run-live", action="store_true")
+    g.add_argument("--pack-compiler-lean-batch", action="store_true")
+    g.add_argument("--train-micro-lora", action="store_true")
     ap.add_argument("--max-tasks", type=int, default=6)
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--dry-run", action="store_true")
@@ -528,6 +661,18 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.pack_compiler_lean_batch:
+        res = pack_compiler_lean_micro_batch(Path("/var/lib/axon-forge/trainloop-intake"), Path("/var/lib/axon-forge/trainloop-intake/cereworld_micro_lora_batch.jsonl"))
+        print(json.dumps({"schema": SCHEMA, **res}, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.train_micro_lora:
+        ok, reason = check_factory_guards(min_free_vram_gb=args.min_free_vram_gb)
+        if not ok:
+            print(json.dumps({"schema": SCHEMA, "ok": True, "skipped": True, "reason": reason, "wrong_acc": 0}, indent=2))
+            return 0
+        res = run_guarded_micro_lora_and_nullspace_graft(dry_run=args.dry_run, min_free_vram_gb=args.min_free_vram_gb)
+        print(json.dumps({"schema": SCHEMA, **res}, indent=2))
+        return 0 if res.get("ok") and int(res.get("wrong_acc", 1)) == 0 else 1
     ok, reason = check_factory_guards(min_free_vram_gb=args.min_free_vram_gb)
     if not ok:
         print(json.dumps({"schema": SCHEMA, "ok": True, "skipped": True, "reason": reason, "wrong_acc": 0}, indent=2))

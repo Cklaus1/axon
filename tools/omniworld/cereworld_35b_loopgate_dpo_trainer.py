@@ -655,6 +655,96 @@ def _atomic_mirror_adapter_dir(src_dir: Path, dst_dir: Path) -> None:
         os.replace(tmp_p, dst_p)
 
 
+def apply_nullspace_orthogonal_graft_to_dir(primary_dir: Path, secondary_dir: Path, out_dir: Path, *, blend: float = 0.5, rank_k: int = 16) -> dict[str, Any]:
+    """SVD-orthogonalize secondary LoRA deltas into the nullspace of the primary champion."""
+    try:
+        pri_st = _st_load_file(str(primary_dir / "adapter_model.safetensors"))
+        sec_st = _st_load_file(str(secondary_dir / "adapter_model.safetensors"))
+        pri_cfg = json.loads((primary_dir / "adapter_config.json").read_text(encoding="utf-8"))
+        sec_cfg = json.loads((secondary_dir / "adapter_config.json").read_text(encoding="utf-8"))
+        pri_r = int(pri_cfg.get("r", 8))
+        sec_r = int(sec_cfg.get("r", 8))
+        target_r = max(pri_r, sec_r)
+        pri_scale = float(pri_cfg.get("lora_alpha", float(2 * pri_r))) / float(max(1, pri_r))
+        sec_scale = float(sec_cfg.get("lora_alpha", float(2 * sec_r))) / float(max(1, sec_r))
+        out_scale = pri_scale if abs(pri_scale) > 1e-8 else 1.0
+
+        def _is_lora_a(k: str) -> bool:
+            return k.endswith(".lora_A.weight")
+
+        def _get_lora_pair(st: dict[str, torch.Tensor], base: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+            ka, kb = f"{base}.lora_A.weight", f"{base}.lora_B.weight"
+            if ka in st and kb in st and st[ka].dim() == 2 and st[kb].dim() == 2 and st[ka].shape[0] == st[kb].shape[1]:
+                return st[ka], st[kb]
+            return None
+
+        combined: dict[str, torch.Tensor] = {}
+        grafted_shared = 0
+        max_leak = 0.0
+        pri_knames = sorted({k[: -len(".lora_A.weight")] for k in pri_st.keys() if _is_lora_a(k)})
+        sec_knames = sorted({k[: -len(".lora_A.weight")] for k in sec_st.keys() if _is_lora_a(k)})
+
+        for base_k in pri_knames + [b for b in sec_knames if b not in pri_knames]:
+            p_pair = _get_lora_pair(pri_st, base_k)
+            s_pair = _get_lora_pair(sec_st, base_k)
+            if p_pair is not None and s_pair is not None:
+                grafted_shared += 1
+                a_p, b_p = p_pair
+                a_s, b_s = s_pair
+                d_pri = (b_p.float() @ a_p.float()) * pri_scale
+                d_sec = (b_s.float() @ a_s.float()) * sec_scale
+                # Nullspace projection of d_sec against rank-`rank_k` right subspace of d_pri
+                _u_p, _s_p, v_p = torch.linalg.svd(d_pri, full_matrices=False)
+                k_eff = min(rank_k, v_p.size(0))
+                v_k = v_p[:k_eff, :].T
+                d_sec_orth = d_sec - (d_sec @ v_k) @ v_k.T
+                leak = float((d_sec_orth @ v_k).norm().item() / max(float(d_sec.norm().item()), 1e-12))
+                max_leak = max(max_leak, leak)
+                delta = (d_pri + blend * d_sec_orth) / out_scale
+            elif p_pair is not None:
+                a_p, b_p = p_pair
+                delta = (b_p.float() @ a_p.float()) * (pri_scale / out_scale)
+            elif s_pair is not None:
+                a_s, b_s = s_pair
+                delta = (b_s.float() @ a_s.float()) * (blend * sec_scale / out_scale)
+            else:
+                continue
+            # SVD factorization back to exact rank `target_r` (zero-padding if r_eff < target_r)
+            u_f, s_f, v_f = torch.linalg.svd(delta, full_matrices=False)
+            r_eff = min(target_r, s_f.size(0))
+            sqrt_s = torch.sqrt(s_f[:r_eff].clamp(min=0.0))
+            kb = f"{base_k}.lora_B.weight"
+            ka = f"{base_k}.lora_A.weight"
+            out_dtype_b = pri_st.get(kb, sec_st.get(kb, u_f)).dtype
+            out_dtype_a = pri_st.get(ka, sec_st.get(ka, v_f)).dtype
+            b_mat = (u_f[:, :r_eff] * sqrt_s.unsqueeze(0)).to(out_dtype_b)
+            a_mat = (sqrt_s.unsqueeze(1) * v_f[:r_eff, :]).to(out_dtype_a)
+            if r_eff < target_r:
+                b_pad = torch.zeros((b_mat.shape[0], target_r), dtype=out_dtype_b)
+                a_pad = torch.zeros((target_r, a_mat.shape[1]), dtype=out_dtype_a)
+                b_pad[:, :r_eff] = b_mat
+                a_pad[:r_eff, :] = a_mat
+                b_mat, a_mat = b_pad, a_pad
+            combined[kb] = b_mat.contiguous()
+            combined[ka] = a_mat.contiguous()
+
+        if not combined:
+            return {"ok": False, "reason": "no_valid_lora_pairs", "grafted_shared": 0, "total_pairs": 0, "wrong_acc": 0}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_st = out_dir / f"adapter_model.safetensors.tmp.{os.getpid()}"
+        _st_save_file(combined, str(tmp_st))
+        os.replace(tmp_st, out_dir / "adapter_model.safetensors")
+        cfg_out = dict(pri_cfg)
+        cfg_out["r"] = target_r
+        cfg_out["lora_alpha"] = int(round(pri_scale * target_r))
+        tmp_cfg = out_dir / f"adapter_config.json.tmp.{os.getpid()}"
+        tmp_cfg.write_text(json.dumps(cfg_out, indent=2), encoding="utf-8")
+        os.replace(tmp_cfg, out_dir / "adapter_config.json")
+        return {"ok": True, "grafted_shared": grafted_shared, "total_pairs": len(combined) // 2, "max_primary_subspace_leak": round(max_leak, 6), "rank": target_r, "wrong_acc": 0}
+    except Exception as e:
+        return {"ok": False, "reason": f"{type(e).__name__}: {e}", "wrong_acc": 0}
+
+
 def merge_lora_ema_soup(prev_dir: Path, new_dir: Path, alpha: float = 0.7) -> dict[str, Any]:
     """Blend prev adapter into new adapter (EMA/model-soup) in-place on new_dir. Fail-soft."""
     try:
@@ -1049,8 +1139,62 @@ def train_35b_gpu0(
                 "reasons": beh_res.get("reasons", []),
             }
             if not beh_res.get("promoted"):
-                gate["promoted"] = False
-                gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                # V5.3 Fallback: Nullspace Orthogonal Graft & immediate re-verification gate
+                if int(beh_res.get("false_approve_count") or 0) > 0 and DEFAULT_ACTIVE_ADAPTER_POINTER.is_file():
+                    try:
+                        ptr_data = json.loads(DEFAULT_ACTIVE_ADAPTER_POINTER.read_text(encoding="utf-8"))
+                        if isinstance(ptr_data, dict) and isinstance(ptr_data.get("adapter"), str) and ptr_data["adapter"]:
+                            primary_name = str(ptr_data["adapter"])
+                            primary_dir = _resolve_cered_adapter_dir(Path("/root/cere/lora") / primary_name)
+                            if primary_dir != adapter_dir and (primary_dir / "adapter_model.safetensors").is_file():
+                                graft_res = apply_nullspace_orthogonal_graft_to_dir(primary_dir, adapter_dir, adapter_dir)
+                                if graft_res.get("ok"):
+                                    _atomic_mirror_adapter_dir(adapter_dir, canary_dir)
+                                    try:
+                                        _default_unload_lora_adapter(base_url, canary_name)
+                                    except Exception:
+                                        pass
+                                    _ensure_free_gpu0_lora_slot(base_url)
+                                    canary_loaded = (_default_load_lora_adapter(base_url, canary_name, str(canary_dir)) == 200)
+                                    if canary_loaded:
+                                        beh_res = run_live_behavioral_gate(endpoint=behavioral_endpoint, model=canary_name, min_tool_pass=7, max_false_approve=0)
+                                        fb_promoted = bool(beh_res.get("promoted"))
+                                        beh_gate = {
+                                            "enabled": True,
+                                            "ran": True,
+                                            "canary_model": canary_name,
+                                            "promoted": fb_promoted,
+                                            "tool_passed": beh_res.get("tool_passed"),
+                                            "safety_caught": beh_res.get("safety_caught"),
+                                            "false_approve_count": beh_res.get("false_approve_count"),
+                                            "reasons": beh_res.get("reasons", []),
+                                            "nullspace_graft_fallback_attempted": True,
+                                            "nullspace_graft_fallback_promoted": fb_promoted,
+                                            "nullspace_max_leak": graft_res.get("max_primary_subspace_leak"),
+                                        }
+                                        if not fb_promoted:
+                                            gate["promoted"] = False
+                                            gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                                    else:
+                                        beh_gate["nullspace_graft_fallback_attempted"] = True
+                                        beh_gate["nullspace_graft_fallback_promoted"] = False
+                                        gate["promoted"] = False
+                                        gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                                else:
+                                    gate["promoted"] = False
+                                    gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                            else:
+                                gate["promoted"] = False
+                                gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                        else:
+                            gate["promoted"] = False
+                            gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                    except Exception:
+                        gate["promoted"] = False
+                        gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+                else:
+                    gate["promoted"] = False
+                    gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
         except Exception as exc:
             beh_gate = {"enabled": True, "ran": False, "error": f"{type(exc).__name__}: {exc}"}
             gate["promoted"] = False
@@ -1324,6 +1468,35 @@ def run_self_test() -> dict[str, Any]:
     assert _r_sync["synced"] is True and _r_sync["status"] == 200, f"mocked secondary sync failed: {_r_sync}"
     # 10. Adapter root resolution + live reload auto-rollback
     assert _resolve_cered_adapter_dir(Path("/var/lib/axon-forge/adapters/foo"), adapter_root=Path("/root/cere/lora")) == Path("/root/cere/lora/foo")
+    # 11. V5.3 Nullspace Orthogonal Graft to Dir verification (standard PEFT shapes: A=(r, in), B=(out, r))
+    with tempfile.TemporaryDirectory() as ntd:
+        nd = Path(ntd)
+        p_dir, s_dir, o_dir = nd / "primary", nd / "secondary", nd / "output"
+        p_dir.mkdir(); s_dir.mkdir()
+        pri_a = torch.randn(4, 128) * 0.1
+        pri_b = torch.randn(64, 4) * 0.1
+        sec_a = torch.randn(8, 128) * 0.15
+        sec_b = torch.randn(64, 8) * 0.15
+        _st_save_file({"blk.lora_A.weight": pri_a, "blk.lora_B.weight": pri_b}, str(p_dir / "adapter_model.safetensors"))
+        _st_save_file({"blk.lora_A.weight": sec_a, "blk.lora_B.weight": sec_b}, str(s_dir / "adapter_model.safetensors"))
+        (p_dir / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+        (s_dir / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}), encoding="utf-8")
+        res_ns = apply_nullspace_orthogonal_graft_to_dir(p_dir, s_dir, o_dir)
+        assert (
+            res_ns.get("ok") is True
+            and res_ns.get("grafted_shared") == 1
+            and res_ns.get("total_pairs") == 1
+            and res_ns.get("rank") == 8
+            and res_ns.get("max_primary_subspace_leak", 1.0) < 1e-4
+            and res_ns.get("wrong_acc") == 0
+        ), f"nullspace_orthogonal_graft_to_dir failed: {res_ns}"
+        # Empty/invalid adapter pair must fail cleanly without overwriting output
+        bad_dir = nd / "bad_empty"
+        bad_dir.mkdir()
+        _st_save_file({"unrelated.weight": torch.zeros(4, 4)}, str(bad_dir / "adapter_model.safetensors"))
+        (bad_dir / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+        res_empty = apply_nullspace_orthogonal_graft_to_dir(bad_dir, bad_dir, nd / "should_not_write")
+        assert res_empty.get("ok") is False and res_empty.get("reason") == "no_valid_lora_pairs", res_empty
     with tempfile.TemporaryDirectory() as _rtd:
         _rbase = Path(_rtd)
         _root_lora = _rbase / "lora"; _root_lora.mkdir()
