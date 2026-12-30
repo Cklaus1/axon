@@ -31,6 +31,7 @@ DEFAULT_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
 DEFAULT_RECEIPTS_PATH = DEFAULT_TELEMETRY_DIR / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
 DEFAULT_REPO_DIR = Path("/home/cklaus/projects/axon")
 ALLOWED_TARGET_PREFIXES = ("tools/forge_inkling_eval/", "tools/asi_pillars/")
+READONLY_SPARSE_DIRS = ("tools/cerestrat",)
 FORBIDDEN_PATTERNS = (
     "_baseline.json",
     "cargo.lock",
@@ -647,7 +648,7 @@ def execute_work_order_in_worktree(
             base_receipt["error"] = (add_proc.stderr or add_proc.stdout).strip()[:300]
             return base_receipt
         worktree_created = True
-        sparse_dirs = sorted({p.rstrip("/") for p in ALLOWED_TARGET_PREFIXES if p.strip("/")} | {str(Path(norm_or_reason).parent)})
+        sparse_dirs = sorted({p.rstrip("/") for p in ALLOWED_TARGET_PREFIXES if p.strip("/")} | {p.rstrip("/") for p in READONLY_SPARSE_DIRS if p.strip("/")} | {str(Path(norm_or_reason).parent)})
         sparse_ok = (
             _git(wt_dir, ["sparse-checkout", "init", "--cone"]).returncode == 0
             and _git(wt_dir, ["sparse-checkout", "set", *sparse_dirs]).returncode == 0
@@ -858,6 +859,9 @@ def run_executor_cycle(
 
 
 def _self_test() -> int:
+    assert "tools/cerestrat" in READONLY_SPARSE_DIRS
+    assert "tools/cerestrat" not in ALLOWED_TARGET_PREFIXES
+    assert "tools/cerestrat/" not in ALLOWED_TARGET_PREFIXES
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         repo = root / "repo"

@@ -475,6 +475,25 @@ def pack_engine_dossier(
             seen_sha.add(sha); traj.append({'ts_unix': r.get('ts_unix'), 'file': r.get('file'), 'summary': r.get('summary')})
         if traj: dossier['trajectory_history'] = traj[-5:]
     except Exception: pass
+    _pp: dict = {}
+    _lr = dossier.get("latest_report") if isinstance(dossier.get("latest_report"), dict) else {}
+    _elapsed = _lr.get("elapsed_s")
+    if isinstance(_elapsed, (int, float)) and not isinstance(_elapsed, bool):
+        _pp["elapsed_s"] = _elapsed
+    _cuda = _lr.get("cuda_allocated_bytes")
+    if isinstance(_cuda, (int, float)) and not isinstance(_cuda, bool):
+        _pp["cuda_allocated_bytes"] = _cuda
+    _sr = dossier.get("stage_registry") if isinstance(dossier.get("stage_registry"), dict) else {}
+    _p95 = _sr.get("p95_ms")
+    if isinstance(_p95, (int, float)) and not isinstance(_p95, bool):
+        _pp["p95_ms"] = _p95
+    _dpo_rows = sum(dpo_counts.values()) if dpo_counts else 0
+    if _dpo_rows:
+        _pp["dpo_rows"] = _dpo_rows
+        if isinstance(_elapsed, (int, float)) and not isinstance(_elapsed, bool):
+            _pp["dpo_rows_per_s"] = round(_dpo_rows / max(_elapsed, 0.001), 2)
+    if _pp:
+        dossier["perf_profile"] = _pp
     return _truncate_dossier(dossier)
 
 
@@ -502,7 +521,7 @@ def build_strategist_prompt(dossier: dict) -> str:
             "(4) Code & Kernel Optimization (Rust/LLVM/SIMD/Python hot loops, CompileEvolve backlog, math perf gaps). Require WrongAcc == 0 on every optimization.\n"
         )
     else:
-        header = f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\n"
+        header = f"You are a strategic AI systems architect diagnosing the `{eng}` Evolve engine from grounded live telemetry.\nAlso evaluate dossier.perf_profile (latency, elapsed_s, dpo_rows_per_s, weight-to-code/fastpath opportunities) when recommending L1 options.\n"
     return (
         header
         + "Enforce the 3-Level Meta-Process. L1 Fix Options: 4 concrete options (A, B, C, D unconventional) with id, title, target_file, strength, risk, tier ('auto_safe'|'human_gated'), verify_cmd.\n"
@@ -1143,6 +1162,7 @@ def _self_test() -> int:
         d = pack_engine_dossier("MemEvolve", tel, intake)
         assert d["governor_state"]["epochs"] == 31 and d["stage_registry"]["stage"] == 4 and d["dpo_intake_line_count"] == 2, d
         assert d["latest_report_file"] == "MEMEVOLVE_CALIBRATION_REPORT.json" and len(json.dumps(d)) < 5120
+        assert "elapsed_s" in d.get("perf_profile", {}) and "dpo_rows" in d.get("perf_profile", {}), d.get("perf_profile")
         prompt_str = build_strategist_prompt(d)
         assert "MemEvolve" in prompt_str and "BACKOFF" in prompt_str and "static_seed_bench_plateau" in prompt_str
         raw = '```json\n{"patterns":[{"pattern":"static_seed_bench_plateau","evidence_keys":["BACKOFF"]}],"options":[{"tier":"human_gated","title":"skip"},{"tier":"auto_safe","title":"fix plateau"}],"recommendation":"fix plateau","confidence":0.9}\n```'
