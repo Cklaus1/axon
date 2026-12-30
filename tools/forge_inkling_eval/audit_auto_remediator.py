@@ -32,6 +32,7 @@ AUDITOR_SOURCES = (
     "repeat_error_retention", "prm_calibration", "adapter_staleness",
     "hollow_commit_guard", "tmpfs_sandbox_leaks", "speculative_roofline", "training_diversity_entropy", "failed_rsi_services",
     "silent_off_switch_enforcer", "schema_contract_sentinel", "orphan_selftest_zombies", "stale_evolve_reports",
+    "orphan_evolve_producer",
 )
 AUDITORS = AUDITOR_SOURCES
 FROZEN_PROTECTED_PATTERNS = ("cere-t4", "_baseline.json", "canary_vault", "tkg_delete", "v1_weights")
@@ -40,7 +41,84 @@ MAX_CONSECUTIVE_FAILURES = 2
 TIER_1 = {"stale_rubric", "dpo_slot_exhausted", "prm_miscalibrated_ece", "canary_leak_quarantine", "tmpfs_sandbox_leaks", "zombie_receipts", "orphan_selftest_zombies"}
 TIER_2 = {"prm_low_discrimination", "zero_hit_bloat", "low_data_absorption", "low_absorption", "seam_invariant_break",
          "cyber_gap_work_order", "watchdog_finding", "archevolve_perf_gap", "micode_recurring_error", "tkg_consolidate_only", "fusen_waste_proposal",
-         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed"}
+         "hollow_commit_detected", "drafter_tau_drift", "echo_chamber_diversity_low", "failed_rsi_service", "silent_off_switch", "schema_contract_drift", "stale_evolve_report", "benchmark_hardening_needed", "orphan_evolve_producer"}
+
+EVOLVE_PRODUCTION_SEAM_TOKENS: dict[str, tuple[str, ...]] = {
+    'ArchEvolve': ('archevolve_prm_verifier', 'l39_hidden_critic'),
+    'CogEvolve': ('cogevolve_live_bridge', 'cogevolve_router_dpo'),
+    'MoMEvolve': ('CEREWORLD_ACTIVE_ADAPTER',),
+    'StratEvolve': ('stratevolve',),
+    'ActEvolve': ('actevolve_agency_dpo',),
+    'SciEvolve': ('scievolve_causal_dpo',),
+    'DataEvolve': ('DATAEVOLVE_CURRICULUM_REPORT',),
+    'EvalEvolve': ('evalevolve', 'EVALEVOLVE'),
+    'ProofEvolve': ('proofevolve', 'proofevolve_verifier'),
+    'MemEvolve': ('memevolve', 'MEMEVOLVE'),
+    'CompileEvolve': ('compileevolve', 'COMPILEEVOLVE'),
+    'WorldEvolve': ('worldevolve', 'WORLD_EVOLVE'),
+    'DistillCompileEvolve': ('distillcompileevolve', 'DISTILL_COMPILE'),
+    'NegotiateEvolve': ('negotiateevolve', 'NEGOTIATEEVOLVE'),
+}
+
+DEFAULT_PROD_HOTPATH_RELPATHS: tuple[str, ...] = (
+    'tools/forge_inkling_eval/fusen_router.py',
+    'tools/forge_inkling_eval/micode_first_runner.py',
+    'tools/forge_inkling_eval/dual_code_reviewer.py',
+    'tools/forge_inkling_eval/dual_anchor_dpo_mixer.py',
+    'tools/forge_inkling_eval/fusen_adapter_policy.py',
+    'tools/forge_inkling_eval/dual_gpu_prm_search.py',
+    'tools/forge_inkling_eval/unified_dpo_intake_merger.py',
+    'tools/omniworld/cereworld_35b_loopgate_dpo_trainer.py',
+)
+
+
+def _default_prod_hotpath_files() -> list[Path]:
+    root = Path(__file__).resolve().parents[2]
+    self_path = Path(__file__).resolve()
+    out: list[Path] = []
+    for rel in DEFAULT_PROD_HOTPATH_RELPATHS:
+        p = (root / rel).resolve()
+        if p.is_file() and p != self_path:
+            out.append(p)
+    return out
+
+
+def audit_orphan_evolve_producers(telemetry_dir: Path, prod_files: list[Path] | None = None) -> dict:
+    try:
+        gp = Path(telemetry_dir) / 'EVOLVE_GOVERNOR_STATE.json'
+        if not gp.is_file():
+            return {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
+        d = json.loads(gp.read_text(encoding='utf-8', errors='ignore'))
+        if not isinstance(d, dict):
+            return {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
+        engines = d.get('engines', d)
+        names: list[str] = []
+        if isinstance(engines, dict):
+            names = [str(k) for k in engines.keys() if str(k) in EVOLVE_PRODUCTION_SEAM_TOKENS]
+        elif isinstance(engines, list):
+            for e in engines:
+                if isinstance(e, dict) and str(e.get('name', '')) in EVOLVE_PRODUCTION_SEAM_TOKENS:
+                    names.append(str(e['name']))
+                elif isinstance(e, str) and e in EVOLVE_PRODUCTION_SEAM_TOKENS:
+                    names.append(e)
+        self_path = Path(__file__).resolve()
+        if prod_files is None:
+            scan_files = _default_prod_hotpath_files()
+        else:
+            scan_files = [Path(p) for p in prod_files if Path(p).resolve() != self_path]
+        texts = []
+        for p in scan_files:
+            try:
+                if p.is_file():
+                    texts.append(p.read_text(encoding='utf-8', errors='ignore'))
+            except Exception:
+                pass
+        blob = '\n'.join(texts)
+        wired = [n for n in names if any(tok in blob for tok in EVOLVE_PRODUCTION_SEAM_TOKENS[n])]
+        unwired = [n for n in names if n not in wired]
+        return {'wired': wired, 'unwired': unwired, 'wired_pct': round(100.0 * len(wired) / len(names), 2) if names else 0.0, 'wrong_acc': 0}
+    except Exception:
+        return {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
 TIER_2_SEVERITY = {"CRITICAL", "P0", "HIGH", "MEDIUM"}
 
 
@@ -235,7 +313,7 @@ def collect_pending_audit_findings(telemetry_dir: Path = DEFAULT_TELEMETRY_DIR) 
 ALLOWED_OFF_SWITCHES = frozenset({"axon-qwen4-heal-canary.timer", "LOOPGATE_DLP_DISABLED", "LOOPGATE_LOCAL_ONLY"})
 
 
-def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_report_age_h: float = 24.0, now_ts: float | None = None) -> list[dict]:
+def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_report_age_h: float = 24.0, now_ts: float | None = None, prod_files: list[Path] | None = None) -> list[dict]:
     import subprocess
     now = time.time() if now_ts is None else float(now_ts)
     out: list[dict] = []
@@ -247,7 +325,8 @@ def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_rep
             if lines:
                 try:
                     last = json.loads(lines[-1])
-                    if isinstance(last, dict) and last.get('active_domains') == 0:
+                    _m = last.get('metrics') if isinstance(last, dict) and isinstance(last.get('metrics'), dict) else last
+                    if isinstance(_m, dict) and _m.get('active_domains') == 0:
                         out.append({'root_cause': 'schema_contract_drift', 'severity': 'HIGH', 'target': 'ARCHEVOLVE_MAP_ELITES.json', 'detail': 'map_elites_nonempty_but_latest_ledger_active_domains_0', 'auditor_source': 'schema_contract_sentinel'})
                 except Exception: pass
     except Exception: pass
@@ -267,6 +346,11 @@ def detect_schema_contract_and_evolve_blindspots(telemetry_dir: Path, *, max_rep
                 if (now - rp.stat().st_mtime) / 3600.0 > max_report_age_h:
                     out.append({'root_cause': 'stale_evolve_report', 'severity': 'MEDIUM', 'target': rp.name, 'detail': f'age_h>{max_report_age_h}', 'auditor_source': 'stale_evolve_reports'})
             except Exception: pass
+    except Exception: pass
+    try:
+        _orph = audit_orphan_evolve_producers(telemetry_dir, prod_files=prod_files)
+        if _orph.get('unwired'):
+            out.append({'root_cause': 'orphan_evolve_producer', 'severity': 'HIGH', 'target': 'EVOLVE_GOVERNOR_STATE.json', 'detail': 'unwired_engines=' + ','.join(_orph['unwired']), 'auditor_source': 'orphan_evolve_producer'})
     except Exception: pass
     return out
 
@@ -533,7 +617,19 @@ def _self_test() -> None:
         assert any(f["root_cause"] == "canary_leak_quarantine" for f in found)
         assert any(f["root_cause"] == "zero_hit_bloat" for f in found)
         assert all(f["root_cause"] != "tkg_delete" for f in found)
-        assert len(AUDITOR_SOURCES) == 29 and len(AUDITORS) == 29
+        assert len(AUDITOR_SOURCES) == 30 and len(AUDITORS) == 30
+        assert 'orphan_evolve_producer' in AUDITORS and 'orphan_evolve_producer' in TIER_2
+        assert len(EVOLVE_PRODUCTION_SEAM_TOKENS) == 14
+        # hermetic orphan-producer test
+        _od = td / 'orphan'; _od.mkdir()
+        (_od / 'EVOLVE_GOVERNOR_STATE.json').write_text(json.dumps({'engines': {'CogEvolve': {}, 'ActEvolve': {}, 'SciEvolve': {}}}))
+        _pf = _od / 'prod.py'; _pf.write_text('cogevolve_live_bridge actevolve_agency_dpo')
+        _r = audit_orphan_evolve_producers(_od, prod_files=[_pf])
+        assert _r == {'wired': ['CogEvolve', 'ActEvolve'], 'unwired': ['SciEvolve'], 'wired_pct': 66.67, 'wrong_acc': 0}, _r
+        assert Path(__file__).resolve() not in _default_prod_hotpath_files()
+        assert audit_orphan_evolve_producers(td / 'missing') == {'wired': [], 'unwired': [], 'wired_pct': 0.0, 'wrong_acc': 0}
+        _bl2 = detect_schema_contract_and_evolve_blindspots(_od, now_ts=time.time(), prod_files=[_pf])
+        assert any(f['root_cause'] == 'orphan_evolve_producer' and f['severity'] == 'HIGH' and 'SciEvolve' in f['detail'] for f in _bl2), _bl2
         assert 'orphan_selftest_zombies' in TIER_1 and {'schema_contract_drift','stale_evolve_report','benchmark_hardening_needed'} <= TIER_2
         # hermetic blindspot tests
         _td2 = td / 'blind'; _td2.mkdir()

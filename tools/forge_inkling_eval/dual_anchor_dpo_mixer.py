@@ -26,16 +26,36 @@ ANCHOR_SOURCES = [
     "rust_simpleqa_v5_dpo.jsonl",
     "rust_compiler_chimera_dpo.jsonl",
     "coding_perf_systems_dpo.jsonl",
+    "cogevolve_router_dpo.jsonl",
 ]
 FRONTIER_SOURCES = [
     "lane2_onpolicy_hard_negatives_dpo.jsonl",
     "verifier_backed_super_teacher_dpo.jsonl",
     "axon_math_lora_dpo_dataset.jsonl",
     "axon_lang_dpo.jsonl",
+    "actevolve_agency_dpo.jsonl",
+    "scievolve_causal_dpo.jsonl",
 ]
 FRONTIER_SOURCE = FRONTIER_SOURCES[0]
 OUT_JSONL = "dual_anchor_zero_interference_dpo.jsonl"
 OUT_REPORT = Path("/var/lib/axon-forge/telemetry/DUAL_ANCHOR_DPO_MIX_REPORT.json")
+
+
+def _read_dataevolve_curriculum_hint(telemetry_dir: Path | None = None) -> dict:
+    try:
+        if telemetry_dir is not None:
+            candidates = [Path(telemetry_dir)]
+        else:
+            candidates = [OUT_REPORT.parent, Path(__file__).resolve().parents[2]]
+        p = next((c / "DATAEVOLVE_CURRICULUM_REPORT.json" for c in candidates if (c / "DATAEVOLVE_CURRICULUM_REPORT.json").is_file()), None)
+        if p is None:
+            return {"loaded": False}
+        d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(d, dict):
+            return {"loaded": False}
+        return {"loaded": True, "ok": bool(d.get("ok")), "schema": d.get("schema")}
+    except Exception:
+        return {"loaded": False}
 
 
 def _read_valid_dpo_rows_with_source(
@@ -308,6 +328,14 @@ def self_test() -> bool:
         rep4 = build_dual_anchor_dpo(many_a, [f1], o4, max_total=4)
         assert rep4["total_rows"] == 4 and rep4["anchor_rows"] == 2 and rep4["frontier_rows"] == 2, rep4
         assert rep4["anchor_ratio"] == 0.5 and rep4["wrong_acc"] == 0, rep4
+        assert "cogevolve_router_dpo.jsonl" in ANCHOR_SOURCES
+        assert "actevolve_agency_dpo.jsonl" in FRONTIER_SOURCES
+        assert "scievolve_causal_dpo.jsonl" in FRONTIER_SOURCES
+        assert _read_dataevolve_curriculum_hint(d) == {"loaded": False}
+        (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1"}), encoding="utf-8")
+        assert _read_dataevolve_curriculum_hint(d) == {"loaded": True, "ok": True, "schema": "test/1"}
+        (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text("{invalid", encoding="utf-8")
+        assert _read_dataevolve_curriculum_hint(d) == {"loaded": False}
     return True
 
 
@@ -316,6 +344,7 @@ def run_live(max_total: int = 4000) -> int:
     frontier_sources = [INTAKE / n for n in FRONTIER_SOURCES]
     out = INTAKE / OUT_JSONL
     rep = build_dual_anchor_dpo(anchor_sources, frontier_sources, out, max_total=max_total)
+    rep["dataevolve_curriculum"] = _read_dataevolve_curriculum_hint(OUT_REPORT.parent)
     _atomic_write_json(OUT_REPORT, rep)
     print(json.dumps(rep, ensure_ascii=False))
     return 0 if (rep["ok"] and rep["wrong_acc"] == 0) else 1

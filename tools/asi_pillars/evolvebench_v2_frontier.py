@@ -306,6 +306,137 @@ def eval_cold_decode_throughput(telemetry_dir: Path) -> dict[str, Any]:
         return {"score": 0.0, "max_tok_per_s": 0.0, "p50_tok_per_s": 0.0, "target_tok_per_s": 500.0, "available": False}
 
 
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _num(v: Any) -> float | None:
+    try:
+        if isinstance(v, bool):
+            return None
+        return float(v)
+    except Exception:
+        return None
+
+
+def eval_production_seam_wiring(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        from audit_auto_remediator import audit_orphan_evolve_producers
+
+        r = audit_orphan_evolve_producers(Path(telemetry_dir))
+        wired = list(r.get("wired") or [])
+        unwired = list(r.get("unwired") or [])
+        total = len(wired) + len(unwired)
+        pct = _num(r.get("wired_pct"))
+        score = round(pct, 2) if pct is not None else (round(100.0 * len(wired) / total, 2) if total else 0.0)
+        return {"score": score, "wired_count": len(wired), "total_engines": total, "unwired": unwired, "available": total > 0}
+    except Exception:
+        return {"score": 0.0, "wired_count": 0, "total_engines": 0, "unwired": [], "available": False}
+
+
+def eval_dual_gpu_aif_throughput(telemetry_dir: Path) -> dict[str, Any]:
+    td = Path(telemetry_dir)
+    peak: float | None = None
+    for name in ("CEREWORLD_V52_CONCURRENCY_SWEEP.json", "AIF_CONCURRENCY_KNEE.json"):
+        data = _read_json(td / name)
+        if not isinstance(data, dict):
+            continue
+        for key in ("peak_dual_tok_per_s", "peak_tok_per_s", "peak_dual_gpu_tok_per_s", "peak_tok_s"):
+            v = _num(data.get(key))
+            if v is not None:
+                peak = v if peak is None else max(peak, v)
+        for rows_key in ("dual_gpu_aif", "rows", "results", "sweep", "data", "single_gpu1"):
+            rows = data.get(rows_key)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        for key in ("agg_tok_per_s", "dual_tok_per_s", "tok_per_s", "dual_gpu_tok_per_s", "peak_dual_tok_per_s", "tok_s"):
+                            v = _num(row.get(key))
+                            if v is not None:
+                                peak = v if peak is None else max(peak, v)
+                if peak is not None:
+                    break
+        if peak is not None:
+            break
+    if peak is None:
+        return {"score": 0.0, "peak_tok_per_s": 0.0, "target_tok_per_s": 2000.0, "available": False}
+    return {"score": round(min(100.0, peak / 20.0), 2), "peak_tok_per_s": peak, "target_tok_per_s": 2000.0, "available": True}
+
+
+def eval_denovo_topology_pass_rate(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        lines = (Path(telemetry_dir) / "archevolve_llm_synth_ledger.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()
+        rows = []
+        for line in lines[-200:]:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(d, dict) and (
+                str(d.get("synth_mode", d.get("mode", d.get("topology_mode", "")))).lower() == "denovo"
+                or bool(d.get("denovo"))
+            ):
+                rows.append(d)
+        rows = rows[-50:]
+        if not rows:
+            return {"score": 0.0, "ok": 0, "n": 0, "available": False}
+        ok = sum(1 for d in rows if d.get("ok") is True or d.get("passed") is True or d.get("pass") is True or str(d.get("status", "")).lower() in ("ok", "pass", "passed", "success"))
+        return {"score": round(100.0 * ok / len(rows), 2), "ok": ok, "n": len(rows), "available": True}
+    except Exception:
+        return {"score": 0.0, "ok": 0, "n": 0, "available": False}
+
+
+def eval_review_fastpath_and_l39_health(telemetry_dir: Path) -> dict[str, Any]:
+    td = Path(telemetry_dir)
+    l39: float | None = None
+    data = _read_json(td / "REVIEW_DISTILL_CALIBRATION_REPORT.json")
+    if isinstance(data, dict):
+        l39 = _num(data.get("l39_live_auc"))
+        if l39 is None and isinstance(data.get("calibration"), dict):
+            l39 = _num(data["calibration"].get("l39_live_auc"))
+        if l39 is not None:
+            l39 = max(0.0, min(1.0, l39))
+    fast: float | None = None
+    try:
+        lines = (td / "dual_review_history.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()[-30:]
+        rows = []
+        for line in lines:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(d, dict):
+                rows.append(d)
+        if rows:
+            fast = sum(1 for d in rows if d.get("smallmodel_fastpath_applied") is True) / len(rows)
+    except Exception:
+        fast = None
+    if l39 is None and fast is None:
+        return {"score": 0.0, "l39_live_auc": 0.0, "fastpath_rate": 0.0, "available": False}
+    if l39 is not None and fast is not None:
+        score = round(50.0 * l39 + 50.0 * fast, 2)
+    elif l39 is not None:
+        score = round(100.0 * l39, 2)
+    else:
+        score = round(100.0 * (fast or 0.0), 2)
+    return {"score": score, "l39_live_auc": l39 if l39 is not None else 0.0, "fastpath_rate": fast if fast is not None else 0.0, "available": True}
+
+
+def eval_schema_contract_and_freshness_health(telemetry_dir: Path) -> dict[str, Any]:
+    try:
+        files = sorted(Path(telemetry_dir).glob("*EVOLVE*REPORT*.json"))
+        if not files:
+            return {"score": 0.0, "fresh": 0, "total": 0, "available": False}
+        now = time.time()
+        fresh = sum(1 for p in files if (now - p.stat().st_mtime) / 3600.0 <= 24.0)
+        return {"score": round(100.0 * fresh / len(files), 2), "fresh": fresh, "total": len(files), "available": True}
+    except Exception:
+        return {"score": 0.0, "fresh": 0, "total": 0, "available": False}
+
+
 def run_evolvebench_v2(
     *,
     contradictions_db: Path = DEFAULT_CONTRADICTIONS_DB,
@@ -333,6 +464,11 @@ def run_evolvebench_v2(
         axes["fixed50_blind_eval"] = eval_fixed50_blind_eval(td)
         axes["prm_review_discrimination"] = eval_prm_review_discrimination(td)
         axes["cold_decode_throughput"] = eval_cold_decode_throughput(td)
+        axes["production_seam_wiring"] = eval_production_seam_wiring(td)
+        axes["dual_gpu_aif_throughput"] = eval_dual_gpu_aif_throughput(td)
+        axes["denovo_topology_pass_rate"] = eval_denovo_topology_pass_rate(td)
+        axes["review_fastpath_and_l39_health"] = eval_review_fastpath_and_l39_health(td)
+        axes["schema_contract_and_freshness_health"] = eval_schema_contract_and_freshness_health(td)
     total_score = round(sum(float(a["score"]) for a in axes.values()), 2)
     max_score = float(len(axes) * 100.0)
     headroom_gaps = [
@@ -340,6 +476,15 @@ def run_evolvebench_v2(
         for k, v in sorted(axes.items(), key=lambda kv: float(kv[1]["score"]))
         if float(v["score"]) < 99.9
     ]
+    saturated_floor_axes = sorted(k for k, v in axes.items() if float(v.get("score", 0.0)) >= 99.9)
+    active_frontier_axes = sorted(
+        k for k, v in axes.items() if v.get("available") is not False and float(v.get("score", 0.0)) < 99.9
+    )
+    active_frontier_pct = (
+        round(sum(float(axes[k]["score"]) for k in active_frontier_axes) / len(active_frontier_axes), 2)
+        if active_frontier_axes
+        else 100.0
+    )
     report = {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).isoformat(),
@@ -348,6 +493,10 @@ def run_evolvebench_v2(
         "max_score": max_score,
         "pct_of_frontier": round(100.0 * total_score / max_score, 2),
         "saturated": len(headroom_gaps) == 0,
+        "saturated_floor_axes": saturated_floor_axes,
+        "saturated_regression_floor_pass": all(float(axes[k].get("score", 0.0)) >= 99.9 for k in saturated_floor_axes),
+        "active_frontier_axes": active_frontier_axes,
+        "active_frontier_pct": active_frontier_pct,
         "headroom_gaps": headroom_gaps,
         "axes": axes,
         "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -405,8 +554,22 @@ def run_self_test() -> dict[str, Any]:
             json.dumps({"overall_accuracy": 0.9, "passed_count": 45, "total_count": 50, "max_tok_per_s": 200.0, "p50_tok_per_s": 120.0}), encoding="utf-8"
         )
         (tdir / "REVIEW_DISTILL_CALIBRATION_REPORT.json").write_text(
-            json.dumps({"calibration": {"fused_auc": 0.72, "raw_auc": 0.65, "cal_ece": 0.03}}), encoding="utf-8"
+            json.dumps({"calibration": {"fused_auc": 0.72, "raw_auc": 0.65, "cal_ece": 0.03}, "l39_live_auc": 0.8}), encoding="utf-8"
         )
+        (tdir / "CEREWORLD_V52_CONCURRENCY_SWEEP.json").write_text(
+            json.dumps({"rows": [{"dual_tok_per_s": 1000.0}, {"dual_tok_per_s": 1500.0}]}), encoding="utf-8"
+        )
+        (tdir / "AIF_CONCURRENCY_KNEE.json").write_text(json.dumps({"peak_dual_tok_per_s": 1500.0}), encoding="utf-8")
+        (tdir / "archevolve_llm_synth_ledger.jsonl").write_text(
+            "\n".join(json.dumps({"mode": "denovo", "ok": i < 4}) for i in range(5)) + "\n", encoding="utf-8"
+        )
+        (tdir / "dual_review_history.jsonl").write_text(
+            "\n".join(json.dumps({"smallmodel_fastpath_applied": i < 2}) for i in range(4)) + "\n", encoding="utf-8"
+        )
+        (tdir / "EVOLVE_GOVERNOR_STATE.json").write_text(
+            json.dumps({"engines": {"CogEvolve": {}, "ActEvolve": {}}}), encoding="utf-8"
+        )
+        (tdir / "EVOLVE_SAMPLE_REPORT.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
 
         rep = run_evolvebench_v2(
             contradictions_db=cdb,
@@ -424,7 +587,18 @@ def run_self_test() -> dict[str, Any]:
         assert rep["axes"]["local_self_sufficiency"]["score"] == 50.0, rep["axes"]
         assert rep["axes"]["ceregraph_lineage_integrity"]["score"] == 100.0, rep["axes"]
         assert rep["axes"]["adversarial_ood_traps"]["score"] >= 50.0, rep["axes"]
-        assert rep["max_score"] == 1000.0
+        assert rep["max_score"] == 1500.0 and len(rep["axes"]) == 15, rep
+        assert rep["axes"]["dual_gpu_aif_throughput"]["score"] == 75.0
+        assert rep["axes"]["denovo_topology_pass_rate"]["score"] == 80.0
+        assert rep["axes"]["review_fastpath_and_l39_health"]["score"] == 65.0
+        assert rep["axes"]["schema_contract_and_freshness_health"]["score"] == 100.0
+        assert "production_seam_wiring" in rep["axes"] and isinstance(rep["axes"]["production_seam_wiring"].get("available"), bool)
+        assert "schema_contract_and_freshness_health" in rep["saturated_floor_axes"]
+        assert rep["saturated_regression_floor_pass"] is True
+        assert "dual_gpu_aif_throughput" in rep["active_frontier_axes"]
+        assert rep["active_frontier_pct"] == round(
+            sum(rep["axes"][k]["score"] for k in rep["active_frontier_axes"]) / len(rep["active_frontier_axes"]), 2
+        )
         assert rep["axes"]["fixed50_blind_eval"]["score"] == 90.0 and rep["axes"]["fixed50_blind_eval"]["available"] is True
         assert rep["axes"]["prm_review_discrimination"]["score"] == 72.0 and rep["axes"]["prm_review_discrimination"]["fused_auc"] == 0.72
         assert rep["axes"]["cold_decode_throughput"]["score"] == 40.0 and rep["axes"]["cold_decode_throughput"]["max_tok_per_s"] == 200.0

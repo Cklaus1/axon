@@ -24,6 +24,7 @@ import ast
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1461,6 +1462,26 @@ def _build_stall_cut_recovery_prompt(
         parts.append(required_contract.strip()[:900])
     if edit_blueprint and edit_blueprint.strip():
         parts.append(edit_blueprint.strip()[:900])
+    # CogEvolve live bridge: fail-open, hermetic unless live receipt env set.
+    try:
+        try:
+            from cogevolve_live_bridge import lookup_cogevolve_repair_playbook, record_live_consumption
+        except Exception:
+            _d = str(Path(__file__).resolve().parent)
+            if _d not in sys.path:
+                sys.path.insert(0, _d)
+            from cogevolve_live_bridge import lookup_cogevolve_repair_playbook, record_live_consumption
+        _res = lookup_cogevolve_repair_playbook(last_error or "", max_chars=400)
+        if isinstance(_res, dict) and _res.get("matched") and str(_res.get("hint") or "").strip():
+            parts.append(f"[COGEVOLVE PLAYBOOK {_res.get('playbook_id') or ''}] {_res['hint']}".strip())
+            _receipt = os.environ.get("AXON_COGEVOLVE_LIVE_RECEIPT", "").strip()
+            if _receipt:
+                try:
+                    record_live_consumption(Path(_receipt), "stall_cut_recovery", True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
     parts.append((prompt or "").strip()[:2000])
     return "\n\n".join(p for p in parts if p)
 
@@ -3933,6 +3954,15 @@ def run_micode_first(
     # Avoid starving auto-parallel workers on tight (<120s) budgets where K=2..4 splits leave <60s/worker
     if not explicit_parallel and k_eff > 1 and (effective_timeout_s < 120 or (task_class == 'greenfield_large' and effective_timeout_s < 180)):
         k_eff = 1
+    # Failfast Rust/cargo greenfield: a single 180s+ attempt must not be split
+    # into <=120s parallel workers (cargo build starvation; worker cap is 120s).
+    if (
+        not explicit_parallel
+        and auto_failfast
+        and task_class == 'greenfield_large'
+        and (domain.lower() == 'rust' or 'cargo' in verify_cmd.lower())
+    ):
+        k_eff = 1
     use_parallel = bool(explicit_parallel or k_eff > 1)
     if use_parallel:
         k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
@@ -4002,7 +4032,7 @@ def run_micode_first(
         for attempt in range(1, max_attempts + 1):
             attempts_used = attempt
             elapsed = time.monotonic() - t0
-            remaining = max(1, int(effective_timeout_s - elapsed))
+            remaining = max(1, math.ceil(effective_timeout_s - elapsed))
             if grace_s := should_grant_verify_repair_grace(attempt, elapsed, effective_timeout_s, last_diff, last_error, verify_repair_grace_applied):
                 effective_timeout_s += grace_s
                 remaining = max(1, int(effective_timeout_s - elapsed))
@@ -4830,6 +4860,12 @@ def classify_micode_task(
     # Check prompt for "create" new script/module or large line counts
     prompt_lower = prompt.lower().strip()
     if prompt_lower.startswith("create ") or re.search(r'\bcreate\b', prompt_lower):
+        is_greenfield = True
+    # "Build a new Rust module from scratch" etc.: greenfield phrasing without
+    # the word "create" (regression: test_rust_greenfield_timeout_floor_180s).
+    if re.search(r'\bfrom scratch\b', prompt_lower) or re.search(
+        r'\b(build|write|implement|generate)\s+(a\s+)?new\b', prompt_lower
+    ):
         is_greenfield = True
     if re.search(r'\b([2-9]\d{2}|\d{4,})\s*lines?\b', prompt):
         is_greenfield = True
