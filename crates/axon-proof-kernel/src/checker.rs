@@ -11,7 +11,8 @@ use crate::bigint::BigNat;
 use crate::expr::{BinderInfo, DeclHash, ExprArena, ExprNode, FVarId, TermId};
 use crate::level::LevelId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use crate::expr::FxHashMap;
 
 pub const PROOF_CERT_SCHEMA: &str = "axon.proof.cert/1";
 
@@ -241,11 +242,11 @@ struct LocalEntry {
 
 struct CheckState<'a> {
     env: &'a mut KernelEnv,
-    locals: HashMap<FVarId, LocalEntry>,
+    locals: FxHashMap<FVarId, LocalEntry>,
     next_fvar: u32,
     steps: u64,
     budget: u64,
-    type_cache: HashMap<TermId, TermId>,
+    type_cache: FxHashMap<TermId, TermId>,
 }
 
 impl KernelEnv {
@@ -538,7 +539,8 @@ impl KernelEnv {
     /// Typecheck and register a declaration inside Layer 0, issuing a signed `ProofCertificate`.
     pub fn add_decl(&mut self, decl: Decl, step_budget: u64) -> ProofCertificate {
         let name = decl.name().to_string();
-        let type_hash = self.arena.content_hash(decl.ty()).to_hex();
+        let ty_hash = self.arena.content_hash(decl.ty());
+        let type_hash = ty_hash.to_hex();
 
         // P-I2: hard-reject any banned axiom name itself or in transitive closure.
         let mut roots = vec![decl.ty()];
@@ -603,11 +605,11 @@ impl KernelEnv {
         let check_res = {
             let mut st = CheckState {
                 env: self,
-                locals: HashMap::new(),
+                locals: FxHashMap::default(),
                 next_fvar: 1,
                 steps: 0,
                 budget: step_budget,
-                type_cache: HashMap::new(),
+                type_cache: FxHashMap::default(),
             };
             let res = st.check_decl(&decl);
             (res, st.steps)
@@ -618,14 +620,13 @@ impl KernelEnv {
             Ok(()) => {
                 let decl_hash = match decl.val() {
                     Some(v) => {
-                        let th = self.arena.content_hash(decl.ty());
                         let vh = self.arena.content_hash(v);
                         let mut comb = [0u8; 64];
-                        comb[..32].copy_from_slice(&th.0);
+                        comb[..32].copy_from_slice(&ty_hash.0);
                         comb[32..].copy_from_slice(&vh.0);
                         DeclHash::from_name_and_bytes(&name, &comb)
                     }
-                    None => self.arena.content_hash(decl.ty()),
+                    None => ty_hash,
                 };
                 self.hashes.insert(name.clone(), decl_hash);
                 self.decls.insert(name.clone(), decl);
@@ -1149,5 +1150,53 @@ impl<'a> CheckState<'a> {
             }
             _ => Ok(false),
         }
+    }
+}
+
+/// Parallel batch verification over read-only snapshots: each snapshot is verified
+/// on its own scoped thread; results preserve input order. WrongAcc parity: same
+/// `add_decl` path as sequential, only scheduling differs.
+pub fn verify_batch_parallel<F>(snapshots: Vec<KernelEnv>, f: F) -> Vec<ProofCertificate>
+where F: Fn(&KernelEnv) -> ProofCertificate + Sync + Send {
+    std::thread::scope(|scope| {
+        let f_ref = &f;
+        let handles: Vec<_> = snapshots.iter().map(|env| scope.spawn(move || f_ref(env))).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+impl KernelEnv {
+    /// Verify a batch of independent declarations against `&self` in parallel across CPU workers.
+    /// Clones `&self` once per worker chunk (never mutating `&self`) and preserves exact input order.
+    pub fn verify_decls_parallel(&self, decls: &[Decl], step_budget: u64, num_threads: usize) -> Vec<ProofCertificate> {
+        if decls.is_empty() {
+            return Vec::new();
+        }
+        let workers = num_threads.max(1).min(decls.len());
+        if workers == 1 || decls.len() < 4 {
+            let mut local = self.clone();
+            return decls.iter().map(|d| local.add_decl(d.clone(), step_budget)).collect();
+        }
+        let chunk_sz = (decls.len() + workers - 1) / workers;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = decls
+                .chunks(chunk_sz)
+                .map(|chunk| {
+                    let base = self;
+                    scope.spawn(move || {
+                        let mut env = base.clone();
+                        chunk
+                            .iter()
+                            .map(|d| env.add_decl(d.clone(), step_budget))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(decls.len());
+            for h in handles {
+                out.extend(h.join().unwrap());
+            }
+            out
+        })
     }
 }

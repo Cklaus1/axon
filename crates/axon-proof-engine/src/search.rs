@@ -189,16 +189,19 @@ impl ProofSession {
     /// Full Judge-First (`JudgeRLVR`) + Multi-Perspective (`MPS-Prover`) + `Cliff` PRM pipeline.
     pub fn prove_conjecture(&mut self, conj: &Conjecture, falsify_budget: &FalsifyBudget) -> ProofSearchReport {
         let t0 = Instant::now();
-        let stmt_str = conj.goal.format_lean();
-        let stmt_hash = statement_sha256(&stmt_str);
-        let goal_text = format!("{} {}", conj.description, stmt_str);
-        // Losslessly lower `ℂ` (`VarDomain::Complex` / `Complex.I`) into `ℝ × ℝ` before O1/P-I11/MPS!
-        let conj_lowered = crate::ast_math::lower_complex_conjecture(conj);
-        let conj = &conj_lowered;
+        // Zero-clone fast path when no Complex variables/operators appear (`WrongAcc == 0`).
+        let conj_cow: std::borrow::Cow<'_, Conjecture> = if crate::ast_math::conjecture_has_complex(conj) {
+            std::borrow::Cow::Owned(crate::ast_math::lower_complex_conjecture(conj))
+        } else {
+            std::borrow::Cow::Borrowed(conj)
+        };
+        let conj: &Conjecture = conj_cow.as_ref();
 
-        // Judge-First Stage 1 (`JudgeRLVR` 2601.08468 + `P-I11`): 7 µs O1 Falsifier FIRST!
+        // Judge-First Stage 1 (`JudgeRLVR` 2601.08468 + `P-I11`): O1 Falsifier FIRST!
         let falsify = falsify_conjecture(conj, falsify_budget);
         if falsify.disproved {
+            let stmt_str = conj.goal.format_lean();
+            let stmt_hash = statement_sha256(&stmt_str);
             let ce = falsify.counterexample.clone().unwrap_or_default();
             let ce_json = serde_json::to_string(&ce).ok();
             let hints = vec![ProofFixHint::CounterexampleFound { assignment: ce }];
@@ -235,7 +238,9 @@ impl ProofSession {
         }
 
         // Judge-First Stage 2 (`P-I11` / `BP-3`): Anti-Vacuity Gate
-        if check_hypotheses_vacuous(conj) {
+        if !conj.hypotheses.is_empty() && check_hypotheses_vacuous(conj) {
+            let stmt_str = conj.goal.format_lean();
+            let stmt_hash = statement_sha256(&stmt_str);
             let hints = vec![ProofFixHint::VacuousHypotheses {
                 detail: "hypotheses derive -1 >= 0 (contradictory assumptions)".into(),
             }];
@@ -272,22 +277,27 @@ impl ProofSession {
         }
 
         // Stage 3: Macro-Blueprint Decomposition + `abs(u)` Case Splitting + MPS-Prover 5-Perspective Branching!
-        let subgoals = decompose_blueprint(conj);
+        // Zero-clone fast path when `conj.goal` is not a top-level `And` conjunction!
+        let owned_subgoals: Vec<Conjecture>;
+        let subgoal_refs: Vec<&Conjecture> = if matches!(conj.goal, MathPred::And(_, _)) {
+            owned_subgoals = decompose_blueprint(conj);
+            owned_subgoals.iter().collect()
+        } else {
+            vec![conj]
+        };
         let perspectives = order_perspectives_for_goal(&conj.goal);
 
-        let mut scripts = Vec::new();
+        let mut scripts = Vec::with_capacity(subgoal_refs.len());
         let mut last_receipt: Option<CertCheckReceipt> = None;
-        let mut methods = Vec::new();
+        let mut methods = Vec::with_capacity(subgoal_refs.len());
         let mut non_trivial = true;
         let mut winning_persp: Option<SearchPerspective> = None;
-        let mut all_tried = Vec::new();
+        let mut all_tried = Vec::with_capacity(5);
         let mut first_failed_persp: Option<(usize, String)> = None;
 
-        for (sg_idx, sg) in subgoals.iter().enumerate() {
-            let root = self.init_goal(sg.clone());
+        for (sg_idx, &sg) in subgoal_refs.iter().enumerate() {
             let mut solved = false;
             for &persp in &perspectives {
-                let _branch = self.fork_state(root);
                 all_tried.push(persp.label().to_string());
                 for &tac in persp.tactics() {
                     let out = run_tactic(sg, tac);
@@ -324,6 +334,9 @@ impl ProofSession {
                 }
             }
             if !solved {
+                let stmt_str = conj.goal.format_lean();
+                let stmt_hash = statement_sha256(&stmt_str);
+                let goal_text = format!("{} {}", conj.description, stmt_str);
                 // Lazy premise retrieval: skip completely in fast batch mode, otherwise build index on first miss!
                 let retrieved = if self.skip_retrieval {
                     Vec::new()
@@ -368,19 +381,23 @@ impl ProofSession {
             }
         }
 
+        let stmt_str = conj.goal.format_lean();
         // Emit contrastive Cliff PRM whenever a cheaper perspective failed before the winning perspective succeeded!
-        let cliff_prm = first_failed_persp.map(|(step_idx, failed_p)| CliffPrmRecord {
-            conjecture_name: conj.name.clone(),
-            domain: conj.domain.clone(),
-            statement: stmt_str.clone(),
-            statement_sha256: stmt_hash.clone(),
-            valid_prefix: scripts[..step_idx.min(scripts.len())].to_vec(),
-            first_mistake_step: step_idx,
-            first_mistake_perspective: failed_p,
-            winning_perspective: winning_persp.map(|p| p.label().to_string()),
-            fix_hints: vec![],
-            counterexample: None,
-            step_reward: 1.0,
+        let cliff_prm = first_failed_persp.map(|(step_idx, failed_p)| {
+            let stmt_hash = statement_sha256(&stmt_str);
+            CliffPrmRecord {
+                conjecture_name: conj.name.clone(),
+                domain: conj.domain.clone(),
+                statement: stmt_str.clone(),
+                statement_sha256: stmt_hash,
+                valid_prefix: scripts[..step_idx.min(scripts.len())].to_vec(),
+                first_mistake_step: step_idx,
+                first_mistake_perspective: failed_p,
+                winning_perspective: winning_persp.map(|p| p.label().to_string()),
+                fix_hints: vec![],
+                counterexample: None,
+                step_reward: 1.0,
+            }
         });
 
         let raw_combined_script = if scripts.len() == 1 {

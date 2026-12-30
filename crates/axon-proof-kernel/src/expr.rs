@@ -7,6 +7,30 @@ use crate::level::{LevelArena, LevelId, LevelNode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+/// Zero-dependency deterministic FxHasher (rustc-hash algorithm).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FxHasher { hash: u64 }
+impl FxHasher {
+    #[inline] fn add_to_hash(&mut self, word: u64) { self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95); }
+}
+impl Hasher for FxHasher {
+    #[inline] fn finish(&self) -> u64 { self.hash }
+    #[inline] fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(8) { self.add_to_hash(u64::from_le_bytes(chunk.try_into().unwrap())); }
+        let rem = bytes.len() % 8;
+        if rem>0 { let mut buf=[0u8;8]; buf[..rem].copy_from_slice(&bytes[bytes.len()-rem..]); self.add_to_hash(u64::from_le_bytes(buf)); }
+    }
+    #[inline] fn write_u8(&mut self, n: u8) { self.add_to_hash(n as u64); }
+    #[inline] fn write_u16(&mut self, n: u16) { self.add_to_hash(n as u64); }
+    #[inline] fn write_u32(&mut self, n: u32) { self.add_to_hash(n as u64); }
+    #[inline] fn write_u64(&mut self, n: u64) { self.add_to_hash(n); }
+    #[inline] fn write_usize(&mut self, n: usize) { self.add_to_hash(n as u64); }
+    #[inline] fn write_i32(&mut self, n: i32) { self.add_to_hash(n as u64); }
+    #[inline] fn write_i64(&mut self, n: i64) { self.add_to_hash(n as u64); }
+}
+pub type FxHashMap<K,V> = HashMap<K,V,BuildHasherDefault<FxHasher>>;
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
 
 /// Content-addressed 32-byte declaration hash (SHA-256 of canonical DAG + deps).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
@@ -29,9 +53,11 @@ impl DeclHash {
     }
 
     pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = String::with_capacity(64);
         for b in self.0 {
-            s.push_str(&format!("{b:02x}"));
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0xf) as usize] as char);
         }
         s
     }
@@ -79,7 +105,7 @@ pub struct ExprArena {
     pub levels: LevelArena,
     nodes: Vec<ExprNode>,
     #[serde(skip)]
-    intern: HashMap<ExprNode, TermId>,
+    intern: FxHashMap<ExprNode, TermId>,
 }
 
 impl ExprArena {
@@ -87,7 +113,7 @@ impl ExprArena {
         Self {
             levels: LevelArena::new(),
             nodes: Vec::new(),
-            intern: HashMap::new(),
+            intern: FxHashMap::default(),
         }
     }
 

@@ -7,9 +7,10 @@
 //! independently re-verified here can be promoted to `PROVED`.
 
 use crate::bigint::{BigInt, BigNat, BigRat};
+use crate::expr::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 // ============================================================================
 // C1: LRAT SAT Proof Checker (~150 LOC, linear-time unit propagation + RAT)
@@ -49,17 +50,31 @@ pub struct CertCheckReceipt {
     pub error: Option<String>,
 }
 
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl std::io::Write for Sha256Writer<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn digest_json<T: Serialize>(tag: &str, v: &T) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = Sha256::new();
     h.update(tag.as_bytes());
     h.update([0]);
-    if let Ok(bytes) = serde_json::to_vec(v) {
-        h.update(bytes);
-    }
+    let _ = serde_json::to_writer(Sha256Writer(&mut h), v);
     let out = h.finalize();
     let mut s = String::with_capacity(64);
     for b in out {
-        s.push_str(&format!("{b:02x}"));
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
 }
@@ -69,7 +84,7 @@ fn digest_json<T: Serialize>(tag: &str, v: &T) -> String {
 /// clause `[]` is explicitly derived.
 pub fn check_lrat(proof: &LratProof) -> CertCheckReceipt {
     let digest = digest_json("axon.cert.lrat/1", proof);
-    let mut db: HashMap<u64, Vec<Lit>> = HashMap::new();
+    let mut db: FxHashMap<u64, Vec<Lit>> = FxHashMap::default();
     for (id, cl) in &proof.initial_clauses {
         if *id == 0 {
             return CertCheckReceipt {
@@ -151,7 +166,7 @@ pub fn check_lrat(proof: &LratProof) -> CertCheckReceipt {
                     }
                     // Every active clause containing `-pivot` must be accounted for in `rat_hints`.
                     let neg_pivot = -pivot;
-                    let rat_map: HashMap<u64, &Vec<u64>> =
+                    let rat_map: FxHashMap<u64, &Vec<u64>> =
                         rat_hints.iter().map(|(cid, hs)| (*cid, hs)).collect();
                     for (&cid, cl) in &db {
                         if !cl.contains(&neg_pivot) {
@@ -222,7 +237,7 @@ pub fn check_lrat(proof: &LratProof) -> CertCheckReceipt {
 }
 
 /// Propagate `hints` against `falsified` (literals known false); returns true iff a conflict is derived.
-fn verify_rup_hints(db: &HashMap<u64, Vec<Lit>>, falsified: &mut HashSet<Lit>, hints: &[u64]) -> bool {
+fn verify_rup_hints(db: &FxHashMap<u64, Vec<Lit>>, falsified: &mut HashSet<Lit>, hints: &[u64]) -> bool {
     for &hid in hints {
         let Some(cl) = db.get(&hid) else {
             return false;
@@ -294,9 +309,17 @@ impl Monomial {
         Self(out)
     }
     pub fn mul(&self, other: &Self) -> Self {
-        let mut pairs = self.0.clone();
-        pairs.extend_from_slice(&other.0);
-        Self::canonical(pairs)
+        // Single-allocation 2-pointer sorted merge (both inputs canonical/sorted).
+        let mut out = Vec::with_capacity(self.0.len() + other.0.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.0.len() && j < other.0.len() {
+            let (a, b) = (self.0[i], other.0[j]);
+            if a.0 < b.0 { out.push(a); i+=1; }
+            else if a.0 > b.0 { out.push(b); j+=1; }
+            else { out.push((a.0, a.1.saturating_add(b.1))); i+=1; j+=1; }
+        }
+        out.extend_from_slice(&self.0[i..]); out.extend_from_slice(&other.0[j..]);
+        Monomial(out)
     }
     pub fn degree(&self) -> u32 {
         self.0.iter().map(|&(_, e)| e as u32).sum()
@@ -332,12 +355,12 @@ impl Poly {
         if c.is_zero() {
             return;
         }
-        let next = match self.terms.remove(&m) {
-            Some(old) => old + c,
-            None => c,
-        };
-        if !next.is_zero() {
-            self.terms.insert(m, next);
+        match self.terms.entry(m) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let next = e.get().clone() + c;
+                if next.is_zero() { e.remove(); } else { e.insert(next); }
+            }
+            std::collections::btree_map::Entry::Vacant(e) => { if !c.is_zero() { e.insert(c); } }
         }
     }
     pub fn is_zero(&self) -> bool {
@@ -378,6 +401,33 @@ impl Poly {
     }
     pub fn square(&self) -> Self {
         self.mul(self)
+    }
+    /// In-place `self += w * other` without allocating an intermediate `Poly`.
+    pub fn add_scaled(&mut self, other: &Self, w: &BigRat) {
+        if w.is_zero() {
+            return;
+        }
+        for (m, c) in &other.terms {
+            self.add_term(m.clone(), c.clone() * w.clone());
+        }
+    }
+    /// In-place `self += w * q^2` exploiting symmetry `(i < j)` with zero intermediate `Poly`.
+    pub fn add_scaled_square(&mut self, w: &BigRat, q: &Self) {
+        if w.is_zero() || q.terms.is_empty() {
+            return;
+        }
+        let entries: Vec<(&Monomial, &BigRat)> = q.terms.iter().collect();
+        let two_w = w.clone() + w.clone();
+        for i in 0..entries.len() {
+            let (m1, c1) = entries[i];
+            let diag = c1.clone() * c1.clone() * w.clone();
+            self.add_term(m1.mul(m1), diag);
+            for j in (i + 1)..entries.len() {
+                let (m2, c2) = entries[j];
+                let cross = c1.clone() * c2.clone() * two_w.clone();
+                self.add_term(m1.mul(m2), cross);
+            }
+        }
     }
     /// Reduce integer coefficients modulo prime `p` (requires all denominators == 1).
     pub fn mod_prime(&self, p: u64) -> Result<Self, String> {
@@ -453,7 +503,7 @@ pub fn check_sos_farkas(cert: &SosFarkasCert) -> CertCheckReceipt {
                 error: Some(format!("hypothesis weight {idx} is negative: {w}")),
             };
         }
-        rhs = rhs.add(&h.scale(w));
+        rhs.add_scaled(h, w);
         steps += 1;
     }
 
@@ -467,12 +517,12 @@ pub fn check_sos_farkas(cert: &SosFarkasCert) -> CertCheckReceipt {
                 error: Some(format!("SOS weight {idx} is negative: {w}")),
             };
         }
-        rhs = rhs.add(&q.square().scale(w));
+        rhs.add_scaled_square(w, q);
         steps += 1;
     }
 
-    let diff = cert.target.sub(&rhs);
-    if !diff.is_zero() {
+    if cert.target != rhs {
+        let diff = cert.target.sub(&rhs);
         return CertCheckReceipt {
             checker: "C2:SOS_FARKAS".into(),
             valid: false,

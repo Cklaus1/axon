@@ -282,4 +282,44 @@ mod tests {
         };
         assert!(!check_poly_cofactor(&cof_bad).valid);
     }
+
+    #[test]
+    fn wave3_parallel_kernel_verify_and_fxhash_parity() {
+        let mut env = KernelEnv::new();
+        env.init_primitives();
+        let one = env.arena.levels.from_offset(1);
+        let nat = env.arena.cnst("Nat", vec![]);
+        let eq_c = env.arena.cnst("Eq", vec![one]);
+        let eq_refl = env.arena.cnst("Eq.refl", vec![one]);
+        let nat_add = env.arena.cnst("Nat.add", vec![]);
+
+        let mut decls = Vec::with_capacity(64);
+        for i in 0..64u64 {
+            let a = env.arena.lit_u64(i);
+            let b = env.arena.lit_u64(i + 1);
+            let lhs = env.arena.app_n(nat_add, &[a, b]);
+            let rhs = env.arena.lit_u64(2 * i + 1 + if i == 31 { 1 } else { 0 });
+            let ty = env.arena.app_n(eq_c, &[nat, lhs, rhs]);
+            let val = env.arena.app_n(eq_refl, &[nat, rhs]);
+            decls.push(Decl::Theorem {
+                name: format!("par_nat_{i}"),
+                level_params: vec![],
+                ty,
+                val,
+            });
+        }
+        let seq = env.verify_decls_parallel(&decls, 10_000, 1);
+        let par = env.verify_decls_parallel(&decls, 10_000, 4);
+        assert_eq!(seq.len(), 64);
+        assert_eq!(par.len(), 64);
+        for i in 0..64 {
+            assert_eq!(seq[i].verdict, par[i].verdict, "parity mismatch at {i}");
+            assert_eq!(seq[i].decl_hash, par[i].decl_hash, "hash mismatch at {i}");
+            if i == 31 {
+                assert_eq!(par[i].verdict, CheckVerdict::TypeError);
+            } else {
+                assert_eq!(par[i].verdict, CheckVerdict::Proved);
+            }
+        }
+    }
 }

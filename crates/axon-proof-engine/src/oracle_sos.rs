@@ -46,14 +46,25 @@ pub fn exact_rational_ldlt(mat: &[Vec<BigRat>]) -> Option<Vec<(BigRat, Vec<BigRa
         // Build factor vector `v` with v[j] = a[k][j] / diag for j >= k
         let mut v = vec![BigRat::zero(); n];
         v[k] = BigRat::one();
+        let mut nz_cols: Vec<usize> = Vec::with_capacity(n - k);
         for j in (k + 1)..n {
-            v[j] = (a[k][j].clone() / diag.clone()).ok()?;
+            if !a[k][j].is_zero() {
+                v[j] = (a[k][j].clone() / diag.clone()).ok()?;
+                nz_cols.push(j);
+            }
         }
-        // Schur complement update: a[i][j] -= diag * v[i] * v[j]
-        for i in (k + 1)..n {
-            for j in (k + 1)..n {
-                let delta = diag.clone() * v[i].clone() * v[j].clone();
-                a[i][j] = a[i][j].clone() - delta;
+        // Sparse Schur complement update: skip zero rows/cols and use symmetry!
+        for (idx_i, &i) in nz_cols.iter().enumerate() {
+            let dv_i = diag.clone() * v[i].clone();
+            // Diagonal i == j
+            let delta_ii = dv_i.clone() * v[i].clone();
+            a[i][i] = a[i][i].clone() - delta_ii;
+            // Upper triangle j > i, mirrored to lower triangle
+            for &j in &nz_cols[(idx_i + 1)..] {
+                let delta = dv_i.clone() * v[j].clone();
+                let updated = a[i][j].clone() - delta;
+                a[i][j] = updated.clone();
+                a[j][i] = updated;
             }
         }
         factors.push((diag, v));
@@ -90,6 +101,61 @@ fn try_pure_sos(poly: &Poly) -> Option<Vec<(BigRat, Poly)>> {
     }
     let half_deg = max_deg / 2;
     let var_list: Vec<u16> = vars.into_iter().collect();
+
+    // Fast path for degree-2 polynomials (`half_deg == 1`): basis is `{1}` (if const > 0) ∪ `{x_i : x_i^2 ∈ poly}`.
+    // Every pair `(i, j)` yields a unique product monomial (zero ambiguous buckets, zero recursive gen_monomials)!
+    if half_deg == 1 {
+        let mut basis: Vec<Monomial> = Vec::with_capacity(var_list.len() + 1);
+        if poly.terms.contains_key(&Monomial::one()) {
+            basis.push(Monomial::one());
+        }
+        for &v in &var_list {
+            let sq = Monomial::var(v, 2);
+            if poly.terms.contains_key(&sq) {
+                basis.push(Monomial::var(v, 1));
+            }
+        }
+        let n = basis.len();
+        if n == 0 || n > 24 {
+            return None;
+        }
+        let mut gram = vec![vec![BigRat::zero(); n]; n];
+        let two = BigRat::from_i64(2);
+        let mut matched = 0usize;
+        for i in 0..n {
+            let sq = basis[i].mul(&basis[i]);
+            if let Some(c) = poly.terms.get(&sq) {
+                gram[i][i] = c.clone();
+                matched += 1;
+            }
+            for j in (i + 1)..n {
+                let prod = basis[i].mul(&basis[j]);
+                if let Some(c) = poly.terms.get(&prod) {
+                    let half = (c.clone() / two.clone()).ok()?;
+                    gram[i][j] = half.clone();
+                    gram[j][i] = half;
+                    matched += 1;
+                }
+            }
+        }
+        if matched != poly.terms.len() {
+            return None;
+        }
+        let factors = exact_rational_ldlt(&gram)?;
+        let mut sos_terms = Vec::with_capacity(factors.len());
+        for (w, v) in factors {
+            let mut q = Poly::zero();
+            for (i, c) in v.into_iter().enumerate() {
+                if !c.is_zero() {
+                    q.add_term(basis[i].clone(), c);
+                }
+            }
+            if !q.is_zero() {
+                sos_terms.push((w, q));
+            }
+        }
+        return Some(sos_terms);
+    }
 
     // Generate monomial basis up to half_deg.
     let mut basis: Vec<Monomial> = Vec::new();

@@ -2327,6 +2327,73 @@ pub(crate) fn digit_sum_i64(base: i64, mut n: i64) -> Option<i64> {
     Some(sum)
 }
 
+/// Fast O(N) check whether `conj` references any complex domain or operator (avoids deep cloning `conj`).
+pub fn conjecture_has_complex(conj: &Conjecture) -> bool {
+    fn expr_has_complex(e: &MathExpr) -> bool {
+        match e {
+            MathExpr::ComplexI | MathExpr::NormSq(_) => true,
+            MathExpr::Neg(a)
+            | MathExpr::Abs(a)
+            | MathExpr::Sqrt(a)
+            | MathExpr::Exp(a)
+            | MathExpr::Ln(a)
+            | MathExpr::Sin(a)
+            | MathExpr::Cos(a)
+            | MathExpr::Fact(a)
+            | MathExpr::Floor(a)
+            | MathExpr::Ceil(a)
+            | MathExpr::DivisorSum(a)
+            | MathExpr::DivisorCount(a)
+            | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::IsPrime(a)
+            | MathExpr::RatNum(a)
+            | MathExpr::RatDen(a)
+            | MathExpr::Pow(a, _) => expr_has_complex(a),
+            MathExpr::Add(a, b)
+            | MathExpr::Sub(a, b)
+            | MathExpr::Mul(a, b)
+            | MathExpr::Div(a, b)
+            | MathExpr::Mod(a, b)
+            | MathExpr::PowExpr(a, b)
+            | MathExpr::Gcd(a, b)
+            | MathExpr::Lcm(a, b)
+            | MathExpr::Choose(a, b)
+            | MathExpr::DigitSum(a, b) => expr_has_complex(a) || expr_has_complex(b),
+            MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => expr_has_complex(body),
+            MathExpr::FilterSum { pred, body, .. }
+            | MathExpr::FilterProd { pred, body, .. } => pred_has_complex(pred) || expr_has_complex(body),
+            MathExpr::Rec2 { init0, init1, step, .. } => {
+                expr_has_complex(init0) || expr_has_complex(init1) || expr_has_complex(step)
+            }
+            MathExpr::Rec3 { init0, init1, init2, step, .. } => {
+                expr_has_complex(init0)
+                    || expr_has_complex(init1)
+                    || expr_has_complex(init2)
+                    || expr_has_complex(step)
+            }
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => false,
+        }
+    }
+    fn pred_has_complex(p: &MathPred) -> bool {
+        match p {
+            MathPred::Eq(a, b)
+            | MathPred::Ne(a, b)
+            | MathPred::Le(a, b)
+            | MathPred::Lt(a, b)
+            | MathPred::Ge(a, b)
+            | MathPred::Gt(a, b) => expr_has_complex(a) || expr_has_complex(b),
+            MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => {
+                pred_has_complex(a) || pred_has_complex(b)
+            }
+            MathPred::Not(a) => pred_has_complex(a),
+            MathPred::True | MathPred::False => false,
+        }
+    }
+    conj.vars.iter().any(|(_, d)| *d == VarDomain::Complex)
+        || pred_has_complex(&conj.goal)
+        || conj.hypotheses.iter().any(pred_has_complex)
+}
+
 /// Losslessly lower a conjecture over `ℂ` (`VarDomain::Complex`, `ComplexI`, `NormSq`)
 /// into an exact real conjecture over `ℝ × ℝ` (`z -> (z__re, z__im)`, `Complex.I -> (0, 1)`).
 /// Returns the original conjecture untouched if no complex constructs appear or if lowering fails.

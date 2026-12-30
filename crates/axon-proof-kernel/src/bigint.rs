@@ -9,46 +9,104 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
-/// Arbitrary-precision non-negative integer in little-endian base-2^32 limbs.
-#[derive(Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct BigNat {
+/// Wire-compatible serialization proxy preserving exact `{"limbs":[...]}` JSON/AMDB format.
+#[derive(Serialize, Deserialize)]
+struct BigNatSerde {
     limbs: Vec<u32>,
 }
 
-impl BigNat {
-    pub fn zero() -> Self {
-        Self { limbs: Vec::new() }
-    }
+/// Arbitrary-precision non-negative integer with zero-allocation inline `u64` fast path.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "BigNatSerde", into = "BigNatSerde")]
+pub enum BigNat {
+    Small(u64),
+    Big(Vec<u32>),
+}
 
-    pub fn one() -> Self {
-        Self { limbs: vec![1] }
+impl Default for BigNat {
+    #[inline]
+    fn default() -> Self {
+        Self::Small(0)
     }
+}
 
-    pub fn from_u64(v: u64) -> Self {
-        if v == 0 {
-            Self::zero()
-        } else if v <= u32::MAX as u64 {
-            Self { limbs: vec![v as u32] }
-        } else {
-            Self {
-                limbs: vec![v as u32, (v >> 32) as u32],
-            }
+impl From<BigNatSerde> for BigNat {
+    fn from(mut s: BigNatSerde) -> Self {
+        while s.limbs.last() == Some(&0) {
+            s.limbs.pop();
+        }
+        match s.limbs.len() {
+            0 => BigNat::Small(0),
+            1 => BigNat::Small(s.limbs[0] as u64),
+            2 => BigNat::Small((s.limbs[0] as u64) | ((s.limbs[1] as u64) << 32)),
+            _ => BigNat::Big(s.limbs),
         }
     }
+}
 
+impl From<BigNat> for BigNatSerde {
+    fn from(n: BigNat) -> Self {
+        BigNatSerde { limbs: n.to_limbs_vec() }
+    }
+}
+
+impl BigNat {
+    #[inline]
+    pub fn zero() -> Self {
+        Self::Small(0)
+    }
+
+    #[inline]
+    pub fn one() -> Self {
+        Self::Small(1)
+    }
+
+    #[inline]
+    pub fn from_u64(v: u64) -> Self {
+        Self::Small(v)
+    }
+
+    #[inline]
     pub fn from_u128(mut v: u128) -> Self {
-        let mut limbs = Vec::new();
+        if v <= u64::MAX as u128 {
+            return Self::Small(v as u64);
+        }
+        let mut limbs = Vec::with_capacity(4);
         while v > 0 {
             limbs.push(v as u32);
             v >>= 32;
         }
-        Self { limbs }
+        Self::Big(limbs)
+    }
+
+    fn from_limbs(mut limbs: Vec<u32>) -> Self {
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        match limbs.len() {
+            0 => Self::Small(0),
+            1 => Self::Small(limbs[0] as u64),
+            2 => Self::Small((limbs[0] as u64) | ((limbs[1] as u64) << 32)),
+            _ => Self::Big(limbs),
+        }
+    }
+
+    fn to_limbs_vec(&self) -> Vec<u32> {
+        match self {
+            Self::Small(0) => Vec::new(),
+            Self::Small(v) if *v <= u32::MAX as u64 => vec![*v as u32],
+            Self::Small(v) => vec![*v as u32, (*v >> 32) as u32],
+            Self::Big(ls) => ls.clone(),
+        }
     }
 
     pub fn parse_decimal(s: &str) -> Result<Self, String> {
         let s = s.trim();
         if s.is_empty() {
             return Err("empty decimal".into());
+        }
+        if let Ok(v) = s.parse::<u64>() {
+            return Ok(Self::Small(v));
         }
         let mut acc = BigNat::zero();
         let ten = BigNat::from_u64(10);
@@ -61,43 +119,47 @@ impl BigNat {
         Ok(acc)
     }
 
+    #[inline]
     pub fn is_zero(&self) -> bool {
-        self.limbs.is_empty()
+        matches!(self, Self::Small(0))
     }
 
+    #[inline]
     pub fn is_one(&self) -> bool {
-        self.limbs.len() == 1 && self.limbs[0] == 1
+        matches!(self, Self::Small(1))
     }
 
+    #[inline]
     pub fn to_u64(&self) -> Option<u64> {
-        match self.limbs.len() {
-            0 => Some(0),
-            1 => Some(self.limbs[0] as u64),
-            2 => Some((self.limbs[0] as u64) | ((self.limbs[1] as u64) << 32)),
-            _ => None,
+        match self {
+            Self::Small(v) => Some(*v),
+            Self::Big(_) => None,
         }
     }
 
     pub fn bit_len(&self) -> usize {
-        match self.limbs.last() {
-            None => 0,
-            Some(&top) => (self.limbs.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
-        }
-    }
-
-    fn trim(&mut self) {
-        while self.limbs.last() == Some(&0) {
-            self.limbs.pop();
+        match self {
+            Self::Small(0) => 0,
+            Self::Small(v) => (64 - v.leading_zeros()) as usize,
+            Self::Big(limbs) => match limbs.last() {
+                None => 0,
+                Some(&top) => (limbs.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+            },
         }
     }
 
     pub fn add_ref(&self, other: &Self) -> Self {
-        let n = self.limbs.len().max(other.limbs.len());
+        if let (Self::Small(a), Self::Small(b)) = (self, other) {
+            return Self::from_u128((*a as u128) + (*b as u128));
+        }
+        let la = self.to_limbs_vec();
+        let lb = other.to_limbs_vec();
+        let n = la.len().max(lb.len());
         let mut out = Vec::with_capacity(n + 1);
         let mut carry = 0u64;
         for i in 0..n {
-            let a = *self.limbs.get(i).unwrap_or(&0) as u64;
-            let b = *other.limbs.get(i).unwrap_or(&0) as u64;
+            let a = *la.get(i).unwrap_or(&0) as u64;
+            let b = *lb.get(i).unwrap_or(&0) as u64;
             let sum = a + b + carry;
             out.push(sum as u32);
             carry = sum >> 32;
@@ -105,19 +167,24 @@ impl BigNat {
         if carry > 0 {
             out.push(carry as u32);
         }
-        Self { limbs: out }
+        Self::from_limbs(out)
     }
 
     /// Lean `Nat` saturating subtraction: `a - b = 0` when `a <= b`.
     pub fn saturating_sub_ref(&self, other: &Self) -> Self {
+        if let (Self::Small(a), Self::Small(b)) = (self, other) {
+            return Self::Small(a.saturating_sub(*b));
+        }
         if self <= other {
             return Self::zero();
         }
-        let mut out = Vec::with_capacity(self.limbs.len());
+        let la = self.to_limbs_vec();
+        let lb = other.to_limbs_vec();
+        let mut out = Vec::with_capacity(la.len());
         let mut borrow = 0i64;
-        for i in 0..self.limbs.len() {
-            let a = self.limbs[i] as i64;
-            let b = *other.limbs.get(i).unwrap_or(&0) as i64;
+        for i in 0..la.len() {
+            let a = la[i] as i64;
+            let b = *lb.get(i).unwrap_or(&0) as i64;
             let mut diff = a - b - borrow;
             if diff < 0 {
                 diff += 1i64 << 32;
@@ -127,55 +194,63 @@ impl BigNat {
             }
             out.push(diff as u32);
         }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
+        Self::from_limbs(out)
     }
 
     pub fn mul_ref(&self, other: &Self) -> Self {
         if self.is_zero() || other.is_zero() {
             return Self::zero();
         }
-        let mut out = vec![0u32; self.limbs.len() + other.limbs.len()];
-        for (i, &a) in self.limbs.iter().enumerate() {
+        if let (Self::Small(a), Self::Small(b)) = (self, other) {
+            return Self::from_u128((*a as u128) * (*b as u128));
+        }
+        let la = self.to_limbs_vec();
+        let lb = other.to_limbs_vec();
+        let mut out = vec![0u32; la.len() + lb.len()];
+        for (i, &a) in la.iter().enumerate() {
             let mut carry = 0u64;
-            for (j, &b) in other.limbs.iter().enumerate() {
+            for (j, &b) in lb.iter().enumerate() {
                 let prod = (a as u64) * (b as u64) + (out[i + j] as u64) + carry;
                 out[i + j] = prod as u32;
                 carry = prod >> 32;
             }
-            out[i + other.limbs.len()] = carry as u32;
+            out[i + lb.len()] = carry as u32;
         }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
+        Self::from_limbs(out)
     }
 
-    fn shl_one(&mut self, bit: u32) {
+    fn shl_one_limbs(limbs: &mut Vec<u32>, bit: u32) {
         let mut carry = bit & 1;
-        for l in &mut self.limbs {
+        for l in limbs.iter_mut() {
             let next_carry = *l >> 31;
             *l = (*l << 1) | carry;
             carry = next_carry;
         }
         if carry != 0 {
-            self.limbs.push(carry);
+            limbs.push(carry);
         }
     }
 
     fn get_bit(&self, idx: usize) -> u32 {
-        let limb = idx / 32;
-        let bit = idx % 32;
-        (*self.limbs.get(limb).unwrap_or(&0) >> bit) & 1
+        match self {
+            Self::Small(v) => {
+                if idx >= 64 { 0 } else { ((*v >> idx) & 1) as u32 }
+            }
+            Self::Big(limbs) => {
+                let limb = idx / 32;
+                let bit = idx % 32;
+                (*limbs.get(limb).unwrap_or(&0) >> bit) & 1
+            }
+        }
     }
 
-    fn set_bit(&mut self, idx: usize) {
+    fn set_bit_limbs(limbs: &mut Vec<u32>, idx: usize) {
         let limb = idx / 32;
         let bit = idx % 32;
-        if limb >= self.limbs.len() {
-            self.limbs.resize(limb + 1, 0);
+        if limb >= limbs.len() {
+            limbs.resize(limb + 1, 0);
         }
-        self.limbs[limb] |= 1u32 << bit;
+        limbs[limb] |= 1u32 << bit;
     }
 
     /// Euclidean division returning `(quot, rem)`. Lean convention: `a / 0 = 0`, `a % 0 = a`.
@@ -186,21 +261,21 @@ impl BigNat {
         if self < divisor {
             return (Self::zero(), self.clone());
         }
-        if let (Some(a), Some(b)) = (self.to_u64(), divisor.to_u64()) {
-            return (Self::from_u64(a / b), Self::from_u64(a % b));
+        if let (Self::Small(a), Self::Small(b)) = (self, divisor) {
+            return (Self::Small(a / b), Self::Small(a % b));
         }
-        let mut q = Self::zero();
-        let mut r = Self::zero();
+        let mut q_limbs = Vec::new();
+        let mut r_limbs = Vec::new();
         for bit_idx in (0..self.bit_len()).rev() {
-            r.shl_one(self.get_bit(bit_idx));
-            if &r >= divisor {
-                r = r.saturating_sub_ref(divisor);
-                q.set_bit(bit_idx);
+            Self::shl_one_limbs(&mut r_limbs, self.get_bit(bit_idx));
+            let r_val = Self::from_limbs(r_limbs.clone());
+            if &r_val >= divisor {
+                let subbed = r_val.saturating_sub_ref(divisor);
+                r_limbs = subbed.to_limbs_vec();
+                Self::set_bit_limbs(&mut q_limbs, bit_idx);
             }
         }
-        q.trim();
-        r.trim();
-        (q, r)
+        (Self::from_limbs(q_limbs), Self::from_limbs(r_limbs))
     }
 
     pub fn pow(&self, mut exp: u32) -> Self {
@@ -219,6 +294,9 @@ impl BigNat {
     }
 
     pub fn gcd(&self, other: &Self) -> Self {
+        if let (Self::Small(a), Self::Small(b)) = (self, other) {
+            return Self::Small(gcd_u128(*a as u128, *b as u128) as u64);
+        }
         let mut a = self.clone();
         let mut b = other.clone();
         while !b.is_zero() {
@@ -254,10 +332,14 @@ impl BigNat {
 
 impl Ord for BigNat {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.limbs
-            .len()
-            .cmp(&other.limbs.len())
-            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => a.cmp(b),
+            (Self::Small(_), Self::Big(_)) => Ordering::Less,
+            (Self::Big(_), Self::Small(_)) => Ordering::Greater,
+            (Self::Big(a), Self::Big(b)) => {
+                a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+            }
+        }
     }
 }
 
@@ -492,9 +574,69 @@ impl Neg for BigRat {
     }
 }
 
+#[inline]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[inline]
+fn bigrat_from_i128_u128(num: i128, den: u128) -> BigRat {
+    if num == 0 {
+        return BigRat::zero();
+    }
+    let neg = num < 0;
+    let abs_n = num.unsigned_abs();
+    if den == 1 {
+        return BigRat {
+            num: BigInt::from_bignat(BigNat::from_u128(abs_n), neg),
+            den: BigNat::one(),
+        };
+    }
+    let g = gcd_u128(abs_n, den);
+    BigRat {
+        num: BigInt::from_bignat(BigNat::from_u128(abs_n / g), neg),
+        den: BigNat::from_u128(den / g),
+    }
+}
+
 impl Add for BigRat {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
+        if self.is_zero() {
+            return rhs;
+        }
+        if rhs.is_zero() {
+            return self;
+        }
+        if let (Some(a), Some(b), Some(da), Some(db)) = (
+            self.num.to_i64(),
+            rhs.num.to_i64(),
+            self.den.to_u64(),
+            rhs.den.to_u64(),
+        ) {
+            if da == 1 && db == 1 {
+                if let Some(s) = (a as i128).checked_add(b as i128) {
+                    return bigrat_from_i128_u128(s, 1);
+                }
+            } else if da == db {
+                if let Some(s) = (a as i128).checked_add(b as i128) {
+                    return bigrat_from_i128_u128(s, da as u128);
+                }
+            } else if let (Some(t1), Some(t2), Some(d)) = (
+                (a as i128).checked_mul(db as i128),
+                (b as i128).checked_mul(da as i128),
+                (da as u128).checked_mul(db as u128),
+            ) {
+                if let Some(s) = t1.checked_add(t2) {
+                    return bigrat_from_i128_u128(s, d);
+                }
+            }
+        }
         let n = self.num * BigInt::from_bignat(rhs.den.clone(), false)
             + rhs.num * BigInt::from_bignat(self.den.clone(), false);
         let d = BigInt::from_bignat(self.den.mul_ref(&rhs.den), false);
@@ -512,6 +654,22 @@ impl Sub for BigRat {
 impl Mul for BigRat {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
+        if self.is_zero() || rhs.is_zero() {
+            return Self::zero();
+        }
+        if let (Some(a), Some(b), Some(da), Some(db)) = (
+            self.num.to_i64(),
+            rhs.num.to_i64(),
+            self.den.to_u64(),
+            rhs.den.to_u64(),
+        ) {
+            if let (Some(n), Some(d)) = (
+                (a as i128).checked_mul(b as i128),
+                (da as u128).checked_mul(db as u128),
+            ) {
+                return bigrat_from_i128_u128(n, d);
+            }
+        }
         let n = self.num * rhs.num;
         let d = BigInt::from_bignat(self.den.mul_ref(&rhs.den), false);
         Self::new(n, d).unwrap()
@@ -523,6 +681,31 @@ impl Div for BigRat {
     fn div(self, rhs: Self) -> Result<Self, String> {
         if rhs.is_zero() {
             return Err("BigRat division by zero".into());
+        }
+        if self.is_zero() {
+            return Ok(Self::zero());
+        }
+        if let (Some(a), Some(b), Some(da), Some(db)) = (
+            self.num.to_i64(),
+            rhs.num.to_i64(),
+            self.den.to_u64(),
+            rhs.den.to_u64(),
+        ) {
+            let neg_b = b < 0;
+            let abs_b = (b as i128).unsigned_abs();
+            if let (Some(mut n), Some(d)) = (
+                (a as i128).checked_mul(db as i128),
+                (da as u128).checked_mul(abs_b),
+            ) {
+                if neg_b {
+                    if let Some(nn) = n.checked_neg() {
+                        n = nn;
+                        return Ok(bigrat_from_i128_u128(n, d));
+                    }
+                } else {
+                    return Ok(bigrat_from_i128_u128(n, d));
+                }
+            }
         }
         let n = self.num * BigInt::from_bignat(rhs.den, false);
         let d = BigInt::from_bignat(self.den, false) * rhs.num;
