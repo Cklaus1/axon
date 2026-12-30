@@ -277,9 +277,9 @@ impl ProofSession {
         }
 
         // Stage 3: Macro-Blueprint Decomposition + `abs(u)` Case Splitting + MPS-Prover 5-Perspective Branching!
-        // Zero-clone fast path when `conj.goal` is not a top-level `And` conjunction!
+        // Zero-clone fast path when `conj.goal` is not a top-level `And` or `Implies`!
         let owned_subgoals: Vec<Conjecture>;
-        let subgoal_refs: Vec<&Conjecture> = if matches!(conj.goal, MathPred::And(_, _)) {
+        let subgoal_refs: Vec<&Conjecture> = if matches!(conj.goal, MathPred::And(_, _) | MathPred::Implies(_, _)) {
             owned_subgoals = decompose_blueprint(conj);
             owned_subgoals.iter().collect()
         } else {
