@@ -523,12 +523,27 @@ def apply_cinematic_optics_pass(
 
     # 2. Depth-aware shallow DoF bokeh for diorama / photoreal lenses
     dof_applied = False
-    if depth_motion_rgba is not None and lid in ("octopath_hd2d", "claymation_stopmotion", "ue5_photoreal", "pixar_stylized"):
-        dep = np.asarray(depth_motion_rgba[:, :, 0], dtype=np.float32) / 255.0
-        coc = np.clip(np.abs(dep - float(focus_depth)) * (2.6 if lid in ("octopath_hd2d", "claymation_stopmotion") else 1.3), 0.0, 1.0)
-        blur_rad = 3.2 if lid in ("octopath_hd2d", "claymation_stopmotion") else 1.4
+    is_clay_lens = lid in ("claymation_macro_tiltshift", "claymation_stopmotion")
+    if is_clay_lens or (depth_motion_rgba is not None and lid in ("octopath_hd2d", "ue5_photoreal", "pixar_stylized")):
+        y_norm = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+        if is_clay_lens:
+            tilt_coc = np.clip(np.abs(y_norm - 0.52) * 2.3, 0.0, 1.0)
+            tilt_coc = np.broadcast_to(tilt_coc, (H, W))
+            if depth_motion_rgba is not None:
+                dep = np.asarray(depth_motion_rgba[:, :, 0], dtype=np.float32) / 255.0
+                depth_coc = np.clip(np.abs(dep - float(focus_depth)) * 2.8, 0.0, 1.0)
+                coc = np.clip(0.65 * depth_coc + 0.35 * tilt_coc, 0.0, 1.0)
+            else:
+                coc = tilt_coc
+            blur_rad = 3.4
+            blend_w = 0.70
+        else:
+            dep = np.asarray(depth_motion_rgba[:, :, 0], dtype=np.float32) / 255.0  # type: ignore[index]
+            coc = np.clip(np.abs(dep - float(focus_depth)) * (2.6 if lid == "octopath_hd2d" else 1.3), 0.0, 1.0)
+            blur_rad = 3.2 if lid == "octopath_hd2d" else 1.4
+            blend_w = 0.65
         blurred = np.asarray(Image.fromarray((np.clip(img_f, 0.0, 1.0) * 255.0).astype(np.uint8)).filter(ImageFilter.GaussianBlur(blur_rad)), dtype=np.float32) / 255.0
-        img_f = img_f * (1.0 - 0.65 * coc[:, :, None]) + blurred * (0.65 * coc[:, :, None])
+        img_f = img_f * (1.0 - blend_w * coc[:, :, None]) + blurred * (blend_w * coc[:, :, None])
         dof_applied = True
 
     # 3. Anamorphic horizontal emissive streak bloom for motorsport / neon cinema lenses
@@ -562,6 +577,12 @@ def apply_cinematic_optics_pass(
         grain = rng.normal(0.0, 0.015, size=img_f.shape).astype(np.float32)
         img_f = np.clip(img_f * 0.94 + 0.045 + grain, 0.0, 1.0)
         fx_tag = "kodak_35mm_pastel_grain"
+    elif is_clay_lens:
+        warm_grade = np.array([1.06, 0.99, 0.91], dtype=np.float32)
+        rng = np.random.default_rng(2026)
+        grain = rng.normal(0.0, 0.008, size=img_f.shape).astype(np.float32)
+        img_f = np.clip(img_f * warm_grade[None, None, :] + grain, 0.0, 1.0)
+        fx_tag = "claymation_macro_tiltshift"
 
     out_u8 = np.clip(np.rint(img_f * 255.0), 0, 255).astype(np.uint8)
     return out_u8, {
@@ -571,6 +592,7 @@ def apply_cinematic_optics_pass(
         "dof_applied": dof_applied,
         "anamorphic_applied": anamorphic_applied,
         "fx_tag": fx_tag,
+        "fps_stepped": 12 if is_clay_lens else None,
         "optics_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
 
@@ -661,9 +683,11 @@ def run_self_test() -> dict[str, Any]:
     o_hd2d, st_hd2d = apply_cinematic_optics_pass(bright_frame, raw_rgb=bright_frame, depth_motion_rgba=dm, material_id_rgba=mat_opt, lens_id="octopath_hd2d")
     o_crt, st_crt = apply_cinematic_optics_pass(bright_frame, raw_rgb=bright_frame, depth_motion_rgba=dm, material_id_rgba=mat_opt, lens_id="ps1_crt_retro")
     o_br, st_br = apply_cinematic_optics_pass(bright_frame, raw_rgb=bright_frame, depth_motion_rgba=dm, material_id_rgba=mat_opt, lens_id="blade_runner_anamorphic")
+    o_clay, st_clay = apply_cinematic_optics_pass(bright_frame, raw_rgb=bright_frame, depth_motion_rgba=dm, material_id_rgba=mat_opt, lens_id="claymation_macro_tiltshift")
     assert st_gt7["mirror_water_pixels"] == 20 * 60 and st_gt7["transparent_glass_pixels"] == 25 * 50
     assert st_hd2d["dof_applied"] is True and st_br["anamorphic_applied"] is True and st_crt["fx_tag"] == "ps1_crt_scanlines"
-    assert not np.array_equal(o_gt7, o_crt) and not np.array_equal(o_hd2d, o_br)
+    assert st_clay["dof_applied"] is True and st_clay["fx_tag"] == "claymation_macro_tiltshift" and st_clay["fps_stepped"] == 12
+    assert not np.array_equal(o_gt7, o_crt) and not np.array_equal(o_hd2d, o_br) and not np.array_equal(o_clay, o_br)
 
     return {
         "ok": True,

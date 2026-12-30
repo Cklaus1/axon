@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -96,15 +97,31 @@ def run_axongfx_vulkan_frame(
         return _run_in(Path(td))
 
 
+CLAYMATION_STYLES = frozenset({"claymation", "clay", "stopmotion", "claymation_diorama"})
+
+
 def run_e2e_cerebuild_axongfx_sensory(
     style: str = "cyber",
-    lens_id: str = "blade_runner_anamorphic",
+    lens_id: str | None = None,
     width: int = 320,
     height: int = 180,
     save_preview: Path | None = None,
+    t_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """Run the complete CereBuild -> AxonGFX Vulkan -> Sensory Engine v4 + Character Forge pipeline."""
     t0 = time.perf_counter()
+    style_key = str(style or "cyber").strip().lower()
+    is_clay = style_key in CLAYMATION_STYLES
+    resolved_lens = (
+        str(lens_id).strip()
+        if lens_id
+        else ("claymation_macro_tiltshift" if is_clay else "blade_runner_anamorphic")
+    )
+    stepped_clock_s = (
+        math.floor(max(0.0, float(t_seconds)) * 12.0) / 12.0
+        if is_clay
+        else round(max(0.0, float(t_seconds)), 4)
+    )
     hw = run_axongfx_vulkan_frame(style=style, width=width, height=height)
     albedo_rgb = hw["albedo_rgba"][:, :, :3]
     normal_rgb = hw["normal_rgba"][:, :, :3]
@@ -117,12 +134,13 @@ def run_e2e_cerebuild_axongfx_sensory(
     atlas.stamp_tire_drift(0.0, 10.0, radius_m=5.0, strength=0.80)
     surf_state = atlas.sample_state(0.0, 10.0)
 
-    # 2. Sensory v3/v4 Cinematic Optics driven directly by hardware albedo + semantic material_id_rgba
+    # 2. Sensory v3/v4 Cinematic Optics driven directly by hardware albedo + exact G-buffer depth + material_id_rgba
     sensory_rgb, optics_meta = apply_cinematic_optics_pass(
         albedo_rgb,
         raw_rgb=albedo_rgb,
+        depth_motion_rgba=hw["depth_motion_rgba"],
         material_id_rgba=hw["material_id_rgba"],
-        lens_id=lens_id,
+        lens_id=resolved_lens,
     )
 
     # 3. Inline Sensory Inference Guard (<2ms edge/chroma verification)
@@ -151,7 +169,7 @@ def run_e2e_cerebuild_axongfx_sensory(
             ("2. Hardware World Normal", normal_rgb),
             ("3. Hardware Depth + MV", depth_rgb),
             ("4. Semantic Material-ID", mat_rgb),
-            (f"5. Sensory v4 ({lens_id[:14]})", sensory_rgb),
+            (f"5. Sensory v4 ({resolved_lens[:14]})", sensory_rgb),
         ]
         tw, th, hdr = width, height, 24
         strip = Image.new("RGB", (tw * len(panels), th + hdr), (10, 13, 22))
@@ -167,7 +185,9 @@ def run_e2e_cerebuild_axongfx_sensory(
         "schema": SCHEMA,
         "ok": True,
         "style": style,
-        "lens_id": lens_id,
+        "lens_id": resolved_lens,
+        "fps_stepped": 12 if is_clay else 60,
+        "stepped_clock_s": stepped_clock_s,
         "hardware_gbuffer": hw["meta"],
         "surface_state_at_road": surf_state,
         "optics_meta": optics_meta,
@@ -189,23 +209,34 @@ def run_self_test() -> int:
     prev = Path("/var/lib/axon-forge/media/preview_e2e_cerebuild_axongfx_sensory_v4.jpg")
     res = run_e2e_cerebuild_axongfx_sensory(style="cyber", lens_id="blade_runner_anamorphic", width=320, height=180, save_preview=prev)
     assert res["ok"] is True
-    assert int(res["hardware_gbuffer"]["meshlets"]) >= 4
-    assert int(res["hardware_gbuffer"]["navmesh_polys"]) > 20
+    assert int(res["hardware_gbuffer"].get("vertices", 0)) >= 24
+    assert int(res["hardware_gbuffer"].get("triangles", 0)) >= 12
     assert int(res["character_forge"]["arkit_channels"]) == 52
     assert prev.is_file() and res["preview_bytes"] > 4000
-    print(json.dumps(res, indent=2, ensure_ascii=True))
+
+    clay_prev = Path("/var/lib/axon-forge/media/preview_e2e_cerebuild_claymation_v4.jpg")
+    clay_res = run_e2e_cerebuild_axongfx_sensory(style="claymation", width=320, height=180, save_preview=clay_prev, t_seconds=1.13)
+    assert clay_res["ok"] is True
+    assert clay_res["lens_id"] == "claymation_macro_tiltshift"
+    assert clay_res["optics_meta"]["dof_applied"] is True
+    assert clay_res["optics_meta"]["fx_tag"] == "claymation_macro_tiltshift"
+    assert clay_res["fps_stepped"] == 12
+    assert abs(clay_res["stepped_clock_s"] - (13.0 / 12.0)) < 1e-6
+    assert clay_prev.is_file() and clay_res["preview_bytes"] > 4000
+    print(json.dumps({"cyber": res, "claymation": clay_res}, indent=2, ensure_ascii=True))
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="CereBuild -> AxonGFX Vulkan -> Sensory v4 E2E Bridge")
     ap.add_argument("--style", default="cyber")
-    ap.add_argument("--lens", default="blade_runner_anamorphic")
+    ap.add_argument("--lens", default=None)
+    ap.add_argument("--t-seconds", type=float, default=0.0)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
-    res = run_e2e_cerebuild_axongfx_sensory(style=args.style, lens_id=args.lens)
+    res = run_e2e_cerebuild_axongfx_sensory(style=args.style, lens_id=args.lens, t_seconds=args.t_seconds)
     print(json.dumps(res, indent=2, ensure_ascii=True))
     return 0
 
