@@ -713,6 +713,86 @@ def detect_sub_ms_saturated_toy_bench(telemetry_dir: Path) -> list[dict[str, Any
     return []
 
 
+def detect_saturated_s0_unconsumed_dpo_waste(telemetry_dir: Path) -> list[dict[str, Any]]:
+    docs = _scan_json_docs(Path(telemetry_dir))
+    dpo_count: float | None = None
+    stage_zero = False
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            v = _num(d.get("dpo_intake_line_count"))
+            if v is not None:
+                dpo_count = v if dpo_count is None else max(dpo_count, v)
+            if _num(d.get("stage")) == 0:
+                stage_zero = True
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            if d.get("ceiling_status") != "SATURATED_AT_CEILING":
+                continue
+            epochs = _num(d.get("epochs"))
+            if epochs is None or epochs < 20 or not stage_zero:
+                continue
+            if dpo_count is None or dpo_count < epochs:
+                continue
+            # Truncated predicate completed: hardening not recommended (False or unset).
+            if d.get("benchmark_hardening_recommended") is True:
+                continue
+            name = str(d.get("engine") or d.get("name") or "governor_state")
+            if name not in seen:
+                seen.add(name)
+                findings.append(_finding("saturated_s0_unconsumed_dpo_waste", "HIGH", name, f"ceiling_status=SATURATED_AT_CEILING epochs={epochs} stage=0 dpo_intake_line_count={dpo_count} benchmark_hardening_recommended={d.get('benchmark_hardening_recommended')}"))
+    return findings
+
+
+def detect_pareto_hypervolume_stagnation_under_frontier_mutate(telemetry_dir: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for doc in _scan_json_docs(Path(telemetry_dir)):
+        for d in _walk_dicts(doc):
+            if d.get("mode") != "FRONTIER_MUTATE":
+                continue
+            ewma, flat = _num(d.get("ewma_gain_per_s")), _num(d.get("flat_streak"))
+            if ewma is not None and ewma < 0.001 and flat is not None and flat >= 3:
+                name = str(d.get("engine") or d.get("name") or "governor_state")
+                if name not in seen:
+                    seen.add(name)
+                    findings.append(_finding("pareto_hypervolume_stagnation_under_frontier_mutate", "HIGH", name, f"mode=FRONTIER_MUTATE ewma_gain_per_s={ewma} flat_streak={flat}"))
+    return findings
+
+
+def detect_calibrator_rollback_guard_blocks_valid_promotion(telemetry_dir: Path) -> list[dict[str, Any]]:
+    docs = _scan_json_docs(Path(telemetry_dir))
+    calibration_validated = False
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            lr = d.get("latest_report")
+            if isinstance(lr, dict):
+                ec = lr.get("epistemic_calibration")
+                if isinstance(ec, dict) and ec.get("calibration_validated") is True:
+                    calibration_validated = True
+            ec = d.get("epistemic_calibration")
+            if isinstance(ec, dict) and ec.get("calibration_validated") is True:
+                calibration_validated = True
+    if not calibration_validated:
+        return []
+    findings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for doc in docs:
+        for d in _walk_dicts(doc):
+            ev = d.get("evidence")
+            if not isinstance(ev, dict) or ev.get("gate_passed") is not False:
+                continue
+            reason = d.get("reason")
+            if not isinstance(reason, str) or "calibrator_rollback_guard_held=True" not in reason:
+                continue
+            name = str(d.get("engine") or d.get("name") or "stage_registry")
+            if name not in seen:
+                seen.add(name)
+                findings.append(_finding("calibrator_rollback_guard_blocks_valid_promotion", "HIGH", name, f"evidence.gate_passed=False reason={reason} latest_report.epistemic_calibration.calibration_validated=True"))
+    return findings
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -736,6 +816,9 @@ def run_all_proactive_sentinels(
     findings += detect_unharvested_neural_to_code_and_compile_backlog_stall(td)
     findings += detect_governor_voi_and_cadence_inversion(td)
     findings += detect_sub_ms_saturated_toy_bench(td)
+    findings += detect_saturated_s0_unconsumed_dpo_waste(td)
+    findings += detect_pareto_hypervolume_stagnation_under_frontier_mutate(td)
+    findings += detect_calibrator_rollback_guard_blocks_valid_promotion(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -871,6 +954,23 @@ def _self_test() -> dict[str, Any]:
         # Malformed JSON is ignored, not fatal.
         (td / "BROKEN.json").write_text("{not json", encoding="utf-8")
         assert detect_sub_ms_saturated_toy_bench(td) == f14
+        # 15. New sentinels: saturated S0 DPO waste, Pareto stagnation, calibrator guard.
+        assert detect_saturated_s0_unconsumed_dpo_waste(td) == []
+        assert detect_pareto_hypervolume_stagnation_under_frontier_mutate(td) == []
+        assert detect_calibrator_rollback_guard_blocks_valid_promotion(td) == []
+        (td / "NEW_SENTINELS_FIXTURE.json").write_text(json.dumps({
+            "governor_state": {"engine": "SatS0", "ceiling_status": "SATURATED_AT_CEILING", "epochs": 25, "benchmark_hardening_recommended": False, "dpo_intake_line_count": 25},
+            "stage_registry": {"engine": "SatS0", "stage": 0},
+            "pareto": {"engine": "ParetoStuck", "mode": "FRONTIER_MUTATE", "ewma_gain_per_s": 0.0005, "flat_streak": 3},
+            "blocked": {"engine": "CalBlocked", "evidence": {"gate_passed": False}, "reason": "held calibrator_rollback_guard_held=True"},
+            "latest_report": {"epistemic_calibration": {"calibration_validated": True}},
+        }), encoding="utf-8")
+        f15 = detect_saturated_s0_unconsumed_dpo_waste(td)
+        assert len(f15) == 1 and f15[0]["target"] == "SatS0" and f15[0]["severity"] == "HIGH", f15
+        f16 = detect_pareto_hypervolume_stagnation_under_frontier_mutate(td)
+        assert len(f16) == 1 and f16[0]["target"] == "ParetoStuck" and f16[0]["severity"] == "HIGH", f16
+        f17 = detect_calibrator_rollback_guard_blocks_valid_promotion(td)
+        assert len(f17) == 1 and f17[0]["target"] == "CalBlocked" and f17[0]["severity"] == "HIGH", f17
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
