@@ -35,6 +35,22 @@ FORBIDDEN_GPU1_TOKENS: tuple[str, ...] = (
 )
 
 
+CLAYMATION_STOPMOTION_STYLE_PRESET: dict[str, Any] = {
+    "style_id": "claymation_stopmotion",
+    "fps_stepped": 12,
+    "roughness": 0.82,
+    "metalness": 0.0,
+    "clearcoat": 0.08,
+    "clearcoat_roughness": 0.65,
+    "handmade_jitter_amp": 0.012,
+    "fingerprint_whorl_freq": 95.0,
+    "subsurface_edge_warmth": 0.18,
+    "lighting_preset": "studio_miniature_warm",
+    "backdrop_hex": "#f3c871",
+    "tilt_shift_macro_blur": 0.35,
+}
+
+
 def render_archetypes_module_js() -> str:
     """Return the self-contained ES module JS for modular 3D archetypes & live PBR tinting."""
     return r"""// CereWorld Modular 3D Archetype Library + Live PBR Color/Material/VFX Engine
@@ -67,17 +83,21 @@ export function makeArchetypeMaterials(spec) {
     rough = 0.14; metal = 0.25; clearcoat = 0.95; emissiveInt = 0.55;
   } else if (style.includes('volcanic') || style.includes('reactor') || style.includes('scale')) {
     rough = 0.36; metal = 0.62; emissiveInt = 0.22;
+  } else if (style.includes('clay') || style.includes('stopmotion') || style.includes('plasticine')) {
+    rough = 0.82; metal = 0.0; clearcoat = 0.08;
   }
 
   const rarityGlow = rarity === 'legendary' ? 0.55 : (rarity === 'epic' ? 0.32 : (rarity === 'rare' ? 0.16 : 0.0));
+  const isClay = style.includes('clay') || style.includes('stopmotion') || style.includes('plasticine');
   const primaryMat = new THREE.MeshPhysicalMaterial({
     color: primary,
     roughness: rough,
     metalness: metal,
     clearcoat,
-    clearcoatRoughness: Math.max(0.06, rough * 0.4),
+    clearcoatRoughness: isClay ? 0.65 : Math.max(0.06, rough * 0.4),
     emissive: emissiveInt > 0 ? primary : new THREE.Color(0x000000),
     emissiveIntensity: emissiveInt,
+    ...(isClay ? { sheen: 0.25, sheenRoughness: 0.85 } : {}),
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: accent,
@@ -100,6 +120,35 @@ export function makeArchetypeMaterials(spec) {
   });
 
   return { primaryMat, accentMat, darkMat, tireMat, rimMat, glassMat, woodMat, glowMat, primary, accent, rarityGlow };
+}
+
+export function getClaymationStylePreset() {
+  return {
+    style_id: 'claymation_stopmotion',
+    fps_stepped: 12,
+    roughness: 0.82,
+    metalness: 0.0,
+    clearcoat: 0.08,
+    clearcoat_roughness: 0.65,
+    handmade_jitter_amp: 0.012,
+    fingerprint_whorl_freq: 95.0,
+    subsurface_edge_warmth: 0.18,
+    lighting_preset: 'studio_miniature_warm',
+    backdrop_hex: '#f3c871',
+    tilt_shift_macro_blur: 0.35,
+  };
+}
+
+export function stepClaymationClock(tSeconds, fps = 12) {
+  return Math.floor(Math.max(0, Number(tSeconds) || 0) * fps) / fps;
+}
+
+export function applyClaymationSquash(obj, amount = 0) {
+  if (!obj || !obj.scale) return obj;
+  const sy = Math.max(0.55, Math.min(1.65, 1 + amount));
+  const sxz = 1 / Math.sqrt(sy);
+  obj.scale.set(sxz, sy, sxz);
+  return obj;
 }
 
 function groundGroup(g) {
@@ -653,9 +702,32 @@ def run_self_test() -> dict[str, Any]:
         "export function buildPropArchetype3D",
         "export function applyOutfitArchetype3D",
         "export function renderItemThumbSvg",
+        "export function getClaymationStylePreset",
+        "export function stepClaymationClock",
+        "export function applyClaymationSquash",
     )
     checks["all_exports_present"] = all(tok in js for tok in required_exports)
     if not checks["all_exports_present"]:
+        wrong_acc += 1
+
+    checks["claymation_preset"] = (
+        CLAYMATION_STOPMOTION_STYLE_PRESET.get("style_id") == "claymation_stopmotion"
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("fps_stepped") == 12
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("roughness") == 0.82
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("metalness") == 0.0
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("clearcoat") == 0.08
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("clearcoat_roughness") == 0.65
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("handmade_jitter_amp") == 0.012
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("fingerprint_whorl_freq") == 95.0
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("subsurface_edge_warmth") == 0.18
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("lighting_preset") == "studio_miniature_warm"
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("backdrop_hex") == "#f3c871"
+        and CLAYMATION_STOPMOTION_STYLE_PRESET.get("tilt_shift_macro_blur") == 0.35
+        and "claymation_stopmotion" in js
+        and "sheen: 0.25" in js
+        and "sheenRoughness: 0.85" in js
+    )
+    if not checks["claymation_preset"]:
         wrong_acc += 1
 
     return {
