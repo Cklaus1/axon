@@ -4667,6 +4667,18 @@ class FusenRouterEngine:
             }
         return None
 
+    def plan_route(
+        self,
+        model_id: str,
+        prompt: str,
+        body: dict[str, Any] | None = None,
+        mode: str = "local",
+        incoming_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self.select_target(
+            model_id, dict(body or {}), prompt, incoming_headers or {}
+        )
+
     def _compute_adaptive_max_tokens(self, phase: str, body: dict[str, Any]) -> int | None:
         """#80: Adaptive max_tokens clamp for `ops_parse_commit` turns (commit messages / short summaries)."""
         if phase != "ops_parse_commit" or body.get("tools"):
@@ -4746,20 +4758,32 @@ class FusenRouterEngine:
                         not self.load_balancer.is_healthy("gpu0_inkling")
                         or self._is_tier_circuit_open("tier_1_inkling_gpu0")
                     )
-                    _primary_draining = _gpu0_unhealthy or _is_gpu0_busy_for_drain()
+                    _primary_draining = _gpu0_unhealthy or is_gpu0_draining() or _is_gpu0_busy_for_drain()
                     _regime = select_dual_lane_aif_regime(
                         primary_inflight=self.load_balancer.active_streams("gpu0_inkling"),
                         secondary_inflight=self.load_balancer.active_streams("loopgate_qwen"),
                         primary_draining=_primary_draining,
                     )
-                    if _lane_sec or _regime.get("mode") == "drain_to_secondary":
+                    _sec_healthy = self.load_balancer.is_healthy("gpu1_cere_t4")
+                    _aif_wants_sec = (
+                        _regime.get("mode") == "drain_to_secondary"
+                        or (
+                            _sec_healthy
+                            and _regime.get("mode") == "active_active_least_queue"
+                            and "secondary" in (_regime.get("targets") or ())
+                        )
+                    )
+                    if _lane_sec or _aif_wants_sec:
                         plan = {
                             **plan,
                             "tier": "tier_2_qwen_local",
                             "upstream": "loopgate_qwen",
                             "upstream_model": "claude-qwen",
                             "fallback_model": plan.get("fallback_model") or "claude-sonnet-5-5",
-                            "reason": "secondary_lane_header" if _lane_sec else "gpu0_busy_drain_to_secondary",
+                            "reason": "secondary_lane_header" if _lane_sec else (
+                                "gpu0_busy_drain_to_secondary" if _regime.get("mode") == "drain_to_secondary"
+                                else "dual_gpu_active_active_least_queue"
+                            ),
                             "aif_regime": _regime,
                         }
                 except Exception:
@@ -4870,11 +4894,32 @@ class FusenRouterEngine:
             def _pick_local() -> str:
                 if not self.load_balancer.is_healthy("gpu0_inkling"):
                     return "megapc_5090_vllm"
+                # Dual-GPU active-active least-queue: if GPU 0 is overloaded and the secondary
+                # GPU 1 Qwen TEE lane is healthy with fewer active streams, balance locally across
+                # GPU 0/1 instead of spilling over to remote megapc_5090_vllm.
+                if overloaded and bool(self.qwen_tee_url) and self.load_balancer.is_healthy("gpu1_cere_t4"):
+                    _g0 = self.load_balancer.active_streams("gpu0_inkling")
+                    _sec = self.load_balancer.active_streams("loopgate_qwen")
+                    if _sec < _g0:
+                        return "loopgate_qwen"
                 if explicit_sid or overloaded:
                     return self.load_balancer.select_backend_for_session(session_key or prompt[:128], local_candidates)
                 return "gpu0_inkling"
 
             chosen = self.resolve_pinned_target(session_key, local_candidates, _pick_local) if session_key else _pick_local()
+            if chosen == "loopgate_qwen":
+                return _finalize(
+                    {
+                        "mode": "local",
+                        "tier": "tier_2_qwen_local",
+                        "phase": phase,
+                        "domain": cascade["domain"],
+                        "allow_cloud": False,
+                        "upstream": "loopgate_qwen",
+                        "upstream_model": "claude-qwen",
+                        "reason": "dual_gpu_active_active_least_queue",
+                    }
+                )
             if chosen == "megapc_5090_vllm":
                 return _finalize(
                     {
@@ -10970,6 +11015,10 @@ def _apply_cloud_dlp_redaction(payload: dict[str, Any]) -> tuple[dict[str, Any],
             new_msgs.append(m_copy if m_changed else m)
         out["messages"] = new_msgs
     return out, hits
+
+
+class FusenRouter(FusenRouterEngine):
+    """Back-compat alias so legacy callers `from fusen_router import FusenRouter` keep working."""
 
 
 def _render_gateway_prometheus_metrics(engine: FusenRouterEngine) -> str:

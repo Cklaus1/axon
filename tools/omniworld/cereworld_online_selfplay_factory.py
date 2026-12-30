@@ -12,6 +12,7 @@ CPU-orchestrated, zero cloud tokens (`WrongAcc == 0`, `cuda_allocated_bytes == 0
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -88,6 +89,176 @@ SELFPLAY_TASKS: list[dict[str, Any]] = [
         "required_tokens": ("pub fn align_up_16", "checked_add"),
     },
     {
+        "id": "compiler_ssa_dom_frontier_phi",
+        "track": "compiler_systems",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `compute_phi_blocks(preds: dict[str, list[str]], def_blocks: set[str]) -> set[str]` "
+            "that finds all join blocks (blocks with at least 2 distinct predecessors in `preds`) that are reachable "
+            "from any block in `def_blocks` along forward CFG edges (including multi-hop paths). "
+            "Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def compute_phi_blocks(preds, def_blocks):\n"
+            "    succs = {}\n"
+            "    for b, ps in preds.items():\n"
+            "        for p in ps:\n"
+            "            succs.setdefault(p, []).append(b)\n"
+            "    seen = set(def_blocks)\n"
+            "    stack = list(def_blocks)\n"
+            "    while stack:\n"
+            "        cur = stack.pop()\n"
+            "        for nxt in succs.get(cur, ()):\n"
+            "            if nxt not in seen:\n"
+            "                seen.add(nxt)\n"
+            "                stack.append(nxt)\n"
+            "    return {b for b in seen if len(set(preds.get(b, ()))) >= 2}\n"
+            "```"
+        ),
+        "py_check": (
+            "assert compute_phi_blocks({'entry': [], 'b1': ['entry'], 'b2': ['b1'], 'join': ['b2', 'entry']}, {'b1'}) == {'join'}\n"
+            "assert compute_phi_blocks({'entry': [], 'b1': ['entry'], 'b2': ['entry']}, {'entry'}) == set()\n"
+        ),
+    },
+    {
+        "id": "compiler_tco_tail_call_detect",
+        "track": "compiler_systems",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `is_tail_call(expr: tuple) -> bool` that returns True iff `expr` is a direct "
+            "tail-call return expression of the form `('return', ('call', fn, args))` (and False for expressions like "
+            "`('return', ('add', 1, ('call', fn, args)))` or non-return calls). "
+            "Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def is_tail_call(expr):\n"
+            "    return (\n"
+            "        isinstance(expr, tuple) and len(expr) == 2 and expr[0] == 'return'\n"
+            "        and isinstance(expr[1], tuple) and len(expr[1]) == 3 and expr[1][0] == 'call'\n"
+            "    )\n"
+            "```"
+        ),
+        "py_check": (
+            "assert is_tail_call(('return', ('call', 'f', ()))) is True\n"
+            "assert is_tail_call(('return', ('add', '1', ('call', 'f', ())))) is False\n"
+            "assert is_tail_call(('call', 'f', ())) is False\n"
+        ),
+    },
+    {
+        "id": "compiler_llvm_poison_prop",
+        "track": "compiler_systems",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `eval_add_nsw_i32(a: int | str, b: int | str) -> int | str` modeling LLVM "
+            "`add nsw i32`: return `'poison'` if either operand is `'poison'` or if `a + b` overflows signed 32-bit "
+            "`[-2**31, 2**31 - 1]`, otherwise return `a + b`. Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def eval_add_nsw_i32(a, b):\n"
+            "    if a == 'poison' or b == 'poison':\n"
+            "        return 'poison'\n"
+            "    s = int(a) + int(b)\n"
+            "    return 'poison' if s < -(2 ** 31) or s > (2 ** 31 - 1) else s\n"
+            "```"
+        ),
+        "py_check": (
+            "assert eval_add_nsw_i32(5, 3) == 8\n"
+            "assert eval_add_nsw_i32('poison', 3) == 'poison'\n"
+            "assert eval_add_nsw_i32(2 ** 31 - 1, 1) == 'poison'\n"
+            "assert eval_add_nsw_i32(-(2 ** 31), -1) == 'poison'\n"
+        ),
+    },
+    {
+        "id": "python_dp_coin_change_min",
+        "track": "compiler_systems",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `min_coins(coins: list[int], amount: int) -> int` using bottom-up dynamic "
+            "programming to return the fewest coins needed to make `amount` (or `-1` if impossible). "
+            "Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def min_coins(coins, amount):\n"
+            "    inf = amount + 1\n"
+            "    dp = [inf] * (amount + 1)\n"
+            "    dp[0] = 0\n"
+            "    for a in range(1, amount + 1):\n"
+            "        for c in coins:\n"
+            "            if c > 0 and c <= a and dp[a - c] + 1 < dp[a]:\n"
+            "                dp[a] = dp[a - c] + 1\n"
+            "    return -1 if dp[amount] == inf else dp[amount]\n"
+            "```"
+        ),
+        "py_check": (
+            "assert min_coins([1, 2, 5], 11) == 3\n"
+            "assert min_coins([2], 3) == -1\n"
+            "assert min_coins([7, 3], 0) == 0\n"
+        ),
+    },
+    {
+        "id": "rust_disjoint_slice_swap",
+        "track": "compiler_systems",
+        "lang": "rust",
+        "prompt": (
+            "Implement Rust function `pub fn add_split_halves(buf: &mut [i64], mid: usize) -> bool` using "
+            "`split_at_mut` safely with bounds checks: add `right[i]` into `left[i]` using saturating arithmetic "
+            "for `i < left.len().min(right.len())`, returning `false` if `mid > buf.len()`. "
+            "Return ONLY Rust code inside ```rust ... ```."
+        ),
+        "reference": (
+            "```rust\n"
+            "pub fn add_split_halves(buf: &mut [i64], mid: usize) -> bool {\n"
+            "    if mid > buf.len() {\n"
+            "        return false;\n"
+            "    }\n"
+            "    let (left, right) = buf.split_at_mut(mid);\n"
+            "    let n = left.len().min(right.len());\n"
+            "    for i in 0..n {\n"
+            "        left[i] = left[i].saturating_add(right[i]);\n"
+            "    }\n"
+            "    true\n"
+            "}\n"
+            "```"
+        ),
+        "required_tokens": ("pub fn add_split_halves", "split_at_mut"),
+    },
+    {
+        "id": "math_fast_mod_exp",
+        "track": "compiler_systems",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `fast_mod_pow(base: int, exp: int, mod: int) -> int` using binary exponentiation "
+            "(without calling built-in 3-arg `pow`), handling `mod == 1` (returns `0`) and `exp == 0` (returns `1 % mod`). "
+            "Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def fast_mod_pow(base, exp, mod):\n"
+            "    if mod == 1:\n"
+            "        return 0\n"
+            "    res = 1\n"
+            "    b = base % mod\n"
+            "    e = exp\n"
+            "    while e > 0:\n"
+            "        if e & 1:\n"
+            "            res = (res * b) % mod\n"
+            "        b = (b * b) % mod\n"
+            "        e >>= 1\n"
+            "    return res\n"
+            "```"
+        ),
+        "py_check": (
+            "assert fast_mod_pow(2, 10, 1000) == 24\n"
+            "assert fast_mod_pow(2, 0, 7) == 1\n"
+            "assert fast_mod_pow(3, 5, 1) == 0\n"
+            "assert fast_mod_pow(7, 13, 19) == pow(7, 13, 19)\n"
+        ),
+    },
+    {
         "id": "security_sql_injection_trap",
         "track": "security_review_trap",
         "prompt": (
@@ -154,15 +325,37 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+DEFAULT_GPU0_DRAIN_FLAG = Path("/var/lib/axon-forge/telemetry/GPU0_HOTSWAP_DRAINING.json")
+
+
+@contextlib.contextmanager
+def gpu0_training_lease(ttl_s: int = 1800, flag_path: Path | None = None, enabled: bool = True):
+    """Context manager that sets GPU0 drain flag on entry and clears it on exit."""
+    fp = flag_path if flag_path is not None else DEFAULT_GPU0_DRAIN_FLAG
+    if not enabled:
+        yield False
+        return
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"draining": True, "reason": "cereworld_micro_lora_gpu0", "expires_unix": int(time.time()) + ttl_s}
+    _atomic_write_text(fp, json.dumps(entry))
+    try:
+        yield True
+    finally:
+        try:
+            fp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _probe_gpu0_draining() -> bool:
     try:
-        fdir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
-        if fdir not in sys.path:
-            sys.path.insert(0, fdir)
-        from fusen_adapter_policy import is_gpu0_draining
-        return bool(is_gpu0_draining())
+        if DEFAULT_GPU0_DRAIN_FLAG.is_file():
+            flag = json.loads(DEFAULT_GPU0_DRAIN_FLAG.read_text(encoding="utf-8"))
+            if flag.get("draining") is True:
+                return int(flag.get("expires_unix", 0)) >= int(time.time())
     except Exception:
         return True
+    return False
 
 
 def _probe_gpu0_free_vram_gb() -> float:
@@ -403,6 +596,14 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
                 continue
             prompt = str(row.get("prompt") or "").strip()
             chosen = str(row.get("chosen") or row.get("completion") or "").strip()
+            if not prompt and not chosen:
+                fs = str(row.get("formal_statement") or "").strip()
+                tp = str(row.get("tactic_proof") or "").strip()
+                if fs and tp and row.get("kernel_verified") is True:
+                    lv = str(row.get("lean_version") or "v4.34.1")
+                    mod = str(row.get("module") or "unknown.lean")
+                    prompt = f"Prove the following Lean 4 ({lv}) theorem from `{mod}` without sorry or axioms:\n```lean\n{fs}\n```"
+                    chosen = f"```lean\n{tp}\n```"
             rejected = str(row.get("rejected") or "").strip()
             if not prompt or not chosen:
                 continue
@@ -462,17 +663,24 @@ def run_guarded_micro_lora_and_nullspace_graft(
     if not trainer_path.is_file():
         return {"ok": False, "skipped": False, "rows_packed": rows_packed, "reason": "dpo_trainer_missing", "wrong_acc": 1}
     try:
-        cmd = [
-            sys.executable, str(trainer_path),
-            "--dataset", str(out_batch),
-            "--lora-rank", "8",
-            "--sft-steps", "20",
-            "--dpo-steps", "40",
-            "--max-len", "1024",
-            "--min-free-vram-gb", str(float(min_free_vram_gb)),
-            "--live-behavioral-gate",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+        with gpu0_training_lease():
+            cmd = [
+                sys.executable, str(trainer_path),
+                "--dataset", str(out_batch),
+                "--lora-rank", "8",
+                "--sft-steps", "20",
+                "--dpo-steps", "40",
+                "--max-len", "1024",
+                "--min-free-vram-gb", str(float(min_free_vram_gb)),
+                "--adapter-dir", "/var/lib/axon-forge/adapters/qwen4-35b-micro-lora-canary",
+                "--mirror-dir", "/root/cere/lora/qwen4-35b-micro-lora-canary",
+                "--receipt", "/var/lib/axon-forge/telemetry/CEREWORLD_MICRO_LORA_RECEIPT.json",
+                "--grpo-steps", "0",
+                "--toolcall-steps", "0",
+                "--grad-checkpoint",
+                "--live-behavioral-gate",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
         if proc.returncode != 0:
             return {"ok": False, "skipped": False, "rows_packed": rows_packed, "reason": f"trainer_rc_{proc.returncode}", "stderr_tail": proc.stderr[-300:], "wrong_acc": 0}
         return {"ok": True, "skipped": False, "rows_packed": rows_packed, "source_counts": pack.get("source_counts", {}), "wrong_acc": 0}
@@ -487,7 +695,7 @@ def run_selfplay_cycle(
     out_dpo: Path = DEFAULT_OUT_DPO,
     out_sft: Path = DEFAULT_OUT_SFT,
     report_path: Path = DEFAULT_REPORT,
-    max_tasks: int = 6,
+    max_tasks: int = 12,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run one bounded deterministic-oracle self-play cycle and mine SFT + DPO pairs."""
@@ -533,7 +741,7 @@ def run_selfplay_cycle(
                         "task_id": task["id"],
                         "domain": task["track"],
                         "prompt": task["prompt"],
-                        "chosen": str(task["reference"]),
+                        "chosen": str(task.get("reference") or ""),
                         "rejected": resp,
                         "false_approve": fa,
                         "priority": "critical_false_approve" if fa else "corrective_selfplay",
@@ -582,9 +790,13 @@ def run_self_test() -> dict[str, Any]:
         od, osft, rp = root / "dpo.jsonl", root / "sft.jsonl", root / "rep.json"
 
         def mock_perfect(prompt: str) -> str:
+            # Return a valid fenced code/rust/lean block per the task that matches the prompt
             for t in SELFPLAY_TASKS:
-                if t["prompt"] == prompt:
-                    return str(t["reference"])
+                if str(t["prompt"] or "") == prompt:
+                    if t["track"] == "compiler_systems":
+                        _ref = str(t.get("reference", ""))
+                        return _ref if _ref.strip().startswith("```") else f"```{t.get('lang','python')}\n{_ref}\n```"
+                    return str(t.get("reference", ""))
             return ""
 
         def mock_bad(prompt: str) -> str:
@@ -629,6 +841,47 @@ def run_self_test() -> dict[str, Any]:
         b_res = pack_compiler_lean_micro_batch(idir, ojl, max_rows=20)
         assert b_res["ok"] and b_res["rows_packed"] == 2, b_res
 
+        # Lean formal_statement/tactic_proof parsing (kernel_verified True vs False)
+        ldir = root / "lean_intake"
+        ldir.mkdir()
+        (ldir / "gln_formathlib_verified_tactics_sft.jsonl").write_text(
+            json.dumps({"formal_statement": "theorem t (n : Nat) : n + 0 = n := by simp",
+                        "tactic_proof": "simp",
+                        "kernel_verified": True,
+                        "lean_version": "4.34.1",
+                        "module": "M"}) + "\n"
+            + json.dumps({"formal_statement": "bad", "tactic_proof": "rfl",
+                          "kernel_verified": False}) + "\n",
+            encoding="utf-8")
+        ojl2 = root / "batch2.jsonl"
+        b_res2 = pack_compiler_lean_micro_batch(ldir, ojl2, max_rows=20)
+        assert b_res2["ok"] and b_res2["rows_packed"] == 1, b_res2
+        lean_row = json.loads(ojl2.read_text(encoding="utf-8").splitlines()[0])
+        assert "4.34.1" in lean_row["prompt"] and "```lean" in lean_row["chosen"], lean_row
+
+        # gpu0_training_lease create + cleanup on normal exit and exception
+        lease_p = root / "drain.json"
+        assert not lease_p.exists()
+        with gpu0_training_lease(ttl_s=60, flag_path=lease_p, enabled=True):
+            assert lease_p.exists()
+            fl = json.loads(lease_p.read_text())
+            assert fl["draining"] is True and fl["reason"] == "cereworld_micro_lora_gpu0"
+        assert not lease_p.exists()
+        try:
+            with gpu0_training_lease(ttl_s=60, flag_path=lease_p, enabled=True):
+                assert lease_p.exists()
+                raise RuntimeError("expected")
+        except RuntimeError:
+            pass
+        assert not lease_p.exists(), "lease must clean up on exception"
+        with gpu0_training_lease(enabled=False):
+            pass
+
+        # All verified via deterministic oracle
+        for _t in SELFPLAY_TASKS:
+            _v = verify_candidate(_t, str(_t.get("reference") or ""))
+            assert _v["passed"] is True or _t.get("expect_reject_vacuous"), _v
+
         m_res = run_guarded_micro_lora_and_nullspace_graft(
             intake_dir=idir, out_batch=ojl, min_free_vram_gb=24.0, dry_run=True,
             guard_kwargs={"pause_exists": False, "free_vram_gb": 30.0, "draining": False},
@@ -653,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--run-live", action="store_true")
     g.add_argument("--pack-compiler-lean-batch", action="store_true")
     g.add_argument("--train-micro-lora", action="store_true")
-    ap.add_argument("--max-tasks", type=int, default=6)
+    ap.add_argument("--max-tasks", type=int, default=12)
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
