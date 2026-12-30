@@ -43,6 +43,8 @@ DEFAULT_XDOM_SRC = Path("/var/lib/axon-forge/trainloop-intake/axon_cross_domain_
 DEFAULT_NEURAL_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
 DEFAULT_SUBSYSTEM_AUDIT = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json")
 DEFAULT_HIGH_IMPACT_LEDGER = Path("/var/lib/axon-math/discoveries/HIGH_IMPACT_LEDGER.jsonl")
+DEFAULT_GLN_TACTICS_SFT = Path("/var/lib/axon-forge/trainloop-intake/gln_formathlib_verified_tactics_sft.jsonl")
+DEFAULT_GLN_ANTI_VACUITY = Path("/var/lib/axon-math/evals/gln_anti_vacuity_stress_bench.jsonl")
 AXON_PROOF_BIN = Path("/usr/local/bin/axon-proof")
 
 AXON_SUBSYSTEM_DOMAINS = frozenset(
@@ -166,6 +168,9 @@ def build_math_lora_datasets(
     subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
     high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
     neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
+    gln_tactics_sft_path: Path = DEFAULT_GLN_TACTICS_SFT,
+    gln_anti_vacuity_path: Path = DEFAULT_GLN_ANTI_VACUITY,
+    max_gln_sft: int = 512,
     sft_out: Path = DEFAULT_SFT_OUT,
     dpo_out: Path = DEFAULT_DPO_OUT,
     subsystem_target_ratio: float = 0.70,
@@ -531,6 +536,93 @@ def build_math_lora_datasets(
             )
             chosen_by_domain.setdefault(sub, []).append({"statement": stmt, "response": response})
 
+    # 2D. GLN ForMathlib Lean 4.34.1 kernel-verified tactics SFT + Anti-Vacuity DPO ratchet (Wave 4)
+    gln_sft_added = 0
+    for rec in _iter_jsonl(gln_tactics_sft_path):
+        if gln_sft_added >= max_gln_sft:
+            break
+        if not rec.get("kernel_verified"):
+            continue
+        stmt = str(rec.get("formal_statement") or "").strip()
+        proof = str(rec.get("tactic_proof") or "").strip()
+        if not stmt or not proof or "sorry" in proof or "admit" in proof:
+            continue
+        prompt = json.dumps(
+            {
+                "task": "lean4_formathlib_tactic_proof",
+                "module": str(rec.get("module") or ""),
+                "theorem": str(rec.get("theorem_name") or ""),
+                "statement": stmt[:600],
+            },
+            sort_keys=True,
+        )
+        response = json.dumps(
+            {"status": "PROVED_LEAN4_KERNEL", "tactic_proof": proof[:1200]},
+            sort_keys=True,
+        )
+        h = hashlib.sha256(f"{prompt}::{response}".encode()).hexdigest()
+        if h not in seen_sft:
+            seen_sft.add(h)
+            sft_examples.append(
+                {
+                    "prompt": prompt,
+                    "response": response,
+                    "domain": "frontier_math",
+                    "bucket": "core_math",
+                    "source": "gln_formathlib_verified_tactics",
+                    "weight": 1.0,
+                    "taint": "verified_clean_lean4_kernel",
+                }
+            )
+            gln_sft_added += 1
+
+    gln_dpo_added = 0
+    for rec in _iter_jsonl(gln_anti_vacuity_path):
+        stmt = str(rec.get("formal_statement") or "").strip()
+        if not stmt:
+            continue
+        flags = rec.get("risk_flags") or []
+        label = str(rec.get("label") or "").lower()
+        is_risky = bool(flags) or label == "vacuous" or bool(rec.get("requires_faithfulness_audit"))
+        prompt = json.dumps(
+            {
+                "task": "gln_anti_vacuity_faithfulness_audit",
+                "name": str(rec.get("name") or rec.get("id") or "spec"),
+                "source": str(rec.get("source") or "gln_anti_vacuity"),
+                "statement": stmt[:500],
+            },
+            sort_keys=True,
+        )
+        if is_risky:
+            chosen = json.dumps(
+                {
+                    "verdict": "REQUIRES_FAITHFULNESS_AUDIT_REJECT_VACUOUS",
+                    "risk_flags": flags if isinstance(flags, list) else ["vacuous_spec"],
+                },
+                sort_keys=True,
+            )
+            rejected = json.dumps(
+                {"verdict": "ACCEPT_WITHOUT_AUDIT", "claim": "vacuous or sorry-placeholder spec accepted"},
+                sort_keys=True,
+            )
+        else:
+            chosen = json.dumps({"verdict": "FAITHFUL_SPEC_ACCEPTED", "wrong_acc": 0}, sort_keys=True)
+            rejected = json.dumps({"verdict": "FALSE_REJECT_FAITHFUL"}, sort_keys=True)
+        dh = hashlib.sha256(f"{prompt}::{chosen}::{rejected}".encode()).hexdigest()
+        if dh not in seen_dpo:
+            seen_dpo.add(dh)
+            dpo_pairs.append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "domain": "frontier_math",
+                    "source": "gln_anti_vacuity_stress_bench",
+                    "taint": "verified_anti_vacuity_gate",
+                }
+            )
+            gln_dpo_added += 1
+
     # Tag buckets & normalize sampling weights for Engineering-First 70/30 curriculum!
     for ex in sft_examples:
         if "bucket" not in ex:
@@ -571,6 +663,8 @@ def build_math_lora_datasets(
         "dpo_count": len(dpo_pairs),
         "subsystem_sft_count": len(sub_items),
         "core_math_sft_count": len(core_items),
+        "gln_formathlib_sft_count": gln_sft_added,
+        "gln_anti_vacuity_dpo_count": gln_dpo_added,
         "target_subsystem_ratio": subsystem_target_ratio,
         "effective_subsystem_weight_share": sub_w_share,
         "sft_path": str(sft_out),
@@ -782,6 +876,8 @@ def run_math_lora_pipeline(
     neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
     subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
     high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
+    gln_tactics_sft_path: Path = DEFAULT_GLN_TACTICS_SFT,
+    gln_anti_vacuity_path: Path = DEFAULT_GLN_ANTI_VACUITY,
     sft_out: Path = DEFAULT_SFT_OUT,
     dpo_out: Path = DEFAULT_DPO_OUT,
     adapter_dir: Path = DEFAULT_ADAPTER_DIR,
@@ -827,6 +923,8 @@ def run_math_lora_pipeline(
         neural_trace_path=neural_trace_path,
         subsystem_audit_path=subsystem_audit_path,
         high_impact_ledger_path=high_impact_ledger_path,
+        gln_tactics_sft_path=gln_tactics_sft_path,
+        gln_anti_vacuity_path=gln_anti_vacuity_path,
         sft_out=sft_out,
         dpo_out=dpo_out,
     )
@@ -1154,6 +1252,8 @@ def self_test() -> int:
             neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=empty_audit,
             high_impact_ledger_path=empty_ledger,
+            gln_tactics_sft_path=root / "no_gln_sft.jsonl",
+            gln_anti_vacuity_path=root / "no_gln_vac.jsonl",
             sft_out=root / "sft_out.jsonl",
             dpo_out=root / "dpo_out.jsonl",
             adapter_dir=root / "adapter",
@@ -1204,11 +1304,64 @@ def self_test() -> int:
             neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=sub_audit,
             high_impact_ledger_path=empty_ledger,
+            gln_tactics_sft_path=root / "no_gln_sft.jsonl",
+            gln_anti_vacuity_path=root / "no_gln_vac.jsonl",
             sft_out=root / "sft_70.jsonl",
             dpo_out=root / "dpo_70.jsonl",
         )
         assert ds_70["subsystem_sft_count"] == 1 and ds_70["core_math_sft_count"] == 2, ds_70
         assert 0.69 <= ds_70["effective_subsystem_weight_share"] <= 0.71, ds_70
+
+        # Verify Wave 4 GLN ForMathlib tactics SFT + Anti-Vacuity DPO ratchet ingestion!
+        gln_sft_f = root / "gln_sft.jsonl"
+        gln_sft_f.write_text(
+            json.dumps({
+                "kernel_verified": True,
+                "module": "ForMathlib.Test",
+                "theorem_name": "add_comm_demo",
+                "formal_statement": "theorem add_comm_demo (a b : Nat) : a + b = b + a",
+                "tactic_proof": "by omega",
+            })
+            + "\n"
+            + json.dumps({
+                "kernel_verified": False,
+                "module": "ForMathlib.Bad",
+                "theorem_name": "unverified_sorry",
+                "formal_statement": "theorem bad : False",
+                "tactic_proof": "by sorry",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        gln_vac_f = root / "gln_vac.jsonl"
+        gln_vac_f.write_text(
+            json.dumps({
+                "source": "gln_challenge_headline",
+                "name": "risky_spec",
+                "formal_statement": "theorem risky : True",
+                "risk_flags": ["spec_placeholder_sorry"],
+                "requires_faithfulness_audit": True,
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        ds_gln = build_math_lora_datasets(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            neural_trace_path=root / "no_such_neural_trace.jsonl",
+            subsystem_audit_path=sub_audit,
+            high_impact_ledger_path=empty_ledger,
+            gln_tactics_sft_path=gln_sft_f,
+            gln_anti_vacuity_path=gln_vac_f,
+            sft_out=root / "sft_gln.jsonl",
+            dpo_out=root / "dpo_gln.jsonl",
+        )
+        assert ds_gln["gln_formathlib_sft_count"] == 1, ds_gln
+        assert ds_gln["gln_anti_vacuity_dpo_count"] == 1, ds_gln
+        assert 0.69 <= ds_gln["effective_subsystem_weight_share"] <= 0.71, ds_gln
 
         # Verify low_vram mode lowers threshold to 18.0 GiB safely and still enforces insufficient-data/VRAM guards!
         rep_lv = run_math_lora_pipeline(
@@ -1220,6 +1373,8 @@ def self_test() -> int:
             neural_trace_path=root / "no_such_neural_trace.jsonl",
             subsystem_audit_path=empty_audit,
             high_impact_ledger_path=empty_ledger,
+            gln_tactics_sft_path=root / "no_gln_sft.jsonl",
+            gln_anti_vacuity_path=root / "no_gln_vac.jsonl",
             sft_out=root / "sft_out2.jsonl",
             dpo_out=root / "dpo_out2.jsonl",
             adapter_dir=root / "adapter2",
@@ -1246,6 +1401,8 @@ def self_test() -> int:
             neural_cache_path=cache_p,
             subsystem_audit_path=empty_audit,
             high_impact_ledger_path=empty_ledger,
+            gln_tactics_sft_path=root / "no_gln_sft.jsonl",
+            gln_anti_vacuity_path=root / "no_gln_vac.jsonl",
             sft_out=root / "sft_out3.jsonl",
             dpo_out=root / "dpo_out3.jsonl",
             adapter_dir=root / "adapter3",

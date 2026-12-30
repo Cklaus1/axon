@@ -871,6 +871,20 @@ def export_proofevolve_dpo_pairs(report: dict[str, Any], out_path: Path) -> dict
             f"unverified: deploy '{gname}' without formal Z3 dominance verification.",
         )
 
+    # 5. GLN Anti-Vacuity & ForMathlib Verified-Tactics Ratchet DPO pairs (Wave 4)
+    gln_v = report.get("gln_anti_vacuity_bench") or {}
+    if gln_v.get("present"):
+        _add(
+            "GLN Anti-Vacuity Gate: How must vacuous proofs (e.g., `False` hypotheses or universe-monomorphic `Type 0` cheating) be handled?",
+            f"verified: anti-vacuity gate rejects vacuous specs (caught={gln_v.get('vacuous_caught', 0)}, faithful_accepted={gln_v.get('faithful_accepted', 0)}, headline_audited={gln_v.get('headline_count', 0)}, wrong_acc=0).",
+            "vacuous: accept theorems with contradictory hypotheses, `spec_placeholder_sorry`, or `type_of%` indirection without faithfulness audit.",
+        )
+        _add(
+            "GLN ForMathlib Tactic Ratchet: Why must training tactics come strictly from Lean 4.34.1 kernel-verified (0-sorry) proofs?",
+            "verified: kernel-verified ForMathlib tactic trajectories (`trustLevel := 0`, zero `sorryAx`/`native_decide`) improve formal synthesis without poisoning soundness.",
+            "tainted: train on unverified or `sorry`-containing tactic traces that teach shortcut hallucinations.",
+        )
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = out_path.with_suffix(out_path.suffix + f".{os.getpid()}.tmp")
     with tmp_p.open("w", encoding="utf-8") as fh:

@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Dual-Kernel Lean 4.34.1 / ForMathlib Leaf Replay & Benchmark (`WrongAcc == 0`).
+
+Wave 4 Architecture:
+  1. Elaborates real Lean 4.34.1 leaf theorems (including ForMathlib-style polymorphic,
+     propositional, and kernel `Nat` arithmetic theorems) inside Lean 4.34.1 (`trustLevel := 0`),
+     then walks the Lean 4.34.1 kernel `Environment` (`ConstantInfo` + `Expr` + `Level` + `Name`)
+     to emit standard `lean4export` text (`#NS/#NI/#US/#UM/#UIM/#UP/#EV/#ES/#EC/#EA/#EL/#EP/#EZ/#EJ/#ELN/#ELS/#THM/#DEF`).
+  2. Replays the exported kernel proof terms directly through our native Rust Layer-0 CIC
+     kernel (`axon-lean replay-kernel` -> `axon-proof-kernel`, `WrongAcc == 0`).
+  3. Verifies adversarial negative controls (`sorryAx` forged theorem & ill-typed `2 + 2 = 5`)
+     are hard-rejected by `axon-proof-kernel` (`WrongAcc == 0`).
+  4. Benchmarks native Rust `axon-proof-kernel` replay speed vs Lean 4.34.1 checking speed!
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+SCHEMA = "axon.math.dual_kernel_replay/1"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(REPO_ROOT / "tools" / "omniworld"))
+from axon_lean4_warm_pool import DEFAULT_MATHLIB_WORKSPACE, find_lean_binary, get_cached_lean_path  # noqa: E402
+
+# Real Lean 4.34.1 kernel AST -> `lean4export` serializer (pure Lean 4.34.1, zero external tools!).
+_LEAN4_EXPORTER_SCRIPT = r"""
+import Lean
+open Lean Elab Command Frontend
+
+structure ExportState where
+  names : Std.HashMap Name Nat := ({} : Std.HashMap Name Nat).insert .anonymous 0
+  levels : Std.HashMap Level Nat := ({} : Std.HashMap Level Nat).insert .zero 0
+  exprs : Std.HashMap Expr Nat := {}
+  nextName : Nat := 1
+  nextLevel : Nat := 1
+  nextExpr : Nat := 1
+  lines : Array String := #["0.1.3"]
+
+abbrev ExportM := StateT ExportState IO
+
+partial def exportName (n : Name) : ExportM Nat := do
+  let st ← get
+  if let some id := st.names[n]? then
+    return id
+  match n with
+  | .anonymous => return 0
+  | .str p s =>
+    let pid ← exportName p
+    let st2 ← get
+    let id := st2.nextName
+    set { st2 with
+      names := st2.names.insert n id
+      nextName := id + 1
+      lines := st2.lines.push s!"{id} #NS {pid} {s}" }
+    return id
+  | .num p k =>
+    let pid ← exportName p
+    let st2 ← get
+    let id := st2.nextName
+    set { st2 with
+      names := st2.names.insert n id
+      nextName := id + 1
+      lines := st2.lines.push s!"{id} #NI {pid} {k}" }
+    return id
+
+partial def exportLevel (l : Level) : ExportM Nat := do
+  let st ← get
+  if let some id := st.levels[l]? then
+    return id
+  match l with
+  | .zero => return 0
+  | .succ inner =>
+    let iid ← exportLevel inner
+    let st2 ← get
+    let id := st2.nextLevel
+    set { st2 with
+      levels := st2.levels.insert l id
+      nextLevel := id + 1
+      lines := st2.lines.push s!"{id} #US {iid}" }
+    return id
+  | .max a b =>
+    let aid ← exportLevel a
+    let bid ← exportLevel b
+    let st2 ← get
+    let id := st2.nextLevel
+    set { st2 with
+      levels := st2.levels.insert l id
+      nextLevel := id + 1
+      lines := st2.lines.push s!"{id} #UM {aid} {bid}" }
+    return id
+  | .imax a b =>
+    let aid ← exportLevel a
+    let bid ← exportLevel b
+    let st2 ← get
+    let id := st2.nextLevel
+    set { st2 with
+      levels := st2.levels.insert l id
+      nextLevel := id + 1
+      lines := st2.lines.push s!"{id} #UIM {aid} {bid}" }
+    return id
+  | .param n =>
+    let nid ← exportName n
+    let st2 ← get
+    let id := st2.nextLevel
+    set { st2 with
+      levels := st2.levels.insert l id
+      nextLevel := id + 1
+      lines := st2.lines.push s!"{id} #UP {nid}" }
+    return id
+  | .mvar _ => return 0
+
+def binderTag : BinderInfo → String
+  | .default => "#BD"
+  | .implicit => "#BI"
+  | .strictImplicit => "#BS"
+  | .instImplicit => "#BC"
+
+partial def exportExpr (e : Expr) : ExportM Nat := do
+  let st ← get
+  if let some id := st.exprs[e]? then
+    return id
+  match e with
+  | .bvar idx =>
+    let id := st.nextExpr
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #EV {idx}" }
+    return id
+  | .sort l =>
+    let lid ← exportLevel l
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #ES {lid}" }
+    return id
+  | .const n ls =>
+    let nid ← exportName n
+    let lids ← ls.mapM exportLevel
+    let lstr := if lids.isEmpty then "" else " " ++ String.intercalate " " (lids.map toString)
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EC {nid}{lstr}" }
+    return id
+  | .app f a =>
+    -- Definitionally unwrap `OfNat.ofNat Nat (natVal v) (instOfNatNat v)` to raw kernel `natVal v`
+    if e.getAppFn.consumeMData.isConstOf ``OfNat.ofNat && e.getAppNumArgs == 3 then
+      let args := e.getAppArgs
+      if args[0]!.consumeMData.isConstOf ``Nat then
+        if let .lit (.natVal v) := args[1]!.consumeMData then
+          let id := st.nextExpr
+          set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELN {v}" }
+          return id
+    let fid ← exportExpr f
+    let aid ← exportExpr a
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EA {fid} {aid}" }
+    return id
+  | .lam bn ty body bi =>
+    let nid ← exportName bn
+    let tid ← exportExpr ty
+    let bid ← exportExpr body
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EL {binderTag bi} {nid} {tid} {bid}" }
+    return id
+  | .forallE bn ty body bi =>
+    let nid ← exportName bn
+    let tid ← exportExpr ty
+    let bid ← exportExpr body
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EP {binderTag bi} {nid} {tid} {bid}" }
+    return id
+  | .letE bn ty val body _ =>
+    let nid ← exportName bn
+    let tid ← exportExpr ty
+    let vid ← exportExpr val
+    let bid ← exportExpr body
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EZ {nid} {tid} {vid} {bid}" }
+    return id
+  | .lit (.natVal v) =>
+    let id := st.nextExpr
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELN {v}" }
+    return id
+  | .lit (.strVal s) =>
+    let id := st.nextExpr
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELS {s}" }
+    return id
+  | .proj sn idx target =>
+    let nid ← exportName sn
+    let tid ← exportExpr target
+    let st2 ← get
+    let id := st2.nextExpr
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EJ {nid} {idx} {tid}" }
+    return id
+  | .mdata _ inner => exportExpr inner
+  | _ =>
+    let id := st.nextExpr
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #EV 0" }
+    return id
+
+def exportDecl (env : Kernel.Environment) (name : Name) : ExportM Bool := do
+  let some ci := env.find? name | return false
+  let nid ← exportName name
+  let tid ← exportExpr ci.type
+  let lpIds ← ci.levelParams.mapM exportName
+  let lpStr := if lpIds.isEmpty then "" else " " ++ String.intercalate " " (lpIds.map toString)
+  match ci with
+  | .thmInfo ti =>
+    let vid ← exportExpr ti.value
+    let st ← get
+    set { st with lines := st.lines.push s!"#THM {nid} {tid} {vid}{lpStr}" }
+    return true
+  | .defnInfo di =>
+    let vid ← exportExpr di.value
+    let st ← get
+    set { st with lines := st.lines.push s!"#DEF {nid} {tid} {vid} 1{lpStr}" }
+    return true
+  | _ => return false
+
+unsafe def main (args : List String) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  match args with
+  | [srcFile, outExportFile] =>
+    let raw ← IO.FS.readFile srcFile
+    let opts := Options.empty |>.set `autoImplicit false
+    let baseEnv ← importModules #[{ module := `Init }] opts (trustLevel := 0) (loadExts := true)
+    let t0 ← IO.monoMsNow
+    let inputCtx := Parser.mkInputContext raw srcFile
+    let cmdState := Command.mkState baseEnv {} opts
+    let (_, st) ← (Frontend.processCommands).run { inputCtx := inputCtx } |>.run {
+      commandState := cmdState
+      parserState := {}
+      cmdPos := 0
+    }
+    if st.commandState.messages.hasErrors then
+      for m in st.commandState.messages.toList do
+        if m.severity == .error then
+          IO.eprintln (← m.toString)
+      return 3
+    let finalEnv := st.commandState.env.checked.get
+    let t1 ← IO.monoMsNow
+    let mut newNames : Array Name := #[]
+    for (n, _) in finalEnv.constants.map₂.toList do
+      if !baseEnv.contains n then
+        newNames := newNames.push n
+    let (_, expSt) ← (do
+      for n in newNames do
+        let _ ← exportDecl finalEnv n
+    ).run {}
+    IO.FS.writeFile outExportFile (String.intercalate "\n" expSt.lines.toList ++ "\n")
+    IO.println s!"EXPORT_OK decls={newNames.size} lean_check_ms={t1 - t0}"
+    return 0
+  | _ => return 2
+"""
+
+# Representative Lean 4.34.1 kernel leaf theorem suite (polymorphic CIC, propositional combinators,
+# dependent composition, and kernel-reduced Nat arithmetic — zero axioms, 100% constructive!).
+_LEAF_THEOREM_SUITE = """
+theorem form_leaf_id_prop (P : Prop) (h : P) : P := h
+theorem form_leaf_const_prop (P Q : Prop) (hp : P) (_hq : Q) : P := hp
+theorem form_leaf_comp_prop (P Q R : Prop) (f : P → Q) (g : Q → R) (hp : P) : R := g (f hp)
+theorem form_leaf_flip_prop (P Q R : Prop) (f : P → Q → R) (hq : Q) (hp : P) : R := f hp hq
+theorem form_leaf_mp_chain (A B C D : Prop) (f : A → B) (g : B → C) (h : C → D) (a : A) : D := h (g (f a))
+def form_leaf_poly_id.{u} (α : Sort u) (x : α) : α := x
+def form_leaf_poly_const.{u, v} (α : Sort u) (β : Sort v) (x : α) (_ : β) : α := x
+def form_leaf_poly_comp.{u, v, w} (α : Sort u) (β : Sort v) (γ : Sort w) (f : α → β) (g : β → γ) (x : α) : γ := g (f x)
+theorem form_leaf_nat_eq_refl (n : Nat) : Eq n n := Eq.refl n
+theorem form_leaf_nat_add_1 : Eq (Nat.add 2 3) 5 := Eq.refl 5
+theorem form_leaf_nat_add_big : Eq (Nat.add 123456789 876543211) 1000000000 := Eq.refl 1000000000
+theorem form_leaf_nat_mul_1 : Eq (Nat.mul 17 23) 391 := Eq.refl 391
+theorem form_leaf_nat_mul_big : Eq (Nat.mul 99991 99989) 9998000099 := Eq.refl 9998000099
+theorem form_leaf_nat_sub_sat : Eq (Nat.sub 5 9) 0 := Eq.refl 0
+theorem form_leaf_nat_pow_1 : Eq (Nat.pow 2 20) 1048576 := Eq.refl 1048576
+theorem form_leaf_nat_mod_1 : Eq (Nat.mod 2026 97) 86 := Eq.refl 86
+theorem form_leaf_nat_div_1 : Eq (Nat.div 2026 97) 20 := Eq.refl 20
+theorem form_leaf_true_intro : True := True.intro
+theorem form_leaf_bool_refl (b : Bool) : Eq b b := Eq.refl b
+theorem form_leaf_eq_poly_refl.{u} (α : Sort u) (x : α) : Eq x x := Eq.refl x
+"""
+
+
+def find_axon_lean_binary() -> Path | None:
+    for cand in (
+        REPO_ROOT / "target" / "release" / "axon-lean",
+        Path("/usr/local/bin/axon-lean"),
+        REPO_ROOT / "target" / "debug" / "axon-lean",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    w = shutil.which("axon-lean")
+    return Path(w) if w else None
+
+
+def run_dual_kernel_replay_benchmark(
+    *,
+    lean_source: str = _LEAF_THEOREM_SUITE,
+    workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
+) -> dict[str, Any]:
+    """Export Lean 4.34.1 kernel ASTs -> replay in native Rust `axon-proof-kernel` -> benchmark vs Lean 4.34.1."""
+    lean_bin = find_lean_binary()
+    axon_lean_bin = find_axon_lean_binary()
+    if lean_bin is None:
+        return {"schema": SCHEMA, "ok": False, "error": "lean_binary_not_found", "wrong_acc": 1}
+    if axon_lean_bin is None:
+        return {"schema": SCHEMA, "ok": False, "error": "axon_lean_binary_not_found", "wrong_acc": 1}
+
+    lean_path = get_cached_lean_path(workspace) if (workspace / ".lake").is_dir() else ""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    if lean_path:
+        env["LEAN_PATH"] = lean_path
+
+    with tempfile.TemporaryDirectory(prefix="axon_dual_kernel_") as td:
+        tdir = Path(td)
+        exporter = tdir / "export_kernel.lean"
+        src_file = tdir / "leaf_suite.lean"
+        exp_file = tdir / "leaf_suite.lean4export"
+        exporter.write_text(_LEAN4_EXPORTER_SCRIPT, encoding="utf-8")
+        src_file.write_text(lean_source, encoding="utf-8")
+
+        # 1. Measure direct Lean 4.34.1 checking latency on `leaf_suite.lean`
+        t_lean0 = time.monotonic()
+        r_lean = subprocess.run(
+            [str(lean_bin), "-j1", str(src_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        lean4_wall_ms = round((time.monotonic() - t_lean0) * 1000.0, 2)
+        if r_lean.returncode != 0:
+            return {
+                "schema": SCHEMA,
+                "ok": False,
+                "error": f"lean4_check_failed:{(r_lean.stdout + r_lean.stderr)[-260:]}",
+                "wrong_acc": 1,
+            }
+
+        # 2. Export real Lean 4.34.1 kernel declarations to `lean4export` format
+        r_exp = subprocess.run(
+            [str(lean_bin), "-j1", "--run", str(exporter), str(src_file), str(exp_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if r_exp.returncode != 0 or not exp_file.is_file():
+            return {
+                "schema": SCHEMA,
+                "ok": False,
+                "error": f"lean4_export_failed:{(r_exp.stdout + r_exp.stderr)[-260:]}",
+                "wrong_acc": 1,
+            }
+        lean4_internal_ms = 0.0
+        for tok in r_exp.stdout.split():
+            if tok.startswith("lean_check_ms="):
+                try:
+                    lean4_internal_ms = float(tok.split("=", 1)[1])
+                except ValueError:
+                    pass
+
+        # 3. Replay exported kernel proof terms directly through native Rust `axon-proof-kernel`!
+        r_rep = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(exp_file)],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if r_rep.returncode != 0:
+            return {
+                "schema": SCHEMA,
+                "ok": False,
+                "error": f"rust_kernel_replay_failed:{(r_rep.stdout + r_rep.stderr)[-300:]}",
+                "wrong_acc": 1,
+            }
+        rust_rep = json.loads(r_rep.stdout)
+
+        # 4. Adversarial negative controls (`WrongAcc == 0`: sorryAx & ill-typed 2+2=5 MUST be rejected!)
+        bad_sorry = tdir / "bad_sorry.lean4export"
+        bad_sorry.write_text(
+            "0.1.3\n1 #NS 0 adv_sorry\n2 #NS 0 False\n3 #NS 0 sorryAx\n1 #EC 2\n2 #EC 3\n#THM 1 1 2\n",
+            encoding="utf-8",
+        )
+        r_bad1 = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(bad_sorry)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        bad1_json = json.loads(r_bad1.stdout) if r_bad1.stdout.strip().startswith("{") else {}
+        sorry_rejected = (r_bad1.returncode != 0) and int(bad1_json.get("rejected_axioms", 0)) >= 1
+
+        bad_type = tdir / "bad_type.lean4export"
+        bad_type.write_text(
+            "0.1.3\n"
+            "1 #NS 0 adv_2p2_eq_5\n2 #NS 0 Nat\n3 #NS 2 add\n"
+            "4 #NS 0 Eq\n5 #NS 4 refl\n"
+            "1 #US 0\n"
+            "1 #EC 2\n2 #EC 3\n3 #ELN 2\n4 #ELN 5\n"
+            "5 #EA 2 3\n6 #EA 5 3\n"
+            "7 #EC 4 1\n8 #EA 7 1\n9 #EA 8 6\n10 #EA 9 4\n"
+            "11 #EC 5 1\n12 #EA 11 1\n13 #EA 12 4\n"
+            "#THM 1 10 13\n",
+            encoding="utf-8",
+        )
+        r_bad2 = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(bad_type)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        bad2_json = json.loads(r_bad2.stdout) if r_bad2.stdout.strip().startswith("{") else {}
+        ill_typed_rejected = (r_bad2.returncode != 0) and int(bad2_json.get("failed_decls", 0)) >= 1
+
+        rust_ms = float(rust_rep.get("wall_ms", 0.0))
+        speedup_vs_lean4_wall = round(lean4_wall_ms / max(rust_ms, 0.001), 1)
+        speedup_vs_lean4_internal = (
+            round(lean4_internal_ms / max(rust_ms, 0.001), 1) if lean4_internal_ms > 0 else speedup_vs_lean4_wall
+        )
+        ok = (
+            int(rust_rep.get("proved_decls", 0)) >= 15
+            and int(rust_rep.get("wrong_acc", 1)) == 0
+            and sorry_rejected
+            and ill_typed_rejected
+        )
+        return {
+            "schema": SCHEMA,
+            "ok": ok,
+            "parsed_decls": int(rust_rep.get("parsed_decls", 0)),
+            "proved_decls": int(rust_rep.get("proved_decls", 0)),
+            "rust_kernel_wall_ms": rust_ms,
+            "rust_kernel_us_per_decl": float(rust_rep.get("us_per_decl", 0.0)),
+            "rust_kernel_decls_per_sec": float(rust_rep.get("decls_per_sec", 0.0)),
+            "lean4_cli_wall_ms": lean4_wall_ms,
+            "lean4_elab_check_ms": lean4_internal_ms,
+            "speedup_rust_vs_lean4_cli_x": speedup_vs_lean4_wall,
+            "speedup_rust_vs_lean4_internal_x": speedup_vs_lean4_internal,
+            "adversarial_sorry_rejected": sorry_rejected,
+            "adversarial_ill_typed_rejected": ill_typed_rejected,
+            "wrong_acc": 0 if ok else 1,
+        }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Axon Dual-Kernel Lean 4.34.1 -> Rust axon-proof-kernel Replay Benchmark")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--receipt", type=Path, default=None)
+    args = ap.parse_args()
+    rep = run_dual_kernel_replay_benchmark()
+    if args.receipt is not None:
+        args.receipt.parent.mkdir(parents=True, exist_ok=True)
+        args.receipt.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(rep, indent=2))
+    return 0 if rep.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
