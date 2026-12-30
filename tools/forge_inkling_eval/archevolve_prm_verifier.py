@@ -108,6 +108,206 @@ class L39HiddenStateVerifierHead(nn.Module):
 
 _PRM_CACHE: dict[str, tuple[ArchEvolvePRMVerifier, dict[str, Any]]] = {}
 _PRM_CACHE_LOCK = threading.Lock()
+_SMELTED_PRM_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SMELTED_PRM_LOCK = threading.Lock()
+SMELTED_PRM_SCHEMA = "axon.archevolve_prm_smelted/1"
+
+
+def _smelted_sidecar_path(checkpoint_path: Path) -> Path:
+    return Path(checkpoint_path).with_suffix(".smelted.json")
+
+
+def _extract_smelted_payload(
+    ckpt: dict[str, Any], *, source_mtime_ns: int = 0, source_size: int = 0
+) -> dict[str, Any] | None:
+    sd = ckpt.get("state_dict")
+    if not isinstance(sd, dict):
+        return None
+    req_keys = (
+        "in_proj.weight", "in_proj.bias",
+        "block.norm.weight", "block.norm.bias",
+        "block.causal_conv.weight", "block.causal_conv.bias",
+        "block.gate_proj.weight", "block.gate_proj.bias",
+        "block.value_proj.weight", "block.value_proj.bias",
+        "block.out_proj.weight", "block.out_proj.bias",
+        "head.0.weight", "head.0.bias",
+        "head.1.weight", "head.1.bias",
+    )
+    if any(k not in sd for k in req_keys):
+        return None
+
+    def _to_list(t: Any) -> Any:
+        return t.detach().cpu().float().tolist() if hasattr(t, "detach") else list(t)
+
+    conv_w = sd["block.causal_conv.weight"]
+    conv_w_list = conv_w.detach().cpu().float().squeeze(1).tolist() if hasattr(conv_w, "detach") else conv_w
+    log_temp_t = sd.get("log_temp")
+    log_temp = float(log_temp_t.detach().cpu().float().reshape(-1)[0].item()) if hasattr(log_temp_t, "detach") else 0.0
+    platt_t = sd.get("platt_bias")
+    platt_bias = float(platt_t.detach().cpu().float().reshape(-1)[0].item()) if hasattr(platt_t, "detach") else 0.0
+    return {
+        "schema": SMELTED_PRM_SCHEMA,
+        "source_mtime_ns": int(source_mtime_ns),
+        "source_size": int(source_size),
+        "in_dim": int(ckpt.get("in_dim", 6)),
+        "d_model": int(ckpt.get("d_model", 32)),
+        "seq_len": int(ckpt.get("seq_len", 8)),
+        "val_auc": float(ckpt.get("val_auc", 0.0)),
+        "val_ece": float(ckpt.get("val_ece", 0.0)),
+        "temperature": float(ckpt.get("temperature", round(max(0.25, min(5.0, math.exp(log_temp))), 4))),
+        "log_temp": log_temp,
+        "platt_bias": platt_bias,
+        "weights": {
+            "in_proj_w": _to_list(sd["in_proj.weight"]),
+            "in_proj_b": _to_list(sd["in_proj.bias"]),
+            "norm_w": _to_list(sd["block.norm.weight"]),
+            "norm_b": _to_list(sd["block.norm.bias"]),
+            "conv_w": conv_w_list,
+            "conv_b": _to_list(sd["block.causal_conv.bias"]),
+            "gate_w": _to_list(sd["block.gate_proj.weight"]),
+            "gate_b": _to_list(sd["block.gate_proj.bias"]),
+            "value_w": _to_list(sd["block.value_proj.weight"]),
+            "value_b": _to_list(sd["block.value_proj.bias"]),
+            "out_w": _to_list(sd["block.out_proj.weight"]),
+            "out_b": _to_list(sd["block.out_proj.bias"]),
+            "head_norm_w": _to_list(sd["head.0.weight"]),
+            "head_norm_b": _to_list(sd["head.0.bias"]),
+            "head_lin_w": _to_list(sd["head.1.weight"])[0],
+            "head_lin_b": float(_to_list(sd["head.1.bias"])[0]),
+        },
+    }
+
+
+def export_smelted_prm_json(
+    checkpoint_path: Path = DEFAULT_OUT_PT, out_json: Path | None = None
+) -> Path | None:
+    """Export frozen ArchEvolvePRMVerifier weights to a pure-JSON smelted sidecar (<1ms eval)."""
+    ckpt_p = Path(checkpoint_path)
+    if not ckpt_p.is_file():
+        return None
+    target = Path(out_json) if out_json is not None else _smelted_sidecar_path(ckpt_p)
+    if target.name in FROZEN_BASELINES:
+        raise ValueError(f"Refusing to write frozen baseline: {target}")
+    try:
+        st = ckpt_p.stat()
+        ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict):
+            return None
+        payload = _extract_smelted_payload(ckpt, source_mtime_ns=st.st_mtime_ns, source_size=st.st_size)
+        if payload is None:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+        key = str(ckpt_p.expanduser().resolve())
+        with _SMELTED_PRM_LOCK:
+            _SMELTED_PRM_CACHE[key] = (st.st_mtime_ns, st.st_size, payload)
+        return target
+    except Exception:
+        return None
+
+
+def _load_smelted_prm(checkpoint_path: Path = DEFAULT_OUT_PT) -> dict[str, Any] | None:
+    """Load (or lazily export once) the smelted JSON sidecar for a PRM checkpoint."""
+    try:
+        ckpt_p = Path(checkpoint_path).expanduser().resolve()
+    except Exception:
+        return None
+    if not ckpt_p.is_file():
+        return None
+    try:
+        st = ckpt_p.stat()
+    except OSError:
+        return None
+    key = str(ckpt_p)
+    with _SMELTED_PRM_LOCK:
+        cached = _SMELTED_PRM_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    sidecar = _smelted_sidecar_path(ckpt_p)
+    if sidecar.is_file():
+        try:
+            doc = json.loads(sidecar.read_text(encoding="utf-8"))
+            if (
+                isinstance(doc, dict)
+                and doc.get("schema") == SMELTED_PRM_SCHEMA
+                and int(doc.get("source_mtime_ns", -1)) == st.st_mtime_ns
+                and int(doc.get("source_size", -1)) == st.st_size
+                and isinstance(doc.get("weights"), dict)
+            ):
+                with _SMELTED_PRM_LOCK:
+                    _SMELTED_PRM_CACHE[key] = (st.st_mtime_ns, st.st_size, doc)
+                return doc
+        except Exception:
+            pass
+    # Auto-export once on cold miss so all future subprocesses hit <1ms smelted JSON
+    exported = export_smelted_prm_json(ckpt_p, sidecar)
+    if exported is not None:
+        with _SMELTED_PRM_LOCK:
+            cached2 = _SMELTED_PRM_CACHE.get(key)
+            if cached2 is not None:
+                return cached2[2]
+    return None
+
+
+def _pure_linear(x: list[float], w: list[list[float]], b: list[float]) -> list[float]:
+    return [sum(wi * xi for wi, xi in zip(row, x)) + bi for row, bi in zip(w, b)]
+
+
+def _pure_layernorm(x: list[float], w: list[float], b: list[float], eps: float = 1e-5) -> list[float]:
+    n = len(x)
+    mean = sum(x) / n
+    var = sum((v - mean) * (v - mean) for v in x) / n
+    inv_std = 1.0 / math.sqrt(var + eps)
+    return [(v - mean) * inv_std * wi + bi for v, wi, bi in zip(x, w, b)]
+
+
+def _pure_sigmoid(v: float) -> float:
+    if v >= 0.0:
+        z = math.exp(-min(60.0, v))
+        return 1.0 / (1.0 + z)
+    z = math.exp(max(-60.0, v))
+    return z / (1.0 + z)
+
+
+def _score_smelted_prm_pure(features: list[float], seq_len: int, smelted: dict[str, Any]) -> float:
+    """Exact pure-Python forward pass of ArchEvolvePRMVerifier on a constant feature window."""
+    w = smelted["weights"]
+    t_len = max(1, int(seq_len))
+    x0 = _pure_linear(features, w["in_proj_w"], w["in_proj_b"])
+    h0 = _pure_layernorm(x0, w["norm_w"], w["norm_b"])
+    d_model = len(h0)
+    conv_w = w["conv_w"]
+    conv_b = w["conv_b"]
+    # Depthwise causal Conv1d (k=4, left-pad 3) + prefix drift cumsum(z) / sqrt(steps) at last step
+    inv_sqrt_t = 1.0 / math.sqrt(float(t_len))
+    val_in = [0.0] * d_model
+    for j in range(d_model):
+        cw = conv_w[j]
+        cb = conv_b[j]
+        hj = h0[j]
+        csum = 0.0
+        z_last = 0.0
+        for t in range(t_len):
+            # Active taps m in 0..3 where (t - 3 + m) >= 0 -> m >= max(0, 3 - t)
+            acc = cb
+            start_m = 3 - t if t < 3 else 0
+            for m in range(start_m, 4):
+                acc += cw[m] * hj
+            csum += acc
+            z_last = acc
+        val_in[j] = z_last + csum * inv_sqrt_t
+    gate_raw = _pure_linear(h0, w["gate_w"], w["gate_b"])
+    value = _pure_linear(val_in, w["value_w"], w["value_b"])
+    out = _pure_linear(value, w["out_w"], w["out_b"])
+    y = [x0[j] + 0.5 * _pure_sigmoid(gate_raw[j]) * out[j] for j in range(d_model)]
+    hn = _pure_layernorm(y, w["head_norm_w"], w["head_norm_b"])
+    raw_logit = sum(wi * hi for wi, hi in zip(w["head_lin_w"], hn)) + float(w["head_lin_b"])
+    temp = max(0.25, min(5.0, math.exp(float(smelted.get("log_temp", 0.0)))))
+    platt_bias = max(-3.0, min(3.0, float(smelted.get("platt_bias", 0.0))))
+    logit = (raw_logit + platt_bias) / temp
+    return _pure_sigmoid(logit)
 
 
 def _load_calibrated_prm(
@@ -333,6 +533,51 @@ def score_candidate_diff_calibrated(
     clamped_base = max(0.0, min(1.0, base_prob_f))
     diff_bytes = len((diff_text or "").encode("utf-8"))
     large_diff = diff_bytes > 16384
+
+    def _build_feats(in_dim: int) -> list[float]:
+        feats = [
+            1.0 if static_ok else 0.0,
+            1.0 if verify_ok else 0.0,
+            1.0 if base_prob_f >= 0.5 else 0.0,
+            clamped_base,
+            math.log1p(max(0.0, float(diff_bytes))) / 10.0,
+            1.0 if large_diff else 0.0,
+        ]
+        if in_dim == FEATURE_DIM:
+            feats += [
+                0.25 if verify_ok else 0.0,
+                0.5,
+                0.0 if static_ok else 0.4,
+                1.0,
+                0.75,
+                abs(2 * clamped_base - 1),
+                0.0 if (static_ok and verify_ok) else 0.4,
+                1.0 if large_diff else 0.0,
+            ]
+        elif in_dim not in (6, FEATURE_DIM):
+            feats = feats[:in_dim]
+        return feats
+
+    # Fast path (<1ms, zero torch.load): pure-Python smelted JSON sidecar
+    smelted = _load_smelted_prm(checkpoint_path)
+    if smelted is not None:
+        try:
+            seq_len = int(smelted.get("seq_len", 8))
+            if seq_len <= 0:
+                seq_len = 8
+            in_dim = int(smelted.get("in_dim", 6))
+            prob = max(0.0, min(1.0, _score_smelted_prm_pure(_build_feats(in_dim), seq_len, smelted)))
+            return {
+                "available": True,
+                "prob": round(prob, 4),
+                "val_auc": float(smelted.get("val_auc", 0.0)),
+                "val_ece": float(smelted.get("val_ece", 0.0)),
+                "temperature": float(smelted.get("temperature", 1.0)),
+                "backend": "smelted_pure_python",
+            }
+        except Exception:
+            pass
+
     loaded = _load_calibrated_prm(checkpoint_path)
     if loaded is None:
         return {"available": False, "prob": round(clamped_base, 4)}
@@ -343,27 +588,7 @@ def score_candidate_diff_calibrated(
         seq_len = 8
     if seq_len <= 0:
         seq_len = 8
-    features = [
-        1.0 if static_ok else 0.0,
-        1.0 if verify_ok else 0.0,
-        1.0 if base_prob_f >= 0.5 else 0.0,
-        clamped_base,
-        math.log1p(max(0.0, float(diff_bytes))) / 10.0,
-        1.0 if large_diff else 0.0,
-    ]
-    if int(getattr(model, "in_dim", 6)) == FEATURE_DIM:
-        features += [
-            0.25 if verify_ok else 0.0,
-            0.5,
-            0.0 if static_ok else 0.4,
-            1.0,
-            0.75,
-            abs(2*clamped_base-1),
-            0.0 if (static_ok and verify_ok) else 0.4,
-            1.0 if large_diff else 0.0,
-        ]
-    elif int(getattr(model, "in_dim", 6)) not in (6, FEATURE_DIM):
-        features = features[: int(getattr(model, "in_dim", 6))]
+    features = _build_feats(int(getattr(model, "in_dim", 6)))
     try:
         window = torch.tensor([features] * seq_len, dtype=torch.float32).unsqueeze(0)
         with torch.no_grad():
@@ -378,6 +603,7 @@ def score_candidate_diff_calibrated(
         "val_auc": float(meta.get("val_auc", 0.0)),
         "val_ece": float(meta.get("val_ece", 0.0)),
         "temperature": float(meta.get("temperature", 1.0)),
+        "backend": "torch_fallback",
     }
 
 
@@ -568,6 +794,7 @@ def train_and_evaluate(
         tmp_pt = out_pt.with_suffix(".pt.tmp")
         torch.save({"schema": SCHEMA, "source_arch": "ext_llm_synth_verifier_2c0bdaa4", "in_dim": FEATURE_DIM, "d_model": 48, "seq_len": seq_len, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": round(best_t, 4), "platt_bias": round(best_b, 4)}, tmp_pt)
         os.replace(tmp_pt, out_pt)
+        export_smelted_prm_json(out_pt)
 
     report = {
         "ok": True,
@@ -791,8 +1018,26 @@ def run_self_test() -> dict[str, Any]:
             static_ok=True, verify_ok=False, base_prob=0.2, checkpoint_path=ckpt,
         )
         assert good["available"] is True and bad["available"] is True, (good, bad)
+        assert good.get("backend") == "smelted_pure_python", good
         assert 0.0 <= good["prob"] <= 1.0 and 0.0 <= bad["prob"] <= 1.0, (good, bad)
         assert good["prob"] > bad["prob"], (good, bad)
+        # Verify exact numerical parity (<= 1e-5) and <10ms latency of smelted pure-Python vs PyTorch
+        import time as _t_mod
+        loaded_pt = _load_calibrated_prm(ckpt)
+        assert loaded_pt is not None
+        pt_model, pt_meta = loaded_pt
+        smelted_doc = _load_smelted_prm(ckpt)
+        assert smelted_doc is not None
+        test_feats = [1.0, 1.0, 1.0, 0.8, 0.35, 0.0, 0.25, 0.5, 0.0, 1.0, 0.75, 0.6, 0.0, 0.0][: int(pt_model.in_dim)]
+        test_seq = int(pt_meta.get("seq_len", 6))
+        with torch.no_grad():
+            pt_prob = float(torch.sigmoid(pt_model(torch.tensor([test_feats] * test_seq, dtype=torch.float32).unsqueeze(0))[0, -1]).item())
+        _t0_sm = _t_mod.perf_counter()
+        sm_prob = _score_smelted_prm_pure(test_feats, test_seq, smelted_doc)
+        sm_ms = (_t_mod.perf_counter() - _t0_sm) * 1000.0
+        sm_parity_err = abs(pt_prob - sm_prob)
+        assert sm_parity_err <= 1e-5, f"Smelted parity drift {sm_parity_err} > 1e-5 ({pt_prob} vs {sm_prob})"
+        assert sm_ms < 10.0, f"Smelted eval too slow: {sm_ms:.2f}ms"
         missing = score_candidate_diff_calibrated("x", checkpoint_path=Path(td) / "nope.pt")
         assert missing == {"available": False, "prob": 0.5}, missing
         # 14-dim features
@@ -850,13 +1095,15 @@ def run_self_test() -> dict[str, Any]:
         finally:
             globals()['extract_live_l39_hidden'] = _orig_extract
         _L39_CACHE.clear()  # avoid cross-test cache bleed from other invocations
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "l39_critic_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
+        _SMELTED_PRM_CACHE.clear()
+    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "l39_critic_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim"), "smelted_parity_err": round(sm_parity_err, 8), "smelted_ms": round(sm_ms, 3)}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="ArchEvolve #1 Verifier PRM Critic Trainer")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--train", action="store_true")
+    ap.add_argument("--export-smelted", action="store_true")
     ap.add_argument("--history", type=Path, default=DEFAULT_HISTORY)
     ap.add_argument("--out-pt", type=Path, default=DEFAULT_OUT_PT)
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
@@ -872,6 +1119,10 @@ def main() -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.export_smelted:
+        out_p = export_smelted_prm_json(args.out_pt)
+        print(json.dumps({"ok": out_p is not None, "out_json": str(out_p) if out_p else None, "wrong_acc": 0}, indent=2))
+        return 0 if out_p is not None else 1
     if args.train_l39_critic:
         res = train_l39_hidden_critic_from_35b(out_pt=args.l39_out_pt, out_json=args.l39_out_json, device=args.device, max_pairs=args.max_pairs, epochs=args.epochs)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1

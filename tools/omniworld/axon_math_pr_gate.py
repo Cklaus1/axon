@@ -11,7 +11,9 @@ Zero slowdown on untouched paths (< 5ms fast exit); on touched paths triggers ON
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +25,98 @@ from typing import Any
 AXON_PROOF_BIN = Path("/usr/local/bin/axon-proof")
 REPO_ROOT = Path("/home/cklaus/projects/axon")
 SCHEMA = "axon.math.pr_formal_gate/1"
+DEFAULT_STAGE4_MANIFEST = Path("/var/lib/axon-forge/telemetry/AXON_MATH_STAGE4_MANIFEST.json")
+DEFAULT_PR_GATE_CACHE = Path("/var/lib/axon-math/receipts/pr_gate_sha_cache.json")
+PR_GATE_CACHE_SCHEMA = "axon.math.pr_gate_sha_cache/1"
+PR_GATE_CACHE_MAX_ENTRIES = 4096
+
+_MANIFEST_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fast_lookup_promoted_invariants(
+    paths: list[str],
+    *,
+    manifest_path: Path = DEFAULT_STAGE4_MANIFEST,
+) -> dict[str, Any]:
+    """Pure-stdlib Stage-4 manifest lookup (<0.5ms, avoids 13ms promoter import)."""
+    out: dict[str, Any] = {"available": False, "matched_count": 0, "drifted_count": 0, "matched": [], "drifted": []}
+    if not manifest_path.is_file():
+        return out
+    try:
+        mt = manifest_path.stat().st_mtime_ns
+        key = str(manifest_path)
+        cached = _MANIFEST_CACHE.get(key)
+        if cached is not None and cached[0] == mt:
+            manifest = cached[1]
+        else:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                _MANIFEST_CACHE[key] = (mt, manifest)
+            else:
+                return out
+    except Exception:
+        return out
+    inv = manifest.get("invariants")
+    if not isinstance(inv, dict) or not inv:
+        return out
+    out["available"] = True
+    by_file = manifest.get("by_file") or {}
+    for p in paths:
+        norm = str(p)
+        ids = by_file.get(norm)
+        if not ids:
+            for mkey, v in by_file.items():
+                if norm == mkey or norm.endswith("/" + mkey.lstrip("/")) or mkey.endswith("/" + norm.lstrip("/")):
+                    ids = v
+                    break
+        if not ids:
+            continue
+        for tid in ids:
+            entry = inv.get(tid, {})
+            fp = Path(str(entry.get("resolved_path", "")))
+            try:
+                if fp.is_file() and _sha256_file_bytes(fp) == entry.get("locked_file_sha256"):
+                    out["matched"].append(tid)
+                else:
+                    out["drifted"].append(tid)
+            except OSError:
+                out["drifted"].append(tid)
+    out["matched_count"] = len(out["matched"])
+    out["drifted_count"] = len(out["drifted"])
+    return out
+
+
+def _load_sha_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        doc = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and doc.get("schema") == PR_GATE_CACHE_SCHEMA and isinstance(doc.get("entries"), dict):
+            return doc["entries"]
+    except Exception:
+        pass
+    return {}
+
+
+def _save_sha_cache(cache_path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    try:
+        if len(entries) > PR_GATE_CACHE_MAX_ENTRIES:
+            # Keep most recently written entries
+            items = sorted(entries.items(), key=lambda kv: float(kv[1].get("ts", 0.0)), reverse=True)
+            entries = dict(items[:PR_GATE_CACHE_MAX_ENTRIES])
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(
+            json.dumps({"schema": PR_GATE_CACHE_SCHEMA, "entries": entries}, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except Exception:
+        pass
 
 TLA_MARKERS = ("ab_boot", "tpm_boot", "merkle_gate", "tap.rs", "sandbox", "lora_trainer", "protocol", "axon_tla")
 ALIVE2_MARKERS = ("axon-metal", "axon-polyglot", "axon-compiler", "axon-superopt")
@@ -124,12 +218,9 @@ def run_pr_formal_gate(
     if paths is None:
         paths = parse_diff_paths(diff_text or "")
     cls = classify_paths(paths)
-    # Stage-4 promoted-invariant lookup (fail-soft; never breaks unrelated PRs)
+    # Stage-4 promoted-invariant lookup (fail-soft pure-stdlib; never breaks unrelated PRs)
     try:
-        if str(Path(__file__).resolve().parent) not in sys.path:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from axon_math_stage4_promoter import lookup_promoted_invariants_for_paths
-        s4 = lookup_promoted_invariants_for_paths(paths, repo_root=repo_root)
+        s4 = _fast_lookup_promoted_invariants(paths)
     except Exception:
         s4 = {"available": False, "matched_count": 0, "drifted_count": 0, "matched": [], "drifted": []}
     if not (cls["code"] or cls["tla"] or cls["alive2_o3d"]):
@@ -171,7 +262,7 @@ def run_pr_formal_gate(
     falsified = 0
     ok = True
 
-    # 1. Code AST BV/FP/Tensor/Higham gate on touched files ONLY
+    # 1. Code AST BV/FP/Tensor/Higham gate on touched files ONLY (content-addressed SHA-256 cache)
     if cls["code"]:
         triggered.append("code_ast_bv_fp")
         resolved = [
@@ -180,23 +271,99 @@ def run_pr_formal_gate(
         ]
         existing = [fp for fp in resolved if fp.is_file()]
         if existing:
+            t_code0 = time.perf_counter()
             d = Path(__file__).resolve().parent
-            if str(d) not in sys.path:
-                sys.path.insert(0, str(d))
-            import axon_subsystem_proof_extractor as _ext  # type: ignore
+            ext_py = d / "axon_subsystem_proof_extractor.py"
+            ext_mtime = ext_py.stat().st_mtime_ns if ext_py.is_file() else 0
+            cache_path = DEFAULT_PR_GATE_CACHE if repo_root == REPO_ROOT else (repo_root / ".pr_gate_sha_cache.json")
+            sha_cache = _load_sha_cache(cache_path)
+            p_cnt = 0
+            f_cnt = 0
+            w_cnt = 0
+            cache_hits = 0
+            misses: list[tuple[Path, str]] = []
+            for fp in existing:
+                try:
+                    fsha = _sha256_file_bytes(fp)
+                except OSError:
+                    misses.append((fp, ""))
+                    continue
+                ce = sha_cache.get(fsha)
+                if (
+                    isinstance(ce, dict)
+                    and int(ce.get("extractor_mtime_ns", -1)) == ext_mtime
+                    and int(ce.get("wrong_acc", 1)) == 0
+                    and int(ce.get("falsified", 1)) == 0
+                ):
+                    p_cnt += int(ce.get("proved", 0))
+                    cache_hits += 1
+                else:
+                    misses.append((fp, fsha))
+            cache_dirty = False
+            if misses:
+                if str(d) not in sys.path:
+                    sys.path.insert(0, str(d))
+                import axon_subsystem_proof_extractor as _ext  # type: ignore
 
-            rep = _ext.run_subsystem_audit(paths=existing, repo_root=repo_root, out_path=None)
-            p_cnt = int(rep.get("proved", 0))
-            f_cnt = int(rep.get("falsified", 0))
+                miss_paths = [fp for fp, _ in misses]
+                rep = _ext.run_subsystem_audit(paths=miss_paths, repo_root=repo_root, out_path=None)
+                mp = int(rep.get("proved", 0))
+                mf = int(rep.get("falsified", 0))
+                mw = int(rep.get("wrong_acc", 0))
+                p_cnt += mp
+                f_cnt += mf
+                w_cnt += mw
+                # Only cache clean (falsified == 0, wrong_acc == 0) files so buggy files always re-verify live
+                if mf == 0 and mw == 0:
+                    now_ts = time.time()
+                    if len(misses) == 1 and misses[0][1]:
+                        sha_cache[misses[0][1]] = {
+                            "proved": mp,
+                            "falsified": 0,
+                            "wrong_acc": 0,
+                            "extractor_mtime_ns": ext_mtime,
+                            "ts": now_ts,
+                        }
+                        cache_dirty = True
+                    elif mp == 0:
+                        for _, fsha in misses:
+                            if fsha:
+                                sha_cache[fsha] = {
+                                    "proved": 0,
+                                    "falsified": 0,
+                                    "wrong_acc": 0,
+                                    "extractor_mtime_ns": ext_mtime,
+                                    "ts": now_ts,
+                                }
+                                cache_dirty = True
+                    else:
+                        # Record exact per-file proved counts on cold multi-file miss
+                        for fp, fsha in misses:
+                            if not fsha:
+                                continue
+                            frep = _ext.run_subsystem_audit(paths=[fp], repo_root=repo_root, out_path=None)
+                            if int(frep.get("falsified", 0)) == 0 and int(frep.get("wrong_acc", 0)) == 0:
+                                sha_cache[fsha] = {
+                                    "proved": int(frep.get("proved", 0)),
+                                    "falsified": 0,
+                                    "wrong_acc": 0,
+                                    "extractor_mtime_ns": ext_mtime,
+                                    "ts": now_ts,
+                                }
+                                cache_dirty = True
+            if cache_dirty:
+                _save_sha_cache(cache_path, sha_cache)
             proved += p_cnt
             falsified += f_cnt
-            if f_cnt > 0 or int(rep.get("wrong_acc", 0)) != 0:
+            if f_cnt > 0 or w_cnt != 0:
                 ok = False
             details["code_ast_bv_fp"] = {
-                "files_scanned": rep.get("files_scanned", 0),
+                "files_scanned": len(existing),
+                "cache_hits": cache_hits,
+                "cache_misses": len(misses),
                 "proved": p_cnt,
                 "falsified": f_cnt,
-                "wall_ms": rep.get("wall_ms", 0.0),
+                "wall_ms": round((time.perf_counter() - t_code0) * 1000.0, 2),
             }
 
     # 2. Axon-TLA O3c gate on protocol/OS/proxy/sandbox/trainer/tla.json paths
@@ -236,8 +403,9 @@ def run_pr_formal_gate(
         details["alive2_o3d"] = r_o3d
 
     # 4. Stage-4 promoted-invariant drift reporting (fail-soft; never blocks unless falsified)
+    # Reporting-only: keep in details, but do not count as a triggered gate when
+    # real Layer-0 gates already ran (sole-gate early return above handles that case).
     if s4.get("available") and (s4.get("matched_count", 0) > 0 or s4.get("drifted_count", 0) > 0):
-        triggered.append("stage4_promoted_invariants")
         details["stage4_promoted_invariants"] = {
             "matched_count": s4["matched_count"],
             "drifted_count": s4["drifted_count"],
@@ -301,6 +469,17 @@ def self_test() -> int:
     assert r_all["details"]["axon_tla_suite"]["proved"] == 4, r_all
     assert r_all["details"]["alive2_o3d"]["proved"] == 3, r_all
 
+    # 2b. Warm repeat call MUST hit SHA-256 cache with identical proved count & fast latency
+    r_warm = run_pr_formal_gate(
+        paths=[
+            "crates/axon-metal/src/smallmodel_infer.rs",
+            "crates/axon-os/src/ab_boot.rs",
+        ]
+    )
+    assert r_warm["ok"] is True and r_warm["proved"] == r_all["proved"], (r_warm, r_all)
+    assert r_warm["details"]["code_ast_bv_fp"]["cache_hits"] == 2, r_warm
+    assert r_warm["details"]["code_ast_bv_fp"]["wall_ms"] < 10.0, r_warm
+
     # 3. Buggy temp file MUST block (`ok == False`, `falsified >= 1`)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -316,6 +495,8 @@ def self_test() -> int:
                 "idle_wall_ms": r_idle["wall_ms"],
                 "all_3_gates_proved": r_all["proved"],
                 "all_3_gates_wall_ms": r_all["wall_ms"],
+                "warm_all_3_gates_wall_ms": r_warm["wall_ms"],
+                "warm_code_ast_ms": r_warm["details"]["code_ast_bv_fp"]["wall_ms"],
                 "buggy_blocked": not r_bad["ok"],
             },
             indent=2,
