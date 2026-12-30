@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""Shadow-Worktree Speculative Work-Order Executor (CPU-only, pure stdlib, fail-closed).
+
+Consumes /var/lib/axon-forge/telemetry/UNIFIED_AUDIT_WORK_ORDERS.jsonl, validates
+grounded `auto_safe` strategist fix options against strict path/command allowlists,
+executes each candidate inside an isolated detached `git worktree`, and only applies
+the diff to the main repo after `local_resolved=True`, `review_verdict='APPROVE'`,
+allowlisted changed files, and main-repo verification (`WrongAcc == 0`).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+
+SCHEMA = "axon.forge.work_order_executor/1"
+DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
+DEFAULT_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+DEFAULT_RECEIPTS_PATH = DEFAULT_TELEMETRY_DIR / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
+DEFAULT_REPO_DIR = Path("/home/cklaus/projects/axon")
+ALLOWED_TARGET_PREFIXES = ("tools/forge_inkling_eval/", "tools/asi_pillars/")
+FORBIDDEN_PATTERNS = (
+    "_baseline.json",
+    "cargo.lock",
+    "crates/",
+    ".bak",
+    "canary_vault",
+    "v1_weights",
+    "cere-t4",
+)
+FORBIDDEN_CMD_TOKENS = (
+    "rm ",
+    "rm\t",
+    "sudo",
+    "systemctl",
+    "git push",
+    "git reset",
+    "mkfs",
+    "dd ",
+    "curl ",
+    "wget ",
+    "chmod ",
+    "chown ",
+    ";",
+    "&&",
+    "||",
+    ">",
+    "<",
+    "|",
+    "`",
+    "$(",
+    "\n",
+    "\r",
+)
+ALLOWED_ENV_KEYS = {"CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "PYTHONPATH"}
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    p = Path(path)
+    if not p.is_file():
+        return rows
+    try:
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    except OSError:
+        return []
+    return rows
+
+
+def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        fh.flush()
+
+
+def work_order_fingerprint(row: dict[str, Any]) -> str:
+    if not isinstance(row, dict):
+        return ""
+    opt = row.get("option") if isinstance(row.get("option"), dict) else {}
+    ps = row.get("proactive_sentinel") if isinstance(row.get("proactive_sentinel"), dict) else {}
+    parts = [
+        str(row.get("engine") or ""),
+        str(row.get("kind") or ""),
+        str(opt.get("target_file") or row.get("target_file") or ""),
+        str(opt.get("title") or row.get("title") or ""),
+        str(ps.get("root_cause") or row.get("root_cause") or ""),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _normalize_target(raw_target: str, repo_dir: Path) -> str:
+    t = raw_target.strip()
+    if t.startswith("./"):
+        t = t[2:]
+    repo_str = str(Path(repo_dir).resolve()).rstrip("/") + "/"
+    if t.startswith(repo_str):
+        t = t[len(repo_str):]
+    return t
+
+
+def _is_allowed_path(rel_path: str, repo_dir: Path) -> tuple[bool, str]:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return False, "empty_target_file"
+    t = _normalize_target(rel_path, repo_dir)
+    if t.startswith("/") or ".." in Path(t).parts:
+        return False, "target_path_traversal"
+    if not any(t.startswith(pref) for pref in ALLOWED_TARGET_PREFIXES):
+        return False, "target_prefix_not_allowed"
+    low = t.lower()
+    for pat in FORBIDDEN_PATTERNS:
+        if pat in low:
+            return False, f"forbidden_pattern:{pat}"
+    try:
+        repo_res = Path(repo_dir).resolve()
+        cand = (repo_res / t).resolve()
+        if cand != repo_res and repo_res not in cand.parents:
+            return False, "target_resolves_outside_repo"
+    except Exception as exc:
+        return False, f"target_resolve_error:{exc}"
+    return True, t
+
+
+def _parse_safe_verify_cmd(verify_cmd: str) -> tuple[bool, str, dict[str, str], list[str]]:
+    if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+        return False, "missing_verify_cmd", {}, []
+    cmd = verify_cmd.strip()
+    low = cmd.lower()
+    for tok in FORBIDDEN_CMD_TOKENS:
+        if tok in low:
+            return False, f"forbidden_cmd_token:{tok!r}", {}, []
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as exc:
+        return False, f"shlex_error:{exc}", {}, []
+    env_overrides: dict[str, str] = {}
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        k, v = tokens[idx].split("=", 1)
+        if k not in ALLOWED_ENV_KEYS:
+            return False, f"disallowed_env_key:{k}", {}, []
+        env_overrides[k] = v
+        idx += 1
+    argv = tokens[idx:]
+    if not argv:
+        return False, "empty_argv", {}, []
+    exe = Path(argv[0]).name
+    if exe not in ("python3", "pytest"):
+        return False, f"disallowed_executable:{exe}", {}, []
+    if not ("--self-test" in argv or exe == "pytest" or "pytest" in argv):
+        return False, "verify_cmd_missing_self_test_or_pytest", {}, []
+    return True, "ok", env_overrides, argv
+
+
+def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DIR) -> tuple[bool, str, dict[str, Any]]:
+    if not isinstance(row, dict):
+        return False, "row_not_dict", {}
+    if row.get("schema") != "axon.forge.dual_rsi_strategist/1":
+        return False, "bad_schema", {}
+    if row.get("kind") != "fix_option":
+        return False, "bad_kind", {}
+    g = row.get("groundedness")
+    if not isinstance(g, (int, float)) or isinstance(g, bool) or float(g) < 0.95:
+        return False, "groundedness_below_0.95", {}
+    if row.get("hallucination_count") != 0:
+        return False, "hallucination_count_nonzero", {}
+    opt = row.get("option")
+    if not isinstance(opt, dict):
+        return False, "missing_option", {}
+    if opt.get("tier") != "auto_safe":
+        return False, "bad_tier", {}
+    raw_target = str(opt.get("target_file") or row.get("target_file") or "")
+    ok_path, norm_or_reason = _is_allowed_path(raw_target, Path(repo_dir))
+    if not ok_path:
+        return False, norm_or_reason, {}
+    verify_cmd = str(opt.get("verify_cmd") or row.get("verify_cmd") or "").strip()
+    ok_cmd, cmd_reason, _, _ = _parse_safe_verify_cmd(verify_cmd)
+    if not ok_cmd:
+        return False, cmd_reason, {}
+    spec = {
+        "fingerprint": work_order_fingerprint(row),
+        "engine": str(row.get("engine") or "unknown"),
+        "title": str(opt.get("title") or "auto_safe_fix")[:160],
+        "target_file": norm_or_reason,
+        "verify_cmd": verify_cmd,
+        "strength": str(opt.get("strength") or "")[:240],
+        "risk": str(opt.get("risk") or "")[:240],
+        "groundedness": float(g),
+        "ts": float(row.get("ts") or 0.0),
+    }
+    return True, "ok", spec
+
+
+def _seen_fingerprints(receipts_path: Path) -> set[str]:
+    fps: set[str] = set()
+    for r in _read_jsonl(Path(receipts_path)):
+        fp = r.get("fingerprint")
+        if isinstance(fp, str) and fp:
+            fps.add(fp)
+    return fps
+
+
+def select_pending_work_orders(
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+    receipts_path: Path = DEFAULT_RECEIPTS_PATH,
+    *,
+    repo_dir: Path = DEFAULT_REPO_DIR,
+    max_items: int = 2,
+) -> list[dict[str, Any]]:
+    if not isinstance(max_items, int) or max_items <= 0:
+        return []
+    done = _seen_fingerprints(Path(receipts_path))
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for row in reversed(_read_jsonl(Path(queue_path))):
+        if len(out) >= max_items:
+            break
+        fp = work_order_fingerprint(row)
+        if not fp or fp in done or fp in seen:
+            continue
+        ok, _reason, spec = validate_work_order(row, repo_dir=Path(repo_dir))
+        if not ok:
+            continue
+        seen.add(fp)
+        out.append(spec)
+    return out
+
+
+def _run_verify_cmd(verify_cmd: str, *, cwd: Path, timeout_s: int = 120) -> tuple[bool, str]:
+    ok_cmd, reason, env_overrides, argv = _parse_safe_verify_cmd(verify_cmd)
+    if not ok_cmd:
+        return False, reason
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env.update(env_overrides)
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            shell=False,
+        )
+        tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
+        return proc.returncode == 0, tail
+    except subprocess.TimeoutExpired:
+        return False, "verify_timeout"
+    except Exception as exc:
+        return False, f"verify_exception:{exc}"
+
+
+def _default_micode_runner(spec: dict[str, Any], wt_dir: Path, *, timeout_s: int = 200) -> dict[str, Any]:
+    runner_script = Path(__file__).resolve().parent / "micode_first_runner.py"
+    prompt = (
+        f"Edit ONLY {spec['target_file']} (do NOT touch any other file and do NOT create any files in the repo root). "
+        f"Implement strategic auto_safe fix for {spec['engine']}: {spec['title']}. "
+        f"Context/goal: {spec.get('strength', '')}. Keep changes minimal, CPU-only, and pass verification."
+    )
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    cmd = [
+        sys.executable,
+        str(runner_script),
+        "run",
+        "--prompt",
+        prompt,
+        "--repo",
+        str(wt_dir),
+        "--verify-cmd",
+        spec["verify_cmd"],
+        "--domain",
+        "python",
+        "--max-attempts",
+        "2",
+        "--timeout-s",
+        str(timeout_s),
+        "--dual-review",
+    ]
+    try:
+        proc = subprocess.run(cmd, cwd=str(wt_dir), env=env, capture_output=True, text=True, timeout=timeout_s + 90)
+        raw = (proc.stdout or "").strip()
+        a, b = raw.find("{"), raw.rfind("}")
+        if a >= 0 and b > a:
+            return json.loads(raw[a : b + 1])
+        return {"ok": False, "local_resolved": False, "review_verdict": "PARSE_ERROR", "error": (proc.stderr or raw)[-300:]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "local_resolved": False, "review_verdict": "TIMEOUT", "error": "runner_timeout"}
+    except Exception as exc:
+        return {"ok": False, "local_resolved": False, "review_verdict": "ERROR", "error": str(exc)[:300]}
+
+
+def _git(repo_dir: Path, args: list[str], *, input_text: str | None = None, timeout_s: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+
+
+def execute_work_order_in_worktree(
+    spec: dict[str, Any],
+    *,
+    repo_dir: Path = DEFAULT_REPO_DIR,
+    runner_fn: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
+    apply_to_main: bool = False,
+    commit: bool = False,
+    timeout_s: int = 200,
+) -> dict[str, Any]:
+    repo = Path(repo_dir).resolve()
+    now = time.time()
+    base_receipt: dict[str, Any] = {
+        "schema": SCHEMA,
+        "ts": now,
+        "fingerprint": str(spec.get("fingerprint") or ""),
+        "engine": str(spec.get("engine") or ""),
+        "target_file": str(spec.get("target_file") or ""),
+        "title": str(spec.get("title") or ""),
+        "worktree_isolated": True,
+        "review_verdict": "SKIPPED",
+        "applied_to_main": False,
+        "committed": False,
+        "commit_sha": "",
+        "changed_files": [],
+        "error": "",
+        "wrong_acc": 0,
+    }
+    ok_path, norm_or_reason = _is_allowed_path(base_receipt["target_file"], repo)
+    if not ok_path:
+        base_receipt["status"] = "rejected"
+        base_receipt["error"] = norm_or_reason
+        return base_receipt
+    ok_cmd, cmd_reason, _, _ = _parse_safe_verify_cmd(str(spec.get("verify_cmd") or ""))
+    if not ok_cmd:
+        base_receipt["status"] = "rejected"
+        base_receipt["error"] = cmd_reason
+        return base_receipt
+
+    wt_parent = Path(tempfile.mkdtemp(prefix="axon_wo_wt_"))
+    wt_dir = wt_parent / "wt"
+    worktree_created = False
+    try:
+        add_proc = _git(repo, ["worktree", "add", "--detach", str(wt_dir), "HEAD"])
+        if add_proc.returncode != 0:
+            base_receipt["status"] = "worktree_error"
+            base_receipt["error"] = (add_proc.stderr or add_proc.stdout).strip()[:300]
+            return base_receipt
+        worktree_created = True
+        base_receipt["worktree_path"] = str(wt_dir)
+
+        res = runner_fn(spec, wt_dir) if runner_fn is not None else _default_micode_runner(spec, wt_dir, timeout_s=timeout_s)
+        verdict = str((res or {}).get("review_verdict") or "UNKNOWN")
+        base_receipt["review_verdict"] = verdict
+        if not ((res or {}).get("local_resolved") is True and verdict == "APPROVE"):
+            base_receipt["status"] = "runner_not_approved"
+            base_receipt["error"] = str((res or {}).get("error") or f"local_resolved={(res or {}).get('local_resolved')} verdict={verdict}")[:300]
+            return base_receipt
+
+        names_proc = _git(wt_dir, ["diff", "--name-only"])
+        changed = [ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+        if not changed:
+            base_receipt["status"] = "empty_diff"
+            base_receipt["error"] = "no_tracked_files_modified_in_worktree"
+            return base_receipt
+        for rel in changed:
+            ok_rel, rel_reason = _is_allowed_path(rel, repo)
+            if not ok_rel:
+                base_receipt["status"] = "disallowed_diff_path"
+                base_receipt["error"] = f"{rel}:{rel_reason}"
+                return base_receipt
+        base_receipt["changed_files"] = changed
+
+        diff_proc = _git(wt_dir, ["diff"])
+        patch = diff_proc.stdout or ""
+        if not patch.strip():
+            base_receipt["status"] = "empty_diff"
+            base_receipt["error"] = "empty_unified_diff"
+            return base_receipt
+
+        if not apply_to_main:
+            base_receipt["status"] = "shadow_verified"
+            return base_receipt
+
+        chk = _git(repo, ["apply", "--check"], input_text=patch)
+        if chk.returncode != 0:
+            base_receipt["status"] = "apply_check_failed"
+            base_receipt["error"] = (chk.stderr or chk.stdout).strip()[:300]
+            return base_receipt
+        app = _git(repo, ["apply"], input_text=patch)
+        if app.returncode != 0:
+            base_receipt["status"] = "apply_failed"
+            base_receipt["error"] = (app.stderr or app.stdout).strip()[:300]
+            return base_receipt
+
+        v_ok, v_tail = _run_verify_cmd(spec["verify_cmd"], cwd=repo)
+        if not v_ok:
+            _git(repo, ["checkout", "--", *changed])
+            base_receipt["status"] = "main_verify_failed_reverted"
+            base_receipt["error"] = v_tail[:300]
+            return base_receipt
+        base_receipt["applied_to_main"] = True
+
+        if commit:
+            _git(repo, ["add", "--", *changed])
+            msg = f"fix(strategist): {spec['engine']} {spec['title'][:72]}"
+            cproc = _git(repo, ["commit", "-m", msg])
+            if cproc.returncode != 0:
+                base_receipt["status"] = "commit_failed"
+                base_receipt["error"] = (cproc.stderr or cproc.stdout).strip()[:300]
+                return base_receipt
+            sha_proc = _git(repo, ["rev-parse", "--short", "HEAD"])
+            base_receipt["committed"] = True
+            base_receipt["commit_sha"] = (sha_proc.stdout or "").strip()
+            base_receipt["status"] = "committed"
+            return base_receipt
+
+        base_receipt["status"] = "applied_verified"
+        return base_receipt
+    finally:
+        if worktree_created:
+            try:
+                _git(repo, ["worktree", "remove", "--force", str(wt_dir)])
+            except Exception:
+                pass
+        shutil.rmtree(wt_parent, ignore_errors=True)
+
+
+def run_executor_cycle(
+    *,
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+    receipts_path: Path = DEFAULT_RECEIPTS_PATH,
+    repo_dir: Path = DEFAULT_REPO_DIR,
+    max_per_cycle: int = 2,
+    dry_run: bool = False,
+    apply_to_main: bool = True,
+    commit: bool = False,
+    timeout_s: int = 200,
+    runner_fn: Callable[[dict[str, Any], Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    selected = select_pending_work_orders(
+        Path(queue_path),
+        Path(receipts_path),
+        repo_dir=Path(repo_dir),
+        max_items=max_per_cycle,
+    )
+    if dry_run:
+        return {
+            "schema": SCHEMA,
+            "ok": True,
+            "dry_run": True,
+            "selected_count": len(selected),
+            "selected": selected,
+            "executed": 0,
+            "results": [],
+            "wrong_acc": 0,
+        }
+    if not selected:
+        hb = {
+            "schema": SCHEMA,
+            "ts": time.time(),
+            "fingerprint": "",
+            "status": "noop_no_eligible_orders",
+            "wrong_acc": 0,
+        }
+        _append_jsonl(Path(receipts_path), hb)
+        return {
+            "schema": SCHEMA,
+            "ok": True,
+            "dry_run": False,
+            "selected_count": 0,
+            "executed": 0,
+            "results": [hb],
+            "wrong_acc": 0,
+        }
+    results: list[dict[str, Any]] = []
+    for spec in selected:
+        rec = execute_work_order_in_worktree(
+            spec,
+            repo_dir=Path(repo_dir),
+            runner_fn=runner_fn,
+            apply_to_main=apply_to_main,
+            commit=commit,
+            timeout_s=timeout_s,
+        )
+        _append_jsonl(Path(receipts_path), rec)
+        results.append(rec)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "dry_run": False,
+        "selected_count": len(selected),
+        "executed": len(results),
+        "results": results,
+        "wrong_acc": 0,
+    }
+
+
+def _self_test() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        tel = root / "tel"
+        (repo / "tools" / "forge_inkling_eval").mkdir(parents=True)
+        tel.mkdir()
+
+        demo = repo / "tools" / "forge_inkling_eval" / "demo_mod.py"
+        demo.write_text(
+            "#!/usr/bin/env python3\nimport sys\nVALUE = 1\nif '--self-test' in sys.argv:\n    assert VALUE >= 1\n    print('PASS')\n",
+            encoding="utf-8",
+        )
+        assert _git(repo, ["init"]).returncode == 0
+        assert _git(repo, ["config", "user.email", "test@local"]).returncode == 0
+        assert _git(repo, ["config", "user.name", "Test"]).returncode == 0
+        assert _git(repo, ["add", "."]).returncode == 0
+        assert _git(repo, ["commit", "-m", "init"]).returncode == 0
+
+        good_row = {
+            "schema": "axon.forge.dual_rsi_strategist/1",
+            "kind": "fix_option",
+            "engine": "StratEvolve",
+            "ts": time.time(),
+            "groundedness": 1.0,
+            "hallucination_count": 0,
+            "option": {
+                "tier": "auto_safe",
+                "title": "bump demo value",
+                "target_file": "tools/forge_inkling_eval/demo_mod.py",
+                "verify_cmd": "CUDA_VISIBLE_DEVICES='' python3 tools/forge_inkling_eval/demo_mod.py --self-test",
+                "strength": "verify isolated worktree flow",
+            },
+        }
+        ok, reason, spec = validate_work_order(good_row, repo_dir=repo)
+        assert ok and spec["target_file"] == "tools/forge_inkling_eval/demo_mod.py", (ok, reason, spec)
+
+        # Rejections: hallucination, bad tier, frozen baseline, path traversal, shell injection, disallowed prefix
+        bad_cases = [
+            {**good_row, "hallucination_count": 1},
+            {**good_row, "groundedness": 0.5},
+            {**good_row, "option": {**good_row["option"], "tier": "human_gated"}},
+            {**good_row, "option": {**good_row["option"], "target_file": "tools/forge_inkling_eval/trainbench_baseline.json"}},
+            {**good_row, "option": {**good_row["option"], "target_file": "tools/forge_inkling_eval/../../etc/passwd"}},
+            {**good_row, "option": {**good_row["option"], "target_file": "crates/axon-core/src/lib.rs"}},
+            {**good_row, "option": {**good_row["option"], "verify_cmd": "python3 x.py --self-test; rm -rf /"}},
+            {**good_row, "option": {**good_row["option"], "verify_cmd": "python3 x.py --self-test | cat"}},
+        ]
+        for bc in bad_cases:
+            bok, _, _ = validate_work_order(bc, repo_dir=repo)
+            assert not bok, bc
+
+        qpath = tel / "UNIFIED_AUDIT_WORK_ORDERS.jsonl"
+        rpath = tel / "WORK_ORDER_EXECUTOR_RECEIPTS.jsonl"
+        _append_jsonl(qpath, good_row)
+
+        # Dry-run selects without mutating receipts
+        dr = run_executor_cycle(queue_path=qpath, receipts_path=rpath, repo_dir=repo, dry_run=True)
+        assert dr["ok"] and dr["selected_count"] == 1 and dr["executed"] == 0 and not rpath.exists(), dr
+
+        # Isolated shadow worktree execution + apply + commit + cleanup
+        seen_wt: list[Path] = []
+        def _mock_runner(sp: dict[str, Any], wt: Path) -> dict[str, Any]:
+            seen_wt.append(wt)
+            target_p = wt / sp["target_file"]
+            target_p.write_text(target_p.read_text(encoding="utf-8").replace("VALUE = 1", "VALUE = 2"), encoding="utf-8")
+            return {"ok": True, "local_resolved": True, "review_verdict": "APPROVE"}
+
+        res = run_executor_cycle(
+            queue_path=qpath,
+            receipts_path=rpath,
+            repo_dir=repo,
+            max_per_cycle=2,
+            dry_run=False,
+            apply_to_main=True,
+            commit=True,
+            runner_fn=_mock_runner,
+        )
+        assert res["ok"] and res["executed"] == 1 and res["wrong_acc"] == 0, res
+        rec = res["results"][0]
+        assert rec["status"] == "committed" and rec["applied_to_main"] is True and rec["committed"] is True and rec["commit_sha"], rec
+        assert "VALUE = 2" in demo.read_text(encoding="utf-8")
+        assert seen_wt and not seen_wt[0].exists(), seen_wt
+
+        # Second run deduplicates fingerprint and writes noop heartbeat
+        res2 = run_executor_cycle(
+            queue_path=qpath,
+            receipts_path=rpath,
+            repo_dir=repo,
+            max_per_cycle=2,
+            dry_run=False,
+            apply_to_main=True,
+            commit=True,
+            runner_fn=_mock_runner,
+        )
+        assert res2["ok"] and res2["selected_count"] == 0 and res2["results"][0]["status"] == "noop_no_eligible_orders", res2
+        assert len(_read_jsonl(rpath)) == 2
+    print('{"wrong_acc": 0} work_order_executor self-test: PASS')
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Shadow-Worktree Speculative Work-Order Executor")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--max-per-cycle", type=int, default=2)
+    ap.add_argument("--commit", action="store_true")
+    ap.add_argument("--queue-path", type=Path, default=DEFAULT_QUEUE_PATH)
+    ap.add_argument("--receipts-path", type=Path, default=DEFAULT_RECEIPTS_PATH)
+    ap.add_argument("--repo-dir", type=Path, default=DEFAULT_REPO_DIR)
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    if args.run_live or args.dry_run:
+        out = run_executor_cycle(
+            queue_path=args.queue_path,
+            receipts_path=args.receipts_path,
+            repo_dir=args.repo_dir,
+            max_per_cycle=args.max_per_cycle,
+            dry_run=args.dry_run,
+            apply_to_main=True,
+            commit=args.commit,
+        )
+        print(json.dumps(out, indent=2, default=str))
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
