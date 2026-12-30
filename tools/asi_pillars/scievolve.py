@@ -176,6 +176,26 @@ def _lsq(xs: list[float], ys: list[float],
     return lambda x: sum(b * f for b, f in zip(beta, feats(x)))
 
 
+def _prune_spurious_edges(recovered: set[tuple[str, str]],
+                          est_ate: dict[tuple[str, str], float],
+                          n_samples: int, *, min_samples: int = 100,
+                          min_effect: float = 5e-4) -> tuple[set[tuple[str, str]], int]:
+    """Prune spurious DAG edges below a minimum-sample / effect threshold.
+
+    With fewer than ``min_samples`` observations the effect threshold is
+    inflated by ``sqrt(min_samples / n)`` so weak, noise-driven edges are
+    dropped instead of being reported as causal. Edges with no ATE estimate
+    are always pruned.
+    """
+    if n_samples < min_samples:
+        threshold = min_effect * math.sqrt(min_samples / max(1, n_samples))
+    else:
+        threshold = min_effect
+    kept = {(x, y) for (x, y) in recovered
+            if abs(est_ate.get((x, y), 0.0)) > threshold}
+    return kept, len(recovered) - len(kept)
+
+
 def run_causal_dag_discovery(seed: int = 1) -> dict:
     """Discover the true SCM DAG via interventional do() ATE, rejecting the confounded `log_level`."""
     rng = random.Random(seed)
@@ -202,6 +222,8 @@ def run_causal_dag_discovery(seed: int = 1) -> dict:
                 est_ate[(x, y)] = ate_xy
                 if abs(ate_xy) > 5e-4:
                     recovered.add((x, y))
+    recovered, pruned_count = _prune_spurious_edges(
+        recovered, est_ate, len(ys), min_samples=100, min_effect=5e-4)
     fp = len(recovered - true_edges)
     tp = len(recovered & true_edges)
     f1 = (2 * tp / max(1, len(recovered) + len(true_edges))) if (recovered or true_edges) else 1.0
@@ -214,6 +236,9 @@ def run_causal_dag_discovery(seed: int = 1) -> dict:
         "obs_false_positives": obs_fp,
         "dag_f1": f1,
         "spurious_edges": fp,
+        "pruned_edges": pruned_count,
+        "n_samples": len(ys),
+        "min_samples": 100,
         "cf_prediction": round(e_cf, 6),
         "cf_mae": round(abs(e_cf - true_cf), 6),
     }
