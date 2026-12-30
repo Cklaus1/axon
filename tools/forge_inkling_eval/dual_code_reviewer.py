@@ -1610,6 +1610,21 @@ def run_dual_review(
         }
         calibrated_prm_prob = _score_calibrated_dual_review_prm(_prm_row)
 
+    memevolve_cal: dict[str, Any] | None = None
+    if calibrated_prm_prob is not None and history_path == DEFAULT_HISTORY_PATH:
+        try:
+            import memevolve_live_bridge as _mlb  # type: ignore
+
+            _mc = _mlb.apply_live_calibrator(
+                calibrated_prm_prob,
+                registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+            )
+            memevolve_cal = _mc
+            if _mc.get("applied") is True and int(_mc.get("stage", 0) or 0) >= 3:
+                calibrated_prm_prob = float(_mc["calibrated_prob"])
+        except Exception:
+            pass
+
     # Determine whether the active smallmodel head is calibrated
     smallmodel_uncalibrated = False
     if isinstance(cal_report, dict):
@@ -1727,6 +1742,7 @@ def run_dual_review(
         "false_reject": false_reject,
         "distill_harvested": harvested,
         "calibrated_prm_prob": calibrated_prm_prob,
+        "memevolve_calibration": memevolve_cal,
         "smallmodel_veto_suppressed_uncalibrated": smallmodel_veto_suppressed_uncalibrated,
         "final_verdict": final_verdict,
     }
@@ -1758,6 +1774,31 @@ def run_dual_review(
                 blocked_pre_exec=not static_report["ok"],
                 review_verdict=final_verdict,
                 verify_ok=bool(verify_report["ok"]) if verify_report is not None else True,
+            )
+        except Exception:
+            pass
+        try:
+            import evolve_stage_gate as _esg  # type: ignore
+            import memevolve_live_bridge as _mlb2  # type: ignore
+
+            _reg = DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json"
+            _mlb2.update_weightcompile_head(
+                [float(calibrated_prm_prob or 0.5), 1.0 if (verify_report and verify_report.get("ok")) else 0.0, 1.0 if static_report.get("ok") else 0.0],
+                1.0 if final_verdict == ndv.VERDICT_APPROVE else 0.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption("MemEvolve", matched=True, latency_ms=1.0, registry_path=_reg)
+            _esg.record_stage_consumption(
+                "ProofEvolve",
+                matched=bool(isinstance(formal_gate, dict) and formal_gate.get("ok")),
+                latency_ms=float(formal_gate.get("wall_ms") or 0.0) if isinstance(formal_gate, dict) else 0.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption(
+                "DistillCompileEvolve",
+                matched=bool(harvested),
+                latency_ms=1.0,
+                registry_path=_reg,
             )
         except Exception:
             pass
