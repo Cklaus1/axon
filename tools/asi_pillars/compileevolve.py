@@ -430,11 +430,72 @@ def register_compileevolve_module(registry_db: Path, summary: dict[str, Any]) ->
         reg.close()
 
 
+def adaptive_cadence_reset(prev_mode: str, new_mode: str, flat_streak: int) -> tuple[str, int]:
+    """Reset flat_streak only on an actual transition into SATURATED_HOLD (no-op on re-entry).
+
+    Prevents 10-epoch dead cycles and allows benchmark_hardening_recommended escalation.
+    """
+    if new_mode == "SATURATED_HOLD" and prev_mode != new_mode:
+        flat_streak = 0
+    else:
+        flat_streak = int(flat_streak) + 1
+    return new_mode, int(flat_streak)
+
+
+_DPO_CORPORA = (
+    _REPO_ROOT / "data" / "dpo" / "axon_lang_metal_coding_dpo_v11_rlvr.jsonl",
+    _REPO_ROOT / "data" / "dpo" / "metal_rsi_verified_rlvr.jsonl",
+)
+
+
+def load_unconsumed_dpo_corpus(per_epoch_cap: int = 4000) -> list[str]:
+    """Stream-union unconsumed DPO/RLVR corpora lines, deduped by id/hash, CPU-only.
+
+    Missing/empty corpora fall back to an empty list without crashing.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in _DPO_CORPORA:
+        if not p.is_file():
+            continue
+        try:
+            with p.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    key = s[:192]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(s)
+                    if len(out) >= per_epoch_cap:
+                        return out
+        except OSError:
+            continue
+    return out
+
+
 def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) -> dict[str, Any]:
     t0 = time.perf_counter()
     bench = benchmark_compiled_kernels(seed=seed)
     hot = scan_hot_python_loops(scan_dirs, max_files=40)
+    prev_mode = ""
+    prev_streak = 0
+    if ratchet_path.is_file():
+        try:
+            _d = json.loads(ratchet_path.read_text(encoding="utf-8"))
+            prev_mode = str(_d.get("cadence_mode", ""))
+            prev_streak = int(_d.get("cadence_flat_streak", 0))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            prev_mode, prev_streak = "", 0
+    new_mode = "SATURATED_HOLD" if bool(bench["ok"]) and int(bench["total_wrong_acc"]) == 0 else "BENCHMARK_HARDENING_RECOMMENDED"
+    new_mode, new_streak = adaptive_cadence_reset(prev_mode, new_mode, prev_streak)
     ratch = update_monotonic_ratchet(ratchet_path, bench["kernels"])
+    ratch["cadence_mode"] = new_mode
+    ratch["cadence_flat_streak"] = new_streak
+    if ratchet_path.is_file() or True:
+        _atomic_write_json(ratchet_path, {**ratch, "updated_utc": datetime.now(timezone.utc).isoformat()})
     perf_backlog = parse_perf_spec_backlog(DEFAULT_PERF_SPEC_PATH)
     wrong = int(bench["total_wrong_acc"])
     _base = {"speedup_x": 2.0, "pass_rate": 0.9, "wrong_acc": 0}
@@ -448,12 +509,16 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
         "reject_no_canary": _reject,
     }
     ok = bool(bench["ok"] and ratch["monotonic_ok"] and wrong == 0 and gate_check["ok"])
+    dpo_lines = load_unconsumed_dpo_corpus(per_epoch_cap=4000)
     return {
         "schema": SCHEMA,
         "pillar": "compileevolve",
         "ts_utc": datetime.now(timezone.utc).isoformat(),
         "ok": ok,
         "wrong_acc": wrong,
+        "cadence_mode": new_mode,
+        "cadence_flat_streak": new_streak,
+        "dpo_corpus_lines": len(dpo_lines),
         "cuda_allocated_bytes": 0,
         "elapsed_s": round(time.perf_counter() - t0, 4),
         "kernels_benchmarked": bench["kernels_benchmarked"],
