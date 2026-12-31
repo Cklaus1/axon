@@ -419,6 +419,32 @@ def _normalize_pred(raw: str) -> str | None:
     s = raw.strip()
     if not s:
         return None
+    # Tuple equality: `(e1, e2) = (r1, r2)` -> `(e1 == r1) && (e2 == r2)` (balanced, exactly 2+2, fail closed otherwise)
+    _tm = re.match(r"^\((.*)\)\s*=\s*\((.*)\)\s*$", s, re.DOTALL)
+    if _tm:
+        def _split_top_comma(_inner: str) -> list[str] | None:
+            _parts, _d, _cur = [], 0, []
+            for _ch in _inner:
+                if _ch == "(":
+                    _d += 1
+                elif _ch == ")":
+                    _d -= 1
+                    if _d < 0:
+                        return None
+                if _ch == "," and _d == 0:
+                    _parts.append("".join(_cur).strip()); _cur = []
+                else:
+                    _cur.append(_ch)
+            if _d != 0:
+                return None
+            _parts.append("".join(_cur).strip())
+            return _parts if all(_parts) else None
+        _lp, _rp = _split_top_comma(_tm.group(1)), _split_top_comma(_tm.group(2))
+        if _lp and _rp and len(_lp) == 2 and len(_rp) == 2:
+            _n1, _n2 = _normalize_pred(f"({_lp[0]}) = ({_rp[0]})"), _normalize_pred(f"({_lp[1]}) = ({_rp[1]})")
+            if _n1 and _n2:
+                return f"({_n1}) && ({_n2})"
+            return None
     # Lower bare `gcd a b` / `lcm a b` function applications to `gcd(a, b)` / `lcm(a, b)` early
     s = re.sub(r"\b(gcd|lcm)\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\b", r"\1(\2, \3)", s)
     # Rewrite concrete `∑`/`∏` bounds (incl. `Finset.range` precedence) BEFORE `_split_top_and` and `∣`/`≡`
@@ -579,7 +605,7 @@ def _eval_const_guard(guard_raw: str, var: str, arg_str: str) -> bool:
     if is_pi:
         lo_v, hi_v = Fraction(31415, 10000), Fraction(31416, 10000)
     else:
-        val = _parse_const_fraction(arg_str.strip().strip("()"))
+        val = _parse_const_fraction(arg_str.strip())
         if val is None:
             return False
         lo_v = hi_v = val
@@ -588,6 +614,15 @@ def _eval_const_guard(guard_raw: str, var: str, arg_str: str) -> bool:
         return False
     v_esc = re.escape(var)
     for part in parts:
+        m_ne_lin = re.match(rf"^{v_esc}\s*([+-])\s*(\d+(?:\s*/\s*\d+)?)\s*≠\s*0$", part)
+        if m_ne_lin:
+            c = _parse_const_fraction(m_ne_lin.group(2).strip())
+            if c is None:
+                return False
+            root = -c if m_ne_lin.group(1) == "+" else c
+            if lo_v <= root <= hi_v:
+                return False
+            continue
         m_ne = re.match(rf"^{v_esc}\s*≠\s*(.+)$", part)
         if m_ne:
             c = _parse_const_fraction(m_ne.group(1).strip())
@@ -644,6 +679,7 @@ def _apply_closed_form_unfolding(
     uncond_defs: dict[str, tuple[str, str]] = {}
     parity_defs: dict[str, dict[str, tuple[str, str]]] = {}
     guarded_defs: dict[str, list[tuple[str, str, str]]] = {}
+    two_arg_defs: dict[str, list[tuple[str, str, str, str, str]]] = {}  # fn -> (v1,v2,guard1,guard2,body)
     equiv_vars: set[str] = set()
     equiv_to_fun: dict[str, tuple[str, str]] = {}
     def_line_idxs: set[int] = set()
@@ -697,6 +733,27 @@ def _apply_closed_form_unfolding(
                 parity_defs.setdefault(fn, {})[par] = (v, body)
                 def_line_idxs.add(idx)
                 continue
+        # 2-arg flat: `∀ (a b : ℕ), G → s a b = body` ; curried: `∀ (x : ℝ), G1 → ∀ (y : ℝ), G2 → s x y = body`
+        m_2flat = re.match(
+            r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)\s*,\s*(.+?)\s*→\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$",
+            rhs,
+        )
+        if m_2flat:
+            v1, v2, guard_s, fn, a1, a2, body = (m_2flat.group(i).strip() for i in range(1, 8))
+            if v1 == a1 and v2 == a2 and not re.search(rf"\b{re.escape(fn)}\b", body) and "→" not in body and "∀" not in body:
+                two_arg_defs.setdefault(fn, []).append((v1, v2, guard_s, "", body))
+                def_line_idxs.add(idx)
+                continue
+        m_2curr = re.match(
+            r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)\s*,\s*(.+?)\s*→\s*∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)\s*,\s*(.+?)\s*→\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$",
+            rhs,
+        )
+        if m_2curr:
+            v1, g1, v2, g2, fn, a1, a2, body = (m_2curr.group(i).strip() for i in range(1, 9))
+            if v1 == a1 and v2 == a2 and not re.search(rf"\b{re.escape(fn)}\b", body) and "→" not in body and "∀" not in body:
+                two_arg_defs.setdefault(fn, []).append((v1, v2, g1, g2, body))
+                def_line_idxs.add(idx)
+                continue
         # Guarded numeric: `∀ (x : ℝ), x ≠ 0 → q x = 6 / x` or `∀ (x : ℝ), 0 ≤ x ∧ x < 4 → f x = 2`
         m_g1 = re.match(
             r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+?)\s*→\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$",
@@ -727,41 +784,168 @@ def _apply_closed_form_unfolding(
                 guarded_defs.setdefault(fn, []).append((v, f"{v} {op} {bound_s}", body))
                 def_line_idxs.add(idx)
 
-    if not uncond_defs and not parity_defs and not guarded_defs and not equiv_to_fun:
+    if not uncond_defs and not parity_defs and not guarded_defs and not two_arg_defs and not equiv_to_fun:
         return merged_lines, goal_raw
 
     def _beta_subst(body: str, var: str, arg: str) -> str:
         return "(" + re.sub(rf"\b{re.escape(var)}\b", f"({arg})", body) + ")"
 
+    def _split_top_eq(s: str) -> tuple[str, str] | None:
+        d = 0
+        for i, ch in enumerate(s):
+            if ch == "(": d += 1
+            elif ch == ")": d -= 1
+            elif ch == "=" and d == 0 and (i == 0 or s[i-1] not in "<>!") and (i+1 >= len(s) or s[i+1] != "="):
+                return s[:i].strip(), s[i+1:].strip()
+        return None
+
+    def _parse_single_arg(_s: str, _p: int) -> tuple[str, int] | None:
+        if _p >= len(_s):
+            return None
+        if _s[_p] == "(":
+            depth, j = 0, _p
+            while j < len(_s):
+                if _s[j] == "(":
+                    depth += 1
+                elif _s[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return _s[_p : j + 1], j + 1
+                j += 1
+            return None
+        m_a = re.match(r"(-?[0-9]+|π|Real\.pi|[A-Za-z_][A-Za-z0-9_]*)\b", _s[_p:])
+        return (_s[_p : _p + m_a.end()], _p + m_a.end()) if m_a else None
+
     def _unfold_str(s: str) -> str:
         cur = s
-        # First check exact Equiv bijection inversion: `σ.invFun K = A` <-> `σ.toFun A = K`
+        # General equiv inversion: `LHS = σ.invFun Y` or `σ.invFun Y = LHS` -> `body[x:=LHS] = Y`
+        # Soundness: `σ.invFun Y` MUST consume the ENTIRE side (no trailing `+ 1` etc.!)
         for eqv_nm, (v, body) in equiv_to_fun.items():
-            m_inv = re.match(
-                rf"^{re.escape(eqv_nm)}\.invFun\s+(\([^()]+\)|-?\d+(?:\s*/\s*\d+)?)\s*=\s*(\([^()]+\)|-?\d+(?:\s*/\s*\d+)?)\s*$",
-                cur.strip(),
-            )
-            if m_inv:
-                k_arg, a_arg = m_inv.group(1).strip(), m_inv.group(2).strip()
-                cur = f"{_beta_subst(body, v, a_arg)} = {k_arg}"
+            parts = _split_top_eq(cur.strip())
+            if parts:
+                inv_pat = re.compile(rf"^{re.escape(eqv_nm)}\.invFun\s+")
+                for lhs, rhs in (parts, parts[::-1]):
+                    m_inv = inv_pat.match(lhs)
+                    if m_inv:
+                        parsed = _parse_single_arg(lhs, m_inv.end())
+                        if parsed is None or parsed[1] != len(lhs):
+                            continue
+                        y_arg = parsed[0].strip()
+                        if f"{eqv_nm}.invFun" in y_arg or f"{eqv_nm}.toFun" in y_arg:
+                            break
+                        cur = f"{_beta_subst(body, v, rhs)} = {y_arg}"
+                        break
         for _ in range(4):
             nxt = cur
+            # Unfold σ.toFun (arg) using body (balanced-paren or atom arg)
+            for eqv_nm, (v, body) in equiv_to_fun.items():
+                pat = re.compile(rf"\b{re.escape(eqv_nm)}\.toFun\s+")
+                out_parts, pos = [], 0
+                while pos < len(nxt):
+                    mf = pat.search(nxt, pos)
+                    if not mf: out_parts.append(nxt[pos:]); break
+                    out_parts.append(nxt[pos:mf.start()]); arg_start = mf.end()
+                    if arg_start < len(nxt) and nxt[arg_start] == "(":
+                        depth, j = 0, arg_start
+                        while j < len(nxt):
+                            if nxt[j] == "(": depth += 1
+                            elif nxt[j] == ")":
+                                depth -= 1
+                                if depth == 0: j += 1; break
+                            j += 1
+                        if depth == 0: out_parts.append(_beta_subst(body, v, nxt[arg_start:j])); pos = j; continue
+                    m_atom = re.match(r"(-?[0-9]+|[A-Za-z_][A-Za-z0-9_]*)\b", nxt[arg_start:])
+                    if m_atom: out_parts.append(_beta_subst(body, v, m_atom.group(1))); pos = arg_start + m_atom.end()
+                    else: out_parts.append(nxt[mf.start():arg_start]); pos = arg_start
+                nxt = "".join(out_parts)
+            # Guarded 1-arg: balanced-paren / atom args, guard via _parse_const_fraction-capable _eval_const_guard
             for fn, glist in guarded_defs.items():
-                def _repl_guarded(
-                    m: re.Match[str],
-                    _glist: list[tuple[str, str, str]] = glist,
-                ) -> str:
-                    raw_arg = m.group(1).strip()
-                    for var, guard_s, body in _glist:
+                pat_fn = re.compile(rf"\b{re.escape(fn)}\s+")
+                out_parts, pos = [], 0
+                while pos < len(nxt):
+                    mf = pat_fn.search(nxt, pos)
+                    if not mf: out_parts.append(nxt[pos:]); break
+                    out_parts.append(nxt[pos:mf.start()]); arg_start = mf.end()
+                    arg_end = None
+                    if arg_start < len(nxt) and nxt[arg_start] == "(":
+                        depth, j = 0, arg_start
+                        while j < len(nxt):
+                            if nxt[j] == "(": depth += 1
+                            elif nxt[j] == ")":
+                                depth -= 1
+                                if depth == 0: j += 1; break
+                            j += 1
+                        if depth == 0: arg_end = j
+                    else:
+                        m_atom = re.match(r"(-?[0-9]+|π|Real\.pi|[A-Za-z_][A-Za-z0-9_]*)\b", nxt[arg_start:])
+                        if m_atom: arg_end = arg_start + m_atom.end()
+                    if arg_end is None: out_parts.append(nxt[mf.start():arg_start]); pos = arg_start; continue
+                    raw_arg = nxt[arg_start:arg_end].strip()
+                    done = False
+                    for var, guard_s, body in glist:
                         if _eval_const_guard(guard_s, var, raw_arg):
-                            return _beta_subst(body, var, raw_arg)
-                    return m.group(0)
-
-                nxt = re.sub(
-                    rf"\b{re.escape(fn)}\s+(\(\s*-?\d+(?:\s*/\s*\d+)?\s*\)|-?\d+|π|Real\.pi)(?![A-Za-z0-9_])",
-                    _repl_guarded,
-                    nxt,
-                )
+                            out_parts.append(_beta_subst(body, var, raw_arg)); done = True; break
+                    if done:
+                        pos = arg_end
+                    else:
+                        out_parts.append(nxt[mf.start() : arg_start])
+                        pos = arg_start
+                nxt = "".join(out_parts)
+            # 2-arg guarded: `s arg1 arg2` (each balanced-paren or atom), both guards must certify
+            for fn, dlist in two_arg_defs.items():
+                pat_fn = re.compile(rf"\b{re.escape(fn)}\s+")
+                out_parts, pos = [], 0
+                while pos < len(nxt):
+                    mf = pat_fn.search(nxt, pos)
+                    if not mf:
+                        out_parts.append(nxt[pos:])
+                        break
+                    out_parts.append(nxt[pos : mf.start()])
+                    a1 = _parse_single_arg(nxt, mf.end())
+                    if not a1:
+                        out_parts.append(nxt[mf.start() : mf.end()])
+                        pos = mf.end()
+                        continue
+                    p2 = a1[1]
+                    while p2 < len(nxt) and nxt[p2] == " ":
+                        p2 += 1
+                    a2 = _parse_single_arg(nxt, p2)
+                    if not a2:
+                        out_parts.append(nxt[mf.start() : a1[1]])
+                        pos = a1[1]
+                        continue
+                    done = False
+                    for v1, v2, g1, g2, body in dlist:
+                        ok = False
+                        if g2 == "":
+                            parts_g = [p.strip() for p in re.split(r"\s*∧\s*", g1) if p.strip()]
+                            if parts_g:
+                                ok = True
+                                for part in parts_g:
+                                    if re.search(rf"\b{re.escape(v1)}\b", part) and not re.search(rf"\b{re.escape(v2)}\b", part):
+                                        ok = _eval_const_guard(part, v1, a1[0])
+                                    elif re.search(rf"\b{re.escape(v2)}\b", part) and not re.search(rf"\b{re.escape(v1)}\b", part):
+                                        ok = _eval_const_guard(part, v2, a2[0])
+                                    else:
+                                        ok = False
+                                    if not ok:
+                                        break
+                        else:
+                            ok = _eval_const_guard(g1, v1, a1[0]) and _eval_const_guard(g2, v2, a2[0])
+                        if ok:
+                            # Simultaneous substitution to avoid variable capture between v1 and v2
+                            tmp = "(" + re.sub(
+                                rf"\b(?:{re.escape(v1)}|{re.escape(v2)})\b",
+                                lambda m, _v1=v1, _a1=a1[0], _a2=a2[0]: f"({_a1})" if m.group(0) == _v1 else f"({_a2})",
+                                body,
+                            ) + ")"
+                            out_parts.append(tmp)
+                            done = True
+                            break
+                    if not done:
+                        out_parts.append(nxt[mf.start() : a2[1]])
+                    pos = a2[1]
+                nxt = "".join(out_parts)
             for fn, (var, body) in uncond_defs.items():
                 # Support nested balanced parens in argument, e.g. `p ((6 / (2)))`
                 pat_fn = re.compile(rf"\b{re.escape(fn)}\s+")
@@ -834,6 +1018,100 @@ def _apply_closed_form_unfolding(
     return new_lines, _unfold_str(goal_raw)
 
 
+def _apply_universal_poly_instantiation(
+    merged_lines: list[str],
+    goal_raw: str,
+) -> tuple[list[str], str]:
+    """Sound `∀-Elim` for real polynomial/rational identities:
+      `h : ∀ (x : ℝ), [G(x) →] LHS(x) = RHS(x)` -> instantiate `x` at up to 4 small integers `c`
+      that strictly satisfy guard `G(c)` AND have every explicit denominator nonzero at `c`.
+    Soundness (`WrongAcc == 0`): pure universal instantiation, never invents hypotheses.
+    """
+    def _denoms_safe_at_const(expr: str) -> bool:
+        i = 0
+        while i < len(expr):
+            if expr[i] == "/":
+                j = i + 1
+                while j < len(expr) and expr[j] == " ":
+                    j += 1
+                if j >= len(expr):
+                    return False
+                if expr[j] == "(":
+                    d, k = 0, j
+                    while k < len(expr):
+                        if expr[k] == "(":
+                            d += 1
+                        elif expr[k] == ")":
+                            d -= 1
+                            if d == 0:
+                                k += 1
+                                break
+                        k += 1
+                    if d != 0:
+                        return False
+                    denom_str = expr[j:k]
+                    i = k
+                else:
+                    m_tok = re.match(r"-?\d+", expr[j:])
+                    if not m_tok:
+                        return False
+                    denom_str = m_tok.group(0)
+                    i = j + m_tok.end()
+                val = _parse_const_fraction(denom_str)
+                if val is None or val == 0:
+                    return False
+            else:
+                i += 1
+        return True
+
+    new_lines: list[str] = []
+    for idx, ln in enumerate(merged_lines):
+        if ":" not in ln:
+            new_lines.append(ln)
+            continue
+        lpart, rhs = (p.strip() for p in ln.split(":", 1))
+        m_u = re.match(r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:ℝ|Real|ℚ|Rat)\s*\)\s*,\s*(.+)$", rhs)
+        if not m_u:
+            new_lines.append(ln)
+            continue
+        x_var, body = m_u.group(1), m_u.group(2).strip()
+        if any(tok in body for tok in ("∀", "∃", "∈", "↔", "∑", "∏", "∨", "¬")):
+            new_lines.append(ln)
+            continue
+        guard_s: str | None = None
+        eq_s = body
+        if "→" in body:
+            parts_imp = body.split("→")
+            if len(parts_imp) != 2:
+                new_lines.append(ln)
+                continue
+            guard_s, eq_s = parts_imp[0].strip(), parts_imp[1].strip()
+        if "=" not in eq_s or eq_s.count("=") != 1 or any(op in eq_s for op in ("<", ">", "≤", "≥", "≠", "∣")):
+            new_lines.append(ln)
+            continue
+        if not re.search(rf"\b{re.escape(x_var)}\b", eq_s):
+            new_lines.append(ln)
+            continue
+        insts: list[str] = []
+        for c in (0, 1, -1, 2, -2, 3, -3, 4):
+            c_str = str(c)
+            if guard_s is not None and not _eval_const_guard(guard_s, x_var, c_str):
+                continue
+            cand_eq = re.sub(rf"\b{re.escape(x_var)}\b", f"({c_str})", eq_s)
+            if not _denoms_safe_at_const(cand_eq):
+                continue
+            if _normalize_pred(cand_eq) is None:
+                continue
+            insts.append(f"h_univ_{idx}_{len(insts)} : {cand_eq}")
+            if len(insts) >= 4:
+                break
+        if insts:
+            new_lines.extend(insts)
+        else:
+            new_lines.append(ln)
+    return new_lines, goal_raw
+
+
 def _apply_sequence_lowering(
     merged_lines: list[str],
     goal_raw: str,
@@ -901,6 +1179,7 @@ def _apply_sequence_lowering(
                 step_s = re.sub(rf"\b{re.escape(fn)}\s+{re.escape(v)}\b", "r2", step_s)
                 if not re.search(rf"\b{re.escape(fn)}\b", step_s):
                     rec_rule = (idx, 2, step_s, 2)
+                    sym_rel_rule = (idx, v, f"{fn} ({v} + 2) = {body}", 2)
                     continue
             # Order-2/3 backward: `∀ n ≥ K, a n = step`
             m_rb = re.match(
@@ -1079,18 +1358,46 @@ def _apply_sequence_lowering(
             def _sub_sym(s: str, _fn: str = fn) -> str:
                 return re.sub(rf"\b{re.escape(_fn)}\s+(\d+)\b", rf"{_fn}__\1", s)
 
+            # Detect constant-difference arithmetic progression `∀ m, a (m + 1) - a m = a (m + 2) - a (m + 1)`:
+            # Only sound for non-truncated subtraction (`ℝ`/`ℤ`, NEVER `ℕ`!).
+            is_arith_diff = False
+            if cod_sym != "ℕ" and sym_rel_rule is not None and 1 in range(lo_k, hi_k + 1) and 2 in range(lo_k, hi_k + 1):
+                _sb = sym_rel_rule[2].replace(" ", "")
+                _sv = sym_rel_rule[1]
+                if (
+                    _sb in (
+                        f"{fn}({_sv}+1)-{fn}{_sv}={fn}({_sv}+2)-{fn}({_sv}+1)",
+                        f"{fn}({_sv}+2)-{fn}({_sv}+1)={fn}({_sv}+1)-{fn}{_sv}",
+                    )
+                    or re.fullmatch(
+                        rf"{re.escape(fn)}\({_sv}\+1\)-{re.escape(fn)}{_sv}={re.escape(fn)}\({_sv}\+2\)-{re.escape(fn)}\({_sv}\+1\)",
+                        _sb,
+                    )
+                ):
+                    is_arith_diff = True
+
+            def _sub_sym_full(s: str, _fn: str = fn, _ad: bool = is_arith_diff) -> str:
+                out_s = _sub_sym(s, _fn)
+                if _ad:
+                    out_s = re.sub(
+                        rf"\b{re.escape(_fn)}\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+                        lambda m: f"({_fn}__1 + (({m.group(1)}) - 1) * ({_fn}__2 - {_fn}__1))",
+                        out_s,
+                    )
+                return out_s
+
             next_lines = list(new_var_lines)
             for idx, ln in enumerate(tmp_lines):
                 if idx in decl_idxs or idx == s_idx:
                     continue
                 if ":" in ln:
                     lp, rp = ln.split(":", 1)
-                    next_lines.append(f"{lp}: {_sub_sym(rp.strip())}")
+                    next_lines.append(f"{lp}: {_sub_sym_full(rp.strip())}")
                 else:
                     next_lines.append(ln)
             next_lines.extend(inst_lines)
             cur_lines = next_lines
-            cur_goal = _sub_sym(tmp_goal)
+            cur_goal = _sub_sym_full(tmp_goal)
 
     return cur_lines, cur_goal
 
@@ -1099,45 +1406,241 @@ def _apply_divisor_finset_unfolding(
     merged_lines: list[str],
     goal_raw: str,
 ) -> tuple[list[str], str]:
-    """Definitional unfolding for `S : Finset ℕ` with `∀ (n : ℕ), n ∈ S ↔ n ∣ N`:
-    rewrites `∑ k ∈ S, k` -> `div_sum(N)` and `S.card` -> `div_count(N)`."""
-    finset_vars: set[str] = set()
+    """Definitional unfolding for `Finset ℕ | ℤ | ℝ` & `Set ℕ` comprehensions (`WrongAcc == 0`):
+      - `n ∈ S ↔ n ∣ N` -> `div_sum(N)` / `div_count(N)`
+      - `n ∈ S ↔ 2 ≤ n ∧ A ≡ B [MOD n] ∧ C ≡ D [MOD n]` -> `div_sum(gcd) - 1` / `div_count(gcd) - 1`
+      - `x ∈ S ↔ 0 < x ∧ x < M ∧ x.divisors.card = K` (`M <= 2000`) -> Layer-0 `filter_sum`
+      - `n ∈ S ↔ √↑n < B ∧ A < √↑n` / `0 < x ∧ x^2 + b*x + c < d` -> Layer-0 `filter_sum`
+      - `Finset ℤ`: `|x + b| < C` / `|x - b| ≤ C` / `|x| < k * π` -> Layer-0 `filter_sum`
+      - `Finset ℝ`: `|a*x + b| = c` or `(a*x + b)^2 = c` (`c > 0, a != 0`) -> exact sum `-2*b/a`
+      - `Set ℕ`: `n ∈ S ↔ 0 < n ∧ a*n % m = r`, `IsLeast S u`, `IsLeast (S \\ {u}) v` -> Layer-0 certified `u0, v0`
+    """
+    finset_types: dict[str, str] = {}  # var -> "nat" | "int" | "real" | "set_nat"
     for ln in merged_lines:
         if ":" in ln:
             lhs, rhs = (p.strip() for p in ln.split(":", 1))
-            if rhs == "Finset ℕ":
+            ty = (
+                "nat" if rhs == "Finset ℕ" else
+                "int" if rhs == "Finset ℤ" else
+                "real" if rhs == "Finset ℝ" else
+                "set_nat" if rhs == "Set ℕ" else None
+            )
+            if ty:
                 for v in lhs.split():
                     if v.isidentifier():
-                        finset_vars.add(v)
-    if not finset_vars:
+                        finset_types[v] = ty
+    if not finset_types:
         return merged_lines, goal_raw
-    div_target: dict[str, str] = {}
+
+    card_repl: dict[str, str] = {}
+    sum_repl: dict[str, str] = {}
     drop_idxs: set[int] = set()
+    extra_lines: list[str] = []
+    extra_goal_certs: list[str] = []
+
+    # Track `Set ℕ` modular definitions for `IsLeast S u` / `IsLeast (S \ {u}) v`
+    mod_set_defs: dict[str, tuple[int, int, int, int]] = {}  # sname -> (line_idx, a, m, r)
+
     for idx, ln in enumerate(merged_lines):
         if ":" not in ln:
             continue
         _, rhs = (p.strip() for p in ln.split(":", 1))
-        m = re.match(
-            r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*ℕ\s*\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*([A-Za-z_][A-Za-z0-9_]*)\s*↔\s*([A-Za-z_][A-Za-z0-9_]*)\s*∣\s*(\d+)$",
+        m_iff = re.match(
+            r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:ℕ|Nat|ℤ|Int|ℝ|Real)\s*\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*([A-Za-z_][A-Za-z0-9_]*)\s*↔\s*(.+)$",
             rhs,
         )
-        if m:
-            v = m.group(1) or m.group(2)
-            v1, sname, v2, n_s = m.group(3), m.group(4), m.group(5), m.group(6)
-            if v == v1 == v2 and sname in finset_vars:
-                div_target[sname] = n_s
+        if not m_iff:
+            continue
+        v = m_iff.group(1) or m_iff.group(2)
+        v1, sname, pred_raw = m_iff.group(3), m_iff.group(4), m_iff.group(5).strip()
+        if v != v1 or sname not in finset_types:
+            continue
+        sty = finset_types[sname]
+        v_esc = re.escape(v)
+
+        if sty == "nat":
+            # 1. Exact divisor set `n ∣ N`
+            m_div = re.fullmatch(rf"{v_esc}\s*∣\s*(\d+)", pred_raw)
+            if m_div:
+                n_s = m_div.group(1)
+                sum_repl[sname] = f"div_sum({n_s})"
+                card_repl[sname] = f"div_count({n_s})"
                 drop_idxs.add(idx)
-    if not div_target:
+                continue
+            # 2. Simultaneous congruences `2 ≤ n ∧ A ≡ B [MOD n] ∧ C ≡ D [MOD n]`
+            m_cmod = re.fullmatch(
+                rf"2\s*≤\s*{v_esc}\s*∧\s*(\d+)\s*≡\s*(\d+)\s*\[MOD\s+{v_esc}\]\s*∧\s*(\d+)\s*≡\s*(\d+)\s*\[MOD\s+{v_esc}\]",
+                pred_raw,
+            )
+            if m_cmod:
+                a1, b1, a2, b2 = (int(m_cmod.group(k)) for k in range(1, 5))
+                d1, d2 = abs(a1 - b1), abs(a2 - b2)
+                g = math.gcd(d1, d2)
+                if g >= 2:
+                    sum_repl[sname] = f"(div_sum({g}) - 1)"
+                    card_repl[sname] = f"(div_count({g}) - 1)"
+                    drop_idxs.add(idx)
+                    continue
+            # 3. Bounded divisor-count filter `0 < x ∧ x < M ∧ x.divisors.card = K`
+            m_dc = re.fullmatch(
+                rf"0\s*<\s*{v_esc}\s*∧\s*{v_esc}\s*<\s*(\d+)\s*∧\s*{v_esc}\.divisors\.card\s*=\s*(\d+)",
+                pred_raw,
+            )
+            if m_dc:
+                m_hi, k_dc = int(m_dc.group(1)), int(m_dc.group(2))
+                if 2 <= m_hi <= 2000 and 1 <= k_dc <= 100:
+                    card_repl[sname] = f"filter_sum({v}, 1, {m_hi - 1}, div_count({v}) == {k_dc}, 1)"
+                    drop_idxs.add(idx)
+                    continue
+            # 4. Bounded sqrt interval `√↑n < B ∧ A < √↑n` or `A < √↑n ∧ √↑n < B`
+            m_sq1 = re.fullmatch(rf"√↑?{v_esc}\s*<\s*([^∧]+?)\s*∧\s*([^∧]+?)\s*<\s*√↑?{v_esc}", pred_raw)
+            m_sq2 = re.fullmatch(rf"([^∧]+?)\s*<\s*√↑?{v_esc}\s*∧\s*√↑?{v_esc}\s*<\s*([^∧]+?)", pred_raw)
+            if m_sq1 or m_sq2:
+                a_f = _parse_const_fraction(m_sq1.group(2) if m_sq1 else m_sq2.group(1))
+                b_f = _parse_const_fraction(m_sq1.group(1) if m_sq1 else m_sq2.group(2))
+                if a_f is not None and b_f is not None and 0 <= a_f < b_f <= 100:
+                    a2, b2 = a_f * a_f, b_f * b_f
+                    hi_n = int(b2) + 2
+                    card_repl[sname] = (
+                        f"filter_sum({v}, 0, {hi_n}, "
+                        f"({a2.denominator} * {v} > {a2.numerator}) && ({b2.denominator} * {v} < {b2.numerator}), 1)"
+                    )
+                    drop_idxs.add(idx)
+                    continue
+            # 5. Positive quadratic upper bound `0 < x ∧ x ^ 2 + b * x + c < d`
+            m_qd = re.fullmatch(
+                rf"0\s*<\s*{v_esc}\s*∧\s*{v_esc}\s*\^\s*2\s*\+\s*(\d+)\s*\*\s*{v_esc}\s*\+\s*(\d+)\s*<\s*(\d+)",
+                pred_raw,
+            )
+            if m_qd:
+                b_q, c_q, d_q = int(m_qd.group(1)), int(m_qd.group(2)), int(m_qd.group(3))
+                if 1 <= d_q <= 10000:
+                    hi_q = math.isqrt(max(1, d_q)) + 2
+                    if hi_q * hi_q + b_q * hi_q + c_q >= d_q:
+                        card_repl[sname] = f"filter_sum({v}, 1, {hi_q}, ({v} ^ 2 + {b_q} * {v} + {c_q}) < {d_q}, 1)"
+                        drop_idxs.add(idx)
+                        continue
+
+        elif sty == "int":
+            # 6. `Finset ℤ`: `↑|x| < k * π` (certified rational π bracket: 3.14159 < π < 3.14160)
+            m_pi = re.fullmatch(rf"↑?\|\s*{v_esc}\s*\|\s*<\s*(\d+)\s*\*\s*π", pred_raw)
+            if m_pi:
+                k_pi = int(m_pi.group(1))
+                if 1 <= k_pi <= 50:
+                    lo_b = (k_pi * 314159) // 100000
+                    if lo_b * 100000 < k_pi * 314159 and (lo_b + 1) * 100000 > k_pi * 314160:
+                        card_repl[sname] = f"filter_sum({v}, {-lo_b}, {lo_b}, 1 == 1, 1)"
+                        drop_idxs.add(idx)
+                        continue
+            # 7. `Finset ℤ`: `|x ± b| < C` or `|x ± b| ≤ C` (possibly wrapped in `(...)` from fn unfolding)
+            pred_clean = pred_raw
+            while pred_clean.startswith("(") and pred_clean.endswith(")") and pred_clean.count("(") == pred_clean.count(")"):
+                pred_clean = pred_clean[1:-1].strip()
+            m_iabs = re.fullmatch(
+                rf"\(?\s*\|\s*\(?{v_esc}\)?\s*([+-])\s*(\d+)\s*\|\s*\)?\s*(<|≤)\s*(.+)",
+                pred_clean,
+            )
+            if m_iabs:
+                sgn, b_i, op_i, c_raw = m_iabs.group(1), int(m_iabs.group(2)), m_iabs.group(3), m_iabs.group(4).strip()
+                c_f = _parse_const_fraction(c_raw)
+                if c_f is not None and 0 <= c_f <= 500:
+                    shift = -b_i if sgn == "+" else b_i
+                    rad = int(c_f) + 2
+                    lo_i, hi_i = shift - rad, shift + rad
+                    op_asc = "<" if op_i == "<" else "<="
+                    c_asc = _format_fraction_ascii(c_f)
+                    card_repl[sname] = f"filter_sum({v}, {lo_i}, {hi_i}, abs({v} {sgn} {b_i}) {op_asc} ({c_asc}), 1)"
+                    drop_idxs.add(idx)
+                    continue
+
+        elif sty == "real":
+            # 8. `Finset ℝ`: `|a*x + b| = c` / `|b - a*x| = c` / `(a*x + b)^2 = c` (`c > 0, a != 0`) -> exact 2-root sum `-2*b/a`
+            m_rabs = re.fullmatch(rf"\|\s*([^|]+?)\s*\|\s*=\s*(.+)", pred_raw)
+            m_rsq = re.fullmatch(rf"\(\s*([^()]+?)\s*\)\s*\^\s*2\s*=\s*(.+)", pred_raw)
+            if m_rabs or m_rsq:
+                inner_r = (m_rabs.group(1) if m_rabs else m_rsq.group(1)).strip()
+                c_f = _parse_const_fraction(m_rabs.group(2) if m_rabs else m_rsq.group(2))
+                if c_f is not None and c_f > 0:
+                    m_l1 = re.fullmatch(rf"(?:(-?\d+(?:\s*/\s*\d+)?)\s*\*\s*)?{v_esc}\s*([+-])\s*(\d+(?:\s*/\s*\d+)?)", inner_r)
+                    m_l2 = re.fullmatch(rf"(-?\d+(?:\s*/\s*\d+)?)\s*([+-])\s*(?:(\d+(?:\s*/\s*\d+)?)\s*\*\s*)?{v_esc}", inner_r)
+                    a_f = b_f = None
+                    if m_l1:
+                        a_f = _parse_const_fraction(m_l1.group(1) or "1")
+                        bm = _parse_const_fraction(m_l1.group(3))
+                        b_f = (bm if m_l1.group(2) == "+" else -bm) if bm is not None else None
+                    elif m_l2:
+                        b_f = _parse_const_fraction(m_l2.group(1))
+                        am = _parse_const_fraction(m_l2.group(3) or "1")
+                        a_f = (am if m_l2.group(2) == "+" else -am) if am is not None else None
+                    if a_f is not None and a_f != 0 and b_f is not None:
+                        root_sum = (-2 * b_f) / a_f
+                        sum_repl[sname] = f"({_format_fraction_ascii(root_sum)})"
+                        drop_idxs.add(idx)
+                        continue
+
+        elif sty == "set_nat":
+            # 9. `Set ℕ` modular set: `0 < n ∧ A * n % M = R`
+            m_mset = re.fullmatch(
+                rf"0\s*<\s*{v_esc}\s*∧\s*(\d+)\s*\*\s*{v_esc}\s*%\s*(\d+)\s*=\s*(\d+)",
+                pred_raw,
+            )
+            if m_mset:
+                a_m, mod_m, rem_m = int(m_mset.group(1)), int(m_mset.group(2)), int(m_mset.group(3))
+                if 1 <= mod_m <= 200 and 0 <= rem_m < mod_m:
+                    mod_set_defs[sname] = (idx, a_m, mod_m, rem_m)
+
+    # Check `IsLeast S u` and `IsLeast (S \ {u}) v` against `mod_set_defs`
+    if mod_set_defs:
+        least1: dict[str, tuple[int, str]] = {}  # sname -> (line_idx, u_var)
+        least2: dict[tuple[str, str], tuple[int, str]] = {}  # (sname, u_var) -> (line_idx, v_var)
+        for idx, ln in enumerate(merged_lines):
+            if ":" not in ln:
+                continue
+            _, rhs = (p.strip() for p in ln.split(":", 1))
+            m1 = re.fullmatch(r"IsLeast\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)", rhs)
+            if m1 and m1.group(1) in mod_set_defs:
+                least1[m1.group(1)] = (idx, m1.group(2))
+            m2 = re.fullmatch(r"IsLeast\s*\(\s*([A-Za-z_]\w*)\s*\\\s*\{\s*([A-Za-z_]\w*)\s*\}\s*\)\s+([A-Za-z_]\w*)", rhs)
+            if m2 and m2.group(1) in mod_set_defs:
+                least2[(m2.group(1), m2.group(2))] = (idx, m2.group(3))
+        for sname, (def_idx, a_m, mod_m, rem_m) in mod_set_defs.items():
+            if sname not in least1:
+                continue
+            l1_idx, u_var = least1[sname]
+            sols = [k for k in range(1, 2 * mod_m + 2) if (a_m * k) % mod_m == rem_m]
+            if not sols:
+                continue
+            u0 = sols[0]
+            if (sname, u_var) in least2 and len(sols) >= 2:
+                l2_idx, v_var = least2[(sname, u_var)]
+                v0 = sols[1]
+                drop_idxs.update({def_idx, l1_idx, l2_idx})
+                extra_lines.append(f"h_mleast_u_{sname} : {u_var} = {u0}")
+                extra_lines.append(f"h_mleast_v_{sname} : {v_var} = {v0}")
+                cert_parts = [f"0 < {u0}", f"({a_m} * {u0}) % {mod_m} = {rem_m}"]
+                if u0 > 1:
+                    cert_parts.append(f"filter_sum(__k, 1, {u0 - 1}, ({a_m} * __k) % {mod_m} = {rem_m}, 1) = 0")
+                cert_parts.extend([f"{u0} < {v0}", f"({a_m} * {v0}) % {mod_m} = {rem_m}"])
+                if v0 > u0 + 1:
+                    cert_parts.append(f"filter_sum(__k, {u0 + 1}, {v0 - 1}, ({a_m} * __k) % {mod_m} = {rem_m}, 1) = 0")
+                extra_goal_certs.extend(cert_parts)
+
+    if not card_repl and not sum_repl and not extra_lines:
         return merged_lines, goal_raw
+
     cur_goal = goal_raw
-    for sname, n_s in div_target.items():
+    for sname, repl in sum_repl.items():
         cur_goal = re.sub(
             rf"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*{re.escape(sname)}\s*,\s*\1\b",
-            f"div_sum({n_s})",
+            repl,
             cur_goal,
         )
-        cur_goal = re.sub(rf"\b{re.escape(sname)}\.card\b", f"div_count({n_s})", cur_goal)
+    for sname, repl in card_repl.items():
+        cur_goal = re.sub(rf"\b{re.escape(sname)}\.card\b", repl, cur_goal)
+    if extra_goal_certs:
+        cur_goal = f"({cur_goal}) ∧ " + " ∧ ".join(extra_goal_certs)
     kept = [ln for idx, ln in enumerate(merged_lines) if idx not in drop_idxs]
+    kept.extend(extra_lines)
     return kept, cur_goal
 
 
@@ -1914,6 +2417,7 @@ def parse_goal_state_to_batch_item(
     merged_lines = [re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", ln) for ln in merged_lines]
     goal_raw_joined = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", " ".join(goal_raw.splitlines()))
     merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, goal_raw_joined)
+    merged_lines, goal_unfolded = _apply_universal_poly_instantiation(merged_lines, goal_unfolded)
     merged_lines, goal_unfolded = _apply_divisor_finset_unfolding(merged_lines, goal_unfolded)
     merged_lines, goal_unfolded = _apply_sequence_lowering(merged_lines, goal_unfolded)
 
@@ -2324,7 +2828,26 @@ def self_test() -> int:
         ("mod_disj_sq4", "a : ℤ\n⊢ a ^ 2 % 4 = 0 ∨ a ^ 2 % 4 = 1"),
         ("two_dvd_4expn", "n : ℕ\nh₀ : n ≠ 0\n⊢ 2 ∣ 4 ^ n"),
         ("exp_alg59", "b : ℝ\nh₀ : 4 ^ b + 2 ^ 3 = 12\n⊢ b = 1"),
+        ("nested_guarded_270", "f : ℝ → ℝ\nh₀ : ∀ (x : ℝ), x ≠ -2 → f x = 1 / (x + 2)\n⊢ f (f 1) = 3 / 7"),
+        ("two_arg_flat_15", "s : ℕ → ℕ → ℕ\nh₀ : ∀ (a b : ℕ), 0 < a ∧ 0 < b → s a b = a ^ b + b ^ a\n⊢ 1 + s 2 6 = 101"),
+        ("two_arg_curried_139", "s : ℝ → ℝ → ℝ\nh₀ : ∀ (x : ℝ), x ≠ 0 → ∀ (y : ℝ), y ≠ 0 → s x y = (1 / y - 1 / x) / (x - y)\n⊢ s 3 11 = 1 / 33"),
+        ("equiv_inv_hyp_422", "x : ℝ\nσ : ℝ ≃ ℝ\nh₀ : ∀ (x : ℝ), σ.toFun x = 5 * x - 12\nh₁ : σ.toFun (x + 1) = σ.invFun x\n⊢ x = 47 / 24"),
+        ("univ_poly_tuple_13", "a b : ℝ\nh₀ : ∀ (x : ℝ), x - 3 ≠ 0 ∧ x - 5 ≠ 0 → 4 * x / (x ^ 2 - 8 * x + 15) = a / (x - 3) + b / (x - 5)\n⊢ (a, b) = (-6, 10)"),
+        ("univ_poly_comp_p9", "a b c : ℝ\nf : ℝ → ℝ\nh₀ : ∀ (x : ℝ), f (x + 3) = 3 * x ^ 2 + 7 * x + 4\nh₁ : ∀ (x : ℝ), f x = a * x ^ 2 + b * x + c\n⊢ a + b + c = 2"),
+        ("finset_int_abs_185", "s : Finset ℤ\nf : ℤ → ℤ\nh₀ : ∀ (x : ℤ), f x = |x + 4|\nh₁ : ∀ (x : ℤ), x ∈ s ↔ f x < 9\n⊢ s.card = 17"),
+        ("finset_int_pi_p1", "S : Finset ℤ\nh₀ : ∀ (x : ℤ), x ∈ S ↔ ↑|x| < 3 * π\n⊢ S.card = 19"),
+        ("finset_real_abs_196", "S : Finset ℝ\nh₀ : ∀ (x : ℝ), x ∈ S ↔ |2 - x| = 3\n⊢ ∑ k ∈ S, k = 4"),
+        ("finset_mod_div_303", "S : Finset ℕ\nh₀ : ∀ (n : ℕ), n ∈ S ↔ 2 ≤ n ∧ 171 ≡ 80 [MOD n] ∧ 468 ≡ 13 [MOD n]\n⊢ ∑ k ∈ S, k = 111"),
+        ("set_mod_isleast_13", "u v : ℕ\nS : Set ℕ\nh₀ : ∀ (n : ℕ), n ∈ S ↔ 0 < n ∧ 14 * n % 100 = 46\nh₁ : IsLeast S u\nh₂ : IsLeast (S \\ {u}) v\n⊢ (↑u + ↑v) / 2 = 64"),
+        ("seq_fib_nonconsec_p7", "s : ℕ → ℝ\nh₀ : ∀ (n : ℕ), s (n + 2) = s (n + 1) + s n\nh₁ : s 9 = 110\nh₂ : s 7 = 42\n⊢ s 4 = 10"),
+        ("seq_arith_prog_2009p7", "x : ℝ\nn : ℕ\na : ℕ → ℝ\nh₁ : ∀ (m : ℕ), a (m + 1) - a m = a (m + 2) - a (m + 1)\nh₂ : a 1 = 2 * x - 3\nh₃ : a 2 = 5 * x - 11\nh₄ : a 3 = 3 * x + 1\nh₅ : a n = 2009\n⊢ n = 502"),
     ]
+    # Adversarial soundness negative checks for Wave 5A/5B (`WrongAcc == 0`)
+    assert parse_goal_state_to_batch_item("bad_guarded_neg2", "f : ℝ → ℝ\nh₀ : ∀ (x : ℝ), x ≠ -2 → f x = 1 / (x + 2)\n⊢ f (-2) = 0", "minif2f_self_test") is None
+    assert parse_goal_state_to_batch_item("bad_equiv_trailing", "σ : ℝ ≃ ℝ\nh₀ : ∀ (x : ℝ), σ.toFun x = 2 * x + 1\n⊢ σ.invFun 3 + 1 = 5", "minif2f_self_test") is None
+    assert parse_goal_state_to_batch_item("bad_real_abs_neg_rhs", "S : Finset ℝ\nh₀ : ∀ (x : ℝ), x ∈ S ↔ |2 - x| = -3\n⊢ ∑ k ∈ S, k = 4", "minif2f_self_test") is None
+    _bad_univ = parse_goal_state_to_batch_item("bad_univ_zero_denom", "a : ℝ\nh₀ : ∀ (x : ℝ), 1 / (x - x) = a\n⊢ a = 1", "minif2f_self_test")
+    assert _bad_univ is None or _bad_univ["hypotheses"] == [], _bad_univ
     # Soundness negative checks (`WrongAcc == 0` — false statements must reject or fail-close!)
     assert parse_goal_state_to_batch_item("bad_abs_strictness", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Icc (-7) (-2)", "minif2f_self_test") is None
     assert parse_goal_state_to_batch_item("bad_is_least_559", "⊢ IsLeast {x | 0 < x ∧ x % 3 = 2 ∧ ∃ y, y % 5 = 4 ∧ x % 10 = y % 10} 44", "minif2f_self_test") is None
