@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 ET_TZ = ZoneInfo("America/New_York")
+DEFAULT_GLN_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_math_gln.sqlite")
 
 DEFAULT_ENDPOINTS = (
     ("http://127.0.0.1:18307/v1/chat/completions", "cereworld-35b"),
@@ -190,6 +192,40 @@ CANDIDATE_BINS = (
 )
 
 _SAFE_LEMMA_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠]+$")
+
+
+def _retrieve_gln_tkg_hints(
+    query_text: str, db_path: Path | None = None, limit: int = 3
+) -> list[str]:
+    """Retrieve relevant GLN tactic recipes / anti-vacuity guards from the TKG (fail-open)."""
+    p = db_path if db_path is not None else DEFAULT_GLN_TKG_DB
+    if not p.is_file() or not query_text or not query_text.strip():
+        return []
+    tokens = list(dict.fromkeys(re.findall(r"[A-Za-z0-9_]{3,}", query_text)))[:8]
+    if not tokens:
+        return []
+    fts_q = " OR ".join(f'"{tok}"' for tok in tokens)
+    hints: list[str] = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        cur = conn.execute(
+            "SELECT k.subject, k.predicate, k.object FROM claims_fts f "
+            "JOIN knowledge_assets k ON k.rowid = f.rowid "
+            "WHERE claims_fts MATCH ? ORDER BY bm25(claims_fts) LIMIT ?",
+            (fts_q, max(1, int(limit))),
+        )
+        for r in cur:
+            hints.append(f"{r[0]} | {r[1]}: {r[2]}"[:220])
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return hints
 
 
 def find_axon_proof_bin() -> Path:
@@ -442,6 +478,7 @@ def query_local_llm_for_cut_lemmas(
     timeout_s: float = 12.0,
     reflexion_feedback: str | None = None,
     endpoint_offset: int = 0,
+    gln_tkg_db: Path | None = None,
     accumulated_cuts: list[str] | None = None,
     adapter_arm: str = "base",
     discoveries_path: Path | None = None,
@@ -472,6 +509,13 @@ def query_local_llm_for_cut_lemmas(
     amdb_hints = _retrieve_amdb_hints(item, discoveries_path)
     if amdb_hints:
         user_payload["relevant_amdb_lemmas"] = amdb_hints
+    q_txt = (
+        f"{domain} {item.get('name', '')} {item.get('goal', '')} "
+        f"{' '.join(str(h) for h in (item.get('hypotheses') or []))}"
+    )
+    gln_hints = _retrieve_gln_tkg_hints(q_txt, db_path=gln_tkg_db, limit=3)
+    if gln_hints:
+        user_payload["gln_tkg_recipes"] = gln_hints
     user_msg = json.dumps(user_payload)
 
     # Rotate across dual GPU1 lanes (:18307, :18308) then GPU0 (:18309) for balanced throughput;
@@ -1443,6 +1487,18 @@ def run_neural_symbolic_pass(
 
 
 def self_test() -> int:
+    with tempfile.TemporaryDirectory() as _td:
+        _db = Path(_td) / "tkg.sqlite"
+        _c = sqlite3.connect(_db)
+        _c.execute("CREATE TABLE knowledge_assets(rowid INTEGER PRIMARY KEY, subject TEXT, predicate TEXT, object TEXT, search_text TEXT)")
+        _c.execute("CREATE VIRTUAL TABLE claims_fts USING fts5(subject, predicate, object, search_text, content='knowledge_assets', content_rowid='rowid')")
+        _c.execute("INSERT INTO knowledge_assets(subject, predicate, object, search_text) VALUES ('Cayley_transform', 'preserves', 'orthogonal norm and anti-vacuity guard', 'Cayley_transform preserves orthogonal norm and anti-vacuity guard')")
+        _c.execute("INSERT INTO claims_fts(claims_fts) VALUES('rebuild')")
+        _c.commit()
+        _c.close()
+        assert len(_retrieve_gln_tkg_hints('Cayley orthogonal', db_path=_db)) == 1
+        assert _retrieve_gln_tkg_hints('Cayley', db_path=Path(_td) / 'missing.sqlite') == []
+
     assert not is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "S.card = 6"})
     assert is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "m / a = 3 / 4"})
     assert _is_trivial_or_duplicate_cut("x == x", "x == 1", [])

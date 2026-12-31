@@ -27,6 +27,7 @@ import math
 import os
 import random
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,7 @@ from axon_math_neural_proposer import (  # noqa: E402
 )
 
 ET_TZ = ZoneInfo("America/New_York")
+DEFAULT_GLN_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_math_gln.sqlite")
 SCHEMA = "axon.math_dreamer/1"
 
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
@@ -352,6 +354,40 @@ def _is_one_step_ac_trivial(goal: str, hyps: list[str]) -> bool:
     return False
 
 
+def _retrieve_gln_tkg_hints(
+    query_text: str, db_path: Path | None = None, limit: int = 3
+) -> list[str]:
+    """Retrieve relevant GLN tactic recipes / anti-vacuity guards from the TKG (fail-open)."""
+    p = db_path if db_path is not None else DEFAULT_GLN_TKG_DB
+    if not p.is_file() or not query_text or not query_text.strip():
+        return []
+    tokens = list(dict.fromkeys(re.findall(r"[A-Za-z0-9_]{3,}", query_text)))[:8]
+    if not tokens:
+        return []
+    fts_q = " OR ".join(f'"{tok}"' for tok in tokens)
+    hints: list[str] = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        cur = conn.execute(
+            "SELECT k.subject, k.predicate, k.object FROM claims_fts f "
+            "JOIN knowledge_assets k ON k.rowid = f.rowid "
+            "WHERE claims_fts MATCH ? ORDER BY bm25(claims_fts) LIMIT ?",
+            (fts_q, max(1, int(limit))),
+        )
+        for r in cur:
+            hints.append(f"{r[0]} | {r[1]}: {r[2]}"[:220])
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return hints
+
+
 def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: int) -> tuple[dict[str, Any] | None, str]:
     """Validate and normalize a dreamed conjecture candidate into an `axon-proof prove-batch` item."""
     if not isinstance(raw, dict):
@@ -484,6 +520,7 @@ def dream_conjectures_for_bridge(
     endpoint_offset: int = 0,
     timeout_s: float = 18.0,
     adapter_arm: str = "base",
+    gln_tkg_db: Path | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Phase 2: Ask GPU1/GPU0 LLM to dream 2 novel non-trivial cross-domain conjectures."""
     sys_msg = (
@@ -507,6 +544,13 @@ def dream_conjectures_for_bridge(
         "domain_b": bridge["domain_b"],
         "theorem_b": bridge["theorem_b"],
     }
+    q_txt = (
+        f"{bridge.get('domain_a', '')} {bridge.get('domain_b', '')} "
+        f"{bridge.get('theorem_a', '')} {bridge.get('theorem_b', '')}"
+    )
+    gln_hints = _retrieve_gln_tkg_hints(q_txt, db_path=gln_tkg_db, limit=3)
+    if gln_hints:
+        payload["gln_tkg_recipes"] = gln_hints
     arr, backend = _call_llm_json(
         sys_msg,
         payload,
@@ -1162,6 +1206,17 @@ def run_math_dream_cycle(
 
 
 def self_test() -> int:
+    with tempfile.TemporaryDirectory() as _td:
+        _db = Path(_td) / "tkg.sqlite"
+        _c = sqlite3.connect(_db)
+        _c.execute("CREATE TABLE knowledge_assets(rowid INTEGER PRIMARY KEY, subject TEXT, predicate TEXT, object TEXT, search_text TEXT)")
+        _c.execute("CREATE VIRTUAL TABLE claims_fts USING fts5(subject, predicate, object, search_text, content='knowledge_assets', content_rowid='rowid')")
+        _c.execute("INSERT INTO knowledge_assets(subject, predicate, object, search_text) VALUES ('Cayley_transform', 'preserves', 'orthogonal norm and anti-vacuity guard', 'Cayley_transform preserves orthogonal norm and anti-vacuity guard')")
+        _c.execute("INSERT INTO claims_fts(claims_fts) VALUES('rebuild')")
+        _c.commit()
+        _c.close()
+        assert len(_retrieve_gln_tkg_hints('Cayley orthogonal', db_path=_db)) == 1
+        assert _retrieve_gln_tkg_hints('Cayley', db_path=Path(_td) / 'missing.sqlite') == []
     # Verify chained-inequality auto-splitting and 6-variable acceptance
     br_stub = {"bridge_id": "b0", "domain_a": "gen_models", "domain_b": "compression"}
     c_chain, r_chain = sanitize_dream_candidate(
