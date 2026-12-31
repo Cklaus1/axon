@@ -296,7 +296,7 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
         ok_path, norm_or_reason = _is_allowed_path(SENTINELS_TARGET_FILE, Path(repo_dir), require_exists=True)
         if not ok_path:
             return False, norm_or_reason, {}
-        return True, "ok", {
+        spec_ps = {
             "fingerprint": work_order_fingerprint(row),
             "kind": "proactive_sentinel",
             "engine": str(row.get("engine") or "unknown"),
@@ -311,6 +311,10 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
             "groundedness": float(g),
             "ts": float(row.get("ts") or 0.0),
         }
+        ok_contra, contra_reason = check_work_order_contradiction(spec_ps)
+        if not ok_contra:
+            return (False, f"invariant_contradiction:{contra_reason}", {})
+        return True, "ok", spec_ps
     opt = row.get("option")
     if not isinstance(opt, dict):
         return False, "missing_option", {}
@@ -337,10 +341,50 @@ def validate_work_order(row: dict[str, Any], *, repo_dir: Path = DEFAULT_REPO_DI
         "groundedness": float(g),
         "ts": float(row.get("ts") or 0.0),
     }
+    ok_contra, contra_reason = check_work_order_contradiction(spec)
+    if not ok_contra:
+        return (False, f"invariant_contradiction:{contra_reason}", {})
     return True, "ok", spec
 
 
-_TERMINAL_STATUSES = ("committed", "applied_verified", "shadow_verified", "rejected", "disallowed_diff_path")
+_TERMINAL_STATUSES = ("committed", "applied_verified", "shadow_verified", "rejected", "disallowed_diff_path", "rejected_invariant_contradiction", "skipped_already_solved")
+
+
+def _normalize_title_key(title: str) -> str:
+    import re as _re
+    return _re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()[:60]
+
+
+def check_work_order_contradiction(row_or_spec: dict[str, Any]) -> tuple[bool, str]:
+    parts: list[str] = []
+    for k in ("title", "strength", "target_file"):
+        v = row_or_spec.get(k)
+        if isinstance(v, str):
+            parts.append(v)
+        opt = row_or_spec.get("option")
+        if isinstance(opt, dict) and isinstance(opt.get(k), str):
+            parts.append(opt[k])  # type: ignore[arg-type]
+    hay = " ".join(parts).lower()
+    if "cadence_multiplier" in hay and any(p in hay for p in ("highest cadence_multiplier", "invert cadence", "higher cadence_multiplier to highest", "increase cadence_multiplier to boost")):
+        return (False, "inverted_cadence_multiplier_semantics")
+    if any(p in hay for p in ("stop cere-t4", "disable cere-t4", "modify trainbench_baseline", "overwrite axon_tools_perf_baseline")):
+        return (False, "host_safety_invariant_violation")
+    return (True, "ok")
+
+
+def _committed_title_keys(receipts_path: Path) -> set[str]:
+    keys: set[str] = set()
+    for r in _read_jsonl(Path(receipts_path)):
+        if str(r.get("status") or "") in ("committed", "applied_verified"):
+            title = str(r.get("title") or "")
+            if title.startswith("coalesced(") and "):" in title:
+                body = title.split("):", 1)[1].strip()
+                for sub in body.split(" + "):
+                    if k := _normalize_title_key(sub):
+                        keys.add(k)
+            elif k := _normalize_title_key(title):
+                keys.add(k)
+    return keys
 
 
 def _seen_fingerprints(receipts_path: Path, *, max_failures: int = 2) -> set[str]:
@@ -421,6 +465,7 @@ def select_pending_work_orders(
         return []
     min_rank = SEVERITY_ORDER.get(str(min_severity or "LOW").upper(), 1)
     done = _seen_fingerprints(Path(receipts_path))
+    committed_keys = _committed_title_keys(Path(receipts_path))
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for row in reversed(_read_jsonl(Path(queue_path))):
@@ -429,6 +474,9 @@ def select_pending_work_orders(
             continue
         ok, _reason, spec = validate_work_order(row, repo_dir=Path(repo_dir))
         if not ok:
+            continue
+        tk = _normalize_title_key(str(spec.get("title") or ""))
+        if tk and tk in committed_keys:
             continue
         if SEVERITY_ORDER.get(spec.get("severity", "MEDIUM"), 2) < min_rank:
             continue
