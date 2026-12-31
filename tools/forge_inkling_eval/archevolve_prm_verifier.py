@@ -733,15 +733,19 @@ def train_and_evaluate(
     model.log_temp.requires_grad_(False)
     model.platt_bias.requires_grad_(False)
     backbone_params = [p for n, p in model.named_parameters() if n not in ("log_temp", "platt_bias")]
-    opt = torch.optim.AdamW(backbone_params, lr=2e-3, weight_decay=5e-2)
+    opt = torch.optim.AdamW(backbone_params, lr=2e-3, weight_decay=1e-1)
     best_cal_nll = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
+    no_improve = 0
+    patience = 12
+    rec_w = torch.linspace(0.25, 1.0, steps=max(1, len(y_tr)), dtype=y_tr.dtype).pow(2)
+    rec_w = rec_w / rec_w.mean().clamp_min(1e-6)
     for _ in range(epochs):
         model.train()
         opt.zero_grad()
-        x_in = F.dropout(x_tr, p=0.15, training=True)
+        x_in = F.dropout(x_tr, p=0.25, training=True)
         logits = model(x_in)[:, -1]
-        loss = F.binary_cross_entropy_with_logits(logits, y_tr)
+        loss = (F.binary_cross_entropy_with_logits(logits, y_tr, reduction="none") * rec_w[:len(logits)]).mean()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(backbone_params, 1.0)
         opt.step()
@@ -752,6 +756,11 @@ def train_and_evaluate(
             if math.isfinite(cal_nll) and cal_nll < best_cal_nll:
                 best_cal_nll = cal_nll
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                no_improve = 0
+            else:
+                no_improve += 1
+                if no_improve >= patience:
+                    break
     if best_state is not None:
         model.load_state_dict(best_state)
 

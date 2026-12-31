@@ -114,10 +114,22 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
         active_domains = len(domains)
 
     # stage3 coverage (deduplicated per domain)
+    def _is_stage3(rec: dict) -> bool:
+        if rec.get('stage3') is True:
+            return True
+        if str(rec.get('stage') or '').lower() in ('stage3', 'stage_3', '3'):
+            return True
+        if rec.get('stage3_covered') is True:
+            return True
+        sr = rec.get('stage_reached')
+        if isinstance(sr, (int, float)) and not isinstance(sr, bool) and int(sr) >= 3:
+            return True
+        return False
+
     _stage3_domains: set[str] = set()
     for _k, v in domains.items():
         if isinstance(v, dict):
-            if v.get('stage3') is True or str(v.get('stage') or '').lower() in ('stage3', 'stage_3', '3') or v.get('stage3_covered') is True:
+            if _is_stage3(v):
                 _stage3_domains.add(str(_k))
         elif v is True:
             _stage3_domains.add(str(_k))
@@ -132,11 +144,7 @@ def audit_archevolve_health(archive_data: dict, priors_data: dict | None, synth_
             elif isinstance(_v, dict) and _v.get('domain'):
                 _recs.append(_v)
     for _r in _recs:
-        if isinstance(_r, dict) and _r.get('domain') and (
-            _r.get('stage3') is True
-            or str(_r.get('stage') or '').lower() in ('stage3', 'stage_3', '3')
-            or _r.get('stage3_covered') is True
-        ):
+        if isinstance(_r, dict) and _r.get('domain') and _is_stage3(_r):
             _stage3_domains.add(str(_r['domain']))
     stage3 = len(_stage3_domains)
     # Also accept top-level explicit counts if present.
@@ -590,6 +598,11 @@ def _self_test() -> dict[str, Any]:
         )
         assert out['wrong_acc'] == 0 and out['layer_b_queued_count'] == 4 and len(out['layer_b_results']) == 4
         assert all(x['merged'] for x in out['layer_b_results'])
+        _me = audit_archevolve_health(
+            {"map_elites": {"elites": [{"domain": "llm", "stage_reached": 3}, {"domain": "world", "stage_reached": 1}]}},
+            None, [],
+        )
+        assert _me["metrics"]["stage3_domains_covered"] == 1
     return {'ok': True, 'schema': f'{SCHEMA}.selftest', 'wrong_acc': 0}
 
 
