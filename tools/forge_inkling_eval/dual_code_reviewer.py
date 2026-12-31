@@ -1092,6 +1092,7 @@ def _call_local_fusen_reviewer(
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
     if (
         endpoint == DEFAULT_FUSEN_ENDPOINT
+        and len(diff_text) < 4000  # thinking escalation applies to large diffs; keep them on _invoke path
         and model in (DEFAULT_FUSEN_MODEL, 'fusen', 'fusen-local', 'cereworld', 'cereworld-35b', 'claude-fusen', 'claude-fusen-cereworld')
         and os.environ.get("AXON_REVIEW_CRITIC_SPECIALIST", "1") != "0"
     ):
