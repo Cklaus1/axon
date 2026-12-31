@@ -940,6 +940,37 @@ def run_cogevolve(
     metacog_kernel = compile_metacog_control_kernel(artifact_dir, jit_res)
     auto_deopt_stress = verify_trace_jit_auto_deopt_gate(artifact_dir)
     tourney = run_heldout_cognitive_tournament(raw_entries, evolved_entries, seed=seed)
+    # Dynamic benchmark mutation: break permanent plateau when solve rate is flat
+    # (flat_streak persists across invocations via artifact_dir so the streak accumulates)
+    frontier_state_path = Path(artifact_dir) / "cogevolve_frontier_state.json"
+    flat_streak = 0
+    if frontier_state_path.is_file():
+        try:
+            _prev_state = json.loads(frontier_state_path.read_text(encoding="utf-8"))
+            if isinstance(_prev_state.get("flat_streak"), int) and not isinstance(_prev_state.get("flat_streak"), bool) and _prev_state["flat_streak"] >= 0:
+                flat_streak = int(_prev_state["flat_streak"])
+        except (json.JSONDecodeError, OSError):
+            flat_streak = 0
+    frontier_mutation_applied = False
+    if tourney["solve_rate_gain"] <= 0:
+        flat_streak += 1
+        if flat_streak >= 10:
+            cases_mut = harden_benchmark(list(HELDOUT_COGNITIVE_CASES), seed=seed ^ 0x42)
+            base_hits_m = 0
+            evol_hits_m = 0
+            for c in cases_mut:
+                exp_m = int(c["expected_action"])
+                if _baseline_route(c, raw_entries) == exp_m:
+                    base_hits_m += 1
+                if _evolved_route(c) == exp_m:
+                    evol_hits_m += 1
+            n_m = max(1, len(cases_mut))
+            tourney = {**tourney, "baseline_solve_rate": round(base_hits_m / n_m, 4), "heldout_solve_rate": round(evol_hits_m / n_m, 4), "heldout_cases": n_m, "solve_rate_gain": round((evol_hits_m - base_hits_m) / n_m, 4)}
+            frontier_mutation_applied = True
+            flat_streak = 0
+    else:
+        flat_streak = 0
+    _atomic_write_json(frontier_state_path, {"frontier_mutation_applied": bool(frontier_mutation_applied), "flat_streak": int(flat_streak)})
     # Option C: multi-hop DAG frontier bench + router SFT/DPO export
     multihop_res = run_multihop_dag_frontier_bench({int(k): int(v) for k, v in unknown_err_split.get("typed_map", {}).items()})
     if sft_path is None:
@@ -988,7 +1019,7 @@ def run_cogevolve(
         "wrong_acc": wrong_acc,
         "cuda_allocated_bytes": 0,
         "elapsed_s": round(time.perf_counter() - t0, 4),
-        "frontier_mutation_applied": True,
+        "frontier_mutation_applied": frontier_mutation_applied,
         "input_catalog_entries": smelt["input_count"],
         "evolved_catalog_entries": smelt["evolved_count"],
         "smelted_count": smelt["smelted_count"],
@@ -1110,6 +1141,22 @@ def run_self_test() -> dict[str, Any]:
         )
         assert rep["ok"] and rep["wrong_acc"] == 0, rep
         assert rep["smelted_count"] == 1 and rep["pruned_count"] == 1, rep
+        # Dynamic benchmark mutation: verify flat_streak persists across invocations and hits threshold
+        _state_path = tmp / "art" / "cogevolve_frontier_state.json"
+        _state_path.parent.mkdir(parents=True, exist_ok=True)
+        _state_path.write_text(json.dumps({"frontier_mutation_applied": False, "flat_streak": 9}), encoding="utf-8")
+        _orig_tournament = run_heldout_cognitive_tournament
+        def _flat_tournament(*a: Any, **k: Any) -> dict[str, Any]:
+            return {"heldout_cases": 1, "baseline_solve_rate": 0.5, "heldout_solve_rate": 0.5, "solve_rate_gain": 0.0, "wrong_acc": 0, "adversarial_trap_blocks": 0, "trap_rejection_rate": 0.0, "domains_covered": []}
+        globals()["run_heldout_cognitive_tournament"] = _flat_tournament
+        try:
+            rep_front = run_cogevolve(catalog_json=cat, report_json=tmp / "report_front.json", artifact_dir=tmp / "art", registry_db=None, seed=42)
+        finally:
+            globals()["run_heldout_cognitive_tournament"] = _orig_tournament
+        assert rep_front["frontier_mutation_applied"] is True, rep_front
+        _front_state = json.loads(_state_path.read_text(encoding="utf-8"))
+        assert _front_state["frontier_mutation_applied"] is True, _front_state
+        assert _front_state["flat_streak"] == 0, _front_state
         assert rep["heldout_solve_rate"] == 1.0 and rep["solve_rate_gain"] > 0.0, rep
         assert rep["adversarial_trap_blocks"] >= 4 and rep["trap_rejection_rate"] == 1.0, rep
         assert rep["compiled_ax_verified"] is True, rep
