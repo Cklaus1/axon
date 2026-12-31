@@ -1073,7 +1073,7 @@ def run_guarded_micro_lora_and_nullspace_graft(
                 "--mirror-dir", "/root/cere/lora/qwen4-35b-micro-lora-canary",
                 "--receipt", "/var/lib/axon-forge/telemetry/CEREWORLD_MICRO_LORA_RECEIPT.json",
                 "--grpo-steps", "12",
-                "--toolcall-steps", "12",
+                "--toolcall-steps", "4",
                 "--grad-checkpoint",
                 "--live-behavioral-gate",
             ]
