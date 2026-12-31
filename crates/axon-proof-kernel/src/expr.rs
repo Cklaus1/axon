@@ -106,6 +106,10 @@ pub struct ExprArena {
     nodes: Vec<ExprNode>,
     #[serde(skip)]
     intern: FxHashMap<ExprNode, TermId>,
+    #[serde(skip)]
+    loose_bvar_range: Vec<u32>,
+    #[serde(skip)]
+    has_fvar: Vec<bool>,
 }
 
 impl ExprArena {
@@ -114,14 +118,48 @@ impl ExprArena {
             levels: LevelArena::new(),
             nodes: Vec::new(),
             intern: FxHashMap::default(),
+            loose_bvar_range: Vec::new(),
+            has_fvar: Vec::new(),
         }
     }
 
     pub fn rebuild_intern(&mut self) {
         self.levels.rebuild_intern();
         self.intern.clear();
+        self.loose_bvar_range.clear();
+        self.has_fvar.clear();
         for (i, n) in self.nodes.iter().enumerate() {
             self.intern.insert(n.clone(), TermId(i as u32));
+            let node = n.clone();
+            let (lbr, hf) = self.compute_node_meta(&node);
+            self.loose_bvar_range.push(lbr);
+            self.has_fvar.push(hf);
+        }
+    }
+
+    #[inline]
+    pub fn lbr(&self, id: TermId) -> u32 {
+        self.loose_bvar_range.get(id.0 as usize).copied().unwrap_or(u32::MAX)
+    }
+    #[inline]
+    pub fn node_has_fvar(&self, id: TermId) -> bool {
+        self.has_fvar.get(id.0 as usize).copied().unwrap_or(true)
+    }
+    fn compute_node_meta(&self, node: &ExprNode) -> (u32, bool) {
+        match node {
+            ExprNode::BVar(i) => (*i + 1, false),
+            ExprNode::FVar(_) => (0, true),
+            ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => (0, false),
+            ExprNode::App(f, a) => (self.lbr(*f).max(self.lbr(*a)), self.node_has_fvar(*f) || self.node_has_fvar(*a)),
+            ExprNode::Lam(_, ty, b, _) | ExprNode::Pi(_, ty, b, _) => (
+                self.lbr(*ty).max(self.lbr(*b).saturating_sub(1)),
+                self.node_has_fvar(*ty) || self.node_has_fvar(*b),
+            ),
+            ExprNode::Let(_, ty, v, b) => (
+                self.lbr(*ty).max(self.lbr(*v)).max(self.lbr(*b).saturating_sub(1)),
+                self.node_has_fvar(*ty) || self.node_has_fvar(*v) || self.node_has_fvar(*b),
+            ),
+            ExprNode::Proj(_, _, t) => (self.lbr(*t), self.node_has_fvar(*t)),
         }
     }
 
@@ -142,7 +180,10 @@ impl ExprArena {
             return id;
         }
         let id = TermId(self.nodes.len() as u32);
+        let (lbr, hf) = self.compute_node_meta(&node);
         self.nodes.push(node.clone());
+        self.loose_bvar_range.push(lbr);
+        self.has_fvar.push(hf);
         self.intern.insert(node, id);
         id
     }
@@ -215,127 +256,67 @@ impl ExprArena {
 
     /// Shift free De Bruijn indices `>= cutoff` by `amount`.
     pub fn lift(&mut self, e: TermId, amount: u32, cutoff: u32) -> TermId {
-        if amount == 0 {
-            return e;
-        }
-        match self.get(e).clone() {
-            ExprNode::BVar(i) => {
-                if i >= cutoff {
-                    self.bvar(i + amount)
-                } else {
-                    e
-                }
-            }
+        if amount == 0 { return e; }
+        let mut memo: FxHashMap<(TermId, u32), TermId> = FxHashMap::default();
+        self.lift_memo(e, amount, cutoff, &mut memo)
+    }
+    fn lift_memo(&mut self, e: TermId, amount: u32, cutoff: u32, memo: &mut FxHashMap<(TermId, u32), TermId>) -> TermId {
+        if amount == 0 || self.lbr(e) <= cutoff { return e; }
+        if let Some(&c) = memo.get(&(e, cutoff)) { return c; }
+        let result = match self.get(e).clone() {
+            ExprNode::BVar(i) => if i >= cutoff { self.bvar(i + amount) } else { e },
             ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
-            ExprNode::App(f, a) => {
-                let nf = self.lift(f, amount, cutoff);
-                let na = self.lift(a, amount, cutoff);
-                self.app(nf, na)
-            }
-            ExprNode::Lam(n, ty, b, bi) => {
-                let nty = self.lift(ty, amount, cutoff);
-                let nb = self.lift(b, amount, cutoff + 1);
-                self.lam(n, nty, nb, bi)
-            }
-            ExprNode::Pi(n, ty, b, bi) => {
-                let nty = self.lift(ty, amount, cutoff);
-                let nb = self.lift(b, amount, cutoff + 1);
-                self.pi(n, nty, nb, bi)
-            }
-            ExprNode::Let(n, ty, v, b) => {
-                let nty = self.lift(ty, amount, cutoff);
-                let nv = self.lift(v, amount, cutoff);
-                let nb = self.lift(b, amount, cutoff + 1);
-                self.let_expr(n, nty, nv, nb)
-            }
-            ExprNode::Proj(s, idx, t) => {
-                let nt = self.lift(t, amount, cutoff);
-                self.proj(s, idx, nt)
-            }
-        }
+            ExprNode::App(f, a) => { let nf = self.lift_memo(f, amount, cutoff, memo); let na = self.lift_memo(a, amount, cutoff, memo); if nf == f && na == a { e } else { self.app(nf, na) } }
+            ExprNode::Lam(n, ty, b, bi) => { let nty = self.lift_memo(ty, amount, cutoff, memo); let nb = self.lift_memo(b, amount, cutoff + 1, memo); if nty == ty && nb == b { e } else { self.lam(n, nty, nb, bi) } }
+            ExprNode::Pi(n, ty, b, bi) => { let nty = self.lift_memo(ty, amount, cutoff, memo); let nb = self.lift_memo(b, amount, cutoff + 1, memo); if nty == ty && nb == b { e } else { self.pi(n, nty, nb, bi) } }
+            ExprNode::Let(n, ty, v, b) => { let nty = self.lift_memo(ty, amount, cutoff, memo); let nv = self.lift_memo(v, amount, cutoff, memo); let nb = self.lift_memo(b, amount, cutoff + 1, memo); if nty == ty && nv == v && nb == b { e } else { self.let_expr(n, nty, nv, nb) } }
+            ExprNode::Proj(s, idx, t) => { let nt = self.lift_memo(t, amount, cutoff, memo); if nt == t { e } else { self.proj(s, idx, nt) } }
+        };
+        memo.insert((e, cutoff), result);
+        result
     }
 
     /// Substitute `BVar(0)` with `arg` and decrement outer BVars by 1.
     pub fn instantiate(&mut self, e: TermId, arg: TermId) -> TermId {
-        self.instantiate_at(e, arg, 0)
+        let mut memo: FxHashMap<(TermId, u32), TermId> = FxHashMap::default();
+        self.instantiate_memo(e, arg, 0, &mut memo)
     }
-
-    fn instantiate_at(&mut self, e: TermId, arg: TermId, depth: u32) -> TermId {
-        match self.get(e).clone() {
-            ExprNode::BVar(i) => {
-                if i == depth {
-                    self.lift(arg, depth, 0)
-                } else if i > depth {
-                    self.bvar(i - 1)
-                } else {
-                    e
-                }
-            }
+    fn instantiate_memo(&mut self, e: TermId, arg: TermId, depth: u32, memo: &mut FxHashMap<(TermId, u32), TermId>) -> TermId {
+        if self.lbr(e) <= depth { return e; }
+        if let Some(&c) = memo.get(&(e, depth)) { return c; }
+        let result = match self.get(e).clone() {
+            ExprNode::BVar(i) => if i == depth { self.lift(arg, depth, 0) } else if i > depth { self.bvar(i - 1) } else { e },
             ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
-            ExprNode::App(f, a) => {
-                let nf = self.instantiate_at(f, arg, depth);
-                let na = self.instantiate_at(a, arg, depth);
-                self.app(nf, na)
-            }
-            ExprNode::Lam(n, ty, b, bi) => {
-                let nty = self.instantiate_at(ty, arg, depth);
-                let nb = self.instantiate_at(b, arg, depth + 1);
-                self.lam(n, nty, nb, bi)
-            }
-            ExprNode::Pi(n, ty, b, bi) => {
-                let nty = self.instantiate_at(ty, arg, depth);
-                let nb = self.instantiate_at(b, arg, depth + 1);
-                self.pi(n, nty, nb, bi)
-            }
-            ExprNode::Let(n, ty, v, b) => {
-                let nty = self.instantiate_at(ty, arg, depth);
-                let nv = self.instantiate_at(v, arg, depth);
-                let nb = self.instantiate_at(b, arg, depth + 1);
-                self.let_expr(n, nty, nv, nb)
-            }
-            ExprNode::Proj(s, idx, t) => {
-                let nt = self.instantiate_at(t, arg, depth);
-                self.proj(s, idx, nt)
-            }
-        }
+            ExprNode::App(f, a) => { let nf = self.instantiate_memo(f, arg, depth, memo); let na = self.instantiate_memo(a, arg, depth, memo); if nf == f && na == a { e } else { self.app(nf, na) } }
+            ExprNode::Lam(n, ty, b, bi) => { let nty = self.instantiate_memo(ty, arg, depth, memo); let nb = self.instantiate_memo(b, arg, depth + 1, memo); if nty == ty && nb == b { e } else { self.lam(n, nty, nb, bi) } }
+            ExprNode::Pi(n, ty, b, bi) => { let nty = self.instantiate_memo(ty, arg, depth, memo); let nb = self.instantiate_memo(b, arg, depth + 1, memo); if nty == ty && nb == b { e } else { self.pi(n, nty, nb, bi) } }
+            ExprNode::Let(n, ty, v, b) => { let nty = self.instantiate_memo(ty, arg, depth, memo); let nv = self.instantiate_memo(v, arg, depth, memo); let nb = self.instantiate_memo(b, arg, depth + 1, memo); if nty == ty && nv == v && nb == b { e } else { self.let_expr(n, nty, nv, nb) } }
+            ExprNode::Proj(s, idx, t) => { let nt = self.instantiate_memo(t, arg, depth, memo); if nt == t { e } else { self.proj(s, idx, nt) } }
+        };
+        memo.insert((e, depth), result);
+        result
     }
 
     /// Replace `FVar(fv)` with `BVar(0)` (shifting existing BVars up by 1).
     pub fn abstract_fvar(&mut self, e: TermId, fv: FVarId) -> TermId {
-        self.abstract_fvar_at(e, fv, 0)
+        let mut memo: FxHashMap<(TermId, u32), TermId> = FxHashMap::default();
+        self.abstract_fvar_memo(e, fv, 0, &mut memo)
     }
-
-    fn abstract_fvar_at(&mut self, e: TermId, fv: FVarId, depth: u32) -> TermId {
-        match self.get(e).clone() {
+    fn abstract_fvar_memo(&mut self, e: TermId, fv: FVarId, depth: u32, memo: &mut FxHashMap<(TermId, u32), TermId>) -> TermId {
+        if !self.node_has_fvar(e) && self.lbr(e) <= depth { return e; }
+        if let Some(&c) = memo.get(&(e, depth)) { return c; }
+        let result = match self.get(e).clone() {
             ExprNode::FVar(id) if id == fv => self.bvar(depth),
             ExprNode::BVar(i) if i >= depth => self.bvar(i + 1),
             ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
-            ExprNode::App(f, a) => {
-                let nf = self.abstract_fvar_at(f, fv, depth);
-                let na = self.abstract_fvar_at(a, fv, depth);
-                self.app(nf, na)
-            }
-            ExprNode::Lam(n, ty, b, bi) => {
-                let nty = self.abstract_fvar_at(ty, fv, depth);
-                let nb = self.abstract_fvar_at(b, fv, depth + 1);
-                self.lam(n, nty, nb, bi)
-            }
-            ExprNode::Pi(n, ty, b, bi) => {
-                let nty = self.abstract_fvar_at(ty, fv, depth);
-                let nb = self.abstract_fvar_at(b, fv, depth + 1);
-                self.pi(n, nty, nb, bi)
-            }
-            ExprNode::Let(n, ty, v, b) => {
-                let nty = self.abstract_fvar_at(ty, fv, depth);
-                let nv = self.abstract_fvar_at(v, fv, depth);
-                let nb = self.abstract_fvar_at(b, fv, depth + 1);
-                self.let_expr(n, nty, nv, nb)
-            }
-            ExprNode::Proj(s, idx, t) => {
-                let nt = self.abstract_fvar_at(t, fv, depth);
-                self.proj(s, idx, nt)
-            }
-        }
+            ExprNode::App(f, a) => { let nf = self.abstract_fvar_memo(f, fv, depth, memo); let na = self.abstract_fvar_memo(a, fv, depth, memo); if nf == f && na == a { e } else { self.app(nf, na) } }
+            ExprNode::Lam(n, ty, b, bi) => { let nty = self.abstract_fvar_memo(ty, fv, depth, memo); let nb = self.abstract_fvar_memo(b, fv, depth + 1, memo); if nty == ty && nb == b { e } else { self.lam(n, nty, nb, bi) } }
+            ExprNode::Pi(n, ty, b, bi) => { let nty = self.abstract_fvar_memo(ty, fv, depth, memo); let nb = self.abstract_fvar_memo(b, fv, depth + 1, memo); if nty == ty && nb == b { e } else { self.pi(n, nty, nb, bi) } }
+            ExprNode::Let(n, ty, v, b) => { let nty = self.abstract_fvar_memo(ty, fv, depth, memo); let nv = self.abstract_fvar_memo(v, fv, depth, memo); let nb = self.abstract_fvar_memo(b, fv, depth + 1, memo); if nty == ty && nv == v && nb == b { e } else { self.let_expr(n, nty, nv, nb) } }
+            ExprNode::Proj(s, idx, t) => { let nt = self.abstract_fvar_memo(t, fv, depth, memo); if nt == t { e } else { self.proj(s, idx, nt) } }
+        };
+        memo.insert((e, depth), result);
+        result
     }
 
     pub fn instantiate_levels(&mut self, e: TermId, params: &[String], args: &[LevelId]) -> TermId {
