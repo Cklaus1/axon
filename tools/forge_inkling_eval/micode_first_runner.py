@@ -266,6 +266,59 @@ def _build_axon_metal_tkg_context(
         return ("", 0)
 
 
+def plan_multifile_shard_targets(prompt: str, files: list[str] | None = None) -> dict[str, Any]:
+    """S4 (pure, zero IO): dedup repo-relative code file targets from `files`/`prompt`
+    and propose per-file sequential sharding when >=2 distinct targets exist.
+    Filters out `/var/lib/...` and `/tmp/...` telemetry/scratch paths."""
+    ext = r"[\w./-]+\.(?:py|rs|ax|cuh|cu|cpp|h|ts|js|json)"
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in (files or []) + re.findall(ext, prompt or ""):
+        c = str(cand).strip()
+        if not c or c.startswith("/var/lib/") or c.startswith("/tmp/"):
+            continue
+        while c.startswith("./"):
+            c = c[2:]
+        if not c:
+            continue
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    if len(out) >= 2:
+        return {
+            "should_shard": True,
+            "targets": out[:8],
+            "hint": "Edit each target file cleanly in order (" + ", ".join(out[:8]) + ") and never create duplicate files at repo root.",
+            "wrong_acc": 0,
+        }
+    return {"should_shard": False, "targets": out, "hint": "", "wrong_acc": 0}
+
+
+def recommend_strat_ir_edit_move(
+    *,
+    attempt_idx: int,
+    task_class: str,
+    bandit_tier: str = "standard",
+    repeated_error_count: int = 0,
+    multifile_count: int = 1,
+) -> dict[str, Any]:
+    """S5 (pure deterministic, zero IO, <0.05ms): ReBeL/POMDP belief-state shadow
+    controller for strategic IR edit moves."""
+    if int(repeated_error_count) >= 2:
+        action = "early_abort_escalate"
+        confidence = 0.90
+    elif int(attempt_idx) == 1 and task_class == "greenfield_large" and int(multifile_count) >= 2:
+        action = "file_shard"
+        confidence = 0.80
+    elif int(attempt_idx) >= 2 and bandit_tier == "deep_specialist":
+        action = "muse_escalation"
+        confidence = 0.82
+    else:
+        action = "surgical_retry"
+        confidence = 0.72
+    return {"ok": True, "shadow_only": True, "action": action, "confidence": confidence, "attempt_idx": int(attempt_idx), "wrong_acc": 0}
+
+
 def _consult_coding_dpo_sidecar(
     prompt: str,
     files: list[str] | None,
@@ -3913,6 +3966,16 @@ def run_micode_first(
     # Classify task (needed before invoker for strategy_ab max_verify_retries)
     task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
     task_class = task_info['task_class']
+    multifile_shard = plan_multifile_shard_targets(prompt, files)
+    strat_ir_controller_shadow = recommend_strat_ir_edit_move(
+        attempt_idx=1, task_class=task_class, bandit_tier=str(mom_bandit_routing.get("tier") or "standard"),
+        repeated_error_count=0, multifile_count=len(multifile_shard["targets"]),
+    )
+    causal_ab_receipt["strat_ir_controller_shadow"] = strat_ir_controller_shadow
+    causal_ab_receipt["multifile_shard"] = {
+        "should_shard": multifile_shard["should_shard"],
+        "target_count": len(multifile_shard["targets"]),
+    }
 
     strategy_ab = assign_strategy_ab_arm(
         prompt, domain, repo, task_class, holdout_rate=strategy_ab_rate
@@ -5175,6 +5238,28 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             strong = resolve_mom_bandit_routing_hint("cyber_sec", league_json=lj, policy_ax=pax)
             self.assertTrue(strong["available"])
             self.assertEqual(strong["tier"], "fast_1shot")
+
+    def test_multifile_shard_and_strat_ir_controller_shadow(self) -> None:
+        prompt = (
+            "Edit src/a.py and src/b.rs and keep /var/lib/axon-forge/telemetry/x.json and /tmp/scratch.py out."
+        )
+        shard = plan_multifile_shard_targets(prompt, files=None)
+        self.assertTrue(shard["should_shard"])
+        self.assertIn("src/a.py", shard["targets"])
+        self.assertIn("src/b.rs", shard["targets"])
+        self.assertEqual(shard["targets"], ["src/a.py", "src/b.rs"])
+        self.assertFalse(any(t.startswith("var/lib/") or t.startswith("tmp/") for t in shard["targets"]), shard)
+        single = plan_multifile_shard_targets("refactor src/x.py", files=["src/x.py"])
+        self.assertFalse(single["should_shard"])
+        self.assertEqual(single["hint"], "")
+
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=3, task_class="surgical", repeated_error_count=2)["action"], "early_abort_escalate")
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=1, task_class="greenfield_large", multifile_count=3)["action"], "file_shard")
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=2, task_class="deep", bandit_tier="deep_specialist")["action"], "muse_escalation")
+        base = recommend_strat_ir_edit_move(attempt_idx=1, task_class="surgical")
+        self.assertEqual(base["action"], "surgical_retry")
+        self.assertTrue(base["shadow_only"])
+        self.assertEqual(base["wrong_acc"], 0)
 
     def test_consult_stratevolve_shadow_arm_hint(self) -> None:
         import tempfile
