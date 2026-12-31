@@ -40,7 +40,14 @@ from typing import Any, Callable
 
 SCHEMA = "axon.multiturn_git_sandbox_rlvr/1"
 DEFAULT_URL = "http://127.0.0.1:18309/v1/chat/completions"
-DEFAULT_MODEL = "qwen4-35b-a3b-loopgate-council-dpo-v1"
+def _load_active_champion_adapter(pointer_path: Path = Path('/var/lib/axon-forge/telemetry/CEREWORLD_ACTIVE_ADAPTER.json')) -> str:
+    try:
+        return json.loads(Path(pointer_path).read_text(encoding='utf-8')).get('adapter') or 'qwen4-35b-v53-nullspace-graft-v3-lora'
+    except Exception:
+        return 'qwen4-35b-v53-nullspace-graft-v3-lora'
+
+
+DEFAULT_MODEL = _load_active_champion_adapter()
 DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/MULTITURN_SANDBOX_RLVR_RECEIPT.json")
 FORBIDDEN_ENDPOINTS: tuple[str, ...] = (":18307", ":18308", "cere-t4", "prod-t4", "gpu1")
@@ -86,6 +93,12 @@ def resolve_live_model(
         ]
         if not ids or requested_model in ids:
             return (requested_model, False)
+        champion = _load_active_champion_adapter()
+        if champion in ids:
+            return (champion, True)
+        grafts = sorted([i for i in ids if 'v53-nullspace-graft' in i], reverse=True)
+        if grafts:
+            return (grafts[0], True)
         if "Qwen4-35B-A3B" in ids:
             return ("Qwen4-35B-A3B", True)
         return (ids[0], True)
@@ -1216,10 +1229,17 @@ def run_live_cycle(
         "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
         "wrong_acc": 0,
     }
+    if tier:
+        tier_receipt_path = receipt_out.with_name(f'{receipt_out.stem}_{tier}{receipt_out.suffix}')
+        receipt['tier_receipt_path'] = str(tier_receipt_path)
     receipt_out.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_out.with_suffix(receipt_out.suffix + f".tmp.{os.getpid()}")
     tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, receipt_out)
+    if tier:
+        tmp2 = tier_receipt_path.with_suffix(tier_receipt_path.suffix + f".tmp.{os.getpid()}")
+        tmp2.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp2, tier_receipt_path)
 
     return receipt
 
@@ -1258,6 +1278,11 @@ def run_self_test() -> dict[str, Any]:
         "missing-model",
         fetch_json=lambda _u, _t: {"data": [{"id": "Qwen3-8B"}, {"id": "Qwen4-35B-A3B"}]},
     ) == ("Qwen4-35B-A3B", True)
+    assert resolve_live_model(
+        DEFAULT_URL,
+        "missing-model",
+        fetch_json=lambda _u, _t: {"data": [{"id": "Qwen4-35B-A3B"}, {"id": "qwen4-35b-v53-nullspace-graft-v3-lora"}]},
+    ) == ("qwen4-35b-v53-nullspace-graft-v3-lora", True)
     assert resolve_live_model(
         DEFAULT_URL,
         "Qwen3-8B",
@@ -1305,6 +1330,8 @@ def run_self_test() -> dict[str, Any]:
             chat_fn=mock_chat,
         )
         assert rec["ok"] and rec["pairs_emitted"] == 1 and rec["total_passes"] == 1 and rec["wrong_acc"] == 0, rec
+        assert rec_p.exists() and Path(rec["tier_receipt_path"]).exists(), rec
+        assert Path(rec["tier_receipt_path"]) == rec_p.with_name(f'{rec_p.stem}_{rec["tier"]}{rec_p.suffix}')
         rows = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(rows) == 1
         pair = rows[0]
