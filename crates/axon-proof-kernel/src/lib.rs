@@ -536,4 +536,41 @@ mod tests {
         );
         assert_eq!(c5.verdict, CheckVerdict::Proved, "nat_rec_lit3 failed: {:?}", c5.error);
     }
+
+    #[test]
+    fn let_bound_partial_app_spine_flattening_soundness() {
+        let mut env = KernelEnv::new();
+        env.init_primitives();
+        let one = env.arena.levels.from_offset(1);
+        let nat = env.arena.cnst("Nat", vec![]);
+        let eq_c = env.arena.cnst("Eq", vec![one]);
+        let eq_refl = env.arena.cnst("Eq.refl", vec![one]);
+        let nat_add = env.arena.cnst("Nat.add", vec![]);
+        let n2 = env.arena.lit_u64(2);
+        let n3 = env.arena.lit_u64(3);
+        let n5 = env.arena.lit_u64(5);
+        let n6 = env.arena.lit_u64(6);
+        // let f : Nat -> Nat := Nat.add 2 in f 3
+        let f_ty = env.arena.arrow(nat, nat);
+        let f_val = env.arena.app_n(nat_add, &[n2]);
+        let b0 = env.arena.bvar(0);
+        let f_body = env.arena.app(b0, n3);
+        let let_expr = env.arena.let_expr("f", f_ty, f_val, f_body);
+        // Positive: Eq Nat (let f := Nat.add 2 in f 3) 5 via Eq.refl 5
+        let ty_pos = env.arena.app_n(eq_c, &[nat, let_expr, n5]);
+        let val_pos = env.arena.app_n(eq_refl, &[nat, n5]);
+        let pos = env.add_decl(
+            Decl::Theorem { name: "let_partial_app_pos".into(), level_params: vec![], ty: ty_pos, val: val_pos },
+            10_000,
+        );
+        assert_eq!(pos.verdict, CheckVerdict::Proved, "positive let partial-app failed: {:?}", pos.error);
+        // Adversarial negative: Eq Nat (let f := Nat.add 2 in f 3) 6 must be rejected
+        let ty_neg = env.arena.app_n(eq_c, &[nat, let_expr, n6]);
+        let val_neg = env.arena.app_n(eq_refl, &[nat, n6]);
+        let neg = env.add_decl(
+            Decl::Theorem { name: "let_partial_app_neg".into(), level_params: vec![], ty: ty_neg, val: val_neg },
+            10_000,
+        );
+        assert_eq!(neg.verdict, CheckVerdict::TypeError, "adversarial let partial-app must fail closed: {:?}", neg.error);
+    }
 }

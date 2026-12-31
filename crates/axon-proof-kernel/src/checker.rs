@@ -1161,6 +1161,14 @@ impl<'a> CheckState<'a> {
                         }
                     }
                     let head_wh = self.whnf(head)?;
+                    // FLAT024: if the head itself is still an application (e.g. a let-bound
+                    // partial application `let R := Nat.rec m z in R n` or `let f := g a in f b`),
+                    // re-flatten the combined spine `((head_wh) args)` so recursor iota,
+                    // Quot.lift, Nat builtins, and beta reduction see the full argument list.
+                    if matches!(self.env.arena.get(head_wh), ExprNode::App(_, _)) {
+                        e = self.env.arena.app_n(head_wh, &args);
+                        continue;
+                    }
                     if let ExprNode::Lam(_, _, body, _) = self.env.arena.get(head_wh).clone() {
                         let first = args[0];
                         let reduced = self.env.arena.instantiate(body, first);
