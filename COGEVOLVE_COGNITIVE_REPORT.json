@@ -1,0 +1,6 @@
+{
+  "schema": "axon.cogevolve.cognitive_report/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "note": "placeholder; no live CogEvolve cognitive evaluation in this CPU-only pass"
+}

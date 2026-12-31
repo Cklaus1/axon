@@ -1,0 +1,15 @@
+{
+  "domains": {
+    "compiler": 10,
+    "math": 10,
+    "python": 10,
+    "review": 10,
+    "rust": 10
+  },
+  "golden_passed": 50,
+  "ok": true,
+  "schema": "axon.forge.cereworld_fixed50_blind_eval/1.selftest",
+  "total_tasks": 50,
+  "wrong_acc": 0,
+  "wrong_passed": 0
+}

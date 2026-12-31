@@ -79,6 +79,27 @@ GITHUB_FORMAL_REPOS = (
     "trishullab/PutnamBench",
 )
 
+# Canonical `lean_pull.<prefix>.<theorem>` segments. Must stay in sync with
+# `_CANONICAL_ID_PREFIX_ANCHORS` in axon_math_stage4_promoter.py, which anchors
+# every `lean_pull.*` id to this file. Without this registry the generic
+# sanitizer truncated "google-deepmind/formal-conjectures" to
+# "google_deepmind_formal_" (24 chars), producing ids no promoter prefix
+# could anchor.
+LEAN_PULL_CANONICAL_PREFIXES: dict[str, str] = {
+    "mathlib4": "mathlib4",
+    "leanprover-community/mathlib4": "mathlib4",
+    "google-deepmind/formal-conjectures": "google_deepmind_formal_c",
+    "trishullab/putnambench": "putnambench",
+}
+
+
+def canonical_lean_pull_prefix(repo: str) -> str:
+    """Return the canonical `lean_pull` prefix segment for *repo*."""
+    key = str(repo or "").strip().lower()
+    if key in LEAN_PULL_CANONICAL_PREFIXES:
+        return LEAN_PULL_CANONICAL_PREFIXES[key]
+    return re.sub(r"[^A-Za-z0-9_]+", "_", key)[:24].strip("_") or "unknown"
+
 DEFAULT_MATHLIB4_ROOT = Path("/mnt/nas/Models/hf-datasets/formal-math-libraries/mathlib4/Mathlib")
 ENGINEERING_MATHLIB4_SUBTREES = (
     ("Analysis/Convex/SpecificFunctions", "ai_arch"),
@@ -295,7 +316,7 @@ def extract_lean_theorems_from_source(
                 if re.search(rf"\b{re.escape(v)}\b", goal_norm) or re.search(rf"\b{re.escape(v)}\b", hyp_text):
                     vars_out.append([v, vtype])
                     local_names.add(v)
-        safe_repo = re.sub(r"[^A-Za-z0-9_]+", "_", repo)[:24]
+        safe_repo = canonical_lean_pull_prefix(repo)
         safe_thm = re.sub(r"[^A-Za-z0-9_]+", "_", tname)[:36]
         cand = {
             "name": f"lean_pull.{safe_repo}.{safe_thm}",
@@ -949,6 +970,11 @@ def self_test() -> int:
     assert len(lean_items) == 2, lean_items
     assert lean_items[0]["name"].endswith("erdos_sample_ineq"), lean_items
     assert lean_items[1]["name"].endswith("deepmind_implicit_sq") and lean_items[1]["vars"] == [["x", "real"]], lean_items
+    # Canonical lean_pull prefixes must match the promoter's anchor prefixes.
+    assert lean_items[0]["name"].startswith("lean_pull.google_deepmind_formal_c."), lean_items
+    assert canonical_lean_pull_prefix("mathlib4") == "mathlib4"
+    assert canonical_lean_pull_prefix("leanprover-community/mathlib4") == "mathlib4"
+    assert canonical_lean_pull_prefix("trishullab/PutnamBench") == "putnambench"
 
     def mock_autoformalize(_paper: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         return [

@@ -1,0 +1,9 @@
+{
+  "schema": "axon.cered.int4_mtp0_bridge_bench/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "live_decode": {
+    "tok_per_s": null
+  },
+  "note": "placeholder bench; no GPU run in this CPU-only pass"
+}

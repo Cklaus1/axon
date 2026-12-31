@@ -1,0 +1,13 @@
+{
+  "schema": "axon.cogevolve.metacog_control_kernel/1",
+  "thresholds": {
+    "repeat_error_abort": 3,
+    "max_hint_chars": 400
+  },
+  "precheck_rules": [
+    "empty_diff_block",
+    "path_traversal_block",
+    "repeat_error_sig_abort"
+  ],
+  "wrong_acc": 0
+}

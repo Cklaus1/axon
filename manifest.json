@@ -1,0 +1,18 @@
+{
+  "wave": "M4",
+  "name": "CerePack v5.2 Hardware Bandwidth Unlock",
+  "target": "mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}",
+  "format": "NVFP4 W4A16",
+  "from": "BF16 1.611 GB",
+  "to": "NVFP4 0.403 GB",
+  "quantizer": "tools/forge_inkling_eval/cerepack_v52_nvfp4_mtp_quantizer.py",
+  "kernel": "ai-cere/executor/cuda/src/kernels/k13_moe_bf16.h",
+  "tensors": {
+    "gate_up_proj": "U8",
+    "gate_up_proj_scale": "F8_E4M3",
+    "gate_up_proj_scale_2": "F32 [E,2]",
+    "down_proj": "U8",
+    "down_proj_scale": "F8_E4M3",
+    "down_proj_scale_2": "F32 [E]"
+  }
+}

@@ -330,6 +330,8 @@ name = "axon-lean"
 version = "0.1.0"
 dependencies = [
  "axon-polyglot",
+ "axon-proof-db",
+ "axon-proof-kernel",
  "serde",
  "serde_json",
 ]

@@ -1,0 +1,14 @@
+{
+  "breakpoints": [],
+  "created_at": "2026-12-30T09:49:56Z",
+  "deployed_ece": 0.0,
+  "engine": "MemEvolve",
+  "max_rows": 1000,
+  "n_eval": 0,
+  "n_samples": 0,
+  "n_train": 0,
+  "raw_ece": 0.0,
+  "rollback_triggered": false,
+  "schema": "axon.forge.memevolve_live_bridge/1",
+  "wrong_acc": 0
+}

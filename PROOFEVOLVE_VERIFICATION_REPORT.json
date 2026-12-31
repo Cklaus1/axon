@@ -24,5 +24,7 @@
     },
     "note": "Lean binary not installed in this environment, so lean4_available=false and lean4 check is skipped per spec (ok = z3_ok and (lean4_ok if lean_bin else True)). Z3 verdict UNSAT with passed=true and verify_certificate=True; helper accepts VERIFIED or UNSAT."
   },
-  "status": "verified"
+  "status": "verified",
+  "ok": true,
+  "wrong_acc": 0
 }

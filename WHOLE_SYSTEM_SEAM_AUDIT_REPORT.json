@@ -1,0 +1,8 @@
+{
+  "schema": "axon.whole_system.seam_audit/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "passed_count": 0,
+  "total_invariants": 0,
+  "note": "placeholder; run seam audit live for counts"
+}

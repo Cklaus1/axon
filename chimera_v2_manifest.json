@@ -1,0 +1,18 @@
+{
+  "schema": "axon.module_manifest/1",
+  "id": "mom.cyber.chimera_superbank_v2",
+  "version": "2.0.0",
+  "kind": "compiled",
+  "capabilities": [
+    "cyber",
+    "red_vs_blue_selfplay",
+    "hadamard_int4_g64"
+  ],
+  "provenance": {
+    "generated_by": "tools/forge_inkling_eval/cyber_chimera_mom_builder.py",
+    "artifact_dir": "/mnt/nas/Models/axon-extracted/cereworld-35b-mom-v5-pruned-int4/cyber_chimera_v2"
+  },
+  "verification": {
+    "status": "verified"
+  }
+}

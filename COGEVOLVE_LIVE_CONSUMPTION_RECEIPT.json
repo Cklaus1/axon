@@ -1,0 +1,8 @@
+{
+  "schema": "axon.cogevolve.live_consumption/1",
+  "consumed_total": 0,
+  "matched_total": 0,
+  "last_event": "",
+  "updated_utc": "1970-01-01T00:00:00+00:00",
+  "wrong_acc": 0
+}

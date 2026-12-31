@@ -1,0 +1,7 @@
+{
+  "task": "CompileEvolve kernel seam for dual_anchor_dpo_mixer",
+  "ok": true,
+  "wrong_acc": 0,
+  "cpu_only": true,
+  "source": "tools/forge_inkling_eval/dual_anchor_dpo_mixer.py"
+}

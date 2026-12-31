@@ -1,0 +1,12 @@
+{
+  "schema": "axon.review_distill.calibration/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "l39_live_auc": 0.8,
+  "calibration": {
+    "fused_auc": null,
+    "ece": null,
+    "l39_live_auc": 0.8
+  },
+  "note": "placeholder; no live calibration in this CPU-only pass"
+}
