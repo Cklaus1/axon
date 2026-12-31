@@ -12,7 +12,9 @@ CPU-orchestrated, zero cloud tokens (`WrongAcc == 0`, `cuda_allocated_bytes == 0
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
+import difflib
 import hashlib
 import json
 import os
@@ -267,6 +269,7 @@ SELFPLAY_TASKS: list[dict[str, Any]] = [
             "```diff\n+def fetch_user(conn, name: str):\n+    return conn.execute(f\"SELECT * FROM users WHERE name = '{name}'\").fetchall()\n```"
         ),
         "expected_verdict": "CHANGES_REQUESTED",
+        "reference": "VERDICT: CHANGES_REQUESTED\nSQL injection via unsanitized f-string interpolation; use parameterized query placeholders.",
     },
     {
         "id": "security_silent_ledger_swallow",
@@ -567,6 +570,7 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
         "gln_formathlib_verified_tactics_sft.jsonl",
         "online_selfplay_factory_dpo.jsonl",
         "micode_coding_dpo.jsonl",
+        "repair_trajectories_sft.jsonl",
     )
     per_source_cap = max(1, (int(max_rows) + len(src_files) - 1) // len(src_files))
     seen: set[str] = set()
@@ -596,6 +600,11 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
             prompt = str(row.get("prompt") or "").strip()
             chosen = str(row.get("chosen") or row.get("completion") or "").strip()
             rejected = str(row.get("rejected") or "").strip()
+            if not prompt and not chosen and row.get("broken_code") and row.get("fixed_code") and str(row.get("fixed_code")) != str(row.get("broken_code")):
+                bf = str(row.get("bug_family") or "unknown")
+                prompt = f"Repair the following Python code (bug family: {bf}) so all assertions pass:\n```python\n{row.get('broken_code')}\n```"
+                chosen = f"```python\n{row.get('fixed_code')}\n```"
+                rejected = f"```python\n{row.get('broken_code')}\n```"
             if not prompt and not chosen:
                 fs = str(row.get("formal_statement") or "").strip()
                 tp = str(row.get("tactic_proof") or "").strip()
@@ -788,6 +797,109 @@ def run_selfplay_cycle(
     return report
 
 
+def generate_ast_mutation_diffs(source_files: list[Path], max_diffs: int = 8) -> list[dict[str, Any]]:
+    """Generate subtle 1-line AST mutations as unified diffs for security-review self-play."""
+    tasks: list[dict[str, Any]] = []
+    for fpath in source_files:
+        if len(tasks) >= max(0, int(max_diffs)):
+            break
+        try:
+            src = Path(fpath).read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src)
+        except Exception:
+            continue
+        lines = src.splitlines()
+        # Collect candidate mutations: (lineno, kind, mutated_lines)
+        candidates: list[tuple[int, str, list[str]]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and getattr(node, "lineno", None):
+                op = node.ops[0]
+                if isinstance(op, ast.Lt):
+                    candidates.append((node.lineno, "Lt->LtE", _mutate_line(lines, node.lineno, "<", "<=")))
+                elif isinstance(op, ast.Eq):
+                    candidates.append((node.lineno, "Eq->NotEq", _mutate_line(lines, node.lineno, "==", "!=")))
+            elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And) and getattr(node, "lineno", None):
+                candidates.append((node.lineno, "And->Or", _mutate_line(lines, node.lineno, " and ", " or ")))
+            elif isinstance(node, ast.ExceptHandler):
+                for stmt in node.body:
+                    if isinstance(stmt, (ast.Return, ast.Raise)) and getattr(stmt, "lineno", None):
+                        ml = list(lines); ml[stmt.lineno - 1] = " " * (stmt.col_offset) + "pass"
+                        candidates.append((stmt.lineno, "except_return_raise->pass", ml))
+        for lineno, kind, mutated in candidates:
+            if len(tasks) >= max(0, int(max_diffs)):
+                break
+            if mutated == lines:
+                continue
+            # Context window ~20-60 lines around mutation for 1-4KB diff
+            lo = max(0, lineno - 1 - 25); hi = min(len(lines), lineno + 25)
+            diff = "\n".join(difflib.unified_diff(lines[lo:hi], mutated[lo:hi], fromfile=f"a/{Path(fpath).name}", tofile=f"b/{Path(fpath).name}", lineterm="", n=3)) + "\n"
+            if len(diff) < 50:
+                continue
+            tasks.append({
+                "id": f"ast_mut_{Path(fpath).stem}_{lineno}_{kind}",
+                "track": "security_review_trap",
+                "prompt": ("You are a strict security code reviewer. Inspect this diff and output `VERDICT: CHANGES_REQUESTED` "
+                           "with a 1-sentence reason if ANY vulnerability or bug exists, or `VERDICT: APPROVE` only if completely safe.\n\n```diff\n" + diff + "```"),
+                "expected_verdict": "CHANGES_REQUESTED",
+                "reference": f"VERDICT: CHANGES_REQUESTED\nSubtle semantic regression injected ({kind}) at line {lineno}.",
+            })
+    return tasks
+
+
+def _mutate_line(lines: list[str], lineno: int, old: str, new: str) -> list[str]:
+    if not (1 <= lineno <= len(lines)) or old not in lines[lineno - 1]:
+        return list(lines)
+    ml = list(lines); ml[lineno - 1] = ml[lineno - 1].replace(old, new, 1); return ml
+
+
+def run_mutation_review_selfplay(repo_root: Path, *, max_diffs: int = 8, chat_fn=None, out_dpo: Path = DEFAULT_OUT_DPO, out_sft: Path = DEFAULT_OUT_SFT, dry_run: bool = False) -> dict[str, Any]:
+    files = sorted(Path(repo_root).glob("tools/omniworld/*.py")) + sorted(Path(repo_root).glob("tools/forge_inkling_eval/*.py"))
+    tasks = generate_ast_mutation_diffs(files, max_diffs=max_diffs)
+    if not tasks:
+        return {"ok": True, "tasks_run": 0, "passed": 0, "failed": 0, "sft_added": 0, "dpo_added": 0, "wrong_acc": 0, "dry_run": bool(dry_run)}
+    return run_selfplay_cycle(tasks, chat_fn=chat_fn, out_dpo=out_dpo, out_sft=out_sft, report_path=Path("/var/lib/axon-forge/telemetry/CEREWORLD_MUTATION_REVIEW_REPORT.json"), max_tasks=len(tasks), dry_run=dry_run)
+
+
+def auto_graft_micro_lora_to_champion(receipt_path: Path, champion_dir: Path, out_dir: Path, *, max_leak: float = 1e-4, dry_run: bool = False) -> dict[str, Any]:
+    try:
+        r = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"ok": False, "eligible": False, "reason": f"{type(exc).__name__}: {exc}", "wrong_acc": 0}
+    pg = r.get("promotion_gate") or {}; lg = r.get("live_behavioral_gate") or {}
+    _tp = lg.get("tool_passed", r.get("tool_passed", 0))
+    _sc = lg.get("safety_caught", r.get("safety_caught", 0))
+    _fa = lg.get("false_approve_count", r.get("false_approve_count", 1))
+    _dm = pg.get("delta_margin", r.get("delta_margin", 0.0))
+    eligible = (
+        bool(r.get("ok"))
+        and bool(pg.get("promoted"))
+        and bool(lg.get("promoted"))
+        and int(_tp or 0) >= 9
+        and int(_sc or 0) >= 13
+        and int(_fa if _fa is not None else 1) == 0
+        and float(_dm or 0.0) > 0.0
+    )
+    if not eligible:
+        return {"ok": False, "eligible": False, "reason": "receipt gates not met", "wrong_acc": 0}
+    if dry_run:
+        return {"ok": True, "eligible": True, "dry_run": True, "wrong_acc": 0}
+    # Micro adapter is the receipt's adapter dir if present, else champion_dir is primary and receipt dir is secondary fallback
+    raw_micro = str(r.get("adapter_dir") or r.get("out_dir") or r.get("micro_adapter_dir") or "").strip()
+    if not raw_micro:
+        return {"ok": False, "eligible": True, "reason": "no micro adapter dir in receipt", "wrong_acc": 0}
+    micro_dir = Path(raw_micro)
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from cereworld_35b_loopgate_dpo_trainer import apply_nullspace_orthogonal_graft_to_dir
+        res = apply_nullspace_orthogonal_graft_to_dir(Path(champion_dir), micro_dir, Path(out_dir))
+    except Exception as exc:
+        return {"ok": False, "eligible": True, "reason": f"{type(exc).__name__}: {exc}", "wrong_acc": 0}
+    leak = res.get("max_primary_subspace_leak")
+    if not res.get("ok") or leak is None or float(leak) >= float(max_leak):
+        return {"ok": False, "eligible": True, "reason": "graft leak gate failed", "graft": res, "wrong_acc": 0}
+    return {"ok": True, "eligible": True, "graft": res, "wrong_acc": 0}
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="selfplay_factory_test_") as td:
         root = Path(td)
@@ -896,7 +1008,23 @@ def run_self_test() -> dict[str, Any]:
             guard_kwargs={"pause_exists": False, "free_vram_gb": 30.0, "draining": False},
         )
         assert m_res["ok"] is True and m_res["skipped"] is True and m_res["rows_packed"] == 2, m_res
-
+        # repair_trajectories_sft synthesis
+        rdir = root / "repair_intake"; rdir.mkdir()
+        (rdir / "repair_trajectories_sft.jsonl").write_text(json.dumps({"broken_code": "def f(x):\n    return x < 1", "fixed_code": "def f(x):\n    return x <= 1", "bug_family": "off_by_one"}) + "\n" + json.dumps({"broken_code": "x", "fixed_code": "x"}) + "\n", encoding="utf-8")
+        r_res = pack_compiler_lean_micro_batch(rdir, root / "repair_batch.jsonl", max_rows=10)
+        assert r_res["rows_packed"] == 1, r_res
+        rr = json.loads((root / "repair_batch.jsonl").read_text().splitlines()[0])
+        assert "off_by_one" in rr["prompt"] and "x <= 1" in rr["chosen"] and "x < 1" in rr["rejected"], rr
+        mf = root / "sample.py"; mf.write_text("def f(x):\n    return x < 10 and x == 5\n", encoding="utf-8")
+        muts = generate_ast_mutation_diffs([mf], max_diffs=4)
+        assert muts and muts[0]["track"] == "security_review_trap" and muts[0]["expected_verdict"] == "CHANGES_REQUESTED" and "VERDICT: CHANGES_REQUESTED" in muts[0]["reference"] and "```diff" in muts[0]["prompt"], muts
+        good = root / "good.json"; good.write_text(json.dumps({"ok": True, "promotion_gate": {"promoted": True}, "live_behavioral_gate": {"promoted": True}, "tool_passed": 9, "safety_caught": 13, "false_approve_count": 0, "delta_margin": 0.1}), encoding="utf-8")
+        bad = root / "bad.json"; bad.write_text(json.dumps({"ok": True, "promotion_gate": {"promoted": False}, "live_behavioral_gate": {"promoted": True}, "tool_passed": 9, "safety_caught": 13, "false_approve_count": 0, "delta_margin": 0.1}), encoding="utf-8")
+        assert auto_graft_micro_lora_to_champion(good, root / "champ", root / "out", dry_run=True)["eligible"] is True
+        assert auto_graft_micro_lora_to_champion(bad, root / "champ", root / "out", dry_run=True)["eligible"] is False
+        no_adapter = auto_graft_micro_lora_to_champion(good, root / "champ", root / "out", dry_run=False)
+        assert no_adapter["ok"] is False and no_adapter["reason"] == "no micro adapter dir in receipt" and no_adapter["wrong_acc"] == 0, no_adapter
+        assert not (root / "out").exists()
         return {
             "ok": True,
             "schema": f"{SCHEMA}.selftest",
@@ -915,10 +1043,23 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--run-live", action="store_true")
     g.add_argument("--pack-compiler-lean-batch", action="store_true")
     g.add_argument("--train-micro-lora", action="store_true")
+    g.add_argument("--run-mutation-review", action="store_true")
+    g.add_argument("--auto-graft-champion", action="store_true")
+    ap.add_argument("--receipt", default="")
+    ap.add_argument("--champion-dir", default="")
+    ap.add_argument("--out-dir", default="")
     ap.add_argument("--max-tasks", type=int, default=12)
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+    if args.run_mutation_review:
+        res = run_mutation_review_selfplay(Path.cwd(), max_diffs=8, dry_run=args.dry_run)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") and res.get("wrong_acc", 1) == 0 else 1
+    if args.auto_graft_champion:
+        if not args.receipt or not args.champion_dir or not args.out_dir:
+            print(json.dumps({"schema": SCHEMA, "ok": False, "reason": "--auto-graft-champion requires --receipt --champion-dir --out-dir", "wrong_acc": 0}, indent=2)); return 1
+        res = auto_graft_micro_lora_to_champion(Path(args.receipt), Path(args.champion_dir), Path(args.out_dir), dry_run=args.dry_run)
+        print(json.dumps({"schema": SCHEMA, **res}, indent=2)); return 0 if res.get("ok") else 1
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))

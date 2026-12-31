@@ -272,18 +272,22 @@ def compute_frontier_rubric(
 
     # Unlock D: ProofEvolve gln anti-vacuity benchmark (fail-soft)
     _pevr = _read_json(tdir / "PROOFEVOLVE_VERIFICATION_REPORT.json")
-    if isinstance(_pevr, dict) and isinstance(_pevr.get("gln_anti_vacuity"), dict):
+    if isinstance(_pevr, dict) and isinstance(_pevr.get("gln_anti_vacuity_bench"), dict):
+        _gav = _pevr["gln_anti_vacuity_bench"]
+    elif isinstance(_pevr, dict) and isinstance(_pevr.get("gln_anti_vacuity"), dict):
         _gav = _pevr["gln_anti_vacuity"]
-        if _gav.get("available") is True:
-            _prec = _gav.get("precision")
-            _rec = _gav.get("recall")
-            if (
-                not isinstance(_prec, bool) and isinstance(_prec, (int, float)) and math.isfinite(float(_prec)) and 0.0 <= float(_prec) <= 1.0
-                and not isinstance(_rec, bool) and isinstance(_rec, (int, float)) and math.isfinite(float(_rec)) and 0.0 <= float(_rec) <= 1.0
-            ):
-                gln_anti_vacuity_pct = round(50.0 * (float(_prec) + float(_rec)), 2)
-                if gln_anti_vacuity_pct < SATURATION_THRESHOLD_PCT:
-                    unsaturated_hard_scores.append(gln_anti_vacuity_pct)
+    else:
+        _gav = None
+    if isinstance(_gav, dict) and (_gav.get("ok") is True or _gav.get("available") is True):
+        _prec = _gav.get("precision")
+        _rec = _gav.get("recall")
+        if (
+            not isinstance(_prec, bool) and isinstance(_prec, (int, float)) and math.isfinite(float(_prec)) and 0.0 <= float(_prec) <= 1.0
+            and not isinstance(_rec, bool) and isinstance(_rec, (int, float)) and math.isfinite(float(_rec)) and 0.0 <= float(_rec) <= 1.0
+        ):
+            gln_anti_vacuity_pct = round(50.0 * (float(_prec) + float(_rec)), 2)
+            if gln_anti_vacuity_pct < SATURATION_THRESHOLD_PCT:
+                unsaturated_hard_scores.append(gln_anti_vacuity_pct)
     _benchmarks = frontier_v2.get("benchmarks", {}) if isinstance(frontier_v2, dict) else {}
     def _bench(name: str) -> float | None:
         _v = _benchmarks.get(name, {})
@@ -782,7 +786,7 @@ def run_self_test() -> dict[str, Any]:
         (tdir / "CEREWORLD_FIXED50_BLIND_EVAL_LATEST.json").write_text(
             json.dumps({"schema": "test_eval/1", "per_domain_accuracy": {"compiler": 0.85}}), encoding="utf-8")
         (tdir / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(
-            json.dumps({"schema": "axontl/proofevolve/1", "gln_anti_vacuity": {"available": True, "precision": 0.8, "recall": 0.7}}), encoding="utf-8")
+            json.dumps({"schema": "axontl/proofevolve/1", "gln_anti_vacuity_bench": {"ok": True, "precision": 0.8, "recall": 0.7}}), encoding="utf-8")
         (tdir / "MULTITURN_SANDBOX_RLVR_RECEIPT.json").write_text(json.dumps({"pass_rate": 0.70, "informative_groups": 2, "wrong_acc": 0, "mean_shannon_entropy": 1.2, "entropy_collapse_tasks": 0}), encoding="utf-8")
         (tdir / "AXON_MATH_HELD_OUT_BENCH.json").write_text(json.dumps({"minif2f_test_pass_pct": 50.0}), encoding="utf-8")
         (tdir / "CEREWORLD_FRONTIER_BENCH_REPORT.json").write_text(

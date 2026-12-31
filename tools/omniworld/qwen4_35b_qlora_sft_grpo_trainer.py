@@ -167,6 +167,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _load_shard_tensors(shard_path: Path, keys: Sequence[str], dev: torch.device) -> dict[str, torch.Tensor]:
+    if dev.type == "cuda" and (dev.index in (None, 0)) and os.environ.get("AXON_FUTURETENSOR_DISABLE", "0") != "1":
+        try:
+            import futuretensor
+            with futuretensor.safe_open(str(shard_path), device=0, tensor_filter=list(keys)) as w:
+                out = {k: v for k, v in w.tensors()}
+            if set(keys) <= set(out):
+                return out
+        except (ImportError, RuntimeError):
+            pass
+    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+        return {k: sf.get_tensor(k) for k in keys}
+
+
 # ---------------------------------------------------------------------------
 # Tokenizer wrapper (real Qwen4 BPE tokenizer.json + deterministic byte fallback)
 # ---------------------------------------------------------------------------
@@ -440,16 +454,18 @@ class Qwen4BackboneQLoRA(nn.Module):
                 shard_path = cerepack_dir / shard_name
                 if not shard_path.is_file():
                     continue
-                with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
-                    for key, L, mod in items:
-                        t = sf.get_tensor(key)
-                        self.loaded_real_tensors += 1
-                        if L is None and mod == "embed":
-                            embed_w = t
-                        elif L is None and mod == "lm_head":
-                            lm_head_w = t
-                        elif L is not None:
-                            layer_weights[L][mod] = t
+                loaded = _load_shard_tensors(shard_path, [k for k, _, _ in items], dev)
+                for key, L, mod in items:
+                    if key not in loaded:
+                        continue
+                    t = loaded[key]
+                    self.loaded_real_tensors += 1
+                    if L is None and mod == "embed":
+                        embed_w = t
+                    elif L is None and mod == "lm_head":
+                        lm_head_w = t
+                    elif L is not None:
+                        layer_weights[L][mod] = t
 
         self.embed_tokens = nn.Embedding(geom.vocab_size, geom.hidden_size)
         if embed_w is not None and tuple(embed_w.shape) == (geom.vocab_size, geom.hidden_size):

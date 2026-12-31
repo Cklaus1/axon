@@ -1090,6 +1090,52 @@ def _call_local_fusen_reviewer(
             pass
 
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
+    if (
+        endpoint == DEFAULT_FUSEN_ENDPOINT
+        and model == DEFAULT_FUSEN_MODEL
+        and os.environ.get("AXON_REVIEW_CRITIC_SPECIALIST", "1") != "0"
+    ):
+        specialist_adapter = _resolve_active_review_critic_model()
+        if specialist_adapter:
+            try:
+                _sc_endpoint = "http://127.0.0.1:18309/v1/chat/completions"
+                _assert_not_gpu1_endpoint(_sc_endpoint, "local reviewer")
+                _sc_payload: dict[str, Any] = {
+                    "model": specialist_adapter,
+                    "temperature": 0,
+                    "max_tokens": 768,
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {"role": "system", "content": f"/no_think\n{REVIEW_RUBRIC}"},
+                        {"role": "user", "content": f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
+                    ],
+                }
+                _sc_headers = {"Content-Type": "application/json", "Accept": "application/json", "x-trainloop-think": "off"}
+                _tok_p = Path("/etc/cere-inkling-dev/qwen4.token")
+                if _tok_p.is_file():
+                    _tok_v = _tok_p.read_text(encoding="utf-8", errors="replace").strip()
+                    if _tok_v:
+                        _sc_headers["Authorization"] = f"Bearer {_tok_v}"
+                _sc_req = urllib.request.Request(
+                    _sc_endpoint, data=json.dumps(_sc_payload).encode("utf-8"), method="POST",
+                    headers=_sc_headers,
+                )
+                with urllib.request.urlopen(_sc_req, timeout=min(timeout_s, 30.0)) as _sc_resp:
+                    _sc_doc = json.loads(_sc_resp.read().decode("utf-8", errors="replace"))
+                _sc_msg = ((_sc_doc.get("choices") or [{}])[0].get("message") or {})
+                _sc_text = str(_sc_msg.get("content") or "").strip()
+                if _sc_text:
+                    _sc_clean = _THINK_RE.sub("", _sc_text).strip() or _sc_text
+                    _sc_verdict = _extract_verdict_clean(_sc_clean)
+                    if _sc_verdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                        return {
+                            "ok": True, "verdict": _sc_verdict, "response_text": _sc_clean,
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                            "model": specialist_adapter, "local_backend": "gpu0_review_critic_lora",
+                        }
+            except Exception:
+                pass  # fail-soft: fall through to fusen_local fallback
     def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False, req_timeout: float | None = None) -> tuple[str, str, str]:
         user_content = (
             f"{REVIEW_RUBRIC}\n\n"
@@ -1299,19 +1345,37 @@ def _harvest_disagreement(
     return True
 
 
+def _resolve_active_review_critic_model(pointer_path: Path | None = None) -> str:
+    """Fail-soft read of the active review-critic LoRA adapter pointer (zero-FalseAcc gate). Returns adapter or ""."""
+    path = pointer_path or Path("/var/lib/axon-forge/telemetry/REVIEW_CRITIC_ACTIVE_ADAPTER.json")
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if d.get("ok") is True and d.get("canary_vault_passed") is True and int(d.get("wrong_acc", 1)) == 0:
+            return str(d.get("adapter") or "").strip()
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return ""
+
+
 def compute_effective_max_approve_bytes(
     stats: dict[str, Any] | None,
     *,
     base_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
     lifted_bytes: int = 16384,
+    tight_bytes: int = 2048,
     min_window: int = 20,
     min_local_ok_pct: float = 95.0,
+    max_fa_rate_pct: float = 8.0,
 ) -> int:
     if base_bytes != 8192:
         return base_bytes
     if not isinstance(stats, dict):
         return base_bytes
     try:
+        # Fail-closed tightening: when false-approve rate is elevated (but window >= 10),
+        # clamp the approvable diff budget to prevent 2-8 KB false approves under elevated FA.
+        if int(stats.get("window_reviews") or 0) >= 10 and float(stats.get("false_approve_rate_pct") or 0.0) > max_fa_rate_pct:
+            return tight_bytes
         if int(stats.get("window_reviews") or 0) >= min_window and int(stats.get("false_approve_count") or 0) == 0 and float(stats.get("local_ok_rate_pct") or 0.0) >= min_local_ok_pct:
             return lifted_bytes
     except (TypeError, ValueError):
