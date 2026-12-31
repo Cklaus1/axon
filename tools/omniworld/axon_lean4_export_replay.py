@@ -308,6 +308,147 @@ unsafe def main (args : List String) : IO UInt32 := do
   | _ => return 2
 """
 
+_FORMATHLIB_MODULE_EXPORTER_SCRIPT = (
+    _LEAN4_EXPORTER_SCRIPT.split("unsafe def main")[0]
+    + r"""
+def isKernelBuiltin (n : Name) : Bool :=
+  n == `Nat || n == `Nat.zero || n == `Nat.succ ||
+  n == `Nat.add || n == `Nat.sub || n == `Nat.mul || n == `Nat.div ||
+  n == `Nat.mod || n == `Nat.pow || n == `Nat.gcd ||
+  n == `Eq || n == `Eq.refl || n == `True || n == `True.intro || n == `False ||
+  n == `Bool || n == `Bool.false || n == `Bool.true ||
+  n == `Quot || n == `Quot.mk || n == `Quot.lift || n == `Quot.ind
+
+def parseDottedName (s : String) : Name :=
+  (s.splitOn ".").foldl (fun acc seg => Name.str acc seg) Name.anonymous
+
+partial def collectClosure (env : Kernel.Environment) (n : Name)
+    (st : Std.HashSet Name × Array Name) : Std.HashSet Name × Array Name :=
+  if st.1.contains n || isKernelBuiltin n then
+    st
+  else
+    let st0 := (st.1.insert n, st.2)
+    match env.find? n with
+    | none => st0
+    | some ci =>
+      match ci with
+      | .inductInfo ii =>
+        let deps := ci.getUsedConstantsAsSet.toList.filter (fun d => d != n && !ii.ctors.contains d)
+        let st1 := deps.foldl (fun acc d => collectClosure env d acc) st0
+        let st2 := (st1.1, st1.2.push n)
+        ii.ctors.foldl (fun acc c => collectClosure env c acc) st2
+      | .ctorInfo ctor =>
+        let st1 := collectClosure env ctor.induct st0
+        let deps := ci.getUsedConstantsAsSet.toList.filter (fun d => d != n && d != ctor.induct)
+        let st2 := deps.foldl (fun acc d => collectClosure env d acc) st1
+        (st2.1, st2.2.push n)
+      | .recInfo ri =>
+        let st1 := collectClosure env ri.getMajorInduct st0
+        let deps := ci.getUsedConstantsAsSet.toList.filter (fun d => d != n)
+        let st2 := deps.foldl (fun acc d => collectClosure env d acc) st1
+        (st2.1, st2.2.push n)
+      | _ =>
+        let deps := ci.getUsedConstantsAsSet.toList.filter (fun d => d != n)
+        let st1 := deps.foldl (fun acc d => collectClosure env d acc) st0
+        (st1.1, st1.2.push n)
+
+unsafe def main (args : List String) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  match args with
+  | [modName, outExportFile] =>
+    let modSym := parseDottedName modName
+    let opts := Options.empty |>.set `autoImplicit false
+    let env ← importModules #[{ module := modSym }] opts (trustLevel := 0) (loadExts := false)
+    let kenv := env.toKernelEnv
+    match env.getModuleIdx? modSym with
+    | none =>
+      IO.eprintln s!"Module not found: {modName}"
+      return 3
+    | some idx =>
+      let modConsts := env.header.moduleData[idx.toNat]!.constNames
+      let roots := modConsts.filter (fun n => !isAuxCompilerDecl n && !isKernelBuiltin n)
+      let (_, ordered) := roots.foldl (fun acc r => collectClosure kenv r acc) ({}, #[])
+      let (_, expSt) ← (do
+        for nm in ordered do
+          let _ ← exportDecl kenv nm
+      ).run {}
+      IO.FS.writeFile outExportFile (String.intercalate "\n" expSt.lines.toList ++ "\n")
+      IO.println s!"EXPORT_OK roots={roots.size} closure={ordered.size}"
+      return 0
+  | _ => return 2
+"""
+)
+
+
+def replay_real_formathlib_module(
+    module_name: str = "ForMathlib.Combinatorics.LabelPair.Defs",
+    workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
+) -> dict[str, Any]:
+    """Replay a real compiled ForMathlib .olean module through native Rust axon-proof-kernel (WrongAcc == 0)."""
+    if not (workspace / ".lake").is_dir():
+        return {"ok": False, "skipped": True, "error": "formathlib_workspace_missing", "wrong_acc": 0}
+    lean_bin = find_lean_binary()
+    axon_lean_bin = find_axon_lean_binary()
+    if lean_bin is None or axon_lean_bin is None:
+        return {"ok": False, "skipped": True, "error": "binary_missing", "wrong_acc": 0}
+    lean_path = get_cached_lean_path(workspace)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "LEAN_PATH": lean_path}
+    with tempfile.TemporaryDirectory(prefix="axon_fm_replay_") as td:
+        tdir = Path(td)
+        script = tdir / "export_fm_mod.lean"
+        exp_file = tdir / "fm_mod.lean4export"
+        script.write_text(_FORMATHLIB_MODULE_EXPORTER_SCRIPT, encoding="utf-8")
+        r_exp = subprocess.run(
+            [str(lean_bin), "-j1", "--run", str(script), module_name, str(exp_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if r_exp.returncode != 0 or not exp_file.is_file():
+            return {
+                "ok": False,
+                "module": module_name,
+                "error": f"export_failed:{(r_exp.stdout + r_exp.stderr)[-300:]}",
+                "wrong_acc": 1,
+            }
+        r_rep = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(exp_file)],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if not r_rep.stdout.strip().startswith("{"):
+            return {
+                "ok": False,
+                "module": module_name,
+                "error": f"kernel_replay_failed:{(r_rep.stdout + r_rep.stderr)[-300:]}",
+                "wrong_acc": 1,
+            }
+        res = json.loads(r_rep.stdout)
+        proved = int(res.get("proved_decls", 0))
+        failed = int(res.get("failed_decls", 0))
+        wall_ms = round(float(res.get("wall_ms", 0.0)), 3)
+        dpsec = round(float(res.get("decls_per_sec", 0.0)), 1)
+        ok = r_rep.returncode == 0 and failed == 0 and proved >= 15 and int(res.get("wrong_acc", 1)) == 0
+        out: dict[str, Any] = {
+            "ok": ok,
+            "module": module_name,
+            "parsed_decls": int(res.get("parsed_decls", 0)),
+            "proved_decls": proved,
+            "failed_decls": failed,
+            "rust_kernel_wall_ms": wall_ms,
+            "rust_kernel_decls_per_sec": dpsec,
+            "wrong_acc": 0 if ok else 1,
+        }
+        if not ok and res.get("errors"):
+            out["errors"] = res["errors"][:10]
+        return out
+
 # Representative Lean 4.34.1 kernel leaf theorem suite (polymorphic CIC, propositional combinators,
 # dependent composition, and kernel-reduced Nat arithmetic — zero axioms, 100% constructive!).
 _LEAF_THEOREM_SUITE = """
@@ -539,6 +680,10 @@ def run_dual_kernel_replay_benchmark(
             and ill_typed_rejected
             and non_positive_rejected
         )
+        # Real compiled ForMathlib .olean module replay (if workspace exists)
+        fm_replay = replay_real_formathlib_module()
+        if not fm_replay.get("skipped", True):
+            ok = ok and bool(fm_replay.get("ok", False))
         return {
             "schema": SCHEMA,
             "ok": ok,
@@ -554,6 +699,7 @@ def run_dual_kernel_replay_benchmark(
             "adversarial_sorry_rejected": sorry_rejected,
             "adversarial_ill_typed_rejected": ill_typed_rejected,
             "adversarial_non_positive_rejected": non_positive_rejected,
+            "formathlib_real_module_replay": fm_replay,
             "wrong_acc": 0 if ok else 1,
         }
 
