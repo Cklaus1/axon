@@ -747,6 +747,7 @@ def compute_headroom_weighted_quotas(
         "axon_math_unified_rlvr_pack.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
         "verifier_backed_super_teacher_dpo.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
         "dual_review_distill_rlvr.jsonl": ("review_fastpath_and_l39_health", "prm_review_discrimination"),
+        "procedural_graphwalks_shell_rlvr.jsonl": ("fixed50_blind_eval", "local_self_sufficiency"),
     }
     weights: dict[str, float] = {}
     for fn in source_files:
@@ -853,6 +854,7 @@ def pack_compiler_lean_micro_batch(
         "axon_math_unified_rlvr_pack.jsonl",
         "verifier_backed_super_teacher_dpo.jsonl",
         "dual_review_distill_rlvr.jsonl",
+        "procedural_graphwalks_shell_rlvr.jsonl",
     )
     quotas, headroom_weighted = compute_headroom_weighted_quotas(
         evolvebench_report, src_files, max_rows=max_rows, anchor_floor_pct=anchor_floor_pct
@@ -1466,8 +1468,12 @@ def run_self_test() -> dict[str, Any]:
             + json.dumps({"statement": "s5", "witness": "w5", "reward": 1.0, "taint": "dirty_leak", "domain": "ai_arch"}) + "\n",
             encoding="utf-8",
         )
-        b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=20)
+        b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=40)
         assert b4["ok"] and b4["source_counts"].get("axon_math_unified_rlvr_pack.jsonl") == 2, b4
+        pgw = idir / "procedural_graphwalks_shell_rlvr.jsonl"
+        pgw.write_text(json.dumps({"prompt": "pgw_q", "chosen": "<answer>[\"pgw_1\"]</answer>", "rejected": "<answer>[]</answer>", "split": "train_procedural_disjoint", "eval_disjoint": True}) + "\n", encoding="utf-8")
+        b5 = pack_compiler_lean_micro_batch(idir, root / "b5.jsonl", max_rows=40)
+        assert b5["ok"] and b5["source_counts"].get("procedural_graphwalks_shell_rlvr.jsonl") == 1, b5
 
 
         # Option D: post-graft fixed-50 hook with mock runner
