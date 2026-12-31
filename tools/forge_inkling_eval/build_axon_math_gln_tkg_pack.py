@@ -40,6 +40,7 @@ DEFAULT_OUT_DB = Path("/var/lib/axon-forge/cere-tkg/axon_math_gln.sqlite")
 DEFAULT_MOUNTS_JSON = Path("/var/lib/axon-forge/cere-tkg/tkg_mounts.json")
 DEFAULT_GLN_SFT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/gln_formathlib_verified_tactics_sft.jsonl")
 DEFAULT_ANTI_VACUITY_JSONL = Path("/var/lib/axon-math/evals/gln_anti_vacuity_stress_bench.jsonl")
+DEFAULT_STACK_THEOREMS_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_GLN_STACK_THEOREMS_RECEIPT.json")
 PACK_NAME = "axon_math_gln"
 PACK_PRIORITY = 272
 PACK_WEIGHT = 1.5
@@ -646,11 +647,51 @@ def mine_gln_datasets(
     return mined
 
 
+def mine_gln_stack_theorems(
+    stack_theorems_path: Path | None,
+) -> list[tuple[str, str, str, str, str, str]]:
+    """Ingest verified Wave-2 GLN-to-Stack formal theorems into Pack #21."""
+    if stack_theorems_path is None or not stack_theorems_path.is_file():
+        return []
+    try:
+        data = json.loads(stack_theorems_path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[tuple[str, str, str, str, str, str]] = []
+    for thm in data.get("theorems") or []:
+        if not isinstance(thm, dict):
+            continue
+        if not thm.get("ok") or int(thm.get("wrong_acc", 1)) != 0:
+            continue
+        tid = str(thm.get("id") or "").strip()
+        cluster = str(thm.get("cluster") or "stack").strip()
+        subsystem = str(thm.get("subsystem") or "axon_math").strip()
+        title = str(thm.get("title") or tid).strip()
+        summary = str(thm.get("summary") or "").strip()
+        cert = str(thm.get("cert") or "")[:16]
+        if not tid or not title:
+            continue
+        out.append(
+            (
+                f"gln_stack_{cluster}",
+                "mathematical",
+                f"{title} ({tid})",
+                "lean4_rust_dual_verified",
+                f"Lean 4.34.1 + Mathlib4 & native Rust axon-proof-kernel dual-verified ({subsystem}, cert={cert}): {summary}",
+                f"gln://mined/stack_theorem/{tid}",
+            )
+        )
+    return out
+
+
 def build_pack(
     out_db: Path,
     *,
     sft_path: Path | None = None,
     anti_vacuity_path: Path | None = None,
+    stack_theorems_path: Path | None = DEFAULT_STACK_THEOREMS_RECEIPT,
 ) -> dict[str, Any]:
     """Build the `axon_math_gln.sqlite` TKG v2.1 pack atomically and return summary metrics."""
     out_db.parent.mkdir(parents=True, exist_ok=True)
@@ -659,7 +700,7 @@ def build_pack(
     tmp_path = Path(tmp_name)
     now_et = _now_et()
 
-    mined_entries = mine_gln_datasets(sft_path, anti_vacuity_path)
+    mined_entries = mine_gln_datasets(sft_path, anti_vacuity_path) + mine_gln_stack_theorems(stack_theorems_path)
     all_entries = list(AXON_MATH_GLN_ENTRIES) + mined_entries
 
     try:
@@ -904,7 +945,7 @@ def _self_test() -> dict[str, Any]:
         synth_vac = tmp_dir / "synth_vac.jsonl"
 
         # 1. Pure static hermetic build (no host file reads)
-        s0 = build_pack(db_static, sft_path=None, anti_vacuity_path=None)
+        s0 = build_pack(db_static, sft_path=None, anti_vacuity_path=None, stack_theorems_path=None)
         assert s0["ok"] is True
         assert s0["entries"] >= 36, f"expected >= 36 curated entries, got {s0['entries']}"
         assert s0["mined_entries"] == 0
@@ -934,9 +975,29 @@ def _self_test() -> dict[str, Any]:
             + "\n",
             encoding="utf-8",
         )
-        s1 = build_pack(db_mined, sft_path=synth_sft, anti_vacuity_path=synth_vac)
+        synth_stack = tmp_dir / "synth_stack.json"
+        synth_stack.write_text(
+            json.dumps(
+                {
+                    "theorems": [
+                        {
+                            "id": "gln_stack_synth_cayley",
+                            "cluster": "cere_archevolve",
+                            "subsystem": "cereworld",
+                            "title": "Synthetic Cayley Orthogonality Certificate",
+                            "summary": "Norm preservation under Cayley rotation for CereWorld",
+                            "ok": True,
+                            "wrong_acc": 0,
+                            "cert": "deadbeef12345678",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        s1 = build_pack(db_mined, sft_path=synth_sft, anti_vacuity_path=synth_vac, stack_theorems_path=synth_stack)
         assert s1["ok"] is True
-        assert s1["mined_entries"] >= 4, f"expected >= 4 mined entries, got {s1['mined_entries']}"
+        assert s1["mined_entries"] >= 5, f"expected >= 5 mined entries, got {s1['mined_entries']}"
 
         conn = sqlite3.connect(str(db_mined))
         try:
@@ -959,6 +1020,7 @@ def _self_test() -> dict[str, Any]:
             "Lean4WarmPool": "trustLevel",
             "sq_nonneg": "nlinarith",
             "synthArthur": "faithfulness",
+            "gln_stack_synth_cayley": "Cayley",
         }
         query_hits: dict[str, int] = {}
         for q, expected_sub in required_queries.items():
