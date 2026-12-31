@@ -119,7 +119,7 @@ GLN_STACK_THEOREMS: tuple[dict[str, Any], ...] = (
         "summary": "Coprime m,n; m|x-y and n|x-y implies m*n|x-y",
         "imports": ["Mathlib.Data.Nat.GCD.Basic"],
         "lean_decl": (
-            "theorem gln_stack_crt_coprime_lifting_unique (m n x y : Nat) (hcop : Nat.Coprime m n) (hm : m ∣ (x - y)) (hn : n ∣ (x - y)) : m * n ∣ (x - y) := hcop.mul_dvd_of_dvd_of_dvd hm hn"
+            "theorem gln_stack_crt_coprime_lifting_unique (m n x y : Nat) (hcop : Nat.Coprime m n) (hm : m ∣ (x - y)) (hn : n ∣ (x - y)) : m * n ∣ (x - y) := by exact hcop.mul_dvd_of_dvd_of_dvd hm hn"
         ),
         "ascii_vars": "m * n divides (x - y)",
         "ascii_hyps": "[coprime m n, m divides (x - y), n divides (x - y)]",
