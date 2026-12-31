@@ -602,10 +602,19 @@ def run_asi_pillars_epoch(
         de_diag = analyze_receipts_curriculum(de_rec)
         de_intake = Path("/var/lib/axon-forge/trainloop-intake")
         # Chunked DPO intake (memmap, fallback row-parse); preserves order/count.
+        # Also consume unconsumed domain corpora (NEGOTIATEEVOLVE TOM DPO + COUNCIL TASTE DPO)
+        # from live telemetry so their rows land in dpo_rows/s instead of sitting idle.
         _dpo_t0 = time.perf_counter()
         _dpo_rows = 0
-        _dpo_src = master_dpo_path if master_dpo_path is not None and Path(master_dpo_path).is_file() else None
-        if _dpo_src is not None:
+        _dpo_srcs: list[Path] = []
+        if master_dpo_path is not None and Path(master_dpo_path).is_file():
+            _dpo_srcs.append(Path(master_dpo_path))
+        if telemetry_dir == DEFAULT_TELEMETRY_DIR:
+            for _extra_name in ("NEGOTIATEEVOLVE_TOM_DPO.jsonl", "COUNCIL_TASTE_DPO.jsonl"):
+                _extra = telemetry_dir / _extra_name
+                if _extra.is_file():
+                    _dpo_srcs.append(_extra)
+        for _dpo_src in _dpo_srcs:
             for _chunk in _iter_dpo_chunks(_dpo_src, chunk_size=8192):
                 _dpo_rows += len(_chunk)
         _dpo_elapsed = max(1e-9, time.perf_counter() - _dpo_t0)
