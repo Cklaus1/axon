@@ -342,7 +342,21 @@ impl ExprArena {
         if params.is_empty() {
             return e;
         }
-        match self.get(e).clone() {
+        let mut memo: FxHashMap<TermId, TermId> = FxHashMap::default();
+        self.instantiate_levels_memo(e, params, args, &mut memo)
+    }
+
+    fn instantiate_levels_memo(
+        &mut self,
+        e: TermId,
+        params: &[String],
+        args: &[LevelId],
+        memo: &mut FxHashMap<TermId, TermId>,
+    ) -> TermId {
+        if let Some(&cached) = memo.get(&e) {
+            return cached;
+        }
+        let result = match self.get(e).clone() {
             ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
             ExprNode::Sort(l) => {
                 let nl = self.levels.instantiate(l, params, args);
@@ -356,31 +370,33 @@ impl ExprArena {
                 self.cnst(n, nls)
             }
             ExprNode::App(f, a) => {
-                let nf = self.instantiate_levels(f, params, args);
-                let na = self.instantiate_levels(a, params, args);
+                let nf = self.instantiate_levels_memo(f, params, args, memo);
+                let na = self.instantiate_levels_memo(a, params, args, memo);
                 self.app(nf, na)
             }
             ExprNode::Lam(n, ty, b, bi) => {
-                let nty = self.instantiate_levels(ty, params, args);
-                let nb = self.instantiate_levels(b, params, args);
+                let nty = self.instantiate_levels_memo(ty, params, args, memo);
+                let nb = self.instantiate_levels_memo(b, params, args, memo);
                 self.lam(n, nty, nb, bi)
             }
             ExprNode::Pi(n, ty, b, bi) => {
-                let nty = self.instantiate_levels(ty, params, args);
-                let nb = self.instantiate_levels(b, params, args);
+                let nty = self.instantiate_levels_memo(ty, params, args, memo);
+                let nb = self.instantiate_levels_memo(b, params, args, memo);
                 self.pi(n, nty, nb, bi)
             }
             ExprNode::Let(n, ty, v, b) => {
-                let nty = self.instantiate_levels(ty, params, args);
-                let nv = self.instantiate_levels(v, params, args);
-                let nb = self.instantiate_levels(b, params, args);
+                let nty = self.instantiate_levels_memo(ty, params, args, memo);
+                let nv = self.instantiate_levels_memo(v, params, args, memo);
+                let nb = self.instantiate_levels_memo(b, params, args, memo);
                 self.let_expr(n, nty, nv, nb)
             }
             ExprNode::Proj(s, idx, t) => {
-                let nt = self.instantiate_levels(t, params, args);
+                let nt = self.instantiate_levels_memo(t, params, args, memo);
                 self.proj(s, idx, nt)
             }
-        }
+        };
+        memo.insert(e, result);
+        result
     }
 
     /// Check if `Const(name, _)` occurs anywhere in `e`.
@@ -456,12 +472,95 @@ impl ExprArena {
 
     /// Canonical SHA-256 content hash of a term (alpha-invariant: binder names erased).
     pub fn content_hash(&self, e: TermId) -> DeclHash {
+        let mut memo: FxHashMap<TermId, [u8; 32]> = FxHashMap::default();
+        DeclHash(self.hash_term_merkle(e, &mut memo))
+    }
+
+    fn hash_level_bytes(&self, l: LevelId) -> [u8; 32] {
         let mut h = Sha256::new();
-        self.hash_term(e, &mut h);
+        self.hash_level(l, &mut h);
         let out = h.finalize();
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&out);
-        DeclHash(arr)
+        arr
+    }
+
+    fn hash_term_merkle(
+        &self,
+        e: TermId,
+        memo: &mut FxHashMap<TermId, [u8; 32]>,
+    ) -> [u8; 32] {
+        if let Some(&cached) = memo.get(&e) {
+            return cached;
+        }
+        let mut h = Sha256::new();
+        match self.get(e) {
+            ExprNode::BVar(i) => {
+                h.update([0u8]);
+                h.update(i.to_le_bytes());
+            }
+            ExprNode::FVar(fv) => {
+                h.update([1u8]);
+                h.update(fv.0.to_le_bytes());
+            }
+            ExprNode::Sort(l) => {
+                h.update([2u8]);
+                h.update(self.hash_level_bytes(*l));
+            }
+            ExprNode::Const(n, ls) => {
+                h.update([3u8]);
+                h.update((n.len() as u32).to_le_bytes());
+                h.update(n.as_bytes());
+                h.update((ls.len() as u32).to_le_bytes());
+                for &l in ls {
+                    h.update(self.hash_level_bytes(l));
+                }
+            }
+            ExprNode::App(f, a) => {
+                h.update([4u8]);
+                h.update(self.hash_term_merkle(*f, memo));
+                h.update(self.hash_term_merkle(*a, memo));
+            }
+            ExprNode::Lam(_, ty, b, _) => {
+                h.update([5u8]);
+                h.update(self.hash_term_merkle(*ty, memo));
+                h.update(self.hash_term_merkle(*b, memo));
+            }
+            ExprNode::Pi(_, ty, b, _) => {
+                h.update([6u8]);
+                h.update(self.hash_term_merkle(*ty, memo));
+                h.update(self.hash_term_merkle(*b, memo));
+            }
+            ExprNode::Let(_, ty, v, b) => {
+                h.update([7u8]);
+                h.update(self.hash_term_merkle(*ty, memo));
+                h.update(self.hash_term_merkle(*v, memo));
+                h.update(self.hash_term_merkle(*b, memo));
+            }
+            ExprNode::LitNat(n) => {
+                h.update([8u8]);
+                let dec = n.to_decimal_string();
+                h.update((dec.len() as u32).to_le_bytes());
+                h.update(dec.as_bytes());
+            }
+            ExprNode::LitStr(s) => {
+                h.update([9u8]);
+                h.update((s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            ExprNode::Proj(s, idx, t) => {
+                h.update([10u8]);
+                h.update((s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(idx.to_le_bytes());
+                h.update(self.hash_term_merkle(*t, memo));
+            }
+        }
+        let out = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        memo.insert(e, arr);
+        arr
     }
 
     fn hash_level(&self, l: LevelId, h: &mut Sha256) {
@@ -485,71 +584,6 @@ impl ExprArena {
                 h.update([4u8]);
                 h.update((p.len() as u32).to_le_bytes());
                 h.update(p.as_bytes());
-            }
-        }
-    }
-
-    fn hash_term(&self, e: TermId, h: &mut Sha256) {
-        match self.get(e) {
-            ExprNode::BVar(i) => {
-                h.update([0u8]);
-                h.update(i.to_le_bytes());
-            }
-            ExprNode::FVar(fv) => {
-                h.update([1u8]);
-                h.update(fv.0.to_le_bytes());
-            }
-            ExprNode::Sort(l) => {
-                h.update([2u8]);
-                self.hash_level(*l, h);
-            }
-            ExprNode::Const(n, ls) => {
-                h.update([3u8]);
-                h.update((n.len() as u32).to_le_bytes());
-                h.update(n.as_bytes());
-                h.update((ls.len() as u32).to_le_bytes());
-                for &l in ls {
-                    self.hash_level(l, h);
-                }
-            }
-            ExprNode::App(f, a) => {
-                h.update([4u8]);
-                self.hash_term(*f, h);
-                self.hash_term(*a, h);
-            }
-            ExprNode::Lam(_, ty, b, _) => {
-                h.update([5u8]);
-                self.hash_term(*ty, h);
-                self.hash_term(*b, h);
-            }
-            ExprNode::Pi(_, ty, b, _) => {
-                h.update([6u8]);
-                self.hash_term(*ty, h);
-                self.hash_term(*b, h);
-            }
-            ExprNode::Let(_, ty, v, b) => {
-                h.update([7u8]);
-                self.hash_term(*ty, h);
-                self.hash_term(*v, h);
-                self.hash_term(*b, h);
-            }
-            ExprNode::LitNat(n) => {
-                h.update([8u8]);
-                let dec = n.to_decimal_string();
-                h.update((dec.len() as u32).to_le_bytes());
-                h.update(dec.as_bytes());
-            }
-            ExprNode::LitStr(s) => {
-                h.update([9u8]);
-                h.update((s.len() as u32).to_le_bytes());
-                h.update(s.as_bytes());
-            }
-            ExprNode::Proj(s, idx, t) => {
-                h.update([10u8]);
-                h.update((s.len() as u32).to_le_bytes());
-                h.update(s.as_bytes());
-                h.update(idx.to_le_bytes());
-                self.hash_term(*t, h);
             }
         }
     }

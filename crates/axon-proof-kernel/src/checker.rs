@@ -232,6 +232,8 @@ pub struct KernelEnv {
     pub hashes: BTreeMap<String, DeclHash>,
     /// Allow registering standard classical axioms (`propext`, `Quot.sound`, `Classical.choice`).
     pub allow_classical_axioms: bool,
+    #[serde(skip)]
+    pub decl_axioms: FxHashMap<String, VerdictAxioms>,
 }
 
 #[derive(Clone)]
@@ -258,6 +260,7 @@ impl KernelEnv {
             decls: BTreeMap::new(),
             hashes: BTreeMap::new(),
             allow_classical_axioms: true,
+            decl_axioms: FxHashMap::default(),
         }
     }
 
@@ -537,6 +540,18 @@ impl KernelEnv {
     fn insert_trusted_primitive(&mut self, decl: Decl) {
         let name = decl.name().to_string();
         let h = self.arena.content_hash(decl.ty());
+        let mut roots = vec![decl.ty()];
+        if let Some(v) = decl.val() {
+            roots.push(v);
+        }
+        let mut ax = self.collect_axioms(&roots);
+        if matches!(decl, Decl::Axiom { .. }) && !is_kernel_nat_builtin(&name)
+            && !ax.axioms_used.contains(&name)
+        {
+            ax.axioms_used.push(name.clone());
+            ax.zero_axioms_constructive = false;
+        }
+        self.decl_axioms.insert(name.clone(), ax);
         self.hashes.insert(name.clone(), h);
         self.decls.insert(name, decl);
     }
@@ -560,6 +575,15 @@ impl KernelEnv {
             if is_banned_axiom_name(&name) {
                 banned.insert(name.clone());
                 axioms.insert(name);
+                continue;
+            }
+            if let Some(cached) = self.decl_axioms.get(&name) {
+                for a in &cached.axioms_used {
+                    axioms.insert(a.clone());
+                }
+                for b in &cached.banned_axioms_found {
+                    banned.insert(b.clone());
+                }
                 continue;
             }
             if let Some(d) = self.decls.get(&name) {
@@ -692,7 +716,19 @@ impl KernelEnv {
                     None => ty_hash,
                 };
                 self.hashes.insert(name.clone(), decl_hash);
+                let is_axiom = matches!(decl, Decl::Axiom { .. });
                 self.decls.insert(name.clone(), decl);
+                {
+                    let mut stored = ax.clone();
+                    if is_axiom
+                        && !is_kernel_nat_builtin(&name)
+                        && !stored.axioms_used.contains(&name)
+                    {
+                        stored.axioms_used.push(name.clone());
+                        stored.zero_axioms_constructive = false;
+                    }
+                    self.decl_axioms.insert(name.clone(), stored);
+                }
                 ProofCertificate {
                     schema: PROOF_CERT_SCHEMA.into(),
                     decl_name: name,
