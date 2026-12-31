@@ -714,6 +714,73 @@ def detect_sub_ms_saturated_toy_bench(telemetry_dir: Path) -> list[dict[str, Any
     return []
 
 
+def detect_saturated_bench_with_unconsumed_backlog(telemetry_dir: Path) -> list[dict[str, Any]]:
+    for doc in _scan_json_docs(Path(telemetry_dir)):
+        gs = None
+        lr = None
+        for d in _walk_dicts(doc):
+            if isinstance(d.get("governor_state"), dict) and d["governor_state"].get("ceiling_status") == "SATURATED_AT_CEILING":
+                gs = d["governor_state"]
+            if isinstance(d.get("latest_report"), dict) and "governor_state" in d:
+                lr = d["latest_report"]
+        if gs is None or gs.get("benchmark_hardening_recommended") is not True:
+            continue
+        flat = _num(gs.get("flat_streak"))
+        if flat is None or flat < 5:
+            continue
+        if lr is None:
+            continue
+        backlog = lr.get("perf_top_200_backlog")
+        queued = _num(backlog.get("auto_safe_queued")) if isinstance(backlog, dict) else _num(lr.get("auto_safe_queued"))
+        kb = _num(lr.get("kernels_bench_verified"))
+        if (queued is not None and queued > 0) or (kb is not None and kb > 0):
+            return [_finding("saturated_bench_with_unconsumed_backlog", "HIGH", "governor_state/latest_report",
+                             f"ceiling_status=SATURATED_AT_CEILING flat_streak={flat} auto_safe_queued={queued} kernels_bench_verified={kb}")]
+    return []
+
+
+def detect_tensor_shape_mismatch_synth_cluster(telemetry_dir: Path) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    for fp in sorted(td.glob("synth_ledger*.json")):
+        data = _load_json(fp)
+        if not isinstance(data, list) or not data:
+            continue
+        total = len(data)
+        shape_hits = 0
+        sigs: dict[str, int] = {}
+        top_sig = ""
+        for rec in data:
+            if not isinstance(rec, dict):
+                continue
+            err = str(rec.get("error", ""))
+            if "RuntimeError: The size of tensor a" in err:
+                shape_hits += 1
+            sig = _normalize_error_sig(err)
+            if sig:
+                sigs[sig] = sigs.get(sig, 0) + 1
+        if total > 0 and shape_hits / total >= 0.20:
+            return [_finding("tensor_shape_mismatch_synth_cluster", "HIGH", fp.name,
+                             f"{shape_hits}/{total} entries contain 'RuntimeError: The size of tensor a'")]
+        if sigs:
+            top_sig, top_cnt = max(sigs.items(), key=lambda kv: kv[1])
+            if top_cnt >= 10 and (top_cnt / total) >= 0.25:
+                return [_finding("tensor_shape_mismatch_synth_cluster", "HIGH", fp.name,
+                                 f"top_sig '{top_sig}' share={top_cnt}/{total}")]
+    reg = _load_json(td / "stage_registry.json")
+    if isinstance(reg, dict):
+        try:
+            stage = int(reg.get("stage", 0))
+            consumed = float(reg.get("consumed_total", 0))
+            if stage >= 4 and consumed == 0:
+                gs = reg.get("governor_state")
+                if isinstance(gs, dict) and gs.get("ceiling_status") == "STALLED":
+                    return [_finding("tensor_shape_mismatch_synth_cluster", "HIGH", "stage_registry.json",
+                                     f"stage={stage} consumed_total==0 while ceiling_status=STALLED")]
+        except (TypeError, ValueError):
+            pass
+    return []
+
+
 def detect_saturated_s0_unconsumed_dpo_waste(telemetry_dir: Path) -> list[dict[str, Any]]:
     docs = _scan_json_docs(Path(telemetry_dir))
     dpo_count: float | None = None
@@ -1104,6 +1171,8 @@ def run_all_proactive_sentinels(
     findings += detect_pareto_hypervolume_stagnation_under_frontier_mutate(td)
     findings += detect_calibrator_rollback_guard_blocks_valid_promotion(td)
     findings += detect_unknown_hard_class_curriculum_misallocation(td)
+    findings += detect_saturated_bench_with_unconsumed_backlog(td)
+    findings += detect_tensor_shape_mismatch_synth_cluster(td)
     findings += detect_adversarial_ceiling_dpo_dup_saturation(td)
     findings += detect_dossier_blindspot_unmapped_corpora(td, intake_dir=intake_dir)
     findings += detect_timer_deferral_starvation(td)
@@ -1383,6 +1452,17 @@ def _self_test() -> dict[str, Any]:
         (mc / "micode_first_receipts.jsonl").write_text("\n".join(json.dumps({"attempt_2_error": 'Error: Model "muse-1.5" not found'}) for _ in range(3)) + "\n", encoding="utf-8")
         f25 = detect_micode_model_alias_invalid(mc)
         assert len(f25) == 1 and f25[0]["root_cause"] == "micode_model_alias_invalid" and f25[0]["severity"] == "HIGH" and f25[0]["target"] == "MiCodeRunner", f25
+        # 10. New sentinels: saturated bench with unconsumed backlog + tensor shape mismatch synth cluster
+        (td / "governor_state_latest.json").write_text(json.dumps({
+            "governor_state": {"ceiling_status": "SATURATED_AT_CEILING", "benchmark_hardening_recommended": True, "flat_streak": 5},
+            "latest_report": {"perf_top_200_backlog": {"auto_safe_queued": 3}, "kernels_bench_verified": 0},
+        }), encoding="utf-8")
+        f_new1 = detect_saturated_bench_with_unconsumed_backlog(td)
+        assert len(f_new1) == 1 and f_new1[0]["root_cause"] == "saturated_bench_with_unconsumed_backlog" and f_new1[0]["severity"] == "HIGH", f_new1
+        (td / "synth_ledger_test.json").write_text(json.dumps([{"error": "RuntimeError: The size of tensor a (3) must match tensor b (4)"} for _ in range(5)]), encoding="utf-8")
+        assert detect_tensor_shape_mismatch_synth_cluster(td) and detect_tensor_shape_mismatch_synth_cluster(td)[0]["severity"] == "HIGH"
+        (td / "synth_ledger_test.json").write_text(json.dumps([{"error": "Ok"} for _ in range(5)]), encoding="utf-8")
+        assert detect_tensor_shape_mismatch_synth_cluster(td) == []
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
