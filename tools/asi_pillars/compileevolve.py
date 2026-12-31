@@ -194,13 +194,13 @@ def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
 
     # 1. general_sum_cce_native (3-player correlated equilibrium)
     payoffs = [round(rng.uniform(-2.0, 5.0), 4) for _ in range(27 * 3)]
-    _, _, meta_cce = general_sum_cce_native(payoffs, n_actions=3, iterations=400, emit_ptx=False)
+    _, _, meta_cce = general_sum_cce_native(payoffs, n_actions=3, iterations=2000, emit_ptx=False)
     t0 = time.perf_counter()
     for _ in range(5):
-        sig_nat, reg_nat, _ = general_sum_cce_native(payoffs, n_actions=3, iterations=400, emit_ptx=False)
+        sig_nat, reg_nat, _ = general_sum_cce_native(payoffs, n_actions=3, iterations=2000, emit_ptx=False)
     nat_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
     t0 = time.perf_counter()
-    py_sum = _py_cce_3p(payoffs, n_actions=3, iterations=400)
+    py_sum = _py_cce_3p(payoffs, n_actions=3, iterations=2000)
     py_ms = (time.perf_counter() - t0) * 1000.0
     err_cce = abs(sum(sig_nat) - py_sum)
     results.append({
@@ -302,6 +302,7 @@ def benchmark_compiled_kernels(seed: int = 0) -> dict[str, Any]:
         "kernels_benchmarked": len(results),
         "geomean_speedup_x": round(geom_speedup, 2),
         "total_wrong_acc": wrong_total,
+        "wrong_acc": wrong_total,
         "kernels": results,
     }
 
