@@ -545,6 +545,61 @@ DEFAULT_FORMATHLIB_SUITE_MODULES: list[str] = [
     "ForMathlib.Algebra.CampbellHausdorff.Algebraic",
 ]
 
+FORMATHLIB_52_SHARED_DAG_MODULES: list[str] = [
+    "ForMathlib.Combinatorics.LabelPair.Defs",
+    "ForMathlib.AlgebraicTopology.SimpleHomotopy.Vertices.Defs",
+    "ForMathlib.Algebra.CampbellHausdorff.RightBracket",
+    "ForMathlib.Combinatorics.Setoid",
+    "ForMathlib.Algebra.Kronecker.Family.Defs",
+    "ForMathlib.Compatibility.Basic",
+    "ForMathlib.Combinatorics.Relabelling",
+    "ForMathlib.Algebra.CampbellHausdorff.Defs",
+    "ForMathlib.AlgebraicTopology.SimpleHomotopy.Isomorphism.Defs",
+    "ForMathlib.Algebra.CampbellHausdorff.Algebraic",
+    "ForMathlib.LinearAlgebra.CayleyTransform.Defs",
+    "ForMathlib.Algebra.Matrix.Compound.Defs",
+    "ForMathlib.NumberTheory.HeckeCharacters.TotallyPositive.Defs",
+    "ForMathlib.Analysis.GaussHermite.Polynomial.Defs",
+    "ForMathlib.Analysis.WeylIntegration.DiagonalTorus",
+    "ForMathlib.Analysis.SmoothTent.Defs",
+    "ForMathlib.Analysis.Digamma.Proof.Defs",
+    "ForMathlib.Analysis.NormPowMul",
+    "ForMathlib.Operators.QuantumControl.LieAlgebra.Defs",
+    "ForMathlib.Operators.QuantumControl.HermiteFunction.Defs",
+    "ForMathlib.Algebra.RealProducts",
+    "ForMathlib.NumberTheory.PrimeIdealTheorem.Defs",
+    "ForMathlib.Lie.CompactGroups.Structure.Defs",
+    "ForMathlib.NumberTheory.Perron.Proof.Defs",
+    "ForMathlib.NumberTheory.HeckeCharacters.TotallyPositive.Residues",
+    "ForMathlib.NumberTheory.CocompactLattice.Discrete",
+    "ForMathlib.Calculus.ExpProducts.Defs",
+    "ForMathlib.Calculus.MatrixExpContinuous",
+    "ForMathlib.LinearAlgebra.SmallEntries.Product",
+    "ForMathlib.Lie.RootSystem.Defs",
+    "ForMathlib.NumberTheory.PrimeIdealTheorem.Mangoldt.Defs",
+    "ForMathlib.NumberTheory.Buildings.Uniformizer.Defs",
+    "ForMathlib.Topology.CompactMinimal",
+    "ForMathlib.Analysis.WeylIntegration.DiagonalTorus.Defs",
+    "ForMathlib.Algebra.ProdZpow",
+    "ForMathlib.Valuation.Place.Residue",
+    "ForMathlib.Algebra.CampbellHausdorff.FirstTerms",
+    "ForMathlib.Analysis.Integral.ExtendedLog",
+    "ForMathlib.Topology.Ultralimit",
+    "ForMathlib.Calculus.ExpConjugation",
+    "ForMathlib.AlgebraicGeometry.FlagVarieties.LeadingMinors.Defs",
+    "ForMathlib.Algebra.ClassicalGroups.LittlewoodRichardson.Proof.Rows",
+    "ForMathlib.NumberTheory.SphericalFunctions.Hecke.Defs",
+    "ForMathlib.Lie.CompactGroups.Proof.Defs",
+    "ForMathlib.Valuation.LinearAlgebra.Noetherian",
+    "ForMathlib.NumberTheory.SphericalFunctions.HeckeAlgebra",
+    "ForMathlib.NumberTheory.ZeroFreeRegion.Defs",
+    "ForMathlib.Growth.Exponential",
+    "ForMathlib.NumberTheory.SphericalFunctions.Symmetrize.Defs",
+    "ForMathlib.Probability.SitePartition",
+    "ForMathlib.LinearAlgebra.Congruence.AlmostIsometry",
+    "ForMathlib.Combinatorics.WeightedSimplex",
+]
+
 
 def replay_formathlib_module_suite(
     modules: list[str] | None = None,
@@ -587,6 +642,8 @@ def replay_formathlib_shared_dag(
     modules: list[str] | None = None,
     workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
     cache_dir: Path | None = None,
+    export_timeout_s: int = 300,
+    replay_timeout_s: int = 480,
 ) -> dict[str, Any]:
     """Export & replay N real compiled ForMathlib modules via ONE globally deduplicated hash-consed DAG."""
     target_modules = list(modules) if modules is not None else list(DEFAULT_FORMATHLIB_SUITE_MODULES)
@@ -634,7 +691,7 @@ def replay_formathlib_shared_dag(
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=180,
+                timeout=export_timeout_s,
                 check=False,
             )
             export_ms = round((time.monotonic() - t_exp0) * 1000.0, 2)
@@ -678,7 +735,7 @@ def replay_formathlib_shared_dag(
             env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
             capture_output=True,
             text=True,
-            timeout=180,
+            timeout=replay_timeout_s,
             check=False,
         )
         if not r_rep.stdout.strip().startswith("{"):
@@ -1005,10 +1062,13 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--formathlib-suite", action="store_true")
     ap.add_argument("--shared-dag", action="store_true")
+    ap.add_argument("--shared-dag-50", action="store_true", help="Replay all 52 verified ForMathlib modules in ONE cross-module hash-consed shared DAG")
     ap.add_argument("--dag-cache-dir", type=Path, default=None)
     ap.add_argument("--receipt", type=Path, default=None)
     args = ap.parse_args()
-    if args.shared_dag:
+    if args.shared_dag_50:
+        rep = replay_formathlib_shared_dag(modules=FORMATHLIB_52_SHARED_DAG_MODULES, cache_dir=args.dag_cache_dir, export_timeout_s=360, replay_timeout_s=600)
+    elif args.shared_dag:
         rep = replay_formathlib_shared_dag(cache_dir=args.dag_cache_dir)
     elif args.formathlib_suite:
         rep = replay_formathlib_module_suite()
