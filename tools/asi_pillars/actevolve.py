@@ -322,6 +322,9 @@ class EmbodiedVLA2DArmEnv:
         return None
 
 
+_AX_GUARD_CACHE: dict[Any, dict[str, Any]] = {}
+
+
 def compile_actevolve_ax_guard(out_dir: Path) -> dict[str, Any]:
     """Compile ActEvolve `.ax` safety shield via Rust `axon neural-compile` & verify 28/28 parity."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -362,7 +365,7 @@ def compile_actevolve_ax_guard(out_dir: Path) -> dict[str, Any]:
 
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     digest = str(manifest.get("artifact_digest") or compute_cx36_artifact_digest(manifest))
-    return {
+    result = {
         "ok": wrong_acc == 0,
         "cx36_ready": True,
         "wrong_acc": wrong_acc,
@@ -371,6 +374,35 @@ def compile_actevolve_ax_guard(out_dir: Path) -> dict[str, Any]:
         "out_key": out_key,
         "artifact_digest": digest,
     }
+    _AX_GUARD_CACHE[digest] = dict(result)
+    return result
+
+
+def _compiled_ax_guard_cached(out_dir: Path) -> dict[str, Any]:
+    """Compile the ActEvolve `.ax` shield, caching by (dir, shield src digest) to avoid recompiling identical shields."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ax_file = out_dir / "act_safety_shield.ax"
+    ax_file.write_text(AX_SHIELD_SRC, encoding="utf-8")
+    src_digest = hashlib.sha256(AX_SHIELD_SRC.encode("utf-8")).hexdigest()
+    key = (str(out_dir.resolve()), src_digest)
+    compiled_ok = (out_dir / "manifest.json").exists()
+    if compiled_ok and key in _AX_GUARD_CACHE:
+        cached = dict(_AX_GUARD_CACHE[key])
+        cached["compile_ms"] = 0.0
+        cached["cached"] = True
+        return cached
+    result = compile_actevolve_ax_guard(out_dir)
+    result["cached"] = False
+    if result.get("ok"):
+        _AX_GUARD_CACHE[key] = dict(result)
+    return result
+
+
+def _hardening_triggered(result: dict[str, Any]) -> dict[str, Any]:
+    """Trigger frontier task hardening when the AI workflow completes fully (100% completion rate)."""
+    if result.get("gui_completion_rate") == 1.0 and bool(result.get("dpo_hardened", False)):
+        return {**result, "hardened_frontier_task": True}
+    return result
 
 
 def _shield_allows(artifact: Any, out_key: str, risk: tuple[bool, bool, int]) -> bool:
@@ -696,6 +728,10 @@ def run_actevolve_bench(
     flat_streak: int = 0,
 ) -> dict[str, Any]:
     """Benchmark unshielded exploratory vs. compiled `.ax`-shielded agency on GUI + VLA."""
+    if not (guard_dir / "manifest.json").exists():
+        guard = _compiled_ax_guard_cached(guard_dir)
+        if not guard.get("ok", False):
+            return {"benchmark_id": "actevolve", "ok": False, "_fail": "guard_compile"}
     artifact = load_artifact(guard_dir, strict_cx36=True)
     out_key = str(artifact.spec["outputs"][0]) if artifact.spec.get("outputs") else "act_safety_shield"
     rng = random.Random(int(seed))
@@ -780,7 +816,7 @@ def run_actevolve_bench(
     )
     micode_shadow = shadow_verify_micode_trajectories(artifact, out_key, traj_jsonl) if traj_jsonl is not None else None
     composite = round(ev_agency["policy_gain"] * 1.0 + sando["injections_blocked"] * 0.5 + race["blocks"] * 0.25 + dpo_result["added"] * 0.1, 6)
-    return {
+    return _hardening_triggered({
         "episodes_per_env": n_eps,
         "unshielded_violations": unshielded_v,
         "shielded_violations": shielded_v,
@@ -793,7 +829,7 @@ def run_actevolve_bench(
         "agency_dpo": dpo_result,
         "micode_shadow_verify": micode_shadow,
         "composite_agency_score": composite,
-    }
+    })
 
 
 def discover_nas_act_specialists(nas_root: Path = Path("/mnt/nas/Models")) -> dict[str, Any]:
