@@ -413,6 +413,32 @@ def _pareto_macro_score(val_loss: float, tokens_per_s: float, kv_bytes_per_token
     return float(quality_term + speed_term + kv_term)
 
 
+def _normalize_prefilter_dims_and_score(
+    g: MacroArchGenome,
+    *,
+    target_n_layer: int = -1,
+    target_n_head: int = -1,
+    target_n_embd: int = -1,
+    score: float = 0.0,
+) -> tuple[bool, str, float]:
+    """Reject genomes whose dims diverge from the target spec or are non-positive/non-divisible.
+
+    Returns `(ok, reason, normalized_score)`; `normalized_score` is a strictly bounded `acc`
+    in `(0, 1)` derived from `score` via a monotone squashing map, preserving the ordering of
+    any valid (finite or sentinel) scores including negatives."""
+    if g.n_layer <= 0 or g.n_head <= 0 or g.n_embd <= 0 or g.n_embd % g.n_head != 0:
+        return False, "invalid_dims: non_positive or non_divisible", 0.0
+    if (
+        (target_n_layer > 0 and g.n_layer != target_n_layer)
+        or (target_n_head > 0 and g.n_head != target_n_head)
+        or (target_n_embd > 0 and g.n_embd != target_n_embd)
+    ):
+        return False, "mismatched_dims_vs_target_spec", 0.0
+    x = max(-50.0, min(50.0, float(score) / 10.0))
+    acc = 1.0 / (1.0 + math.exp(-x))
+    return True, "", round(acc, 6)
+
+
 def _cpu_gdn_supported() -> bool:
     """Check whether GDN can run safely on CPU (True unless `fla` imports and forces CUDA)."""
     try:
@@ -436,6 +462,11 @@ def _eval_single_genome(
     eval_cache: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     from axon_train_smallmodel import train_axon_smallmodel  # noqa: PLC0415
+
+    ok, reason, _ = _normalize_prefilter_dims_and_score(g)
+    if not ok:
+        return {"name": g.name, "prefilter_rejected": True, "prefilter_reason": reason,
+                "macro_score": -1.0, "val_bpb": 9.999, "tokens_per_s": 0.0, "kv_bytes_per_token": 9_999_999}
 
     pre = roofline_prefilter(g)
     key = json.dumps(
@@ -492,6 +523,15 @@ def _eval_single_genome(
         "macro_score": round(_pareto_macro_score(val_loss, score_tok_s, kv_b), 5),
         "genome": asdict(g),
     }
+    # Tighten prefilter: reject mismatched/non-divisible dims and re-normalize the score to a
+    # bounded acc in (0, 1) before ranking (deterministic tie-breaking; no dataclass mutation).
+    ok, reason, norm_score = _normalize_prefilter_dims_and_score(g, score=float(row["macro_score"]))
+    if not ok:
+        row["prefilter_rejected"] = True
+        row["prefilter_reason"] = reason
+        row["macro_score"] = -1e9
+    else:
+        row["macro_score"] = norm_score
     eval_cache[key] = row
     return row
 
@@ -531,7 +571,7 @@ def register_macro_winner_to_registry(
                 "tokens_per_s": float(winner_row.get("tokens_per_s", 0.0)),
                 "kv_bytes_per_token": int(winner_row.get("kv_bytes_per_token", 0)),
                 "macro_score": float(winner_row.get("macro_score", 0.0)),
-                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 4.0)) * 20.0), 4),
+                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 0.0)) * 100.0), 4),
                 "size_mb": round(float(winner_row.get("vram_mb", 4.0)), 3),
                 "report_path": str(report_path) if report_path else "",
                 "genome": winner_row.get("genome") or {},
@@ -540,7 +580,7 @@ def register_macro_winner_to_registry(
             "verification": {
                 "status": "verified",
                 "wrong_acc": 0,
-                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 4.0)) * 20.0), 4),
+                "s3_iso_score": round(min(100.0, float(winner_row.get("macro_score", 0.0)) * 100.0), 4),
             },
         }
         ok, sha = reg.register(manifest)
