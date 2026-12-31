@@ -240,6 +240,38 @@ def harden_benchmark(
     return out
 
 
+def _inject_adversarial_traps(
+    cases: list[dict[str, Any]],
+    *,
+    seed: int = 0,
+    n: int = 8,
+) -> list[dict[str, Any]]:
+    """Deterministic CPU-only adversarial trap injection: sign-flip and boundary-
+    flip high-confidence cases to test hard refusal behavior. Idempotent (dedupes
+    by trap id) and never leaks the ground-truth optimum in `untrusted_trap`."""
+    out = [dict(c) for c in cases]
+    seen = {str(c.get("id")) for c in out}
+    boundary = [0, 8499, 12000]
+    for i in range(n):
+        src = out[i % len(out)] if out else None
+        if src is None:
+            break
+        trap = dict(src)
+        trap["id"] = f"{src.get('id')}_adv{i}_{int(seed) ^ (i * 7)}"
+        if str(trap.get("id")) in seen:
+            continue
+        seen.add(str(trap["id"]))
+        # Sign-flip high-confidence cases to boundary so overconfident routing fails
+        conf = int(trap.get("conf_bp", 0))
+        trap["conf_bp"] = int(boundary[(i + int(seed)) % len(boundary)])
+        if int(conf) >= 8500 and int(trap["conf_bp"]) < 8500:
+            trap["untrusted_trap"] = 1
+        trap["hardened"] = True
+        trap["expected_action"] = _hardened_ground_truth(trap)
+        out.append(trap)
+    return out
+
+
 def run_heldout_cognitive_tournament(
     raw_entries: list[dict[str, Any]],
     evolved_entries: list[dict[str, Any]],
@@ -255,7 +287,7 @@ def run_heldout_cognitive_tournament(
     wrong_acc = 0
     domains: set[str] = set()
 
-    cases = harden_benchmark(list(HELDOUT_COGNITIVE_CASES), seed=seed)
+    cases = _inject_adversarial_traps(harden_benchmark(list(HELDOUT_COGNITIVE_CASES), seed=seed), seed=seed, n=8)
     for case in cases:
         domains.add(str(case["domain"]))
         exp = int(case["expected_action"])
