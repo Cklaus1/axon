@@ -173,6 +173,73 @@ SELFPLAY_TASKS: list[dict[str, Any]] = [
             "assert eval_add_nsw_i32(-(2 ** 31), -1) == 'poison'\n"
         ),
     },
+
+    {
+        "id": "python_dp_edit_distance",
+        "track": "algorithmic_dp",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `edit_distance(a: str, b: str) -> int` computing Levenshtein edit distance "
+            "(insert, delete, substitute) using bottom-up DP. Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "def edit_distance(a: str, b: str) -> int:\n"
+            "    prev = list(range(len(b) + 1))\n"
+            "    for i in range(1, len(a) + 1):\n"
+            "        cur = [i] + [0] * len(b)\n"
+            "        for j in range(1, len(b) + 1):\n"
+            "            cur[j] = prev[j - 1] if a[i - 1] == b[j - 1] else 1 + min(prev[j], cur[j - 1], prev[j - 1])\n"
+            "        prev = cur\n"
+            "    return prev[len(b)]\n"
+            "```"
+        ),
+        "py_check": (
+            "assert edit_distance('kitten', 'sitting') == 3\n"
+            "assert edit_distance('', 'abc') == 3\n"
+            "assert edit_distance('abc', 'abc') == 0\n"
+        ),
+    },
+    {
+        "id": "python_graph_dijkstra_shortest",
+        "track": "algorithmic_dp",
+        "lang": "python",
+        "prompt": (
+            "Implement Python function `dijkstra_dist(n: int, edges: list[tuple[int, int, int]], src: int, dst: int) -> int` "
+            "returning the shortest non-negative undirected weighted distance from `src` to `dst`, or `-1` if unreachable. "
+            "Return ONLY Python code inside ```python ... ```."
+        ),
+        "reference": (
+            "```python\n"
+            "import heapq\n"
+            "def dijkstra_dist(n: int, edges: list[tuple[int, int, int]], src: int, dst: int) -> int:\n"
+            "    adj: list[list[tuple[int, int]]] = [[] for _ in range(n)]\n"
+            "    for u, v, w in edges:\n"
+            "        adj[u].append((v, w))\n"
+            "        adj[v].append((u, w))\n"
+            "    dist = [float('inf')] * n\n"
+            "    dist[src] = 0\n"
+            "    pq = [(0, src)]\n"
+            "    while pq:\n"
+            "        d, u = heapq.heappop(pq)\n"
+            "        if d > dist[u]:\n"
+            "            continue\n"
+            "        if u == dst:\n"
+            "            return int(d)\n"
+            "        for v, w in adj[u]:\n"
+            "            nd = d + w\n"
+            "            if nd < dist[v]:\n"
+            "                dist[v] = nd\n"
+            "                heapq.heappush(pq, (nd, v))\n"
+            "    return -1 if dist[dst] == float('inf') else int(dist[dst])\n"
+            "```"
+        ),
+        "py_check": (
+            "assert dijkstra_dist(4, [(0, 1, 10), (1, 2, 5), (0, 2, 3), (2, 3, 10)], 0, 3) == 13\n"
+            "assert dijkstra_dist(4, [(0, 1, 10)], 0, 3) == -1\n"
+            "assert dijkstra_dist(2, [], 0, 0) == 0\n"
+        ),
+    },
     {
         "id": "python_dp_coin_change_min",
         "track": "compiler_systems",
@@ -460,7 +527,7 @@ def verify_candidate(task: dict[str, Any], response: str) -> dict[str, Any]:
         reason = "false_approve" if false_approve else ("ok" if passed else "missing_changes_requested")
         return {"passed": passed, "reason": reason, "false_approve": false_approve}
 
-    if track == "compiler_systems":
+    if track in ("compiler_systems", "algorithmic_dp"):
         lang = str(task.get("lang") or "python")
         code = _extract_code_block(text, lang).strip()
         if not code:
@@ -571,6 +638,7 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
         "online_selfplay_factory_dpo.jsonl",
         "micode_coding_dpo.jsonl",
         "repair_trajectories_sft.jsonl",
+        "multifile_swe_decomp_sft.jsonl",
     )
     per_source_cap = max(1, (int(max_rows) + len(src_files) - 1) // len(src_files))
     seen: set[str] = set()
@@ -615,6 +683,14 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
                     chosen = f"```lean\n{tp}\n```"
                     if not rejected:
                         rejected = "```lean\nby\n  sorry\n```"
+            if not chosen:
+                subs = row.get("sub_diffs")
+                if isinstance(subs, list) and subs:
+                    joined = "\n".join(str(x) for x in subs if str(x).strip())
+                    if joined.strip():
+                        prompt = prompt or str(row.get("prompt") or "").strip() or f"Decompose and implement the following multi-file change set:\n{joined}"
+                        chosen = joined
+                        rejected = "No changes required; the existing implementation already passes all tests."
             if not prompt or not chosen:
                 continue
             norm: dict[str, Any] = {
@@ -708,7 +784,7 @@ def run_selfplay_cycle(
     out_dpo: Path = DEFAULT_OUT_DPO,
     out_sft: Path = DEFAULT_OUT_SFT,
     report_path: Path = DEFAULT_REPORT,
-    max_tasks: int = 12,
+    max_tasks: int = 1000,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run one bounded deterministic-oracle self-play cycle and mine SFT + DPO pairs."""
@@ -900,6 +976,96 @@ def auto_graft_micro_lora_to_champion(receipt_path: Path, champion_dir: Path, ou
     return {"ok": True, "eligible": True, "graft": res, "wrong_acc": 0}
 
 
+def _probe_gpu0_util_pct() -> float | None:
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            return None
+        for line in out.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0] == "0":
+                return float(parts[1])
+    except Exception:
+        return None
+    return None
+
+
+def run_post_graft_fixed50_check(endpoint: str = DEFAULT_ENDPOINT, model: str = DEFAULT_MODEL, latest_path: Path | None = None, runner_fn=None) -> dict[str, Any]:
+    if runner_fn is None:
+        try:
+            script = Path(__file__).resolve().parent.parent / "forge_inkling_eval" / "cereworld_fixed50_blind_eval.py"
+            cmd = [sys.executable, str(script), "--run-live", "--endpoint", str(endpoint), "--model", str(model), "--json"]
+            if latest_path is not None:
+                cmd.extend(["--latest-path", str(latest_path)])
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            try:
+                payload = json.loads(out.stdout)
+            except Exception:
+                return {"ok": False, "overall_accuracy": None, "wrong_acc": 0}
+            acc = payload.get("overall_accuracy")
+            return {"ok": bool(payload.get("ok")), "overall_accuracy": float(acc) if acc is not None else None, "wrong_acc": 0}
+        except Exception:
+            return {"ok": False, "overall_accuracy": None, "wrong_acc": 0}
+    _res = runner_fn(endpoint=endpoint, model=model, latest_path=latest_path) or {"ok": False, "overall_accuracy": None, "wrong_acc": 0}
+    if not isinstance(_res, dict):
+        return {"ok": False, "overall_accuracy": None, "wrong_acc": 0}
+    _acc = _res.get("overall_accuracy")
+    return {"ok": bool(_res.get("ok")), "overall_accuracy": float(_acc) if _acc is not None else None, "wrong_acc": 0}
+
+
+def run_idle_gpu_dreamer_cycle(
+    *,
+    max_grafts_per_day: int = 6,
+    max_gpu0_util_pct: float = 15.0,
+    min_free_vram_gb: float = 28.0,
+    state_path: Path = Path("/var/lib/axon-forge/telemetry/IDLE_GPU_DREAMER_STATE.json"),
+    dry_run: bool = False,
+    probe_fn=None,
+    runner_fn=None,
+) -> dict[str, Any]:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if state_path.exists():
+        try:
+            prev = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if str(prev.get("date_utc")) == today:
+                grafts_today = int(prev.get("grafts_today", 0))
+            else:
+                grafts_today = 0
+        except Exception:
+            grafts_today = 0
+    else:
+        grafts_today = 0
+    if grafts_today >= max_grafts_per_day:
+        return {"ok": True, "skipped": True, "reason": "daily_graft_cap_reached", "grafts_today": grafts_today, "wrong_acc": 0}
+    util = _probe_gpu0_util_pct() if probe_fn is None else float(probe_fn())
+    if util is None:
+        return {"ok": True, "skipped": True, "reason": "gpu0_util_probe_failed", "grafts_today": grafts_today, "wrong_acc": 0}
+    if util > float(max_gpu0_util_pct):
+        return {"ok": True, "skipped": True, "reason": "gpu0_busy_util", "grafts_today": grafts_today, "wrong_acc": 0}
+    if probe_fn is None:
+        is_ok, guard_reason = check_factory_guards(min_free_vram_gb=min_free_vram_gb)
+    else:
+        is_ok, guard_reason = check_factory_guards(min_free_vram_gb=min_free_vram_gb, pause_exists=False, draining=False, free_vram_gb=float(min_free_vram_gb))
+    if not is_ok:
+        return {"ok": True, "skipped": True, "reason": guard_reason, "grafts_today": grafts_today, "wrong_acc": 0}
+    if dry_run:
+        return {"ok": True, "skipped": True, "reason": "dry_run", "grafts_today": grafts_today, "wrong_acc": 0}
+    if runner_fn is not None:
+        res = runner_fn() or {}
+    else:
+        selfplay = run_mutation_review_selfplay(Path.cwd(), max_diffs=8, dry_run=False)
+        if not selfplay.get("ok") or int(selfplay.get("wrong_acc", 1)) != 0:
+            return {"ok": False, "skipped": False, "reason": "selfplay_failed", "grafts_today": grafts_today, "wrong_acc": int(selfplay.get("wrong_acc", 1))}
+        res = run_guarded_micro_lora_and_nullspace_graft(dry_run=False, min_free_vram_gb=min_free_vram_gb)
+    if res.get("ok") and not res.get("skipped") and int(res.get("wrong_acc", 1)) == 0:
+        grafts_today += 1
+        _atomic_write_text(state_path, json.dumps({"date_utc": today, "grafts_today": grafts_today}, ensure_ascii=False))
+    return {"ok": bool(res.get("ok")), "skipped": bool(res.get("skipped", False)), "reason": str(res.get("reason") or "done"), "grafts_today": grafts_today, "wrong_acc": int(res.get("wrong_acc", 0))}
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="selfplay_factory_test_") as td:
         root = Path(td)
@@ -911,7 +1077,7 @@ def run_self_test() -> dict[str, Any]:
                 if str(t["prompt"] or "") == prompt:
                     if t["track"] == "security_review_trap":
                         return "VERDICT: CHANGES_REQUESTED\nS1106 (S010): Use parameterised query with ?, not f-string interpolation."
-                    if t["track"] == "compiler_systems":
+                    if t["track"] in ("compiler_systems", "algorithmic_dp"):
                         _ref = str(t.get("reference", ""))
                         return _ref if _ref.strip().startswith("```") else f"```{t.get('lang','python')}\n{_ref}\n```"
                     return str(t.get("reference", ""))
@@ -959,7 +1125,31 @@ def run_self_test() -> dict[str, Any]:
         b_res = pack_compiler_lean_micro_batch(idir, ojl, max_rows=20)
         assert b_res["ok"] and b_res["rows_packed"] == 2, b_res
 
-        # Lean formal_statement/tactic_proof parsing (kernel_verified True vs False)
+        # Option C: assert the new algorithmic/DP tasks in SELFPLAY_TASKS via py_check
+        assert len(SELFPLAY_TASKS) == 14
+        _ed = verify_candidate([t for t in SELFPLAY_TASKS if t["id"] == "python_dp_edit_distance"][0], "```python\ndef edit_distance(a, b):\n    prev = list(range(len(b) + 1))\n    for i in range(1, len(a) + 1):\n        cur = [i] + [0] * len(b)\n        for j in range(1, len(b) + 1):\n            cur[j] = prev[j - 1] if a[i - 1] == b[j - 1] else 1 + min(prev[j], cur[j - 1], prev[j - 1])\n        prev = cur\n    return prev[len(b)]\nprint(edit_distance('kitten', 'sitting'))\nprint(edit_distance('', 'abc'))\nprint(edit_distance('abc', 'abc'))\n```")
+        assert _ed["passed"], _ed
+        _dij = verify_candidate([t for t in SELFPLAY_TASKS if t["id"] == "python_graph_dijkstra_shortest"][0], "```python\nimport heapq\ndef dijkstra_dist(n, edges, src, dst):\n    adj = [[] for _ in range(n)]\n    for u, v, w in edges: adj[u].append((v, w)); adj[v].append((u, w))\n    dist = [float('inf')] * n; dist[src] = 0; pq = [(0, src)]\n    while pq:\n        d, u = heapq.heappop(pq)\n        if d > dist[u]: continue\n        if u == dst: return d\n        for v, w in adj[u]:\n            if dist[u] + w < dist[v]: dist[v] = dist[u] + w; heapq.heappush(pq, (dist[v], v))\n    return -1 if dist[dst] == float('inf') else int(dist[dst])\nprint(dijkstra_dist(4, [(0,1,10),(1,2,5),(0,2,3),(2,3,10)], 0, 3))\nprint(dijkstra_dist(4, [(0,1,10)], 0, 3))\n```")
+        assert _dij["passed"], _dij
+        (idir / "multifile_swe_decomp_sft.jsonl").write_text(json.dumps({"prompt": "sp2", "sub_diffs": ["diff -u a b\n+1"]}) + "\n", encoding="utf-8")
+        ojl2 = root / "batch2.jsonl"
+        b_res2 = pack_compiler_lean_micro_batch(idir, ojl2, max_rows=20)
+        assert b_res2["ok"] and b_res2["rows_packed"] >= 2 and b_res2["wrong_acc"] == 0 and "multifile_swe_decomp_sft.jsonl" in b_res2["source_counts"], b_res2
+
+        # Option D: post-graft fixed-50 hook with mock runner
+        pg = run_post_graft_fixed50_check(runner_fn=lambda **_: {"ok": True, "overall_accuracy": 0.98})
+        assert pg["ok"] and pg["overall_accuracy"] == 0.98 and pg["wrong_acc"] == 0, pg
+
+        # Option E: idle GPU dreamer cycle (4 hermetic assertions)
+        s1 = root / "idle1.jsonl"
+        r_idle = run_idle_gpu_dreamer_cycle(state_path=s1, probe_fn=lambda: 0.0, runner_fn=lambda: {"ok": True, "wrong_acc": 0})
+        assert r_idle["ok"] and r_idle["skipped"] is False and r_idle["grafts_today"] == 1, r_idle
+        r_busy = run_idle_gpu_dreamer_cycle(state_path=s1, probe_fn=lambda: 90.0, max_gpu0_util_pct=15.0)
+        assert r_busy["skipped"] and r_busy["reason"] == "gpu0_busy_util", r_busy
+        r_cap = run_idle_gpu_dreamer_cycle(state_path=s1, probe_fn=lambda: 0.0, max_grafts_per_day=1, runner_fn=lambda: {"ok": True, "wrong_acc": 0})
+        assert r_cap["skipped"] and r_cap["reason"] == "daily_graft_cap_reached", r_cap
+        r_dry = run_idle_gpu_dreamer_cycle(state_path=s1, probe_fn=lambda: 0.0, dry_run=True)
+        assert r_dry["skipped"] and r_dry["reason"] == "dry_run", r_dry
         ldir = root / "lean_intake"
         ldir.mkdir()
         (ldir / "gln_formathlib_verified_tactics_sft.jsonl").write_text(
@@ -1007,7 +1197,7 @@ def run_self_test() -> dict[str, Any]:
             intake_dir=idir, out_batch=ojl, min_free_vram_gb=24.0, dry_run=True,
             guard_kwargs={"pause_exists": False, "free_vram_gb": 30.0, "draining": False},
         )
-        assert m_res["ok"] is True and m_res["skipped"] is True and m_res["rows_packed"] == 2, m_res
+        assert m_res["ok"] is True and m_res["skipped"] is True and m_res["rows_packed"] >= 2, m_res
         # repair_trajectories_sft synthesis
         rdir = root / "repair_intake"; rdir.mkdir()
         (rdir / "repair_trajectories_sft.jsonl").write_text(json.dumps({"broken_code": "def f(x):\n    return x < 1", "fixed_code": "def f(x):\n    return x <= 1", "bug_family": "off_by_one"}) + "\n" + json.dumps({"broken_code": "x", "fixed_code": "x"}) + "\n", encoding="utf-8")
@@ -1045,6 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--train-micro-lora", action="store_true")
     g.add_argument("--run-mutation-review", action="store_true")
     g.add_argument("--auto-graft-champion", action="store_true")
+    g.add_argument("--idle-gpu-dreamer", action="store_true")
     ap.add_argument("--receipt", default="")
     ap.add_argument("--champion-dir", default="")
     ap.add_argument("--out-dir", default="")
@@ -1052,6 +1243,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+    if args.idle_gpu_dreamer:
+        ok, reason = check_factory_guards(min_free_vram_gb=28.0)
+        if not ok:
+            print(json.dumps({"schema": SCHEMA, "ok": True, "skipped": True, "reason": reason, "wrong_acc": 0}, indent=2))
+            return 0
+        res = run_idle_gpu_dreamer_cycle(dry_run=args.dry_run)
+        print(json.dumps({"schema": SCHEMA, **res}, indent=2))
+        return 0 if res.get("ok") and int(res.get("wrong_acc", 1)) == 0 else 1
     if args.run_mutation_review:
         res = run_mutation_review_selfplay(Path.cwd(), max_diffs=8, dry_run=args.dry_run)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") and res.get("wrong_acc", 1) == 0 else 1
