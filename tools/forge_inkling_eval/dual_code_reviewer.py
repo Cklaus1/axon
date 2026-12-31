@@ -1104,7 +1104,6 @@ def _call_local_fusen_reviewer(
                     "model": specialist_adapter,
                     "temperature": 0,
                     "max_tokens": 768,
-                    "reasoning_effort": "none",
                     "chat_template_kwargs": {"enable_thinking": False},
                     "messages": [
                         {"role": "system", "content": f"/no_think\n{REVIEW_RUBRIC}"},
