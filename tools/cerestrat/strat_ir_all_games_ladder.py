@@ -132,7 +132,7 @@ def _tick_chess_spsa(state: dict[str, Any], seed: int) -> dict[str, Any]:
         nonlocal last_match
         o_p = {k: int(round(v)) for k, v in p_plus.items()}
         o_m = {k: int(round(v)) for k, v in p_minus.items()}
-        mr = run_uci_chess_match(o_p, o_m, openings=PAIRED_OPENINGS[:1], depth=3, movetime_ms=15, max_plies=16)
+        mr = run_uci_chess_match(o_p, o_m, openings=PAIRED_OPENINGS[:2], depth=3, movetime_ms=20, max_plies=48)
         last_match = mr
         return (mr["wins"] - mr["losses"]) / float(max(1, mr["games"]))
 
@@ -140,9 +140,9 @@ def _tick_chess_spsa(state: dict[str, Any], seed: int) -> dict[str, Any]:
         {"LMRBase": float(best["LMRBase"]), "LMRDiv": float(best["LMRDiv"]), "NMPR": float(best["NMPR"])},
         {"LMRBase": (0.0, 4.0), "LMRDiv": (2.0, 14.0), "NMPR": (1.0, 3.0)},
         _match_fn,
-        steps=1,
-        step_c=1.0,
-        step_a=0.5,
+        steps=2,
+        step_c=1.5,
+        step_a=0.75,
         seed=seed,
     )
     sprt = wald_sprt(

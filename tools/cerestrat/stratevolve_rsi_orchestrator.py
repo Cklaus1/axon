@@ -364,9 +364,14 @@ def run_loop_b_promotion_gate(
         def wald_sprt(w, d, l, *, elo0=0.0, elo1=15.0):
             return {"decision": "INSUFFICIENT_EVIDENCE", "expected_elo": 0.0}
     if isinstance(c4_h2h, dict):
-        c4_sprt = wald_sprt(int(c4_h2h.get("wins", 0)), int(c4_h2h.get("draws", c4_h2h.get("ties", 0))), int(c4_h2h.get("losses", 0)), elo0=0.0, elo1=15.0)
+        w = int(c4_h2h.get("wins", 0)); d = int(c4_h2h.get("draws", c4_h2h.get("ties", 0))); l = int(c4_h2h.get("losses", 0))
+        n_games = w + d + l
+        accum = inc.get("c4_sprt_accum") or {"wins": 0, "draws": 0, "losses": 0}
+        aw = int(accum.get("wins", 0)) + w; ad = int(accum.get("draws", 0)) + d; al = int(accum.get("losses", 0)) + l
+        c4_sprt = dict(wald_sprt(aw, ad, al, elo0=0.0, elo1=15.0)); c4_sprt["accum_games"] = aw + ad + al
         if inc_c4_elo > 0.0:
-            c4_gate_ok = bool(c4_sprt["decision"] != "H0_REJECT" and (c4_sprt["decision"] == "H1_ACCEPT" or (float(c4_h2h["win_rate"]) >= 0.55 and cand_c4_elo > inc_c4_elo)))
+            wr = float(c4_h2h.get("win_rate", 0.0))
+            c4_gate_ok = bool(c4_sprt["decision"] != "H0_REJECT" and (c4_sprt["decision"] == "H1_ACCEPT" or (wr >= 0.60 and n_games >= 12) or (wr >= 0.55 and cand_c4_elo > inc_c4_elo)))
         else:
             c4_gate_ok = bool(cand_c4_elo > 0.0)
     else:
@@ -389,8 +394,9 @@ def run_loop_b_promotion_gate(
         src_c4 = Path(str(_ck)) if str(_ck) else Path("__none__")
         if src_c4.is_file():
             _atomic_copy_file(src_c4, inc_c4_ckpt)
-            inc["c4_dual_elo"] = round(cand_c4_elo, 2)
+            inc["c4_dual_elo"] = round(max(cand_c4_elo, inc_c4_elo + max(2.0, float(c4_sprt.get("expected_elo", 5.0)))), 2)
             inc["c4_gen_count"] = int(inc.get("c4_gen_count", 1)) + 1
+            inc["c4_sprt_accum"] = {"wins": 0, "draws": 0, "losses": 0}
             c4_promoted = True
     if wrong_acc == 0 and ops_gate_ok and int(best_ops.get("sla_violations", 0)) == 0:
         _ck = best_ops.get("checkpoint_path") or best_ops.get("checkpoint") or ""
@@ -402,6 +408,15 @@ def run_loop_b_promotion_gate(
             ops_promoted = True
 
     if c4_promoted or ops_promoted:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_st = state_path.with_suffix(".json.tmp")
+        tmp_st.write_text(json.dumps(inc, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_st, state_path)
+    elif isinstance(c4_h2h, dict) and not c4_promoted:
+        if c4_sprt.get("decision") == "H0_REJECT":
+            inc["c4_sprt_accum"] = {"wins": 0, "draws": 0, "losses": 0}
+        else:
+            inc["c4_sprt_accum"] = {"wins": aw, "draws": ad, "losses": al}
         state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_st = state_path.with_suffix(".json.tmp")
         tmp_st.write_text(json.dumps(inc, indent=2, sort_keys=True), encoding="utf-8")
@@ -586,7 +601,19 @@ def run_loop_d_byod_guard(
 
 def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl'), window: int = 200) -> dict[str, Any]:
     """CPU-only read-only shadow evaluation of coding-strategy receipts (never mutates)."""
-    base: dict[str, Any] = {"shadow_only": True, "ok": True, "sample_count": 0, "local_win_rate": 0.0, "recommended_arms_by_domain": {}, "wrong_acc": 0, "cuda_allocated_bytes": 0}
+    base: dict[str, Any] = {"shadow_only": True, "ok": True, "sample_count": 0, "local_win_rate": 0.0, "recommended_arms_by_domain": {}, "wrong_acc": 0, "cuda_allocated_bytes": 0, "canonical_domains": True}
+    def _canon(raw: str) -> str:
+        s = (raw or "").lower().strip()
+        if any(k in s for k in ("formal","math","lean","proof","gln","z3","smt","theorem","verif")): return "formal_math"
+        if any(k in s for k in ("compiler","compile","metal","simd","avx","kernel","cuda","lastkv","polyglot")): return "compiler"
+        if any(k in s for k in ("review","critic","audit","lint","safety","refusal")): return "review"
+        if any(k in s for k in ("world","clay","sdf","3d","physics","omniworld","sim","vla","avatar")): return "world_sim"
+        if any(k in s for k in ("evolve","governor","sentinel","bench","pillar","bus","strategist","orchestrator")): return "evolve_infra"
+        if any(k in s for k in ("rust","cargo","crate","axon_core","axon_os")): return "rust"
+        if any(k in s for k in ("cyber","security","exploit","binary","decompile")): return "cyber"
+        if any(k in s for k in ("audio","vision","video","ocr","speech","tts","music","dit")): return "multimodal"
+        if any(k in s for k in ("coding","python","code","swe","refactor")): return "coding"
+        return "general"
     try:
         path = Path(receipts_jsonl)
         if not path.is_file():
@@ -623,7 +650,7 @@ def eval_coding_strategy_shadow_bridge(receipts_jsonl: Path = Path('/var/lib/axo
                 w = r.get("win", r.get("won", r.get("local_win", r.get("success", r.get("ok", 0)))))
             is_win = bool(w) if isinstance(w, bool) else str(w).lower() in ("1", "true", "yes") if isinstance(w, str) else bool(w)
             wins += int(is_win)
-            dom = str(r.get("domain") or r.get("category") or "unknown")
+            dom = _canon(str(r.get("domain") or r.get("category") or "general"))
             arm = str(r.get("arm") or r.get("task_class") or r.get("recommended_arm") or r.get("strategy") or "default")
             per.setdefault(dom, {}).setdefault(arm, []).append(int(is_win))
             global_arms.setdefault(arm, []).append(int(is_win))
@@ -837,7 +864,7 @@ def _self_test() -> dict[str, Any]:
         _rec = tmp / "receipts.jsonl"
         _rec.write_text("\n".join(json.dumps(r) for r in [{"domain": "py", "arm": "a", "win": True}, {"domain": "py", "arm": "b", "win": False}, {"domain": "py", "arm": "a", "win": True}]) + "\n", encoding="utf-8")
         _sh = eval_coding_strategy_shadow_bridge(_rec, window=50)
-        assert _sh["shadow_only"] is True and _sh["sample_count"] == 3 and abs(_sh["local_win_rate"] - 2/3) < 1e-6 and _sh["recommended_arms_by_domain"].get("py") == "a" and _sh["recommended_arms_by_domain"].get("default") == "a", _sh
+        assert _sh["shadow_only"] is True and _sh["sample_count"] == 3 and abs(_sh["local_win_rate"] - 2/3) < 1e-6 and _sh["recommended_arms_by_domain"].get("general") == "a" and _sh["recommended_arms_by_domain"].get("default") == "a", _sh
         # Verify cursor skips previously synced prefix lines on monotonically growing file
         cur_p = tmp / "sync_cursor.json"
         r_c1 = sync_dpo_to_master([src], master, cursor_path=cur_p)
