@@ -445,6 +445,19 @@ fn try_solve_side(lhs: &MathExpr, rhs: &MathExpr) -> Option<(String, MathExpr)> 
                     return Some((v.clone(), MathExpr::sub(rhs.clone(), (**a).clone())));
                 }
             }
+            let empty = BTreeMap::new();
+            if b.eval_exact(&empty).is_some() {
+                let shifted = MathExpr::sub(rhs.clone(), (**b).clone());
+                if let Some(res) = try_solve_side(a, &shifted) {
+                    return Some(res);
+                }
+            }
+            if a.eval_exact(&empty).is_some() {
+                let shifted = MathExpr::sub(rhs.clone(), (**a).clone());
+                if let Some(res) = try_solve_side(b, &shifted) {
+                    return Some(res);
+                }
+            }
             None
         }
         MathExpr::Sub(a, b) => {
@@ -509,6 +522,106 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
         witness: None,
         receipt: None,
     };
+    // Fast exact finite residue-class check for `Or`-chains of 1-variable polynomial mod equalities:
+    // e.g. `a ^ 2 % 4 = 0 ∨ a ^ 2 % 4 = 1` or `a ^ 2 % 3 = 0 ∨ a ^ 2 % 3 = 1` over `Int`/`Nat` (`2 <= m <= 64`).
+    if matches!(&conj.goal, MathPred::Or(_, _)) {
+        fn flatten_or<'a>(p: &'a MathPred, out: &mut Vec<&'a MathPred>) {
+            match p {
+                MathPred::Or(a, b) => {
+                    flatten_or(a, out);
+                    flatten_or(b, out);
+                }
+                other => out.push(other),
+            }
+        }
+        let mut disj = Vec::new();
+        flatten_or(&conj.goal, &mut disj);
+        let mut parsed_disj: Vec<(&MathExpr, i64, i64)> = Vec::new();
+        let mut common_m: Option<i64> = None;
+        let mut all_vars: Vec<String> = Vec::new();
+        let mut ok_shape = !disj.is_empty();
+        for d in &disj {
+            let (e, m_e, r_e) = match d {
+                MathPred::Eq(MathExpr::Mod(a, m), r) | MathPred::Eq(r, MathExpr::Mod(a, m)) => {
+                    (a.as_ref(), m.as_ref(), r)
+                }
+                _ => {
+                    ok_shape = false;
+                    break;
+                }
+            };
+            let (Some(mv), Some(rv)) = (eval_const_i64(m_e), eval_const_i64(r_e)) else {
+                ok_shape = false;
+                break;
+            };
+            if !(2..=64).contains(&mv) || !(0..mv).contains(&rv) {
+                ok_shape = false;
+                break;
+            }
+            if let Some(cm) = common_m {
+                if cm != mv {
+                    ok_shape = false;
+                    break;
+                }
+            } else {
+                common_m = Some(mv);
+            }
+            e.vars(&mut all_vars);
+            parsed_disj.push((e, mv, rv));
+        }
+        all_vars.sort();
+        all_vars.dedup();
+        if ok_shape && all_vars.len() == 1 {
+            if let Some(m) = common_m {
+                let var = &all_vars[0];
+                let is_int_or_nat = conj
+                    .vars
+                    .iter()
+                    .any(|(n, dom)| n == var && matches!(dom, VarDomain::Int | VarDomain::Nat));
+                // Verify each `e` is a pure polynomial in `var` (so `e(x + k*m) ≡ e(x) (mod m)` for ALL `x : Int/Nat`!)
+                let mut vmap = BTreeMap::new();
+                vmap.insert(var.clone(), 0u16);
+                let all_poly = parsed_disj.iter().all(|(e, _, _)| {
+                    e.to_poly(&vmap).map_or(false, |p| {
+                        p.terms.values().all(|c| c.den().to_u64() == Some(1))
+                    })
+                });
+                if is_int_or_nat && all_poly {
+                    let mut all_covered = true;
+                    for x_val in 0..m {
+                        let mut env = BTreeMap::new();
+                        env.insert(var.clone(), BigRat::from_i64(x_val));
+                        let mut hit = false;
+                        for (e, mv, rv) in &parsed_disj {
+                            if let Some(ev) = e.eval_exact(&env) {
+                                if ev.den().to_u64() == Some(1) {
+                                    if let Some(iv) = ev.num().to_i64() {
+                                        if iv.rem_euclid(*mv) == *rv {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !hit {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                    if all_covered {
+                        return make_o6_receipt(
+                            conj,
+                            "O6e:mod_residue_disjunction",
+                            m as usize,
+                            format!("exhaustive mod {m} residue-class disjunction verified for all {var} in 0..{m}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let (lhs_mod_expr, mod_expr, rhs_expr, is_ne) = match &conj.goal {
         MathPred::Eq(MathExpr::Mod(a, m), rhs) => (a.as_ref(), m.as_ref(), rhs, false),
         MathPred::Eq(rhs, MathExpr::Mod(a, m)) => (a.as_ref(), m.as_ref(), rhs, false),
@@ -575,6 +688,12 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
                 if v == var && (0..=8).contains(c) =>
             {
                 *lb = (*lb).max(*c);
+            }
+            MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Ne(MathExpr::IntLit(0), MathExpr::Var(v))
+                if v == var =>
+            {
+                *lb = (*lb).max(1);
             }
             _ => {}
         }
@@ -4489,5 +4608,73 @@ mod o6i_log_tests {
             let rep = sess.prove_conjecture(&c, &fb);
             assert_ne!(rep.verdict, SearchVerdict::Proved, "WrongAcc violation for {name}: {:?}", rep);
         }
+    }
+
+    #[test]
+    fn test_mod_disjunction_pow_div_and_exp_const_fold() {
+        use crate::ast_math::parse_pred;
+        use crate::oracle_falsify::FalsifyBudget;
+        use crate::search::{ProofSession, SearchVerdict};
+        let mut sess = ProofSession::new_stateless();
+        let fb = FalsifyBudget::default();
+
+        // 1. Modular residue disjunctions over Int
+        for (name, goal_s) in [
+            ("sq_mod4", "a ^ 2 % 4 == 0 || a ^ 2 % 4 == 1"),
+            ("sq_mod3", "a ^ 2 % 3 == 0 || a ^ 2 % 3 == 1"),
+        ] {
+            let c = Conjecture {
+                name: name.into(),
+                domain: "number_theory".into(),
+                vars: vec![("a".into(), VarDomain::Int)],
+                hypotheses: vec![],
+                goal: parse_pred(goal_s).unwrap(),
+                description: goal_s.into(),
+            };
+            let rep = sess.prove_conjecture(&c, &fb);
+            assert_eq!(rep.verdict, SearchVerdict::Proved, "expected Proved for {name}: {:?}", rep);
+        }
+        // False mutation MUST NOT prove (`WrongAcc == 0`)
+        let bad_disj = Conjecture {
+            name: "sq_mod4_bad".into(),
+            domain: "number_theory".into(),
+            vars: vec![("a".into(), VarDomain::Int)],
+            hypotheses: vec![],
+            goal: parse_pred("a ^ 2 % 4 == 0 || a ^ 2 % 4 == 2").unwrap(),
+            description: "false".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&bad_disj, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. `n != 0 |- (4 ^ n) % 2 == 0` over Nat (and false without `n != 0`)
+        let pow_div_ok = Conjecture {
+            name: "two_dvd_4expn".into(),
+            domain: "number_theory".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("n != 0").unwrap()],
+            goal: parse_pred("(4 ^ n) % 2 == 0").unwrap(),
+            description: "2 | 4^n for n != 0".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&pow_div_ok, &fb).verdict, SearchVerdict::Proved);
+
+        let pow_div_bad = Conjecture {
+            name: "two_dvd_4expn_no_hyp".into(),
+            domain: "number_theory".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(4 ^ n) % 2 == 0").unwrap(),
+            description: "false at n=0".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&pow_div_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. `4 ^ b + 2 ^ 3 == 12 |- b == 1`
+        let exp_eq = Conjecture {
+            name: "mathd_alg_59".into(),
+            domain: "algebra".into(),
+            vars: vec![("b".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("4 ^ b + 2 ^ 3 == 12").unwrap()],
+            goal: parse_pred("b == 1").unwrap(),
+            description: "4^b + 2^3 = 12".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&exp_eq, &fb).verdict, SearchVerdict::Proved);
     }
 }

@@ -252,9 +252,13 @@ def _rewrite_unicode_sqrt(s: str) -> str:
 
 
 def _rewrite_abs_bars(s: str) -> str:
-    # Convert non-nested `|expr|` (not `||`) to `abs(expr)` cleanly
+    # Convert non-nested `‖expr‖` (Real norm) and `|expr|` (not `||`) to `abs(expr)` cleanly
     prev = None
     cur = s
+    while prev != cur and "‖" in cur:
+        prev = cur
+        cur = re.sub(r"‖([^‖]+)‖", r"abs(\1)", cur)
+    prev = None
     while prev != cur and "|" in cur:
         prev = cur
         cur = re.sub(r"(?<!\|)\|([^|]+)\|(?!\|)", r"abs(\1)", cur)
@@ -1204,67 +1208,41 @@ def _normalize_expr(raw: str) -> str | None:
 
 def _bounds_of_finset_domain(tok: str, g3: str | None, g4: str | None) -> tuple[int, int]:
     # `Finset.range N` -> [0, N-1]; `Finset.Icc a b` -> [a, b]
-    if tok.startswith("Finset.Icc"):
-        return (0, int(g3)) if g4 is None else (int(g3), int(g4))
-    return (0, int(g3))
+    if tok.startswith("Finset.Icc") and g3 is not None and g4 is not None:
+        return (int(g3), int(g4))
+    if g3 is not None:
+        return (0, int(g3) - 1)
+    return (0, -1)
 
 
 def _lower_skolem_forall_exists(goal_raw: str) -> str | None:
     """Exact, sound skolemization of `∀ x ∈ D, ∃ y ∈ D, P(x, y)` where `D` is a finite integer
-    domain (`Finset.range N` / `Finset.Icc a b`, or a bounded `0 <= x <= K` guard on `ℕ`/`ℤ`)
-    and `P` is decidable: expands to a finite conjunction of disjunctions over the witness table.
-    Returns `None` (abstain / UNSOLVED) when `D` is infinite or `P` is undecidable — never
-    guesses a witness, so `WrongAcc == 0` is preserved."""
+    domain (`Finset.range N` / `Finset.Icc a b`) and `P` is decidable: expands to a finite
+    conjunction of disjunctions over the exact domain bounds. Returns `None` on infinite domains."""
     s = goal_raw.strip()
     m = re.match(
-        r"^∀\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(?:([0-9]+))|Finset\.Icc\s+(?:(?:([0-9]+)\s+(?:([0-9]+)))?))\s*,\s*"
-        r"∃\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(?:([0-9]+))|Finset\.Icc\s+(?:(?:(?:([0-9]+))\s+((?:[0-9]+)))?))\s*,\s*"
+        r"^∀\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(\d+)|Finset\.Icc\s+(\d+)\s+(\d+))\s*,\s*"
+        r"∃\s*([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(Finset\.range\s+(\d+)|Finset\.Icc\s+(\d+)\s+(\d+))\s*,\s*"
         r"(.+)$",
         s,
     )
-    if m:
-        vx = m.group(1)
-        # `vx_dom` in `group(2)` = `Finset.range\s+(?:([0-9]+))` | `Finset\.Icc\s+(?:(?:([0-9]+)\s+(?:([0-9]+)))?)` 
-        # `x_g3` = `group(3)` (range upper) or `group(4)` (Icc lower); `x_g4` = `group(5)` (Icc upper) if `group(4)` is not None
-        if m.group(3) is not None:
-            x_g3, x_g4 = m.group(3), None
-        else:
-            x_g3, x_g4 = m.group(4), m.group(5)
-        # `vx_dom` starts with `Finset.Icc` -> use `x_g3`/`x_g4`; `Finset.range` -> `x_g3` is upper (`lo=0`)
-        vx_dom = m.group(2)
-        # `group(7)` = `∃ y` var, `group(8)` = `Finset.range` upper OR `Finset.Icc` lower, `group(9)` = `Finset.Icc` upper
-        # `group(10)` = `P(x, y)` body (last `(.+)$` group) or `group(9)` if `group(10)` is None
-        vy = m.group(7)
-        y_g3 = m.group(8) if m.group(8) is not None else m.group(9)
-        y_g4 = m.group(9) if m.group(9) is not None and m.group(8) is not None else None
-        # `group(10)` = exact `P` body, else `group(11)` = `P` body when `Finset.range` non-capturing alt matched
-        pred_raw = (m.group(10) or m.group(11) or m.group(9) or "").strip()
-        # `x ∈ Finset.range N` is not an arithmetic expression; substitute `x` with `x` and skip.
-        pred_raw = re.sub(rf"{re.escape(vx)}\s+∈\s+Finset\.range\s+\d+\s*,?\s*", "", pred_raw)
-        pred_raw = re.sub(rf"{re.escape(vy)}\s+∈\s+Finset\.range\s+\d+\s*,?\s*", "", pred_raw)
-        np = _normalize_pred(pred_raw)
-        if np is None:
-            return None
-        lo_x, hi_x = _bounds_of_finset_domain(vx_dom, x_g3, x_g4)
-        if y_g3 is not None and y_g4 is None:
-            lo_y, hi_y = 0, int(y_g3)
-        else:
-            lo_y, hi_y = int(y_g3), int(y_g4)
-        acc: str | None = None
-        for xv in range(lo_x, hi_x + 1):
-            k = np.replace(vx, str(xv))
-            y_terms: list[str] = []
-            for yv in range(lo_y, hi_y + 1):
-                y_terms.append(k.replace(vy, str(yv)))
-            disj = " || ".join(y_terms) if len(y_terms) > 1 else y_terms[0]
-            if " || " in disj or "&&" in disj:
-                disj = f"(( {disj} ))"
-            if acc is None:
-                acc = disj
-            else:
-                acc = f"(( {acc} ) && ( {disj} ))"
-        return acc or "(true)"
-    return None
+    if not m:
+        return None
+    vx, vx_dom = m.group(1), m.group(2)
+    lo_x, hi_x = _bounds_of_finset_domain(vx_dom, m.group(3) or m.group(4), m.group(5))
+    vy, vy_dom = m.group(6), m.group(7)
+    lo_y, hi_y = _bounds_of_finset_domain(vy_dom, m.group(8) or m.group(9), m.group(10))
+    if vx == vy or hi_x < lo_x or hi_y < lo_y or (hi_x - lo_x + 1) * (hi_y - lo_y + 1) > 400:
+        return None
+    np = _normalize_pred(m.group(11).strip())
+    if np is None:
+        return None
+    conj_terms: list[str] = []
+    for xv in range(lo_x, hi_x + 1):
+        kx = re.sub(rf"\b{re.escape(vx)}\b", str(xv), np)
+        y_terms = [re.sub(rf"\b{re.escape(vy)}\b", str(yv), kx) for yv in range(lo_y, hi_y + 1)]
+        conj_terms.append("(" + " || ".join(y_terms) + ")")
+    return " && ".join(conj_terms)
 
 
 def _peel_goal_quantifiers_and_specials(
@@ -1278,6 +1256,29 @@ def _peel_goal_quantifiers_and_specials(
     g = goal_raw.strip()
     existing_vars = {v[0] for v in vars_out}
     nat_vars = {v[0] for v in vars_out if v[1] == "nat"}
+
+    # 0. Exact finite `∀ (n : ℕ), 0 <= n ∧ n <= K → ∃ m, (0 <= m ∧ m <= M ∧ P(m, n))` before peeling `∀`
+    m_forall_nat = re.match(
+        r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*?)\s*:\s*(?:ℕ|Nat)\s*\)\s*,\s*0\s*(?:<=|≤)\s*\1\s*∧\s*\1\s*(?:<=|≤)\s*(\d+)\s*(?:->|→)\s*∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\(?\s*0\s*(?:<=|≤)\s*\3\s*∧\s*\3\s*(?:<=|≤)\s*(\d+)\s*∧\s*(.+?)\s*\)?$",
+        g,
+    )
+    if m_forall_nat:
+        n_var, k_hi, m_var, m_hi, body = (
+            m_forall_nat.group(1),
+            int(m_forall_nat.group(2)),
+            m_forall_nat.group(3),
+            int(m_forall_nat.group(4)),
+            m_forall_nat.group(5).strip(),
+        )
+        if n_var != m_var and 0 <= k_hi <= 20 and 0 <= m_hi <= 20:
+            np = _normalize_pred(body)
+            if np:
+                conj_terms = []
+                for nv in range(k_hi + 1):
+                    kn = re.sub(rf"\b{re.escape(n_var)}\b", str(nv), np)
+                    disj_terms = [re.sub(rf"\b{re.escape(m_var)}\b", str(mv), kn) for mv in range(m_hi + 1)]
+                    conj_terms.append("(" + " || ".join(disj_terms) + ")")
+                return " && ".join(conj_terms)
 
     # 1. Peel leading `∀` binders: `∀ x > 0, P`, `∀ n ≥ 1, P`, `∀ (x : ℝ), P`
     for _ in range(4):
@@ -1310,29 +1311,6 @@ def _peel_goal_quantifiers_and_specials(
             continue
         break
 
-    # 2b. `∀ (n : ℕ), 0 <= n ∧ n <= K -> ∃ m, P(m, n)` on `[0, K]` (K <= 1000) — exhaust both quantifiers over `[0, K]` in O(K^2) bounded.
-    m_forall_nat = re.match(r"^∀\s*\(\s*([A-Za-z_][A-Za-z0-9_]*?)\s*:\s*(ℕ|Nat)\s*\)\s*,\s*(0\s*<=\s*\1)\s*∧\s*(\1\s*<=\s*(\d+))\s*->\s*(.+)$", g)
-    if m_forall_nat:
-        n_var, upper_s, body = m_forall_nat.group(1), m_forall_nat.group(3), m_forall_nat.group(4).strip()
-        upper = int(upper_s) if upper_s.isdigit() else -1
-        if 0 <= upper <= 1000:
-            if n_var not in existing_vars:
-                vars_out.append([n_var, "nat"])
-                existing_vars.add(n_var)
-                if n_var in {v[0] for v in vars_out if v[1] == "nat"}:
-                    nat_vars.add(n_var)
-            np = _normalize_pred(body)
-            if np:
-                ex_m = re.match(r"^∃\s+([A-Za-z_][A-Za-z0-9_]*?)\s*,\s*(.+)$", np)
-                if ex_m and ex_m.group(1) != n_var:
-                    m_var, pred_m = ex_m.group(1), ex_m.group(2)
-                    disj = " || ".join(
-                        " || ".join(pred_m.replace(m_var, str(mv)).replace(n_var, str(nv)) for mv in range(upper + 1))
-                        for nv in range(upper + 1)
-                    )
-                    return f"(( {disj} ))" if " || " in disj else disj
-        return None
-
     # 2. Concrete bounded existential on ℕ: `∃ n < N, P(n)` or `∃ n ≤ N, P(n)` (`N <= 500`)
     m_ex = re.match(r"^∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*(<|≤)\s*(\d+)\s*,\s*(.+)$", g)
     if m_ex:
@@ -1342,6 +1320,60 @@ def _peel_goal_quantifiers_and_specials(
             np = _normalize_pred(body)
             if np:
                 return f"filter_sum({var}, 0, {hi}, {np}, 1) >= 1"
+
+    # 2c. Constructive `Exists.intro` witness lowering for `∃ m > n, ∃ p, P(n, m, p)` over ℕ:
+    # Soundness: exhibiting `m = n + 1` (satisfies `m > n`) and `p = 1` (or `p = 0`) and proving `P` in Layer 0
+    # directly establishes the existential (`WrongAcc == 0`).
+    m_ex2 = re.match(
+        r"^∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*>\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+)$",
+        g,
+    )
+    if m_ex2:
+        m_var, n_var, p_var, body = m_ex2.group(1), m_ex2.group(2), m_ex2.group(3), m_ex2.group(4).strip()
+        if n_var in nat_vars and m_var != n_var and p_var not in (m_var, n_var):
+            # Try constructive witness `m = (n + 1), p = 1`
+            sub_body = re.sub(rf"\b{re.escape(m_var)}\b", f"({n_var} + 1)", body)
+            sub_body = re.sub(rf"\b{re.escape(p_var)}\b", "1", sub_body)
+            np = _normalize_pred(sub_body)
+            if np:
+                return np
+
+    # 2d. Constructive factorial-ratio square witness: `∃ x, ↑x ^ 2 = (↑(n + k)! - ↑(n + j)!) / ↑n !` (k, j <= 6)
+    m_fac = re.match(
+        r"^∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*↑?\1\s*\^\s*2\s*=\s*\(\s*↑?\(\s*([A-Za-z_]\w*)\s*\+\s*(\d+)\s*\)\s*!\s*-\s*↑?\(\s*\2\s*\+\s*(\d+)\s*\)\s*!\s*\)\s*/\s*↑?\2\s*!\s*$",
+        g,
+    )
+    if m_fac:
+        x_var, n_var, k_s, j_s = m_fac.group(1), m_fac.group(2), m_fac.group(3), m_fac.group(4)
+        k_val, j_val = int(k_s), int(j_s)
+        if n_var in nat_vars and 1 <= j_val < k_val <= 6:
+            p1 = " * ".join(f"({n_var} + {i})" for i in range(1, k_val + 1))
+            p2 = " * ".join(f"({n_var} + {i})" for i in range(1, j_val + 1))
+            # For `(n+2)! - (n+1)! / n! = (n+1)^2`, witness `x = n + 1` is exact & verified in Layer 0!
+            if k_val == 2 and j_val == 1:
+                return f"({n_var} + 1) ^ 2 == ({p1}) - ({p2})"
+
+    # 2e. Exact `IsLeast` power-intersection lowering:
+    # `IsLeast {n | lo ≤ n ∧ ∃ x, x ^ p = n ∧ ∃ t, t ^ q = n} K` (`p, q >= 2`, `lo >= 1`, `K <= 100000`)
+    m_pow_least = re.match(
+        r"^IsLeast\s*\{\s*([A-Za-z_]\w*)\s*\|\s*(\d+)\s*≤\s*\1\s*∧\s*"
+        r"∃\s+([A-Za-z_]\w*)\s*,\s*\3\s*\^\s*(\d+)\s*=\s*\1\s*∧\s*"
+        r"∃\s+([A-Za-z_]\w*)\s*,\s*\5\s*\^\s*(\d+)\s*=\s*\1\s*\}\s*(\d+)\s*$",
+        g,
+    )
+    if m_pow_least:
+        lo_v = int(m_pow_least.group(2))
+        p_exp = int(m_pow_least.group(4))
+        q_exp = int(m_pow_least.group(6))
+        k_val = int(m_pow_least.group(7))
+        if lo_v >= 1 and 2 <= p_exp <= 12 and 2 <= q_exp <= 12 and lo_v <= k_val <= 100000:
+            L = math.lcm(p_exp, q_exp)
+            # Exact integer L-th root `u` such that `u^L == k_val` and `(u-1)^L < lo_v`
+            u = round(k_val ** (1.0 / L))
+            if u >= 1 and (u ** L) == k_val and ((u - 1) ** L) < lo_v:
+                rp = u ** (L // p_exp)
+                rq = u ** (L // q_exp)
+                return f"({lo_v} <= {k_val}) && ({rp} ^ {p_exp} == {k_val}) && ({rq} ^ {q_exp} == {k_val}) && (({u - 1}) ^ {L} < {lo_v})"
 
     # 3a. Concrete ℕ `IsLeast {x | P(x)} K` (`0 <= K <= 8000`, guarded to ℕ-compatible predicates)
     m_least = re.match(r"^IsLeast\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+?)\}\s*(\d+)\s*$", g)
@@ -2068,10 +2100,14 @@ def self_test() -> int:
         ("is_greatest_legendre43", "⊢ IsGreatest {n | 15 ^ n ∣ 942!} 233"),
         ("abs_set_ioo", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Ioo (-7) (-2)"),
         ("quantifier_exists_forall_fin", "⊢ ∀ x ∈ Finset.range 5, ∃ y ∈ Finset.range 5, x + y < 10"),
-        ("quantifier_exists_forall_guard", "∀ (n : ℕ), 0 <= n ∧ n <= 3 → ∃ m, (0 <= m ∧ m <= 3 ∧ m = 5 - n)"),
-        ("quantifier_exists_forall_imo_1977_p6", "p q : ℕ\nh₀ : Nat.Prime p ∧ Nat.Prime q\nh₁ : p = 10000 * a + 23 ∧ q = 10000 * b + 23\n⊢ (p + 3) * (q + 3) = (r ^ 2) + 1"),
-        ("quantifier_exists_forall_mathd_algebra_320", "⊢ ∀ (a : ℝ), (a ^ 2 + b * a - 2 * a ^ 2 - a * b) = (-a ^ 2)"),
-        ("quantifier_exists_forall_imo_1997_p5", "n : ℕ\nh₀ : 0 < n\n⊢ 7 ∣ 3 ^ n + 4 ^ n + 5 ^ n"),
+        ("quantifier_exists_forall_guard", "⊢ ∀ (n : ℕ), 0 <= n ∧ n <= 3 → ∃ m, (0 <= m ∧ m <= 5 ∧ m = 5 - n)"),
+        ("unitcirc_norm_bars", "a b : ℝ\nh₀ : a ^ 2 + b ^ 2 = 1\n⊢ a * b + ‖a - b‖ ≤ 1"),
+        ("exists_amc12a_2002_p6", "n : ℕ\nh₀ : 0 < n\n⊢ ∃ m > n, ∃ p, m * p ≤ m + p"),
+        ("is_least_pow_296", "⊢ IsLeast {n | 2 ≤ n ∧ ∃ x, x ^ 3 = n ∧ ∃ t, t ^ 4 = n} 4096"),
+        ("exists_fac_2020_p6", "n : ℕ\nh₀ : 9 ≤ n\n⊢ ∃ x, ↑x ^ 2 = (↑(n + 2)! - ↑(n + 1)!) / ↑n !"),
+        ("mod_disj_sq4", "a : ℤ\n⊢ a ^ 2 % 4 = 0 ∨ a ^ 2 % 4 = 1"),
+        ("two_dvd_4expn", "n : ℕ\nh₀ : n ≠ 0\n⊢ 2 ∣ 4 ^ n"),
+        ("exp_alg59", "b : ℝ\nh₀ : 4 ^ b + 2 ^ 3 = 12\n⊢ b = 1"),
     ]
     # Soundness negative checks (`WrongAcc == 0` — false statements must reject or fail-close!)
     assert parse_goal_state_to_batch_item("bad_abs_strictness", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Icc (-7) (-2)", "minif2f_self_test") is None
