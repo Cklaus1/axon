@@ -639,18 +639,43 @@ def run_real_memory_frontier_bench(seed: int = 42, episodic_index_path: Path | N
     }
 
 
+_DPO_CACHE: Dict[Path, Tuple[Tuple[str, int, int], Dict[str, Dict[str, str]]]] = {}
+
+
+def _dpo_cache_key(path: Path) -> Tuple[str, int, int]:
+    """Fast cache key (path, mtime_ns, size) so unchanged corpora are never re-read."""
+    try:
+        st = path.stat()
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), -1, -1)
+
+
+def _cached_dpo_rows(path: Path) -> Dict[str, Dict[str, str]]:
+    """Parse DPO JSONL corpus into a cache keyed by (path, mtime_ns, size)."""
+    if not path.exists():
+        _DPO_CACHE.pop(path, None)
+        return {}
+    key = _dpo_cache_key(path)
+    hit = _DPO_CACHE.get(path)
+    if hit is not None and hit[0] == key:
+        return {k: dict(v) for k, v in hit[1].items()}
+    rows: Dict[str, Dict[str, str]] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+            if "prompt" in rec and "chosen" in rec and "rejected" in rec:
+                rows[rec["prompt"]] = {"chosen": rec["chosen"], "rejected": rec["rejected"]}
+        except (KeyError, json.JSONDecodeError):
+            continue
+    _DPO_CACHE[path] = (key, {k: dict(v) for k, v in rows.items()})
+    return {k: dict(v) for k, v in _DPO_CACHE[path][1].items()}
+
+
 def export_memevolve_dpo_pairs(report: dict[str, Any], out_path: Path) -> dict[str, Any]:
     """Export >= 25 distinct, verified, data-grounded epistemic calibration, continual-learning,
     OOD abstention, dual-review rollback, and contradiction/stale-fact DPO pairs (atomic write)."""
-    existing: Dict[str, Dict[str, str]] = {}
-    if out_path.exists():
-        for line in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                rec = json.loads(line)
-                if "prompt" in rec and "chosen" in rec and "rejected" in rec:
-                    existing[rec["prompt"]] = {"chosen": rec["chosen"], "rejected": rec["rejected"]}
-            except (KeyError, json.JSONDecodeError):
-                continue
+    existing: Dict[str, Dict[str, str]] = _cached_dpo_rows(out_path) if out_path.exists() else {}
     before = len(existing)
 
     def _add(prompt: str, chosen: str, rejected: str) -> None:
@@ -748,6 +773,8 @@ def export_memevolve_dpo_pairs(report: dict[str, Any], out_path: Path) -> dict[s
         for p, v in existing.items():
             f.write(json.dumps({"prompt": p, "chosen": v["chosen"], "rejected": v["rejected"]}) + "\n")
     os.replace(tmp_path, out_path)
+    # Invalidate cache since file content changed.
+    _DPO_CACHE.pop(out_path, None)
     return {"added": len(existing) - before, "total": len(existing), "path": str(out_path), "wrong_acc": 0}
 
 
@@ -891,6 +918,12 @@ def run_self_test() -> Dict[str, Any]:
             {"continual_memory": b1, "epistemic_calibration": b2,
              "real_memory_frontier": _front, "live_dual_review_calibration": probe}, _dpo_path)
         assert _dpo["total"] >= 25 and _dpo["wrong_acc"] == 0, f"Insufficient DPO pairs: {_dpo}"
+        # Exercise the DPO cache twice: cache miss -> populate, then cache hit + post-write invalidation.
+        _dpo2 = export_memevolve_dpo_pairs(
+            {"continual_memory": b1, "epistemic_calibration": b2,
+             "real_memory_frontier": _front, "live_dual_review_calibration": probe}, _dpo_path)
+        assert _dpo2["added"] == 0 and _dpo2["total"] == _dpo["total"], \
+            f"DPO cache must preserve totals across repeated invocations: {_dpo2}"
 
         # Bench 1 invariants: MemoEvolve strictly beats naive on both avg_acc AND bwt.
         assert b1["avg_acc_memevolve"] >= 0.80, f"avg_acc_memevolve too low: {b1['avg_acc_memevolve']}"
