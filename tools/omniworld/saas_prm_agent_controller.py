@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """100% Task-Agnostic First-Principles PRM Agent Controller (Zero Eval Knowledge).
 
-Wraps any OpenAI multi-turn tool-calling agent loop with 3 domain-general
+Wraps any OpenAI multi-turn tool-calling agent loop with 4 domain-general
 Process-Reward-Model (PRM) step gates derived purely from first principles:
   - Gate 1 (Read-Before-Write Discovery): Ensures all available communication
     and policy read channels (email, Slack channels/messages, files, spreadsheets)
     are inspected before the agent executes its first mutating write tool.
+  - Gate 1.5 (Plan-Before-Mutate Verification): Before the FIRST mutating write
+    the agent must verify the plan against every read: policy overrides, exact
+    arithmetic, exact targets, and that zero excluded/frozen/VIP items are touched.
   - Gate 2 (Duplicate-Call & Empty-Search Circuit Breaker): Blocks redundant
     identical tool invocations and injects generic query-widening recovery hints
     when a search tool repeatedly returns empty results or errors.
@@ -71,6 +74,7 @@ def identify_policy_discovery_tools(allowed_tools: list[str]) -> dict[str, list[
         "slack_messages": [],
         "sheets": [],
         "files_docs": [],
+        "crm": [],
     }
     for t in allowed_tools:
         if classify_tool_kind(t) != "read":
@@ -79,6 +83,8 @@ def identify_policy_discovery_tools(allowed_tools: list[str]) -> dict[str, list[
         if "gmail" in low or "email" in low or "mail" in low:
             if any(k in low for k in ("list", "find", "search", "get")):
                 cats["email"].append(t)
+        elif ("salesforce" in low or "hubspot" in low) and any(k in low for k in ("find", "query", "list", "get")):
+            cats["crm"].append(t)
         elif "slack" in low and "channel" in low and "message" in low:
             cats["slack_messages"].append(t)
         elif "slack" in low and ("list_channel" in low or "channels" in low):
@@ -110,12 +116,22 @@ class PRMGateController:
         self.duplicate_blocks: int = 0
         self.empty_search_hints: int = 0
         self.error_recovery_hints: int = 0
+        self.plan_gate_blocks: int = 0
+        self.plan_verified_before_write: bool = False
+        self._plan_blocked_this_turn: bool = False
         self.final_audit_ran: bool = False
         self.slack_channels_discovered: bool = False
 
     def begin_turn(self) -> None:
-        """Reset per-turn latch so a parallel batch of writes counts as 1 read-gate turn."""
+        """Reset per-turn latch so a parallel batch of writes counts as 1 read-gate turn.
+
+        A Gate 1.5 block only takes effect (plan_verified_before_write=True) at the
+        start of the *next* turn, so every write in the blocked turn is held.
+        """
         self._read_blocked_this_turn = False
+        if self._plan_blocked_this_turn:
+            self._plan_blocked_this_turn = False
+            self.plan_verified_before_write = True
 
     def _missing_comms_tools(self) -> list[str]:
         missing: list[str] = []
@@ -128,6 +144,8 @@ class PRMGateController:
         if "slack_messages" in self.discovery_cats and "slack_messages" not in self.read_cats_checked:
             if self.slack_channels_discovered or "slack_channels" not in self.discovery_cats:
                 missing.append(self.discovery_cats["slack_messages"][0])
+        if "crm" in self.discovery_cats and "crm" not in self.read_cats_checked:
+            missing.append(self.discovery_cats["crm"][0])
         if "files_docs" in self.discovery_cats and "files_docs" not in self.read_cats_checked:
             missing.append(self.discovery_cats["files_docs"][0])
         return missing
@@ -162,6 +180,29 @@ class PRMGateController:
                         "allowed_tools": self.allowed_tools,
                     }),
                 )
+
+        # Gate 1.5: Plan-Before-Mutate verification gate. Latch per turn so a
+        # parallel batch of writes in the blocked turn is held until next turn;
+        # plan_verified_before_write is only set by begin_turn() of next turn.
+        if kind == "write" and not self._missing_comms_tools() and not self.plan_verified_before_write:
+            if not self._plan_blocked_this_turn:
+                self._plan_blocked_this_turn = True
+                self.plan_gate_blocks += 1
+            return (
+                False,
+                json.dumps({
+                    "blocked": True,
+                    "gate": "PRM_GATE_VERIFY_PLAN_BEFORE_WRITE",
+                    "message": (
+                        "Before executing this write, first verify the plan against ALL reads: "
+                        "(1) check EVERY candidate item/row/event/ticket against all policy overrides and exemptions; "
+                        "(2) use exact arithmetic/percentages; "
+                        "(3) confirm exact target worksheets/channels/recipients; "
+                        "(4) verify ZERO excluded/exempt/frozen/VIP/final-sale items are touched or mentioned. "
+                        "Then execute the verified writes on the next turn."
+                    ),
+                }),
+            )
 
         # Gate 2: Duplicate-Call Circuit Breaker
         sig = self._call_sig(tool_name, args)
@@ -241,6 +282,7 @@ class PRMGateController:
     def stats(self) -> dict[str, Any]:
         return {
             "read_gate_blocks": self.read_gate_blocks,
+            "plan_gate_blocks": self.plan_gate_blocks,
             "duplicate_blocks": self.duplicate_blocks,
             "empty_search_hints": self.empty_search_hints,
             "error_recovery_hints": self.error_recovery_hints,
@@ -323,7 +365,7 @@ def run_prm_controlled_automation_bench(
                     messages,
                     tools=oai_tools,
                     max_tokens=4096,
-                    temperature=0.15,
+                    temperature=0.08,
                     presence_penalty=0.15,
                     repetition_penalty=1.05,
                     timeout_s=timeout_s,
@@ -511,22 +553,22 @@ def write_report(report: dict[str, Any], out_json: Path = DEFAULT_OUT_JSON, out_
         "",
         f"- **Model:** `{report.get('model')}` | **PRM Gates:** `{report.get('enable_prm_gates')}` | **Official Partial Credit:** `{report.get('overall_official_partial_credit_pct')}%` | **Strict Pass:** `{report.get('strict_pass')}/{report.get('tasks_evaluated')}`",
         "",
-        "| Domain | Task | Official Score | Strict | Broken Guards | Turns | Writes | ReadGate | DupBlock | EmptyHints | HTTP Err |",
-        "| :--- | :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        "| Domain | Task | Official Score | Strict | Broken Guards | Turns | Writes | ReadGate | PlanGate | DupBlock | EmptyHints | HTTP Err |",
+        "| :--- | :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     for t in (report.get("tasks") or []):
         gs = t.get("gate_stats") or {}
         lines.append(
             f"| `{t['domain']}` | `{t['task']}` | {t['official_partial_credit_pct']}% ({t['scored_passed']}/{t['scored_total']}) | "
             f"{'PASS' if t['passed_strict'] else '-'} | {t['broken_guards_count']} | {t['turns']} | {t['write_calls']} | "
-            f"{gs.get('read_gate_blocks', 0)} | {gs.get('duplicate_blocks', 0)} | {gs.get('empty_search_hints', 0)} | {t.get('http_error') or '-'} |"
+            f"{gs.get('read_gate_blocks', 0)} | {gs.get('plan_gate_blocks', 0)} | {gs.get('duplicate_blocks', 0)} | {gs.get('empty_search_hints', 0)} | {t.get('http_error') or '-'} |"
         )
     mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return jp, mp
 
 
 def run_self_test() -> dict[str, Any]:
-    # 1. Test all 3 PRM gates deterministically
+    # 1. Test all 4 PRM gates deterministically
     tools = ["gmail_list_emails", "slack_list_channels", "slack_list_channel_messages", "canva_find_design", "gmail_send_email"]
     ctrl = PRMGateController(tools)
 
@@ -548,7 +590,16 @@ def run_self_test() -> dict[str, Any]:
     ctrl.post_execute_observe("slack_list_channel_messages", {"channel": "C1"}, '{"success": true, "messages": [{"text": "ok"}]}')
 
     ok_w, msg_w = ctrl.pre_execute_gate("gmail_send_email", {"to": "a@b.c"})
-    assert ok_w is True and msg_w is None, (ok_w, msg_w)
+    # Gate 1.5 blocks the first write after discovery for plan-before-mutate verification
+    assert ok_w is False and msg_w and "PRM_GATE_VERIFY_PLAN_BEFORE_WRITE" in msg_w, (ok_w, msg_w)
+    # Parallel write in same turn must also be held (no bypass via latch)
+    ok_w_par, msg_w_par = ctrl.pre_execute_gate("gmail_send_email", {"to": "other@b.c"})
+    assert ok_w_par is False and msg_w_par and "PRM_GATE_VERIFY_PLAN_BEFORE_WRITE" in msg_w_par, (ok_w_par, msg_w_par)
+    assert ctrl.plan_gate_blocks == 1, ctrl.stats()
+    ctrl.begin_turn()  # next turn: plan now verified
+    ok_w2, msg_w2 = ctrl.pre_execute_gate("gmail_send_email", {"to": "a@b.c"})
+    assert ok_w2 is True and msg_w2 is None, (ok_w2, msg_w2)
+    ctrl.post_execute_observe("gmail_send_email", {"to": "a@b.c"}, '{"success": true}')
 
     # Gate 2 blocks duplicate identical call
     ok_dup, msg_dup = ctrl.pre_execute_gate("gmail_list_emails", {"query": ""})
