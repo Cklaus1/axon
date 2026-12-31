@@ -75,6 +75,7 @@ GPU0_CERED_PORT = 18309
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_LORA_TRAINER_RECEIPT.json")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_DREAMER_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
+DEFAULT_CHIMERA_BUILDER = Path("/home/cklaus/projects/axon/tools/forge_inkling_eval/reasoning_math_chimera_builder.py")
 
 
 def _now_utc() -> str:
@@ -198,6 +199,39 @@ def hotload_math_lora_on_gpu0(
         return {"ok": False, "status": "hotload_http_error", "lora_name": lora_name, "error": str(exc)[:240]}
 
 
+def rebuild_chimera_after_promotion(
+    builder_script: Path = DEFAULT_CHIMERA_BUILDER,
+    timeout_s: float = 180.0,
+    runner_fn: Any = None,
+) -> dict[str, Any]:
+    """Post-promotion hook: rebuild & A/B-verify `qwen4-35b-reasoning-math-chimera-v1` so it never drifts stale."""
+    if runner_fn is not None:
+        try:
+            res = runner_fn(builder_script, timeout_s)
+            return res if isinstance(res, dict) else {"ok": bool(res), "builder": str(builder_script)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:240], "builder": str(builder_script)}
+    if not builder_script.is_file():
+        return {"ok": False, "skipped": True, "reason": "builder_not_found", "builder": str(builder_script)}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(builder_script), "--run-live"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "builder": str(builder_script),
+            "stdout_tail": proc.stdout[-300:],
+            "stderr_tail": proc.stderr[-300:],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240], "builder": str(builder_script)}
+
+
 def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     _guard_not_frozen(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,6 +273,7 @@ def build_math_lora_datasets(
     sft_out: Path = DEFAULT_SFT_OUT,
     dpo_out: Path = DEFAULT_DPO_OUT,
     subsystem_target_ratio: float = 0.70,
+    pack_dense_sft: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Assemble deduplicated SFT examples and DPO chosen/rejected pairs with 70/30 Axon-subsystem weighting."""
@@ -603,6 +638,7 @@ def build_math_lora_datasets(
 
     # 2D. GLN ForMathlib Lean 4.34.1 kernel-verified tactics SFT + Anti-Vacuity DPO ratchet (Wave 4)
     gln_sft_added = 0
+    gln_raw_blocks: list[tuple[str, str, str, str]] = []
     for rec in _iter_jsonl(gln_tactics_sft_path):
         if gln_sft_added >= max_gln_sft:
             break
@@ -612,6 +648,7 @@ def build_math_lora_datasets(
         proof = str(rec.get("tactic_proof") or "").strip()
         if not stmt or not proof or "sorry" in proof or "admit" in proof:
             continue
+        gln_raw_blocks.append((str(rec.get("module") or ""), str(rec.get("theorem_name") or ""), stmt, proof))
         prompt = json.dumps(
             {
                 "task": "lean4_formathlib_tactic_proof",
@@ -640,6 +677,72 @@ def build_math_lora_datasets(
                 }
             )
             gln_sft_added += 1
+
+    # 2E. Opt-in byte-exact lossless dense-codec multi-theorem SFT context packing (WrongAcc == 0)
+    dense_packed_blocks = 0
+    dense_roundtrip_mismatches = 0
+    dense_raw_bytes = 0
+    dense_encoded_bytes = 0
+    if pack_dense_sft and len(gln_raw_blocks) >= 2:
+        from axon_lean4_dense_codec import decode_dense_wire, encode_dense_wire  # type: ignore[import-not-found]
+
+        for idx in range(0, len(gln_raw_blocks), 4):
+            chunk = gln_raw_blocks[idx : idx + 4]
+            if len(chunk) < 2:
+                continue
+            body_lines: list[str] = ["noncomputable section"]
+            stmt_lines: list[str] = ["noncomputable section"]
+            mods: list[str] = []
+            for mod, thm_nm, stmt, proof in chunk:
+                mods.append(mod)
+                safe_nm = thm_nm or f"thm_{idx}"
+                if stmt.startswith(("theorem ", "lemma ", "private theorem ")):
+                    stmt_head = stmt
+                else:
+                    stmt_head = f"theorem {safe_nm} : {stmt}"
+                stmt_lines.append(stmt_head)
+                body_lines.append(f"{stmt_head} := by\n  {proof}")
+            raw_prompt_block = "\n\n".join(stmt_lines)
+            raw_full_block = "\n\n".join(body_lines)
+            enc_prompt = encode_dense_wire(raw_prompt_block)
+            enc_full = encode_dense_wire(raw_full_block)
+            if decode_dense_wire(enc_prompt) != raw_prompt_block or decode_dense_wire(enc_full) != raw_full_block:
+                dense_roundtrip_mismatches += 1
+                raise ValueError("DENSE_CODEC_ROUNDTRIP_MISMATCH: WrongAcc violation")
+            dense_raw_bytes += len(raw_full_block.encode("utf-8"))
+            dense_encoded_bytes += len(enc_full.encode("utf-8"))
+            p_dense = json.dumps(
+                {
+                    "task": "lean4_dense_packed_tactics",
+                    "modules": sorted(set(m for m in mods if m))[:4],
+                    "codec": "axon.math.lean4_dense_codec/1",
+                    "dense_statements": enc_prompt[:1200],
+                },
+                sort_keys=True,
+            )
+            r_dense = json.dumps(
+                {
+                    "status": "PROVED_LEAN4_KERNEL_DENSE",
+                    "dense_proofs": enc_full[:2400],
+                    "theorem_count": len(chunk),
+                },
+                sort_keys=True,
+            )
+            hd = hashlib.sha256(f"{p_dense}::{r_dense}".encode()).hexdigest()
+            if hd not in seen_sft:
+                seen_sft.add(hd)
+                sft_examples.append(
+                    {
+                        "prompt": p_dense,
+                        "response": r_dense,
+                        "domain": "frontier_math",
+                        "bucket": "core_math",
+                        "source": "gln_dense_packed_sft",
+                        "weight": 1.5,
+                        "taint": "verified_clean_lean4_kernel",
+                    }
+                )
+                dense_packed_blocks += 1
 
     gln_dpo_added = 0
     for rec in _iter_jsonl(gln_anti_vacuity_path):
@@ -730,6 +833,12 @@ def build_math_lora_datasets(
         "core_math_sft_count": len(core_items),
         "gln_formathlib_sft_count": gln_sft_added,
         "gln_anti_vacuity_dpo_count": gln_dpo_added,
+        "pack_dense_sft": pack_dense_sft,
+        "dense_packed_blocks": dense_packed_blocks,
+        "dense_roundtrip_mismatches": dense_roundtrip_mismatches,
+        "dense_byte_reduction_pct": (
+            round((1.0 - dense_encoded_bytes / dense_raw_bytes) * 100.0, 2) if dense_raw_bytes > 0 else 0.0
+        ),
         "target_subsystem_ratio": subsystem_target_ratio,
         "effective_subsystem_weight_share": sub_w_share,
         "sft_path": str(sft_out),
@@ -1011,6 +1120,9 @@ def run_math_lora_pipeline(
     max_steps: int = 32,
     min_interval_hours: float = 20.0,
     vram_probe_fn: Any = None,
+    rebuild_chimera: bool = True,
+    chimera_runner_fn: Any = None,
+    pack_dense_sft: bool = False,
 ) -> dict[str, Any]:
     """Build datasets, check GPU-0 VRAM, blackout, & cooldown guardrails, optionally train QLoRA, and gate promotion."""
     t0 = time.monotonic()
@@ -1046,6 +1158,7 @@ def run_math_lora_pipeline(
         gln_anti_vacuity_path=gln_anti_vacuity_path,
         sft_out=sft_out,
         dpo_out=dpo_out,
+        pack_dense_sft=pack_dense_sft,
     )
 
     recently_trained = False
@@ -1188,6 +1301,10 @@ def run_math_lora_pipeline(
                         lora_path=cere_mirror_dir,
                     )
                     train_metrics["gpu0_hotload"] = hotload_res
+                    if rebuild_chimera:
+                        train_metrics["chimera_rebuild"] = rebuild_chimera_after_promotion(
+                            runner_fn=chimera_runner_fn
+                        )
                     status = "TRAINED_AND_PROMOTED"
                     promoted = True
                     last_trained_utc = _now_utc()
@@ -1586,7 +1703,51 @@ def self_test() -> int:
         assert _verify_rlvr_lean4_candidate(
             "theorem rlvr_bad_sorry (x : Real) : x ^ 2 < 0 := by sorry"
         ) == -1.0, "forged/sorry Lean theorem must be penalized -1.0"
-        print(json.dumps({"self_test": "PASS", "curriculum_70_30": ds_70, "rlvr": rlvr_rep, "abi_ok": abi["abi_ok"]}, indent=2))
+
+        # Verify Chimera post-promotion rebuild hook (mock success + missing script safe skip)
+        chim_ok = rebuild_chimera_after_promotion(
+            builder_script=root / "mock_chimera.py",
+            timeout_s=30.0,
+            runner_fn=lambda script, tout: {"ok": True, "returncode": 0, "builder": str(script), "timeout_s": tout},
+        )
+        assert chim_ok["ok"] is True and chim_ok["returncode"] == 0, chim_ok
+        chim_skip = rebuild_chimera_after_promotion(builder_script=root / "nonexistent_chimera.py")
+        assert chim_skip["ok"] is False and chim_skip.get("skipped") is True, chim_skip
+
+        # Verify opt-in dense codec SFT context packing (100% byte-exact roundtrip, mismatches == 0)
+        gln_dense_in = root / "gln_dense_sft.jsonl"
+        gln_dense_rows = [
+            {
+                "kernel_verified": True,
+                "module": "ForMathlib.Algebra.GroupSynth",
+                "theorem_name": f"synth_group_lem_{i}",
+                "formal_statement": f"theorem synth_group_lem_{i} {{G : Type*}} [AddCommMonoid G] [DecidableEq G] (x y : G) : x + y = y + x",
+                "tactic_proof": "have h : x + y = y + x := by simp only [add_comm]\n  exact h",
+            }
+            for i in range(4)
+        ]
+        gln_dense_in.write_text("\n".join(json.dumps(r) for r in gln_dense_rows) + "\n", encoding="utf-8")
+        ds_dense = build_math_lora_datasets(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            subsystem_audit_path=root / "no_audit.json",
+            high_impact_ledger_path=root / "no_hi.jsonl",
+            neural_trace_path=trace_p,
+            gln_tactics_sft_path=gln_dense_in,
+            gln_anti_vacuity_path=root / "no_vac.jsonl",
+            sft_out=root / "sft_dense_out.jsonl",
+            dpo_out=root / "dpo_dense_out.jsonl",
+            pack_dense_sft=True,
+        )
+        assert ds_dense["pack_dense_sft"] is True
+        assert ds_dense["dense_packed_blocks"] >= 1, ds_dense
+        assert ds_dense["dense_roundtrip_mismatches"] == 0, ds_dense
+        assert ds_dense["dense_byte_reduction_pct"] > 0.0, ds_dense
+
+        print(json.dumps({"self_test": "PASS", "curriculum_70_30": ds_70, "dense_sft": ds_dense, "rlvr": rlvr_rep, "abi_ok": abi["abi_ok"]}, indent=2))
     return 0
 
 
@@ -1601,6 +1762,8 @@ def main() -> int:
     ap.add_argument("--allow-blackout", action="store_true")
     ap.add_argument("--max-steps", type=int, default=32)
     ap.add_argument("--min-interval-hours", type=float, default=20.0)
+    ap.add_argument("--no-rebuild-chimera", action="store_true", help="Disable automatic post-promotion Chimera rebuild")
+    ap.add_argument("--pack-dense-sft", action="store_true", help="Enable lossless dense-codec multi-theorem GLN SFT packing")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
@@ -1615,6 +1778,8 @@ def main() -> int:
         allow_blackout=args.allow_blackout,
         max_steps=args.max_steps,
         min_interval_hours=args.min_interval_hours,
+        rebuild_chimera=not bool(args.no_rebuild_chimera),
+        pack_dense_sft=bool(args.pack_dense_sft),
     )
     print(json.dumps(rep, indent=2))
     return 0
