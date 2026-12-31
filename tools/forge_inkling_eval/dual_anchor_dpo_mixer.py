@@ -14,6 +14,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,17 @@ def _read_dataevolve_curriculum_hint(telemetry_dir: Path | None = None) -> dict:
         d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
         if not isinstance(d, dict):
             return {"loaded": False}
+        # Enforce TTL gate on the raw report (incl. timestamp) before use; fall
+        # back to file mtime when the report emits no numeric timestamp field.
+        now = int(time.time())
+        ts = d.get("generated_at") or d.get("timestamp") or d.get("ts")
+        if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0):
+            try:
+                ts = p.stat().st_mtime
+            except OSError:
+                return {"loaded": False}
+        if not _is_aux_report_fresh({"generated_at": ts}, now, 86400):
+            return {"loaded": False, "stale": True}
         return {"loaded": True, "ok": bool(d.get("ok")), "schema": d.get("schema")}
     except Exception:
         return {"loaded": False}
@@ -95,6 +107,16 @@ def _read_evolve_pillar_signals(telemetry_dir: Path | None = None) -> dict:
             except Exception:
                 continue
             if not isinstance(d, dict):
+                continue
+            # Per-report TTL gate against the raw parsed dict; fall back to mtime.
+            now = int(time.time())
+            ts = d.get("generated_at") or d.get("timestamp") or d.get("ts")
+            if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0):
+                try:
+                    ts = p.stat().st_mtime
+                except OSError:
+                    continue
+            if not _is_aux_report_fresh({"generated_at": ts}, now, 86400):
                 continue
             try:
                 wrong_acc = int(d.get("wrong_acc", 0))
@@ -229,6 +251,16 @@ class CurriculumEscalator:
         )
         keep = max(1, int(len(ordered) * frac + 0.999999)) if frac < 1.0 else len(ordered)
         return ordered[:keep]
+
+
+def _is_aux_report_fresh(report: dict[str, Any], now: int, ttl_s: int) -> bool:
+    if ttl_s <= 0:
+        return False
+    ts = report.get("generated_at") or report.get("timestamp") or report.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
+        return False
+    age = now - float(ts)
+    return age <= float(ttl_s)
 
 
 def build_dual_anchor_dpo(
@@ -468,16 +500,31 @@ def self_test() -> bool:
         obs_rows = _read_valid_dpo_rows([obs_p])
         assert len(obs_rows) == 2 and obs_rows[0]["chosen"] == "0" and "multiagent_ops" in obs_rows[0]["prompt"], obs_rows
         assert _read_evolve_pillar_signals(d) == {}
+        # Freshness gate: bool/invalid/mising/old timestamp must be rejected.
+        now = int(time.time())
+        assert _is_aux_report_fresh({"generated_at": now - 60}, now, 86400) is True
+        assert _is_aux_report_fresh({"generated_at": now - 86401}, now, 86400) is False
+        assert _is_aux_report_fresh({"generated_at": True}, now, 86400) is False
+        assert _is_aux_report_fresh({}, now, 86400) is False
+        # Fresh reports (no timestamp field) load via mtime fallback; old-stamped ones are gated out.
         (d / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0}), encoding="utf-8")
-        (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text(json.dumps({"ok": False, "wrong_acc": 0}), encoding="utf-8")
-        (d / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text("{invalid", encoding="utf-8")
-        sig = _read_evolve_pillar_signals(d)
-        assert sig == {"proofevolve": {"loaded": True, "ok": True, "wrong_acc": 0}, "evalevolve": {"loaded": True, "ok": False, "wrong_acc": 0}}, sig
-        assert _read_dataevolve_curriculum_hint(d) == {"loaded": False}
+        assert _read_evolve_pillar_signals(d) == {"proofevolve": {"loaded": True, "ok": True, "wrong_acc": 0}}
+        (d / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0, "generated_at": now - 86500}), encoding="utf-8")
+        assert _read_evolve_pillar_signals(d) == {}
         (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1"}), encoding="utf-8")
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": True, "ok": True, "schema": "test/1"}
+        (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1", "generated_at": now - 86500}), encoding="utf-8")
+        assert _read_dataevolve_curriculum_hint(d) == {"loaded": False, "stale": True}
         (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text("{invalid", encoding="utf-8")
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": False}
+        # Multi-pillar load + malformed JSON skip
+        (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text("{" + "[", encoding="utf-8")
+        (d / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 2}), encoding="utf-8")
+        sigs = _read_evolve_pillar_signals(d)
+        assert sigs == {"memevolve": {"loaded": True, "ok": True, "wrong_acc": 2}}, sigs
+        (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 1}), encoding="utf-8")
+        sigs = _read_evolve_pillar_signals(d)
+        assert sigs["memevolve"]["wrong_acc"] == 2 and sigs["evalevolve"]["wrong_acc"] == 1, sigs
     return True
 
 
@@ -486,7 +533,8 @@ def run_live(max_total: int = 4000) -> int:
     frontier_sources = [INTAKE / n for n in FRONTIER_SOURCES]
     out = INTAKE / OUT_JSONL
     rep = build_dual_anchor_dpo(anchor_sources, frontier_sources, out, max_total=max_total)
-    rep["dataevolve_curriculum"] = _read_dataevolve_curriculum_hint(OUT_REPORT.parent)
+    curriculum = _read_dataevolve_curriculum_hint(OUT_REPORT.parent)
+    rep["dataevolve_curriculum"] = curriculum
     rep["evolve_pillar_signals"] = _read_evolve_pillar_signals(OUT_REPORT.parent)
     _atomic_write_json(OUT_REPORT, rep)
     try:
