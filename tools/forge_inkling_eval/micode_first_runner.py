@@ -3510,7 +3510,7 @@ def run_parallel_test_time_search(
             "top_m_executed": 0,
             "rank_ms": 0.0,
             "traceback_repairs": 0,
-            "last_error": "parallel search generated 0 candidates",
+            "last_error": "all K candidate generations timed out or failed",
             "prescreen": None,
             "candidates_summary": [],
             "prm_pruned_count": 0,
