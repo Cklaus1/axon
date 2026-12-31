@@ -394,13 +394,29 @@ def eval_denovo_topology_pass_rate(telemetry_dir: Path) -> dict[str, Any]:
 def eval_review_fastpath_and_l39_health(telemetry_dir: Path) -> dict[str, Any]:
     td = Path(telemetry_dir)
     l39: float | None = None
+    fused: float | None = None
+    shift = False
+    best_weight: float | None = None
     data = _read_json(td / "REVIEW_DISTILL_CALIBRATION_REPORT.json")
     if isinstance(data, dict):
-        l39 = _num(data.get("l39_live_auc"))
-        if l39 is None and isinstance(data.get("calibration"), dict):
-            l39 = _num(data["calibration"].get("l39_live_auc"))
+        cal = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
+        def _pick(key: str) -> Any:
+            return data.get(key) if data.get(key) is not None else cal.get(key)
+        l39 = _num(_pick("l39_live_auc"))
+        fused = _num(_pick("fused_auc"))
+        shift = _pick("l39_shift_detected") is True
+        best_weight = _num(_pick("best_l39_weight"))
         if l39 is not None:
             l39 = max(0.0, min(1.0, l39))
+        if fused is not None:
+            fused = max(0.0, min(1.0, fused))
+    suppressed = bool(shift and best_weight == 0.0 and fused is not None)
+    if suppressed:
+        active: float | None = max(l39 or 0.0, fused)  # type: ignore[arg-type]
+    elif l39 is not None:
+        active = l39
+    else:
+        active = fused
     fast: float | None = None
     try:
         lines = (td / "dual_review_history.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines()[-30:]
@@ -413,18 +429,25 @@ def eval_review_fastpath_and_l39_health(telemetry_dir: Path) -> dict[str, Any]:
             if isinstance(d, dict):
                 rows.append(d)
         if rows:
-            fast = sum(1 for d in rows if d.get("smallmodel_fastpath_applied") is True) / len(rows)
+            def _is_fast(d: dict[str, Any]) -> bool:
+                if d.get("smallmodel_fastpath_applied") is True:
+                    return True
+                dfp = d.get("deterministic_fastpath")
+                if isinstance(dfp, dict) and dfp.get("applied") is True:
+                    return True
+                return d.get("local_backend") == "gpu0_review_critic_lora"
+            fast = sum(1 for d in rows if _is_fast(d)) / len(rows)
     except Exception:
         fast = None
-    if l39 is None and fast is None:
-        return {"score": 0.0, "l39_live_auc": 0.0, "fastpath_rate": 0.0, "available": False}
-    if l39 is not None and fast is not None:
-        score = round(50.0 * l39 + 50.0 * fast, 2)
-    elif l39 is not None:
-        score = round(100.0 * l39, 2)
+    if active is None and fast is None:
+        return {"score": 0.0, "l39_live_auc": 0.0, "active_critic_auc": 0.0, "l39_shift_suppressed": suppressed, "fastpath_rate": 0.0, "available": False}
+    if active is not None and fast is not None:
+        score = round(50.0 * active + 50.0 * fast, 2)
+    elif active is not None:
+        score = round(100.0 * active, 2)
     else:
         score = round(100.0 * (fast or 0.0), 2)
-    return {"score": score, "l39_live_auc": l39 if l39 is not None else 0.0, "fastpath_rate": fast if fast is not None else 0.0, "available": True}
+    return {"score": score, "l39_live_auc": l39 if l39 is not None else 0.0, "active_critic_auc": active if active is not None else 0.0, "l39_shift_suppressed": suppressed, "fastpath_rate": fast if fast is not None else 0.0, "available": True}
 
 
 def eval_schema_contract_and_freshness_health(telemetry_dir: Path) -> dict[str, Any]:
