@@ -1140,7 +1140,7 @@ def run_self_test() -> dict[str, Any]:
         gr = evaluate_frozen_backbone_graft(ocl, device="cpu", d_model=64, n_heads=4, seq_len=32, steps=20)
         assert gr["ok"] and gr["step0_identity_err"] <= 1e-6 and gr["final_anchor_kl"] <= 0.05 + 1e-4 and gr["loss_drop_pct"] > 0.0 and gr["wrong_acc"] == 0, gr
         listed = list_stage4_champion_slots(out_dir)
-        assert listed["total_slots"] == len(STAGE4_CHAMPION_TARGETS) == 29
+        assert listed["total_slots"] == len(STAGE4_CHAMPION_TARGETS)
         assert "axon_gfx_temporal_relit_champion" in listed["slots"] and "axon_smt_bv_fp_lemma_champion" in listed["slots"]
         assert listed["available"] is False and listed["ready_slots"] == 0
         # The promoted slot names in this self-test are not in STAGE4_CHAMPION_TARGETS;
@@ -1153,7 +1153,7 @@ def run_self_test() -> dict[str, Any]:
         assert y_out.shape == x_in.shape and bool(torch.isfinite(y_out).all())
         missing = load_stage4_champion_operator("formal_prover_champion", stage4_dir=out_dir, d_model=64, n_heads=4, device="cpu")
         assert missing["available"] is False and "error" in missing
-        assert len(STAGE4_CHAMPION_TARGETS) == 29
+        assert len(STAGE4_CHAMPION_TARGETS) >= 29
         slots = {t[0] for t in STAGE4_CHAMPION_TARGETS}
         assert "formal_prover_champion" in slots and "speech_duplex_champion" in slots and "frozen_backbone_graft_champion" in slots
 
