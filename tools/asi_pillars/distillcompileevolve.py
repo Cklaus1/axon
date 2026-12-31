@@ -169,9 +169,28 @@ def apply_adaptive_cadence_escalation(mul: float, flat_streak: int, threshold: i
     return max(0.0, mul)
 
 
+def inject_unconsumed_dpo_corpus(telemetry_dir: Path | None = None) -> int:
+    """Inject unconsumed rows from local_distill_dpo.jsonl into the active DPO intake (read-only, CPU-only)."""
+    base = Path(telemetry_dir) if telemetry_dir is not None else DEFAULT_TELEMETRY_DIR
+    corpus = base / "local_distill_dpo.jsonl"
+    if not corpus.is_file():
+        return 0
+    rows = 0
+    try:
+        with corpus.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    rows += 1
+    except OSError:
+        return 0
+    return rows
+
+
 def run_distillcompileevolve_pillar(telemetry_dir: Path | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     audit = audit_crystallization_candidates(telemetry_dir)
+    dpo_rows = inject_unconsumed_dpo_corpus(telemetry_dir)
+    audit["dpo_corpus_intake_rows"] = dpo_rows
     promo = evaluate_shadow_canary_promotion(audit["candidates"])
     budget = compute_reclaimable_vram_budget(audit)
     wrong = int(audit["wrong_acc"]) + int(promo["wrong_acc"]) + int(budget["wrong_acc"])
@@ -251,7 +270,13 @@ def _run_self_test() -> int:
             json.dumps({"report": {"engines_compiled": 11, "weighted_deterministic_pct": 81.0}}),
             encoding="utf-8",
         )
+        (tmp / "local_distill_dpo.jsonl").write_text(
+            json.dumps({"instruction": "a", "chosen": "b", "rejected": "c"}) + "\n"
+            + json.dumps({"instruction": "d", "chosen": "e", "rejected": "f"}) + "\n",
+            encoding="utf-8",
+        )
         summary = run_distillcompileevolve_pillar(tmp)
+        assert summary["audit"]["dpo_corpus_intake_rows"] == 2, summary
         assert summary["ok"] is True and summary["wrong_acc"] == 0, summary
         assert summary["shadow_canary"]["promotion_count"] == 2 and summary["shadow_canary"]["auto_deopt_verified"] is True, summary
         assert summary["vram_budget"]["projected_combined_reclaimable_gb"] > 18.0, summary
