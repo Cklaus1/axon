@@ -48,7 +48,14 @@ def fit_isotonic_pav(scores: list[float], labels: list[float]) -> list[list[floa
         blocks.append([y, 1, s])
         while len(blocks) >= 2 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
             b = blocks.pop(); a = blocks.pop(); blocks.append([a[0] + b[0], a[1] + b[1], b[2]])
-    return [[float(b[2]), _clamp(b[0] / b[1])] for b in blocks]
+    out: list[list[float]] = [[float(b[2]), _clamp(b[0] / b[1])] for b in blocks]
+    # Monotonicity guard: enforce non-decreasing calibrated values (cumulative max).
+    prev = -1.0
+    for bp in out:
+        if bp[1] < prev:
+            bp[1] = prev
+        prev = bp[1]
+    return out
 
 def apply_isotonic_pav(breakpoints, score: float) -> float:
     if not breakpoints: return _clamp(score)
@@ -366,6 +373,8 @@ def self_test() -> dict:
     import tempfile
     bp = fit_isotonic_pav([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], [0, 0, 0, 1, 0, 1, 1, 1, 1, 1])
     assert bp and all(bp[i][1] <= bp[i + 1][1] + 1e-9 for i in range(len(bp) - 1)), "PAV not monotonic"
+    shuffled = fit_isotonic_pav([1.0, 0.5, 0.0, 0.5, 1.0, 0.25], [0.0, 1.0, 1.0, 0.0, 0.0, 0.5])
+    assert all(shuffled[i + 1][1] - shuffled[i][1] >= -1e-12 for i in range(len(shuffled) - 1)), "PAV guard violated"
     assert 0.001 <= apply_isotonic_pav(bp, 0.0) <= 0.999 and 0.001 <= apply_isotonic_pav(bp, 2.0) <= 0.999
     assert compute_ece([0.9, 0.1], [1, 0]) < 0.11 and compute_ece([0.9, 0.9], [0, 0]) > 0.5
     with tempfile.TemporaryDirectory() as d:
