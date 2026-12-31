@@ -957,6 +957,136 @@ def _verify_rlvr_lean4_candidate(lean_source: str) -> float:
         return -1.0
 
 
+HIGH_PRIORITY_SFT_SOURCES = frozenset(
+    {
+        "minif2f_neural_cut_chain",
+        "neural_proposer_cut_trace",
+        "gln_formathlib_sft",
+        "gln_formathlib_verified_tactics",
+        "gln_dense_packed_sft",
+        "dense_packed_sft",
+        "high_impact_ledger_i3_plus",
+        "high_impact_ledger",
+    }
+)
+
+
+def _select_weighted_sft_split(
+    sft_rows: list[dict[str, Any]],
+    *,
+    max_train: int = 512,
+    max_val: int = 32,
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministic stratified (source-weighted) SFT split:
+
+    - Validation slice (<= `max_val`): deterministic hash-shuffle across all sources;
+      NEVER consumes ALL `minif2f_neural_cut_chain` rows when other rows exist.
+    - Training slice (<= `max_train`): weight-proportional stratified sampling; high-priority
+      sources (cut-chain, neural-proposer traces, GLN ForMathlib, dense-packed, I3+ ledger)
+      are guaranteed >= 25% of `train_sft` share when present in the pool.
+    """
+    if not sft_rows or max_train <= 0:
+        return [], []
+    order = sorted(
+        range(len(sft_rows)),
+        key=lambda i: hashlib.sha256(f"{seed}::{i}::{sft_rows[i].get('source', '')}".encode("utf-8", "ignore")).hexdigest(),
+    )
+    # Validation: hash order, but never take the last remaining row of any
+    # source (so a 1-2 row source, e.g. minif2f_neural_cut_chain, is never
+    # fully consumed into validation).
+    from collections import Counter as _Counter
+
+    _counts = _Counter(sft_rows[i].get("source", "") for i in order)
+    _taken = _Counter()
+    val_idx: list[int] = []
+    for i in order:
+        if len(val_idx) >= max_val:
+            break
+        src = sft_rows[i].get("source", "")
+        if _counts[src] - _taken[src] <= 1:
+            continue  # keep at least one row of this source for training
+        val_idx.append(i)
+        _taken[src] += 1
+    val_set = set(val_idx)
+    train_idx: list[int] = [i for i in order if i not in val_set]
+
+    def _w(i: int) -> float:
+        try:
+            return float(sft_rows[i].get("weight", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    hi_idx = [i for i in train_idx if sft_rows[i].get("source", "") in HIGH_PRIORITY_SFT_SOURCES]
+    hi_idx.sort(key=lambda i: -_w(i))  # stable: hash order retained for ties
+    hi_set = set(hi_idx)
+    lo_idx = sorted((i for i in train_idx if i not in hi_set), key=lambda i: -_w(i))
+    if not hi_idx:
+        return [sft_rows[i] for i in lo_idx[:max_train]], [sft_rows[i] for i in val_idx]
+    if not lo_idx:
+        return [sft_rows[i] for i in hi_idx[:max_train]], [sft_rows[i] for i in val_idx]
+    min_hi = -(-max_train * 25 // 100)  # ceil(25% of max_train)
+    if len(hi_idx) + len(lo_idx) <= max_train:
+        train_idx = hi_idx + lo_idx
+        # Upsample hi cyclically (duplicates) until >=25% share, capped by max_train.
+        _k = 0
+        while hi_idx and len(train_idx) < max_train and (len(hi_idx) + _k) * 100 < 25 * len(train_idx):
+            train_idx.append(hi_idx[_k % len(hi_idx)])
+            _k += 1
+        return [sft_rows[i] for i in train_idx], [sft_rows[i] for i in val_idx]
+    # Oversubscribed: cap hi so lo keeps a >=25% floor, then upsample hi to min_hi.
+    lo_reserve = min(len(lo_idx), max(1, max_train // 4))
+    hi_take = min(len(hi_idx), max(min_hi, max_train - lo_reserve))
+    hi_sel = hi_idx[:hi_take]
+    while len(hi_sel) < min_hi:
+        hi_sel.append(hi_idx[len(hi_sel) % len(hi_idx)])
+    lo_take = max(0, min(len(lo_idx), max_train - len(hi_sel)))
+    train_idx = hi_sel + lo_idx[:lo_take]
+    return [sft_rows[i] for i in train_idx[:max_train]], [sft_rows[i] for i in val_idx]
+
+
+CUT_DPO_SOURCES = frozenset(
+    {"neural_proposer_cut_dpo", "cut_chain_vs_o1_falsified", "gln_anti_vacuity_dpo", "gln_anti_vacuity_stress_bench"}
+)
+
+
+def _partition_dpo_pools(dpo_rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Single-pass partition into (cut_pool, sub_pool, core_pool) by identity of row."""
+    cut_pool: list[dict[str, Any]] = []
+    sub_pool: list[dict[str, Any]] = []
+    core_pool: list[dict[str, Any]] = []
+    for p in dpo_rows:
+        if p.get("source") in CUT_DPO_SOURCES or "cut_chain" in str(p.get("prompt", "")):
+            cut_pool.append(p)
+        elif p.get("bucket") == "axon_subsystem" or str(p.get("domain", "")).lower() in AXON_SUBSYSTEM_DOMAINS:
+            sub_pool.append(p)
+        else:
+            core_pool.append(p)
+    return cut_pool, sub_pool, core_pool
+
+
+def _sample_dpo_pair(
+    dpo_rows: list[dict[str, Any]],
+    rng: random.Random,
+    pools: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Stratified DPO pair sampler: 35% cut_pool (when non-empty); remaining
+    split 70/30 between sub_pool and core_pool (70% sub when cut_pool empty)."""
+    if not dpo_rows:
+        return {"prompt": "", "chosen": "", "rejected": ""}
+    cut_pool, sub_pool, core_pool = pools if pools is not None else _partition_dpo_pools(dpo_rows)
+    r = rng.random()
+    if cut_pool and r < 0.35:
+        bucket = cut_pool
+    elif sub_pool and core_pool:
+        # Rescale into the remaining mass so empty cut_pool gives exactly 70%.
+        u = (r - 0.35) / 0.65 if cut_pool else r
+        bucket = sub_pool if u < 0.70 else core_pool
+    else:
+        bucket = sub_pool or core_pool or cut_pool or dpo_rows
+    return bucket[rng.randrange(len(bucket))]
+
+
 def _run_dpo_and_rlvr_steps(
     model: Any,
     tok: Any,
@@ -969,19 +1099,14 @@ def _run_dpo_and_rlvr_steps(
     seed: int = 42,
     run_live_rlvr: bool = True,
 ) -> dict[str, Any]:
-    """Contrastive DPO preference optimization (70/30 subsystem-weighted) + online Layer-0 RLVR."""
+    """Contrastive DPO preference optimization (35% cut-chain / 65% (70/30 subsystem-weighted)) + online Layer-0 RLVR."""
     import torch
     import torch.nn.functional as F
     from qwen4_35b_qlora_sft_grpo_trainer import _pack_batch  # type: ignore[import-not-found]
 
     dev = next(model.parameters()).device
     rng = random.Random(seed)
-    sub_pool = [
-        p
-        for p in dpo_rows
-        if p.get("bucket") == "axon_subsystem" or str(p.get("domain", "")).lower() in AXON_SUBSYSTEM_DOMAINS
-    ]
-    core_pool = [p for p in dpo_rows if p not in sub_pool]
+    dpo_pools = _partition_dpo_pools(dpo_rows)  # precomputed once, not per step
 
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
     model.train()
@@ -993,11 +1118,7 @@ def _run_dpo_and_rlvr_steps(
         torch.optim.Optimizer._accelerator_graph_capture_health_check = lambda self: None
     try:
         for _ in range(dpo_steps):
-            if sub_pool and core_pool:
-                bucket = sub_pool if rng.random() < 0.70 else core_pool
-            else:
-                bucket = sub_pool or core_pool or dpo_rows
-            pair = bucket[rng.randrange(len(bucket))]
+            pair = _sample_dpo_pair(dpo_rows, rng, pools=dpo_pools)
             bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
             br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
             loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
@@ -1237,10 +1358,16 @@ def run_math_lora_pipeline(
 
                 sft_rows = _iter_jsonl(sft_out)
                 dpo_rows = _iter_jsonl(dpo_out)
-                val_dpo = dpo_rows[:64]
-                train_dpo = dpo_rows[64:] or dpo_rows
-                val_sft = sft_rows[: min(32, max(4, len(sft_rows) // 8))]
-                train_sft = sft_rows[len(val_sft) : len(val_sft) + 512] or sft_rows[:512]
+                train_sft, val_sft = _select_weighted_sft_split(sft_rows, max_train=512, max_val=32, seed=42)
+                if not val_sft:
+                    val_sft = sft_rows[:1]
+                if not train_sft:
+                    train_sft = sft_rows
+                dpo_rng = random.Random(42)
+                dpo_shuffled = dpo_rows[:]
+                dpo_rng.shuffle(dpo_shuffled)
+                val_dpo = dpo_shuffled[:64]
+                train_dpo = dpo_shuffled[64:] or dpo_shuffled
 
                 tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json")
                 if not low_vram and free_gb >= 24.0:
@@ -1351,6 +1478,50 @@ def run_math_lora_pipeline(
 
 
 def self_test() -> int:
+    # Deterministic weighted SFT split & stratified DPO sampler (35% cut-pool floor)
+    big_sft = [{"source": "frontier_sft", "prompt": f"p{i}", "response": "ok"} for i in range(2000)]
+    hi_sft = [
+        {"source": s, "prompt": f"hp{i}", "response": "r"} for i in range(4) for s in ("minif2f_neural_cut_chain", "neural_proposer_cut_trace", "gln_formathlib_sft", "gln_formathlib_verified_tactics", "gln_dense_packed_sft", "dense_packed_sft", "high_impact_ledger")
+    ]
+    ts, vs = _select_weighted_sft_split(big_sft + hi_sft, max_train=512, max_val=32, seed=42)
+    assert len(ts) <= 512 and len(vs) <= 32
+    _hi_srcs = ("minif2f_neural_cut_chain", "neural_proposer_cut_trace", "gln_formathlib_sft", "gln_formathlib_verified_tactics", "gln_dense_packed_sft", "dense_packed_sft", "high_impact_ledger")
+    for _s in _hi_srcs:
+        assert any(r["source"] == _s for r in ts), _s
+    hi_cnt = sum(1 for r in ts if r["source"] in _hi_srcs)
+    assert hi_cnt * 100 >= 25 * len(ts), (hi_cnt, len(ts))
+    # Validation must not consume all minif2f_neural_cut_chain rows
+    _cc = [r for r in big_sft + hi_sft if r["source"] == "minif2f_neural_cut_chain"]
+    assert any(r["source"] == "minif2f_neural_cut_chain" for r in ts)
+    assert len([r for r in vs if r["source"] == "minif2f_neural_cut_chain"]) < len(_cc)
+    # Oversubscribed hi pool must not starve lo rows
+    _ts2, _ = _select_weighted_sft_split(
+        [{"source": "minif2f_neural_cut_chain", "prompt": f"h{i}", "response": "r"} for i in range(600)]
+        + [{"source": "frontier_sft", "prompt": f"l{i}", "response": "r"} for i in range(600)],
+        max_train=512, max_val=32, seed=42,
+    )
+    assert any(r["source"] == "frontier_sft" for r in _ts2) and any(r["source"] == "minif2f_neural_cut_chain" for r in _ts2)
+    # Undersubscribed pool stops upsampling right at >=25% share rather than filling max_train
+    _ts3, _ = _select_weighted_sft_split(
+        [{"source": "minif2f_neural_cut_chain", "prompt": f"h{i}", "response": "r"} for i in range(2)]
+        + [{"source": "frontier_sft", "prompt": f"l{i}", "response": "r"} for i in range(30)],
+        max_train=512, max_val=4, seed=42,
+    )
+    _hi3 = sum(1 for r in _ts3 if r["source"] == "minif2f_neural_cut_chain")
+    assert _hi3 * 100 >= 25 * len(_ts3) and len(_ts3) < 60, (_hi3, len(_ts3))
+
+    generic_dpo = [{"prompt": "g", "chosen": "c", "rejected": "r", "bucket": "core_math", "source": "cliff_prm_step"} for _ in range(5000)]
+    cut_dpo = [{"prompt": "cut_chain::x", "chosen": "c", "rejected": "r", "bucket": "core_math", "source": "neural_proposer_cut_dpo"} for _ in range(4)]
+    rr = random.Random(42)
+    cut_hits = sum(1 for _ in range(2000) if "cut_chain" in _sample_dpo_pair(generic_dpo + cut_dpo, rr).get("prompt", ""))
+    assert 0.25 <= cut_hits / 2000 <= 0.40  # ~35% floor
+    # Empty cut_pool: sub_pool gets exactly ~70%, not 80.5%
+    _sub = [{"prompt": "s", "chosen": "c", "rejected": "r", "bucket": "axon_subsystem", "source": "x"} for _ in range(10)]
+    _core = [{"prompt": "c", "chosen": "c", "rejected": "r", "bucket": "core_math", "source": "x"} for _ in range(10)]
+    _rr = random.Random(7)
+    _sub_hits = sum(1 for _ in range(2000) if _sample_dpo_pair(_sub + _core, _rr).get("prompt") == "s")
+    assert 0.62 <= _sub_hits / 2000 <= 0.78, _sub_hits
+
     # Eviction victim helper
     assert _select_gpu0_eviction_victim(["a", "b"], "c", max_slots=3) is None
     assert _select_gpu0_eviction_victim(["Qwen4-35B-A3B", "qwen4-35b-v53-nullspace-graft-lora", "qwen4-35b-axon-math-lora-v1"], "qwen4-35b-axon-math-lora-v1", max_slots=3) is None
