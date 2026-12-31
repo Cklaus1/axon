@@ -1243,6 +1243,79 @@ def detect_s3_canary_prm_fused_auc_regression(telemetry_dir: Path) -> list[dict[
     return out
 
 
+def detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(
+    telemetry_dir: Path,
+) -> list[dict[str, Any]]:
+    """Emit findings if governor is stalled below ceiling with unconsumed RLVR
+    corpora, shadow canary disagreement / stage rollback, or latency drift."""
+    findings: list[dict[str, Any]] = []
+    doc = _load_json(telemetry_dir / "governor_state.json")
+    if isinstance(doc, dict):
+        status = str(doc.get("ceiling_status", ""))
+        epochs = doc.get("epochs")
+        try:
+            epoch_num = float(epochs) if epochs is not None else 0
+        except (TypeError, ValueError):
+            epoch_num = 0
+        if status == "STALLED_BELOW_CEILING" and epoch_num >= 25:
+            lag = doc.get("intake_lag") if isinstance(doc.get("intake_lag"), dict) else {}
+            if lag.get("shadow_canary_disagreement") is True:
+                findings.append(
+                    _finding(
+                        "unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift",
+                        "HIGH",
+                        "governor_state",
+                        "Stalled under ceiling (>=25) with shadow canary disagreement",
+                    )
+                )
+            sreg = doc.get("stage_registry") if isinstance(doc.get("stage_registry"), dict) else {}
+            rbf, cur = sreg.get("rolled_back_from"), sreg.get("stage")
+            if isinstance(rbf, (int, float)) and not isinstance(rbf, bool) and isinstance(cur, (int, float)) and not isinstance(cur, bool):
+                if float(rbf) > float(cur):
+                    findings.append(
+                        _finding(
+                            "unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift",
+                            "HIGH",
+                            "governor_state",
+                            f"Stage rolled back from {rbf} to {cur}",
+                        )
+                    )
+    for path in sorted(Path(telemetry_dir).glob("*.json")):
+        if path.name in ("governor_state.json", "frontier_gate_manifest.json"):
+            continue
+        d = _load_json(path)
+        if isinstance(d, dict):
+            corpora = d.get("unconsumed_domain_corpora")
+            if isinstance(corpora, dict):
+                tot = sum(
+                    float(v)
+                    for v in corpora.values()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                )
+                if tot > 0:
+                    findings.append(
+                        _finding(
+                            "unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift",
+                            "HIGH",
+                            path.name,
+                            f"Unconsumed domain corpora: {tot}",
+                        )
+                    )
+            lat = d.get("latency_ms")
+            prev_lat = d.get("_prev_latency_ms")
+            if isinstance(lat, (int, float)) and not isinstance(lat, bool) and isinstance(prev_lat, (int, float)) and not isinstance(prev_lat, bool):
+                if (lat - prev_lat) / max(prev_lat, 1e-6) > 0.20:
+                    findings.append(
+                        _finding(
+                            "unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift",
+                            "HIGH",
+                            path.name,
+                            f"Latency drift {prev_lat}->{lat}",
+                        )
+                    )
+    return findings
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1265,6 +1338,7 @@ def run_all_proactive_sentinels(
     findings += detect_write_only_work_order_queue(td, now_ts=now_ts)
     findings += detect_unharvested_neural_to_code_and_compile_backlog_stall(td)
     findings += detect_governor_voi_and_cadence_inversion(td)
+    findings += detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(td)
     findings += detect_sub_ms_saturated_toy_bench(td)
     findings += detect_saturated_s0_unconsumed_dpo_waste(td)
     findings += detect_pareto_hypervolume_stagnation_under_frontier_mutate(td)
@@ -1489,6 +1563,21 @@ def _self_test() -> dict[str, Any]:
             (blind_dir / f"zzz_unmapped_corpus_{i}_dpo.jsonl").write_text('{"prompt":"p","chosen":"c","rejected":"r"}\n', encoding="utf-8")
         f20 = detect_dossier_blindspot_unmapped_corpora(td, intake_dir=blind_dir, max_invisible_share=0.60)
         assert len(f20) == 1 and f20[0]["root_cause"] == "dossier_blindspot_unmapped_corpora" and f20[0]["severity"] == "MEDIUM", f20
+        # 18. Stalled governor with unconsumed corpora / canary disagreement / stage rollback / latency drift
+        (td / "governor_state.json").write_text(json.dumps({
+            "ceiling_status": "STALLED_BELOW_CEILING", "epochs": 30,
+            "intake_lag": {"shadow_canary_disagreement": True},
+            "stage_registry": {"stage": 1, "rolled_back_from": 3},
+        }), encoding="utf-8")
+        f21 = detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(td)
+        assert len(f21) == 2 and all(f["root_cause"] == "unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift" and f["severity"] == "HIGH" for f in f21), f21
+        (td / "lat_drift.json").write_text(json.dumps({"latency_ms": 130.0, "_prev_latency_ms": 100.0}), encoding="utf-8")
+        assert any(f["target"] == "lat_drift.json" for f in detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(td))
+        (td / "uncons.json").write_text(json.dumps({"unconsumed_domain_corpora": {"a": 3}}), encoding="utf-8")
+        assert any(f["target"] == "uncons.json" for f in detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(td))
+        (td / "lat_drift.json").unlink()
+        (td / "uncons.json").unlink()
+        (td / "BROKEN.json").unlink()
         mapped_dir = td / "mapped_intake"
         mapped_dir.mkdir()
         for fn in ("ui_os_world_dpo.jsonl", "compiler_fast_dpo.jsonl", "epistemic_mem_dpo.jsonl", "proof_lean_dpo.jsonl", "agency_playtest_dpo.jsonl"):
