@@ -66,6 +66,8 @@ def _chat_completion(
     tools: list[dict[str, Any]] | None = None,
     max_tokens: int = 1024,
     temperature: float = 0.0,
+    presence_penalty: float | None = None,
+    repetition_penalty: float | None = None,
     timeout_s: float = 120.0,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -74,6 +76,10 @@ def _chat_completion(
         "max_tokens": int(max_tokens),
         "temperature": float(temperature),
     }
+    if presence_penalty is not None:
+        payload["presence_penalty"] = float(presence_penalty)
+    if repetition_penalty is not None:
+        payload["repetition_penalty"] = float(repetition_penalty)
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -465,6 +471,40 @@ def _extract_inline_tool_calls(content: str) -> list[dict[str, Any]]:
     return calls
 
 
+def _sanitize_tool_calls(tcalls: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Validate each tool_call's `function.arguments` into a clean JSON object string.
+
+    Clamps any string value > 2000 chars containing >= 64 consecutive repeated digits to an error
+    marker, drops/repairs invalid non-object arguments to '{}'. Returns (sanitized_tcalls, had_malformed).
+    """
+    sanitized: list[dict[str, Any]] = []
+    had_malformed = False
+    for tc in tcalls:
+        fn_obj = dict(tc.get("function") or {})
+        raw = fn_obj.get("arguments")
+        parsed: Any = None
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            parsed = None
+        if not isinstance(parsed, dict):
+            parsed = {}
+            had_malformed = True
+        else:
+            cleaned: dict[str, Any] = {}
+            for k, v in parsed.items():
+                if isinstance(v, str) and len(v) > 2000 and re.search(r"(\d)\1{63,}", v):
+                    cleaned[str(k)] = "[truncated_incoherent]"
+                else:
+                    cleaned[str(k)] = v
+            parsed = cleaned
+        fn_obj["arguments"] = json.dumps(parsed, ensure_ascii=False)
+        out = dict(tc)
+        out["function"] = fn_obj
+        sanitized.append(out)
+    return sanitized, had_malformed
+
+
 def eval_automation_bench(
     url: str,
     model: str,
@@ -528,14 +568,24 @@ def eval_automation_bench(
         try:
             for _ in range(max_turns):
                 turns_used += 1
-                resp = call(url, model, messages, tools=oai_tools, max_tokens=4096, temperature=0.0, timeout_s=timeout_s)
+                resp = call(url, model, messages, tools=oai_tools, max_tokens=4096, temperature=0.15,
+                            presence_penalty=0.15, repetition_penalty=1.05, timeout_s=timeout_s)
                 if resp.get("finish_reason") == "length":
                     truncated_turns += 1
                 tcalls = resp.get("tool_calls") or _extract_inline_tool_calls(resp.get("content", ""))
+                tcalls, had_malformed = _sanitize_tool_calls(tcalls)
+                retry_malformed_length = (
+                    resp.get("finish_reason") == "length" and had_malformed and bool(tcalls)
+                )
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.get("content", "")}
-                if tcalls:
+                if tcalls and not retry_malformed_length:
                     assistant_msg["tool_calls"] = tcalls
                 messages.append(assistant_msg)
+                if retry_malformed_length:
+                    # No tool_calls attached, so a bare user correction is a
+                    # valid next turn (no unmatched tool_call_ids to answer).
+                    messages.append({"role": "user", "content": "Respond concisely with valid JSON tool arguments only."})
+                    continue
                 if not tcalls:
                     break
                 for tc in tcalls:
@@ -1038,7 +1088,15 @@ def run_self_test() -> dict[str, Any]:
     assert grade_hle_diamond("Final Answer: B", "b") is True
     assert grade_hle_diamond("<answer>41</answer>", "42") is False
 
-    # 3. Hermetic full-suite + report writer round-trip
+    # 5. Tool-call argument sanitizer: malformed JSON + repeated-digit clamping
+    bad_tc = [{"id": "c1", "function": {"name": "f", "arguments": '{"a": '}}]
+    s_ok, s_bad = _sanitize_tool_calls(bad_tc)
+    assert s_bad is True and json.loads(s_ok[0]["function"]["arguments"]) == {}, (s_ok, s_bad)
+    rep_tc = [{"id": "c2", "function": {"name": "f", "arguments": json.dumps({"s": "0" * 2001})}}]
+    s_ok2, _ = _sanitize_tool_calls(rep_tc)
+    assert json.loads(s_ok2[0]["function"]["arguments"])["s"] == "[truncated_incoherent]", s_ok2
+
+    # 4. Hermetic full-suite + report writer round-trip
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "graphwalks_canary.jsonl").write_text(
