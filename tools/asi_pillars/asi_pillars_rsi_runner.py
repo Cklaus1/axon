@@ -17,6 +17,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -171,13 +172,80 @@ def _read_existing_metric(telemetry_dir: Path, filename: str, key_path: tuple[st
         return 0.0
 
 
-def _iter_dpo_chunks(path, chunk_size: int = 8192):
+def _dedupe_dpo_rows(rows: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    seen: set[bytes] = set()
+    out: list[tuple[str, str, str]] = []
+    for p, c, r in rows:
+        key = hashlib.sha256((p + "\x00" + c + "\x00" + r).encode("utf-8")).digest()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((p, c, r))
+    return out
+
+
+def _drain_unconsumed_frontier_dpo_rows(telemetry_dir: Path) -> list[tuple[str, str, str]]:
+    """Ingest unconsumed CereWorld RLVR corpora + stale shadow DPO into (prompt, chosen, rejected) rows."""
+    rows: list[tuple[str, str, str]] = []
+    if not telemetry_dir.is_dir():
+        return rows
+    for f in sorted(telemetry_dir.glob("cereworld_rlvr_*.jsonl")):
+        if not f.is_file():
+            continue
+        try:
+            for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                p = str(rec.get("prompt") or rec.get("query") or rec.get("instruction") or "").strip()
+                c = str(rec.get("chosen") or rec.get("response") or rec.get("answer") or rec.get("output") or "").strip()
+                r = str(rec.get("rejected") or rec.get("bad") or rec.get("wrong_answer") or "").strip()
+                if p and c and r:
+                    rows.append((p, c, r))
+        except Exception:
+            continue
+    shadow = telemetry_dir / "cerestrat_shadow_dpo.jsonl"
+    if shadow.is_file():
+        try:
+            for ln in shadow.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                p = str(rec.get("prompt") or rec.get("query") or rec.get("instruction") or "").strip()
+                c = str(rec.get("chosen") or rec.get("response") or rec.get("answer") or rec.get("output") or "").strip()
+                r = str(rec.get("rejected") or rec.get("bad") or rec.get("wrong_answer") or "").strip()
+                if p and c and r:
+                    rows.append((p, c, r))
+        except Exception:
+            pass
+    return _dedupe_dpo_rows(rows)
+
+
+def _iter_dpo_chunks(path, chunk_size: int = 8192, *, extra_rows: list[tuple[str, str, str]] | None = None):
     """Yield lists of non-empty lines from *path* in order, chunked.
 
     Uses numpy.memmap (uint8) vectorized chunk reads when available;
     falls back to plain row-by-row parsing on any failure / non-file.
-    Preserves row order and count.
+    Preserves row order and count. When *extra_rows* (normalized preference
+    pairs from live frontier corpora) is provided, those rows are yielded first
+    so they reach dpo_rows instead of sitting unconsumed.
     """
+    if extra_rows:
+        _extra = [json.dumps({"prompt": p, "chosen": c, "rejected": r}, sort_keys=True) for p, c, r in extra_rows]
+        for _i in range(0, len(_extra), max(1, int(chunk_size))):
+            yield _extra[_i:_i + max(1, int(chunk_size))]
     p = Path(path)
     if not p.is_file():
         return
@@ -696,6 +764,9 @@ def run_asi_pillars_epoch(
         # from live telemetry so their rows land in dpo_rows/s instead of sitting idle.
         _dpo_t0 = time.perf_counter()
         _dpo_rows = 0
+        _frontier_rows = _drain_unconsumed_frontier_dpo_rows(Path(telemetry_dir)) if telemetry_dir.is_dir() else []
+        if _frontier_rows:
+            _dpo_rows += len(_frontier_rows)
         _dpo_srcs: list[Path] = []
         if master_dpo_path is not None and Path(master_dpo_path).is_file():
             _dpo_srcs.append(Path(master_dpo_path))
