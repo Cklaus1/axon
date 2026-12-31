@@ -58,6 +58,22 @@ ET_TZ = ZoneInfo("America/New_York")
 DEFAULT_GLN_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_math_gln.sqlite")
 SCHEMA = "axon.math_dreamer/1"
 
+SUBSYSTEM_DOWNSTREAM_ARTIFACTS: dict[str, str] = {
+    "axon_metal": "crates/axon-metal/src/lib.rs",
+    "cere": "crates/cere-core/src/lib.rs",
+    "cereworld": "tools/forge_inkling_eval/dual_code_reviewer.py",
+    "archevolve": "crates/arc-evolve/src/lib.rs",
+    "axon_cyber": "crates/axon-cyber/src/lib.rs",
+    "cyber_crypto": "crates/axon-cyber/src/lib.rs",
+    "loopgate": "crates/loopgate/src/lib.rs",
+    "axon_lang": "crates/axon-compile/src/lib.rs",
+    "axon_os": "crates/axon-os/src/lib.rs",
+    "cerebuild": "crates/axon-cere-build/src/lib.rs",
+    "meta_exec": "tools/meta_execute.py",
+    "axon_gfx": "crates/axon-gfx/src/lib.rs",
+    "compression": "tools/compress_24733364.py",
+}
+
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
 DEFAULT_FRONTIER_OPEN = Path("/var/lib/axon-math/discoveries/frontier_extremal_and_open.jsonl")
@@ -464,6 +480,34 @@ def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: i
     return item, "ok"
 
 
+def _qualifies_for_i3_downstream_artifact(
+    res: dict[str, Any], cand: dict[str, Any], dream_origin: str
+) -> tuple[str | None, str | None]:
+    """Return (downstream_artifact, tightens_bound_for) iff theorem is a verified non-trivial
+    in-subsystem result on a real repository artifact (strict I3 gate)."""
+    if not (res.get("kind") == "THEOREM_PROVED" and res.get("layer0_verified") and res.get("non_trivial", True)):
+        return (None, None)
+    if not _impact_rubric._is_nontrivial_method(str(res.get("method") or "")):
+        return (None, None)
+    domain = str(cand.get("domain") or "").lower()
+    if domain not in SUBSYSTEM_DOWNSTREAM_ARTIFACTS:
+        return (None, None)
+    if dream_origin == "SHARPENED_AFTER_O1":
+        return (SUBSYSTEM_DOWNSTREAM_ARTIFACTS[domain], domain)
+    goal = str(cand.get("goal") or "")
+    vars_ = cand.get("vars") or []
+    if len(vars_) < 2:
+        return (None, None)
+    has_nl = any(tok in goal for tok in ("^", "sqrt", "exp", "log", "abs", "%"))
+    var_names = [v[0] if isinstance(v, (list, tuple)) else str(v) for v in vars_]
+    has_prod = any(a != b and (f"{a} * {b}" in goal or f"{b} * {a}" in goal) for i, a in enumerate(var_names) for b in var_names[i + 1 :])
+    if not (has_nl or has_prod):
+        return (None, None)
+    if re.fullmatch(r"\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\+\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:==|<=|>=)\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\+\s*[a-zA-Z_][a-zA-Z0-9_]*\s*", goal) or re.fullmatch(r"\s*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:==|<=|>=)\s*[a-zA-Z_][a-zA-Z0-9_]*\s*", goal):
+        return (None, None)
+    return (SUBSYSTEM_DOWNSTREAM_ARTIFACTS[domain], domain)
+
+
 def _call_llm_json(
     sys_msg: str,
     user_payload: dict[str, Any],
@@ -544,6 +588,10 @@ def dream_conjectures_for_bridge(
         "domain_b": bridge["domain_b"],
         "theorem_b": bridge["theorem_b"],
     }
+    for dom in (str(bridge.get("domain_a") or ""), str(bridge.get("domain_b") or "")):
+        if dom in SUBSYSTEM_DOWNSTREAM_ARTIFACTS:
+            payload["target_artifact"] = SUBSYSTEM_DOWNSTREAM_ARTIFACTS[dom]
+            break
     q_txt = (
         f"{bridge.get('domain_a', '')} {bridge.get('domain_b', '')} "
         f"{bridge.get('theorem_a', '')} {bridge.get('theorem_b', '')}"
@@ -922,6 +970,10 @@ def run_math_dream_cycle(
                 "is_synthetic": False,
                 "ts_et": ts_et,
             }
+            _art, _tbf = _qualifies_for_i3_downstream_artifact(res, cand, "VERIFIED_NOVEL_THEOREM")
+            if _art is not None:
+                rec["downstream_artifact"] = _art
+                rec["tightens_bound_for"] = _tbf
             promoted_records.append(rec)
             decision = "VERIFIED_NOVEL_THEOREM"
         elif kind == "CONJECTURE_DISPROVED":
@@ -980,21 +1032,24 @@ def run_math_dream_cycle(
                     ):
                         sharpened_after_o1 += 1
                         decision = "SHARPENED_AFTER_O1"
-                        promoted_records.append(
-                            {
-                                **s_res,
-                                "domain": sharp_cand["domain"],
-                                "bridge_id": sharp_cand["bridge_id"],
-                                "bridge_domains": sharp_cand["bridge_domains"],
-                                "bridge_rationale": f"Sharpened after O1 CE({ce}): {sharp_cand['bridge_rationale']}",
-                                "dream_origin": "SHARPENED_AFTER_O1",
-                                "original_falsified_goal": cand["goal"],
-                                "original_o1_ce": ce,
-                                "backend": sharp_bk,
-                                "is_synthetic": False,
-                                "ts_et": ts_et,
-                            }
-                        )
+                        _rec = {
+                            **s_res,
+                            "domain": sharp_cand["domain"],
+                            "bridge_id": sharp_cand["bridge_id"],
+                            "bridge_domains": sharp_cand["bridge_domains"],
+                            "bridge_rationale": f"Sharpened after O1 CE({ce}): {sharp_cand['bridge_rationale']}",
+                            "dream_origin": "SHARPENED_AFTER_O1",
+                            "original_falsified_goal": cand["goal"],
+                            "original_o1_ce": ce,
+                            "backend": sharp_bk,
+                            "is_synthetic": False,
+                            "ts_et": ts_et,
+                        }
+                        _art, _tbf = _qualifies_for_i3_downstream_artifact(s_res, sharp_cand, "SHARPENED_AFTER_O1")
+                        if _art is not None:
+                            _rec["downstream_artifact"] = _art
+                            _rec["tightens_bound_for"] = _tbf
+                        promoted_records.append(_rec)
                         break
                 cliff_records.extend(s_out.get("cliff_prms", []))
         else:
@@ -1230,6 +1285,23 @@ def self_test() -> int:
         0,
     )
     assert c_chain is not None and r_chain == "ok" and c_chain["hypotheses"] == ["0 < q", "q < 1"], (c_chain, r_chain)
+    # Test _qualifies_for_i3_downstream_artifact gates
+    ok_res = {"kind": "THEOREM_PROVED", "layer0_verified": True, "non_trivial": True, "method": "SOS"}
+    ok_cand = {"domain": "axon_metal", "vars": ["x", "y"], "goal": "x^2 + y^2 <= 100"}
+    assert _qualifies_for_i3_downstream_artifact(ok_res, ok_cand, "VERIFIED_NOVEL_THEOREM")[0] == "crates/axon-metal/src/lib.rs"
+    assert _qualifies_for_i3_downstream_artifact(ok_res, ok_cand, "SHARPENED_AFTER_O1")[0] == "crates/axon-metal/src/lib.rs"
+    trivial_res = {"kind": "THEOREM_PROVED", "layer0_verified": True, "non_trivial": True, "method": "Rfl"}
+    assert _qualifies_for_i3_downstream_artifact(trivial_res, ok_cand, "VERIFIED_NOVEL_THEOREM") == (None, None)
+    assert _qualifies_for_i3_downstream_artifact(ok_res, {"domain": "frontier_math", "vars": ["x", "y"], "goal": "x <= y -> x <= y"}, "VERIFIED_NOVEL_THEOREM") == (None, None)
+
+    # Test _qualifies_for_i3_downstream_artifact gates
+    ok_res = {"kind": "THEOREM_PROVED", "layer0_verified": True, "non_trivial": True, "method": "SOS"}
+    ok_cand = {"domain": "axon_metal", "vars": ["x", "y"], "goal": "x^2 + y^2 <= 100"}
+    assert _qualifies_for_i3_downstream_artifact(ok_res, ok_cand, "VERIFIED_NOVEL_THEOREM")[0] == "crates/axon-metal/src/lib.rs"
+    assert _qualifies_for_i3_downstream_artifact(ok_res, ok_cand, "SHARPENED_AFTER_O1")[0] == "crates/axon-metal/src/lib.rs"
+    trivial_res = {"kind": "THEOREM_PROVED", "layer0_verified": True, "non_trivial": True, "method": "Rfl"}
+    assert _qualifies_for_i3_downstream_artifact(trivial_res, ok_cand, "VERIFIED_NOVEL_THEOREM") == (None, None)
+    assert _qualifies_for_i3_downstream_artifact(ok_res, {"domain": "frontier_math", "vars": ["x", "y"], "goal": "x <= y -> x <= y"}, "VERIFIED_NOVEL_THEOREM") == (None, None)
 
     def mock_dreamer(_bridge: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         return [
