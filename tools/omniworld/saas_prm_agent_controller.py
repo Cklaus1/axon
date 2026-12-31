@@ -373,6 +373,8 @@ def run_prm_controlled_automation_bench(
         write_calls_total = 0
         tool_err_total = 0
         trunc_total = 0
+        consecutive_stall_turns = 0
+        loop_recoveries = 0
         http_err: str | None = None
         turns_log: list[dict[str, Any]] = []
 
@@ -383,22 +385,32 @@ def run_prm_controlled_automation_bench(
         for t_idx in range(1, int(max_turns) + 1):
             if controller is not None:
                 controller.begin_turn()
+            _temp = 0.35 if consecutive_stall_turns >= 1 else 0.15
+            _presence = 0.35 if consecutive_stall_turns >= 1 else 0.15
             try:
                 resp = call(
-                    url,
-                    model,
-                    messages,
-                    tools=oai_tools,
-                    max_tokens=4096,
-                    temperature=0.08,
-                    presence_penalty=0.15,
-                    repetition_penalty=1.05,
-                    timeout_s=timeout_s,
+                    url, model, messages, tools=oai_tools, max_tokens=4096,
+                    temperature=_temp, presence_penalty=_presence,
+                    repetition_penalty=1.05, timeout_s=timeout_s,
                 )
             except Exception as exc:
-                http_err = str(exc)[:400]
-                turns_log.append({"turn": t_idx, "error": http_err, "prm": {"reward": -1.0, "label": "http_error"}})
-                break
+                if "loop_detected" not in str(exc):
+                    http_err = str(exc)[:400]
+                    turns_log.append({"turn": t_idx, "error": http_err, "prm": {"reward": -1.0, "label": "http_error"}})
+                    break
+                # Retry once per turn with escalated params + hint; never abort episode.
+                messages.append({"role": "user", "content": "Your previous draft triggered repetition detection; break the loop and call the next distinct tool or finish concisely."})
+                loop_recoveries += 1
+                try:
+                    resp = call(
+                        url, model, messages, tools=oai_tools, max_tokens=4096,
+                        temperature=0.45, presence_penalty=0.5,
+                        repetition_penalty=1.12, timeout_s=timeout_s,
+                    )
+                except Exception as exc2:
+                    http_err = str(exc2)[:400]
+                    turns_log.append({"turn": t_idx, "error": http_err, "prm": {"reward": -1.0, "label": "http_error"}})
+                    break
 
             truncated = (resp.get("finish_reason") == "length")
             if truncated:
@@ -504,6 +516,10 @@ def run_prm_controlled_automation_bench(
                 empty_searches_n=t_empty,
                 truncated=truncated,
             )
+            if t_dup > 0 or t_err >= 1:
+                consecutive_stall_turns += 1
+            else:
+                consecutive_stall_turns = 0
             turns_log.append({
                 "turn": t_idx,
                 "tools": called_names,
@@ -545,6 +561,7 @@ def run_prm_controlled_automation_bench(
             "turns": len(turns_log),
             "write_calls": write_calls_total,
             "tool_errors": tool_err_total,
+            "loop_recoveries": loop_recoveries,
             "truncated_turns": trunc_total,
             "http_error": http_err,
             "gate_stats": controller.stats() if controller is not None else {},
@@ -674,6 +691,18 @@ def run_self_test() -> dict[str, Any]:
         assert gs["read_gate_blocks"] == 1 and gs["final_audit_ran"] is True, gs
         jp, mp = write_report(rep, root / "out.json", root / "out.md")
         assert jp.is_file() and mp.is_file()
+
+    # 3. loop_detected HTTP-400 recovery: Turn 1 raises, retry succeeds, episode not aborted.
+    _calls = {"n": 0}
+    def _loop_mock(_url, _model, _msgs, **_kw):
+        _calls["n"] += 1
+        if _calls["n"] == 1:
+            raise RuntimeError("HTTP 400: reason=loop_detected")
+        return {"content": "Finished.", "finish_reason": "stop", "tool_calls": []}
+    _rep2 = run_prm_controlled_automation_bench("http://mock", "mock-model", max_items=1, max_turns=6, enable_prm_gates=True, chat_fn=_loop_mock)
+    assert _rep2["ok"] and _rep2["tasks_evaluated"] == 1 and _rep2["wrong_acc"] == 0, _rep2
+    assert _rep2["tasks"][0]["loop_recoveries"] == 1 and _rep2["tasks"][0]["http_error"] is None, _rep2["tasks"][0]
+    assert _calls["n"] >= 2, _calls
 
     return {"ok": True, "schema": f"{SCHEMA}.selftest", "wrong_acc": 0}
 
