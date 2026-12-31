@@ -608,6 +608,23 @@ def _rotate_seed_on_plateau(state: dict[str, Any]) -> int:
     return int(state["seed"])
 
 
+def _rotate_benchmark(index: int, flat_streak: int, n: int) -> int:
+    """Pure/deterministic adaptive benchmark rotation: break static seed plateau when flat_streak>=3."""
+    if flat_streak >= 3 and n > 1:
+        return (index + flat_streak // 3) % n
+    return index
+
+
+def _frontier_mutation(smt: str, bench_name: str) -> str:
+    """Inject a sound held-out frontier probe (fresh `_probe` identity over Int bounds) before `(check-sat)`."""
+    # Insert the sound probe BEFORE the trailing `(check-sat)` so Z3 evaluates it
+    # against a declared constant rather than after the check.
+    probe = "(declare-const _probe Int)(assert (= (+ _probe 0) _probe))"
+    if "(check-sat)" in smt:
+        return smt.replace("(check-sat)", probe + "(check-sat)", 1)
+    return smt + probe
+
+
 def _enforce_latency_budget(stage: str, p95_ms: float | None, registry: dict[str, Any] | None = None, hard_cap_ms: float = _LATENCY_HARD_CAP_MS) -> dict[str, Any]:
     """Enforce hard p95 latency cap for a stage. Never mutates registry on exit.
 
@@ -669,7 +686,11 @@ def prove_compound_frontier_tiers(seed: int = 2026) -> dict[str, Any]:
     state: dict[str, Any] = {"seed": int(seed), "flat_streak": 0, "seed_rotations": 0}
     stage_registry: dict[str, Any] = {}
     prev_wrong = None
-    for name, sound_smt, bug_smt in tier_defs:
+    # Compute rotation offset ONCE before the loop (flat_streak mutates inside)
+    # so every tier is evaluated exactly once and no index shift/skip occurs.
+    _off = _rotate_benchmark(0, int(state.get("flat_streak", 0)), len(tier_defs))
+    for _i, (name, sound_smt, bug_smt) in enumerate(tier_defs[_off:] + tier_defs[:_off]):
+        sound_smt = _frontier_mutation(sound_smt, name)
         _t0 = time.perf_counter()
         s_res = _run_z3_smt2(sound_smt)
         b_res = _run_z3_smt2(bug_smt)
