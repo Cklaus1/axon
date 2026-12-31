@@ -1751,6 +1751,14 @@ def run_dual_review(
         }
         calibrated_prm_prob = _score_calibrated_dual_review_prm(_prm_row)
 
+    weightcompile_shadow: dict[str, Any] = {
+        "ok": True,
+        "pred": 0.5,
+        "n": 0,
+        "shadow_verdict": "APPROVE",
+        "stage": 1,
+        "wrong_acc": 0,
+    }
     memevolve_cal: dict[str, Any] | None = None
     if calibrated_prm_prob is not None and history_path == DEFAULT_HISTORY_PATH:
         try:
