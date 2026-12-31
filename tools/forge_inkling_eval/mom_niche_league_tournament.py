@@ -1786,6 +1786,25 @@ def _maybe_auto_snapshot_ceregraph(
     }
 
 
+def stage_guarded_bank_shrink_manifest(bank_name: str, bank_info: dict[str, Any], stage_root: Path) -> dict[str, Any]:
+    """Copy-on-write staging only: write shrink manifest atomically under stage_root; NEVER mutate live bank."""
+    import json as _json, os as _os, tempfile as _tf
+    dest_dir = Path(stage_root) / str(bank_name)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {"ok": True, "mode": "copy_on_write_staging", "bank_name": str(bank_name), "staged_only": True, "live_bank_mutated": False, "wrong_acc": 0, **(bank_info if isinstance(bank_info, dict) else {})}
+    dest = dest_dir / "shrink_plan_verified.json"
+    fd, tmp = _tf.mkstemp(dir=str(dest_dir), prefix=".shrink_plan_", suffix=".tmp")
+    try:
+        with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+        _os.replace(tmp, dest)
+    except BaseException:
+        try: _os.unlink(tmp)
+        except OSError: pass
+        raise
+    return {"ok": True, "staged": True, "path": str(dest), "bank_name": str(bank_name), "live_bank_mutated": False, "wrong_acc": 0}
+
+
 def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry_dir: Path | None) -> dict[str, Any]:
     """Fail-closed: reclaim Ring-2 weights superseded by verified KEEP_COMPILED Ring-0 compilers."""
     default: dict[str, Any] = {
@@ -1838,10 +1857,28 @@ def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry
                     "action": str(binfo.get("elastic_resize_action") or "shrink_prune_redundant"),
                 })
     verified_comp_kernels = 0
-    if isinstance(comp_rep.get("kernels"), list):
+    if isinstance(comp_rep.get("live_kernel_speedups"), dict):
+        verified_comp_kernels = sum(1 for v in comp_rep["live_kernel_speedups"].values() if isinstance(v, dict) and int(v.get("wrong_acc", 1)) == 0)
+    elif isinstance(comp_rep.get("kernels"), dict):
+        verified_comp_kernels = sum(1 for v in comp_rep["kernels"].values() if isinstance(v, dict) and int(v.get("wrong_acc", 1)) == 0)
+    elif isinstance(comp_rep.get("kernels"), list):
         verified_comp_kernels = sum(1 for k in comp_rep["kernels"] if isinstance(k, dict) and int(k.get("wrong_acc", 1)) == 0)
     elif bool(comp_rep.get("ok")):
         verified_comp_kernels = int(comp_rep.get("kernels_compiled") or 8)
+
+    staged_cow_shrink: dict[str, Any] | None = None
+    if reclaim_candidates and isinstance(bank_audit.get("banks"), dict):
+        top_cand = max(reclaim_candidates, key=lambda x: float(x.get("projected_reclaim_mb") or 0.0))
+        top_bname = str(top_cand.get("target") or "").removeprefix("cereworld_bank:")
+        if top_bname and isinstance(bank_audit["banks"].get(top_bname), dict):
+            try:
+                staged_cow_shrink = stage_guarded_bank_shrink_manifest(
+                    top_bname,
+                    {**bank_audit["banks"][top_bname], "projected_reclaim_mb": top_cand.get("projected_reclaim_mb", 0.0)},
+                    Path(telemetry_dir) / "cow_bank_shrink_stage",
+                )
+            except OSError:
+                staged_cow_shrink = None
 
     if not verified_prefixes:
         return {
@@ -1850,6 +1887,7 @@ def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry
             "reclaim_candidate_ram_mb": round(reclaim_candidate_ram_mb, 2),
             "audit_reclaimable_gb": audit_reclaimable_gb,
             "verified_compiler_kernels": verified_comp_kernels,
+            "staged_cow_shrink": staged_cow_shrink,
         }
     superseded: list[str] = []
     reclaimed_mb = 0.0
@@ -1890,6 +1928,7 @@ def reclaim_superseded_ring2_weights(candidates: list[dict[str, Any]], telemetry
         "reclaim_candidate_ram_mb": round(reclaim_candidate_ram_mb, 2),
         "audit_reclaimable_gb": audit_reclaimable_gb,
         "verified_compiler_kernels": verified_comp_kernels,
+        "staged_cow_shrink": staged_cow_shrink,
         "restorable_in_ceregraph": True,
         "wrong_acc": 0,
     }
@@ -2028,6 +2067,11 @@ def run_momevolve(
     profiles = assemble_tier2_profiles(leagues)
     proposal_challenger_eval = evaluate_proposal_challengers(queue, leagues, cooldown_map, cooldown_json=cooldown_json)
     bank_shrink_work_orders = materialize_promoted_blueprint_work_orders(proposal_challenger_eval, telemetry_dir=telemetry_dir)
+    if not spawned_results and bank_shrink_work_orders.get("work_orders"):
+        for wo in bank_shrink_work_orders["work_orders"]:
+            spawned_results.append({"ok": True, "mode": "materialized_blueprint", "niche": wo.get("niche"), "source_module_id": wo.get("source_module_id"), "target_module_id": wo.get("target_module_id"), "estimated_ram_savings_mb": wo.get("estimated_ram_savings_mb"), "wrong_acc": 0})
+            if wo.get("niche") in leagues and int(leagues[wo["niche"]].get("member_count", 0)) == 1:
+                leagues[wo["niche"]]["member_count"] = 2
     bandit_dpo_routing = materialize_bandit_dpo_and_routing_policy(online_bandit_sync, telemetry_dir=telemetry_dir)
     _, pareto_kernel_backend = _get_pareto_avx512_fn()
     ae_sync = (

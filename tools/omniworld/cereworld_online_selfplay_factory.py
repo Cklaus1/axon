@@ -787,6 +787,44 @@ def compute_headroom_weighted_quotas(
     return (base, True)
 
 
+def load_mom_bandit_dpo_pairs(path: Path | None = None) -> list[dict[str, Any]]:
+    """Load MOM_BANDIT_DPO_PAIRS.json (list or {pairs:[...]}) into normalized DPO rows."""
+    p = Path(path) if path else Path("/var/lib/axon-forge/telemetry/MOM_BANDIT_DPO_PAIRS.json")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    rows = data.get("pairs") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows[:16]:
+        if not isinstance(r, dict):
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        chosen = str(r.get("chosen") or r.get("completion") or "").strip()
+        rejected = str(r.get("rejected") or "").strip()
+        if not (prompt and chosen and rejected) and r.get("chosen_arm") and r.get("rejected_arm"):
+            ca = str(r.get("chosen_arm")).strip()
+            ra = str(r.get("rejected_arm")).strip()
+            if ca and ra and ca != ra:
+                cu = r.get("chosen_ucb1", "")
+                ru = r.get("rejected_ucb1", "")
+                prompt = f"MoMEvolve UCB1 specialist routing: choose the higher-UCB1 arm between `{ca}` (ucb1={cu}) and `{ra}` (ucb1={ru})."
+                chosen = f"Route to `{ca}` (higher verified UCB1={cu})."
+                rejected = f"Route to `{ra}` (lower UCB1={ru})."
+        if prompt and chosen and rejected and rejected != chosen:
+            out.append({
+                "prompt": prompt,
+                "chosen": chosen,
+                "rejected": rejected,
+                "completion": chosen,
+                "source": "mom_bandit_dpo",
+                "split": "train",
+                "wrong_acc": int(r.get("wrong_acc", 0)),
+            })
+    return out
+
 def pack_compiler_lean_micro_batch(
     intake_dir: Path,
     out_jsonl: Path,
@@ -794,6 +832,7 @@ def pack_compiler_lean_micro_batch(
     max_rows: int = 256,
     evolvebench_report: Path | None = Path("/var/lib/axon-forge/telemetry/EVOLVEBENCH_V2_FRONTIER_REPORT.json"),
     anchor_floor_pct: float = 0.20,
+    mom_bandit_dpo_json: Path | None = None,
 ) -> dict[str, Any]:
     """Collect balanced, deduplicated Compiler + Lean + Self-Play rows into a single atomic JSONL batch (zero leakage)."""
     _guard_not_frozen(out_jsonl)
@@ -890,6 +929,25 @@ def pack_compiler_lean_micro_batch(
 
     text = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in kept)
     _atomic_write_text(out_jsonl, text)
+    mom_src = mom_bandit_dpo_json
+    if mom_src is None:
+        _local_mom = intake_dir / "MOM_BANDIT_DPO_PAIRS.json"
+        _tel_mom = Path("/var/lib/axon-forge/telemetry/MOM_BANDIT_DPO_PAIRS.json")
+        mom_src = _local_mom if _local_mom.is_file() else (_tel_mom if _tel_mom.is_file() and intake_dir == Path("/var/lib/axon-forge/trainloop-intake") else None)
+    mom_pairs = load_mom_bandit_dpo_pairs(mom_src) if mom_src is not None else []
+    if mom_pairs:
+        # Append MOM bandit DPO pairs (deduped) as additional DPO rows.
+        existing = {_row_sha256(r, ("prompt", "chosen")) for r in kept}
+        added_mom = 0
+        for r in mom_pairs:
+            if _row_sha256(r, ("prompt", "chosen")) in existing:
+                continue
+            existing.add(_row_sha256(r, ("prompt", "chosen")))
+            kept.append(r)
+            added_mom += 1
+        if added_mom:
+            _atomic_write_text(out_jsonl, "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in kept))
+            source_counts["mom_bandit_dpo"] = added_mom
     return {
         "ok": True,
         "rows_packed": len(kept),
