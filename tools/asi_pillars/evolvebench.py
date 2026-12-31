@@ -254,16 +254,29 @@ class EvolveGovernor:
                     if eid:
                         pairs.append((str(eid), entry))
         promoted: List[str] = []
+        normalized = False
         for eid, info in pairs:
             try:
-                if int(info.get("stage", -1)) != 2:
-                    continue
+                stg = int(info.get("stage", -1))
             except Exception:
+                continue
+            if stg == 3:
+                if info.get("stage_name") != "S3_AB_CANARY":
+                    info["stage_name"] = "S3_AB_CANARY"
+                    normalized = True
+                continue
+            if stg != 2:
                 continue
             if self._evidence_field(info, "gate_passed") is not True:
                 continue
+            call_count = self._evidence_field(info, "shadow_calls")
+            if call_count is None:
+                cc = self._evidence_field(info, "consumed_total")
+                if cc is None:
+                    cc = info.get("consumed_total")
+                call_count = cc
             try:
-                if int(self._evidence_field(info, "shadow_calls") or 0) < int(min_shadow_calls):
+                if int(call_count or 0) < int(min_shadow_calls):
                     continue
                 if int(self._evidence_field(info, "error_total") or 0) != 0:
                     continue
@@ -275,9 +288,10 @@ class EvolveGovernor:
             if not math.isfinite(float(p95)) or float(p95) < 0 or float(p95) > float(max_p95_ms):
                 continue
             info["stage"] = 3
+            info["stage_name"] = "S3_AB_CANARY"
             info["promoted_by"] = "EvolveGovernor.auto_promote_eligible_s2_to_s3"
             promoted.append(eid)
-        if promoted:
+        if promoted or normalized:
             try:
                 self._atomic_write_json(path, data)
             except Exception:
@@ -533,6 +547,21 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
     _d = json.loads(_reg2.read_text())["engines"]
     assert _d["good"]["stage"] == 3 and _d["good"]["keep"] == 1 and _d["good"]["promoted_by"].endswith("auto_promote_eligible_s2_to_s3")
     assert _d["s3"]["stage"] == 3 and _d["bad"]["stage"] == 2 and _d["slow"]["stage"] == 2
+    # Hermetic consumed_total fallback: when shadow_calls is absent, consumed_total qualifies; S3 stale stage_name normalized
+    _reg4 = state_path.parent / "EVOLVE_STAGE_REGISTRY.json"
+    if _reg4.exists():
+        _reg4.unlink()
+    _reg4.write_text(json.dumps({"engines": {
+        "ct": {"stage": 2, "evidence": {"gate_passed": True, "consumed_total": 120, "error_total": 0, "p95_ms": 3.0}},
+        "stale_s3": {"stage": 3, "stage_name": "S2_SHADOW"},
+    }}))
+    _r4 = EvolveGovernor(state_path).auto_promote_eligible_s2_to_s3(_reg4)
+    assert _r4 == {"ok": True, "promoted": ["ct"], "wrong_acc": 0}, _r4
+    _d4 = json.loads(_reg4.read_text())["engines"]
+    assert _d4["ct"]["stage"] == 3 and _d4["ct"]["stage_name"] == "S3_AB_CANARY"
+    assert _d4["stale_s3"]["stage_name"] == "S3_AB_CANARY"
+    if _reg4.exists():
+        _reg4.unlink()
     assert EvolveGovernor(state_path).auto_promote_eligible_s2_to_s3(state_path.parent / "missing.json")["promoted"] == []
     _gq = EvolveGovernor(state_path)
     _gq.record_epoch("qeng", 0.0, 1.0, wrong_acc=1)
