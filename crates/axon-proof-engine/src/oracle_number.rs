@@ -193,6 +193,25 @@ fn eval_const_i64(e: &MathExpr) -> Option<i64> {
     }
 }
 
+/// Exact extended-Euclidean modular inverse of `a` modulo `m` in `[0, m)`; `None` if `gcd(a, m) != 1`.
+fn mod_inv_i64(a: i64, m: i64) -> Option<i64> {
+    let mut r = a.rem_euclid(m);
+    if r == 0 || m <= 0 {
+        return None;
+    }
+    let (mut s, mut t, mut old_r, mut rem) = (0i128, 1i128, m as i128, r as i128);
+    while rem != 0 {
+        let q = old_r / rem;
+        (old_r, rem) = (rem, old_r - q * rem);
+        (s, t) = (t, s - q * t);
+    }
+    if old_r != 1 {
+        return None;
+    }
+    Some(((s % m as i128 + m as i128) % m as i128) as i64)
+}
+
+
 /// `O6b`: Bounded Finite-Domain Exhaustive Exact `BigRat` Verification (`T9: FinDecide`).
 ///
 /// If every variable is `Nat`/`Int` with explicit `[lo, hi]` integer bounds and the Cartesian
