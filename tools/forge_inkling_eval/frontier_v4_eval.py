@@ -256,6 +256,40 @@ def eval_graphwalks(
 # 2. AutomationBench 1.5 (zapier/AutomationBench)
 # ---------------------------------------------------------------------------
 
+def _strip_none_values(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_none_values(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_strip_none_values(x) for x in obj if x is not None]
+    return obj
+
+
+def _compute_allowed_services(
+    world_cls: Any,
+    initial_state: dict[str, Any],
+    assertions: list[dict[str, Any]],
+    zapier_tools: list[str],
+) -> list[str]:
+    fields = sorted((str(f) for f in getattr(world_cls, "model_fields", {}) if f != "meta"), key=len, reverse=True)
+    allowed: set[str] = set()
+    for key in initial_state:
+        if key != "meta" and key in fields:
+            allowed.add(str(key))
+    for a in assertions or []:
+        t = str(a.get("type") or "")
+        for f in fields:
+            if t == f or t.startswith(f + "_"):
+                allowed.add(f)
+                break
+    for tn in zapier_tools or []:
+        s = str(tn)
+        for f in fields:
+            if s == f or s.startswith(f + "_"):
+                allowed.add(f)
+                break
+    return sorted(allowed)
+
+
 def _ensure_automationbench_imports(
     ab_root: Path,
 ) -> tuple[Any, dict[str, Callable[..., Any]], Any, dict[str, Any]]:
@@ -267,24 +301,21 @@ def _ensure_automationbench_imports(
         stub.Dataset = type("Dataset", (), {"from_list": staticmethod(lambda x: x)})  # type: ignore[attr-defined]
         stub.concatenate_datasets = lambda xs: [i for x in xs for i in x]  # type: ignore[attr-defined]
         sys.modules["datasets"] = stub
-    import automationbench.rubric
+    import automationbench.rubric  # noqa: F401
     from automationbench.rubric import partial_credit
     from automationbench.rubric.registry import AssertionRegistry
+    from automationbench.schema.clock import scenario_clock
     from automationbench.schema.world import WorldState
     from automationbench.tools import ALL_TOOLS
-    from automationbench.world_state import (
-        compute_allowed_services,
-        initialize_protected_rows,
-        scenario_clock,
-        strip_none_values,
-    )
+    from automationbench.tools.api.impl.google_sheets import initialize_protected_rows
 
     tool_map = {fn.__name__: fn for fn in ALL_TOOLS}
     helpers: dict[str, Any] = {
-        "strip_none_values": strip_none_values,
+        "strip_none_values": _strip_none_values,
         "initialize_protected_rows": initialize_protected_rows,
-        "compute_allowed_services": compute_allowed_services,
+        "compute_allowed_services": _compute_allowed_services,
         "scenario_clock": scenario_clock,
+        "AssertionRegistry": AssertionRegistry,
     }
     return WorldState, tool_map, partial_credit, helpers
 
@@ -483,7 +514,7 @@ def eval_automation_bench(
                 pass
         if allowed_fn is not None:
             try:
-                world.meta.allowed_services = allowed_fn(world, raw_init)
+                world.meta.allowed_services = allowed_fn(WorldState, raw_init, raw_assert, info.get("zapier_tools") or [])
             except Exception:
                 pass
         allowed_names = [n for n in (info.get("zapier_tools") or []) if n in tool_map]
@@ -549,37 +580,42 @@ def eval_automation_bench(
             errors += 1
             err_msg = str(exc)[:200]
 
-        # Official partial-credit scoring (excludes pre-passing free assertions).
-        if partial_credit is not None:
-            try:
-                _pc = partial_credit({"info": {"assertions": raw_assert}, "world": world, "initial_state": raw_init})
-                if isinstance(_pc, tuple) and len(_pc) == 3:
-                    _scored, _passed, _total = _pc
-                elif isinstance(_pc, (int, float)):
-                    _scored = float(_pc)
-                    _passed, _total = int(_pc), len(raw_assert) if isinstance(raw_assert, list) else 1
-                else:
-                    _scored = 0.0; _passed, _total = 0, 0
-            except Exception:
-                _scored = 0.0
-                _passed, _total = 0, len(raw_assert) if isinstance(raw_assert, list) else 0
-        else:
-            _scored = float(len(raw_assert))
-            _passed = _total = float(len(raw_assert)) if isinstance(raw_assert, list) else 0.0
-        partial = _scored
-        strict_ok = (_total > 0 and _scored >= _total)
+        # Official partial-credit scoring (excludes pre-passing free assertions unless broken).
+        assertion_reg = helpers.get("AssertionRegistry")
+        eval_state: dict[str, Any] = {
+            "info": {"assertions": raw_assert},
+            "world": world,
+            "initial_state": raw_init,
+        }
+        try:
+            partial = float(partial_credit(eval_state))
+        except Exception:
+            partial = 0.0
+        ar = eval_state.get("_assertion_results") or []
+        scored_results = [r for r in ar if not r.get("excluded")]
+        scored_passed = sum(1 for r in scored_results if r.get("passed"))
+        scored_total = len(scored_results)
+        raw_passed = sum(1 for r in ar if r.get("passed"))
+        raw_total = len(ar)
+        failed_assertion_types = [str(r.get("type") or "") for r in scored_results if not r.get("passed")]
+        broken_guards = [
+            t for t in failed_assertion_types
+            if assertion_reg is not None and assertion_reg.is_negative(t)
+        ]
+        strict_ok = (scored_total > 0 and scored_passed == scored_total)
         partial_sum += partial
         if strict_ok:
             strict_pass += 1
-        _passed_i = int(_passed) if isinstance(_passed, int) else int(_scored)
-        _total_i = int(_total) if isinstance(_total, int) and _total > 0 else len(raw_assert) if isinstance(raw_assert, list) else 1
         details.append({
             "task": task.get("task"),
             "domain": task.get("_domain"),
-            "assertions_passed": _passed_i,
-            "assertions_total": _total_i,
+            "assertions_passed": scored_passed,
+            "assertions_total": scored_total,
+            "raw_assertions_passed": raw_passed,
+            "raw_assertions_total": raw_total,
             "partial_credit": round(partial, 4),
-            "scored_total": int(_total_i),
+            "broken_guards_count": len(broken_guards),
+            "failed_assertion_types": failed_assertion_types,
             "truncated_turns": truncated_turns,
             "tool_errors": tool_errors,
             "passed": strict_ok,
