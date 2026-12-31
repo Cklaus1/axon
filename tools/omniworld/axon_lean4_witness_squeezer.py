@@ -34,8 +34,9 @@ NARROW_IMPORT_RULES: list[tuple[str, str]] = [
 
 
 def _has_banned(src: str) -> bool:
-    code = re.sub(r"--.*$", "", src, flags=re.M)
-    return any(tok in code for tok in BANNED_TACTICS)
+    code = re.sub(r"/-[\s\S]*?-/", " ", src)
+    code = re.sub(r"--.*$", "", code, flags=re.M)
+    return bool(re.search(r"\b(?:" + "|".join(re.escape(tok) for tok in BANNED_TACTICS) + r")\b", code))
 
 
 def extract_header(src: str) -> str:
@@ -53,14 +54,26 @@ def extract_signature(src: str) -> str:
 def narrow_imports(src: str) -> str:
     if "import Mathlib" not in src:
         return src
-    body = src.split("import Mathlib", 1)[-1]
     found: list[str] = []
     for token, imp in NARROW_IMPORT_RULES:
-        if token in body and imp not in found:
+        if token in src and imp not in found:
             found.append(imp)
     if not found:
         return src.replace("import Mathlib", "import Mathlib.Data.Real.Basic")
-    return "\n".join(found) + "\n\n" + body.strip()
+    import re as _re
+    after = src.split("import Mathlib", 1)[1]
+    # Strip any existing import lines and leading comments
+    lines = [ln for ln in after.splitlines() if not ln.strip().startswith("import ")]
+    tail = "\n".join(lines).strip()
+    return ("\n".join(found) + "\n\n" + tail).strip()
+
+
+def _narrow_imports_for(text: str) -> str:
+    found: list[str] = []
+    for token, imp in NARROW_IMPORT_RULES:
+        if token in text and imp not in found:
+            found.append(imp)
+    return "\n".join(found)
 
 
 def generate_squeezed_candidates(lean_src: str) -> list[tuple[str, str]]:
@@ -68,34 +81,39 @@ def generate_squeezed_candidates(lean_src: str) -> list[tuple[str, str]]:
     if not src or _has_banned(src):
         return []
     header = extract_header(src)
-    sig = extract_signature(src)
-    if not sig:
+    body = src[len(header):].lstrip() if header and src.startswith(header) else src
+    # Strip all leading import lines (and blank lines) to isolate the declaration.
+    body_lines = [ln for ln in body.splitlines() if not ln.strip().startswith("import ")]
+    body = "\n".join(body_lines).strip()
+    m = re.search(r"(theorem\s+\S+.*?)\s*:=", body, re.IGNORECASE | re.DOTALL)
+    if not m:
         return []
-    body = src[len(header):] if header else src
-    m = re.search(r"(theorem\s+\S+.*?)\s*:=", body)
-    if not m: return []
-    sig = m.group(1)
+    sig = m.group(1).strip()
     orig_tail = body[m.end():].strip()
-    if orig_tail.startswith("by "): orig_tail = orig_tail[3:].strip()
-    narrowed = narrow_imports(src)
-    candidates: list[tuple[str, str]] = []
-    if orig_tail == "rfl":
-        candidates.append(("rfl", narrowed))
-    else:
-        tail = orig_tail[3:].strip() if orig_tail.startswith("by ") else orig_tail
-        if tail in ("norm_num", "ring", "positivity", "linarith", "nlinarith"):
-            candidates.append(("by " + tail, narrowed))
-        elif tail.startswith("nlinarith"):
-            candidates.append(("by nlinarith [sq_nonneg (a - b)]", narrowed))
-        else:
-            candidates.append(("by " + tail, narrowed))
+    proof_rhs_list = ["rfl", "by norm_num", "by ring", "by positivity", "by linarith",
+                      "by nlinarith [sq_nonneg (a - b)]"]
+    if orig_tail and orig_tail not in proof_rhs_list:
+        proof_rhs_list.append(orig_tail)
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for name, text in candidates:
-        if _has_banned(text) or text in seen:
+    for proof_rhs in proof_rhs_list:
+        if _has_banned(proof_rhs) or proof_rhs in seen:
             continue
-        seen.add(text)
-        out.append((name, header + "\n" + narrowed + sig + " := by " + name if name else header + "\n" + narrowed))
+        seen.add(proof_rhs)
+        imports = _narrow_imports_for(sig + " " + proof_rhs)
+        parts: list[str] = []
+        if header:
+            parts.append(header)
+        if imports:
+            parts.append(imports)
+        parts.append(f"{sig} := {proof_rhs}")
+        full = (header + "\n" + imports + "\n\n" + parts[-1]) if header and imports else \
+               ((header + "\n\n" + parts[-1]) if header else ((imports + "\n\n" + parts[-1]) if imports else parts[-1]))
+        if len(re.findall(r"\btheorem\s+", full)) != 1:
+            continue
+        if extract_signature(full) != extract_signature(sig + " :="):
+            continue
+        out.append((proof_rhs, full))
     return out
 
 
@@ -161,9 +179,12 @@ def _run_self_test() -> bool:
            "import Mathlib\n"
            "theorem my_poly (a b : ℝ) : a^2 + b^2 >= 2*a*b := by nlinarith")
     cands = generate_squeezed_candidates(src)
-    assert len(cands) > 0
-    assert extract_signature(src) == extract_signature(cands[0][1])
-    assert len(re.findall(r"^import ", cands[0][1], re.M)) <= 1
+    assert len(cands) >= 1
+    for _name, c in cands:
+        assert len(re.findall(r"\btheorem\s+", c)) == 1
+        assert extract_signature(src) == extract_signature(c)
+        assert len(re.findall(r"^import ", c, re.M)) <= 2
+    c = cands[0][1]
     banned = "theorem T : True := by sorry"
     assert generate_squeezed_candidates(banned) == []
     ok = True

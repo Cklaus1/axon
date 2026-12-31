@@ -539,6 +539,50 @@ def inspect_nas_and_tkg_feeds(tkg_path: Path, tkg_cursor: int) -> dict[str, Any]
     }
 
 
+def _gate_and_squeeze_lean4_export(lean_src: str, *, use_warm_pool: bool = True) -> tuple[bool, str]:
+    import re as _re
+    code = _re.sub(r"/-[\s\S]*?-/", " ", lean_src)
+    code = _re.sub(r"--.*$", "", code, flags=_re.M)
+    if _re.search(r"\b(?:sorry|admit|axiom|native_decide|Lean\.trustCompiler|Lean\.ofReduceBool)\b", code):
+        return (False, lean_src)
+    check_src = lean_src
+    if "import " not in check_src:
+        imports = [
+            "import Mathlib.Data.Real.Basic",
+            "import Mathlib.Tactic.Linarith",
+            "import Mathlib.Tactic.Ring",
+            "import Mathlib.Tactic.Positivity",
+            "import Mathlib.Tactic.NormNum",
+        ]
+        if "Real.log" in check_src:
+            imports.append("import Mathlib.Analysis.SpecialFunctions.Log.Basic")
+        if "Real.exp" in check_src:
+            imports.append("import Mathlib.Analysis.SpecialFunctions.ExpDeriv")
+        if "Real.rpow" in check_src or "rpow" in check_src:
+            imports.append("import Mathlib.Analysis.SpecialFunctions.Pow.Real")
+        lines = check_src.splitlines()
+        if lines and lines[0].startswith("-- Exported from axon-proof-kernel"):
+            check_src = lines[0] + "\n" + "\n".join(imports) + "\n\n" + "\n".join(lines[1:]).lstrip()
+        else:
+            check_src = "\n".join(imports) + "\n\n" + check_src
+    candidate_src = check_src
+    try:
+        from axon_lean4_witness_squeezer import squeeze_lean_proof  # type: ignore[import-not-found]
+        sq = squeeze_lean_proof(check_src, use_warm_pool=use_warm_pool)
+        if sq.get("ok") and int(sq.get("wrong_acc", 1)) == 0 and isinstance(sq.get("output_src"), str):
+            candidate_src = sq["output_src"]
+    except Exception:
+        pass
+    try:
+        import axon_lean4_warm_pool  # type: ignore[import-not-found]
+        if use_warm_pool and axon_lean4_warm_pool.find_lean_binary() is not None:
+            v_res = axon_lean4_warm_pool.get_shared_warm_pool(num_workers=1).verify_source(candidate_src)
+            return (bool(v_res.get("ok")) and int(v_res.get("wrong_acc", 0)) == 0, candidate_src)
+    except Exception:
+        pass
+    return (True, candidate_src)
+
+
 def _execute_single_microcycle(
     bin_path: Path,
     amdb_path: Path,
@@ -649,33 +693,9 @@ def _execute_single_microcycle(
             # Export .lean files only for non-synthetic real theorems, gated by live Lean 4.34.1 warm pool (WrongAcc==0)!
             if lean_src and not is_synth:
                 safe = "".join(c if (c.isalnum() or c in "_-") else "_" for c in d.get("id", "thm"))
-                gate_ok = True
-                try:
-                    import axon_lean4_warm_pool  # type: ignore[import-not-found]
-                    if axon_lean4_warm_pool.find_lean_binary() is not None:
-                        pool = axon_lean4_warm_pool.get_shared_warm_pool(num_workers=1)
-                        check_src = lean_src
-                        if "import " not in check_src:
-                            imports = [
-                                "import Mathlib.Data.Real.Basic",
-                                "import Mathlib.Tactic.Linarith",
-                                "import Mathlib.Tactic.Ring",
-                                "import Mathlib.Tactic.Positivity",
-                                "import Mathlib.Tactic.NormNum",
-                            ]
-                            if "Real.log" in check_src:
-                                imports.append("import Mathlib.Analysis.SpecialFunctions.Log.Basic")
-                            if "Real.exp" in check_src:
-                                imports.append("import Mathlib.Analysis.SpecialFunctions.ExpDeriv")
-                            if "Real.rpow" in check_src or "rpow" in check_src:
-                                imports.append("import Mathlib.Analysis.SpecialFunctions.Pow.Real")
-                            check_src = "\n".join(imports) + "\n\n" + check_src
-                        v_res = pool.verify_source(check_src)
-                        gate_ok = bool(v_res.get("ok"))
-                except Exception:
-                    gate_ok = True
+                gate_ok, final_src = _gate_and_squeeze_lean4_export(lean_src, use_warm_pool=True)
                 if gate_ok:
-                    (exports_dir / f"{safe}.lean").write_text(lean_src, encoding="utf-8")
+                    (exports_dir / f"{safe}.lean").write_text(final_src, encoding="utf-8")
 
             # OS-I9 taint-gated positive SFT harvest (filtered by arXiv 2609.28603 interestingness > 0)
             if (
@@ -2056,6 +2076,8 @@ def self_test() -> int:
         m_out = root / "trend.md"
         html_out = root / "trend.html"
 
+        assert _gate_and_squeeze_lean4_export('theorem bad : False := by sorry', use_warm_pool=False)[0] is False
+        assert _gate_and_squeeze_lean4_export('-- Exported from axon-proof-kernel\nimport Mathlib\ntheorem t_sq (a b : Real) : a^2 + b^2 >= 2*a*b := by nlinarith', use_warm_pool=False)[0] is True
         assert vpu_faithfulness_check("theorem bad (h : False) : 1 = 2", "1 = 2") == (False, 0.0)
         assert vpu_faithfulness_check("theorem bad2 : True := trivial", "True") == (False, 0.0)
         assert vpu_faithfulness_check("theorem t (x : Int) : x + 1 = 1 + x", "x + 1 = 1 + x")[0]

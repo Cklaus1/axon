@@ -55,6 +55,7 @@ FROZEN_BASELINES = (
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_HELD_OUT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_HELD_OUT_BENCH.json")
 DEFAULT_RSI_RECEIPT = Path("/var/lib/axon-math/receipts/LATEST_FRONTIER_RSI_RECEIPT.json")
+DEFAULT_RUST_REPLAY_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_10MOD_SHARED_DAG_RECEIPT.json")
 DEFAULT_RSI_HISTORY = Path("/var/lib/axon-math/receipts/frontier_rsi_history.jsonl")
 DEFAULT_SCHED_STATE = Path("/var/lib/axon-math/receipts/adaptive_scheduler_state.json")
 DEFAULT_DREAMER_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_DREAMER_RECEIPT.json")
@@ -219,6 +220,31 @@ def _probe_timers(timers: tuple[str, ...] = CORE_MATH_TIMERS) -> dict[str, str]:
             out[unit] = "probe_error"
     return out
 
+
+def _probe_module_coalescer_fast() -> dict[str, Any]:
+    """Fast (<5ms) pure-Python regression probe for `axon_lean4_module_coalescer` (`WrongAcc == 0`)."""
+    try:
+        from axon_lean4_module_coalescer import coalesce_lean_modules  # type: ignore[import-not-found]
+
+        mods = [
+            ("ModA", "import Mathlib\ntheorem T1 (x : Real) : x = x := rfl\n"),
+            ("ModB", "import Mathlib\ntheorem T2 (y : Real) : y = y := rfl\n"),
+        ]
+        res = coalesce_lean_modules(mods)
+        ok = (
+            bool(res.get("ok"))
+            and int(res.get("decl_count_after", 0)) == 2
+            and int(res.get("decl_loss", 1)) == 0
+            and int(res.get("wrong_acc", 1)) == 0
+        )
+        return {
+            "ok": ok,
+            "wrong_acc": 0 if ok else 1,
+            "decl_count_after": int(res.get("decl_count_after", 0)),
+            "decl_loss": int(res.get("decl_loss", 0)),
+        }
+    except Exception as exc:
+        return {"ok": False, "wrong_acc": 1, "error": str(exc)[:200]}
 
 def mine_minif2f_frontier_gaps(
     minif2f_dir: Path = DEFAULT_MINIF2F_DIR,
@@ -388,6 +414,9 @@ def collect_axon_math_audit(
     lora_served_probe: Any = None,
     bench_probe: Any = None,
     timers_probe: Any = None,
+    rust_replay_receipt: Path = DEFAULT_RUST_REPLAY_RECEIPT,
+    replay_probe: Any = None,
+    coalescer_probe: Any = None,
 ) -> dict[str, Any]:
     """Run all live Perf, RSI-loop, and Frontier Math gap checks and return structured audit."""
     findings: list[dict[str, Any]] = []
@@ -424,6 +453,32 @@ def collect_axon_math_audit(
     multi_eval = _load_json_safe(multi_eval_path) or {}
     multi_hist = _load_jsonl_tail(multi_eval_history_path, limit=40)
     history = _load_jsonl_tail(rsi_history_path, limit=40)
+    rust_replay = (replay_probe() if replay_probe is not None else (_load_json_safe(rust_replay_receipt) or {})) or {}
+    coal = coalescer_probe() if coalescer_probe is not None else _probe_module_coalescer_fast()
+    if rust_replay and (
+        not bool(rust_replay.get("ok", True))
+        or int(rust_replay.get("failed_decls", 0) or 0) > 0
+        or int(rust_replay.get("wrong_acc", 0) or 0) != 0
+    ):
+        add_finding(
+            "rust_dual_kernel_replay_regression",
+            "HIGH",
+            "soundness",
+            "Rust dual-kernel shared-DAG replay regression detected (WrongAcc / failed_decls != 0).",
+            {
+                "ok": bool(rust_replay.get("ok", False)),
+                "wrong_acc": int(rust_replay.get("wrong_acc", 0) or 0),
+                "failed_decls": int(rust_replay.get("failed_decls", 0) or 0),
+            },
+        )
+    if coal and (not bool(coal.get("ok", True)) or int(coal.get("wrong_acc", 0) or 0) != 0):
+        add_finding(
+            "lean4_module_coalescer_regression",
+            "HIGH",
+            "soundness",
+            "Lean 4 module coalescer regression detected (WrongAcc / ok != True).",
+            {"ok": bool(coal.get("ok", False)), "wrong_acc": int(coal.get("wrong_acc", 0) or 0)},
+        )
 
     # 1. CRITICAL: WrongAcc soundness invariant across all receipts
     wrong_accs = {
@@ -895,6 +950,14 @@ def collect_axon_math_audit(
             "lean4_exports_failed": int(lc.get("failed_count", 0) or 0) if lc else None,
             "formathlib_dag_verified": int(dag.get("verified", 0) or 0) if dag else None,
             "formathlib_dag_failed": int(dag.get("failed", 0) or 0) if dag else None,
+            "rust_dual_kernel_replay_proved": int(
+                rust_replay.get("proved_decls", rust_replay.get("proved", 0)) or 0
+            ) if rust_replay else None,
+            "rust_dual_kernel_replay_failed": int(rust_replay.get("failed_decls", 0) or 0) if rust_replay else None,
+            "rust_dual_kernel_dedup_x": float(
+                rust_replay.get("dedup_decl_ratio_x", rust_replay.get("dedup_x", 0.0)) or 0.0
+            ) if rust_replay else None,
+            "module_coalescer_ok": bool(coal.get("ok", True)) if coal else None,
         },
         "findings": findings,
     }
@@ -1372,6 +1435,34 @@ def self_test() -> int:
             + "\n",
             encoding="utf-8",
         )
+
+        # Hermetic regression + healthy checks for Rust dual-kernel replay & Lean4 coalescer ratchets
+        coal_live = _probe_module_coalescer_fast()
+        assert coal_live["ok"] is True and coal_live["wrong_acc"] == 0, coal_live
+        _bad_gln_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            lora_served_probe=lambda: True, bench_probe=lambda: {"wrong_acc": 0, "checks_per_sec": 1000000.0, "cold_amdb_load_ms": 10.0},
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+            replay_probe=lambda: {"ok": False, "failed_decls": 1, "wrong_acc": 1},
+            coalescer_probe=lambda: {"ok": False, "wrong_acc": 1},
+        )["findings"]}
+        assert "rust_dual_kernel_replay_regression" in _bad_gln_fids, _bad_gln_fids
+        assert "lean4_module_coalescer_regression" in _bad_gln_fids, _bad_gln_fids
+        _ok_gln_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            lora_served_probe=lambda: True, bench_probe=lambda: {"wrong_acc": 0, "checks_per_sec": 1000000.0, "cold_amdb_load_ms": 10.0},
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+            replay_probe=lambda: {"ok": True, "proved_decls": 10132, "failed_decls": 0, "dedup_decl_ratio_x": 2.46, "wrong_acc": 0},
+            coalescer_probe=lambda: {"ok": True, "wrong_acc": 0},
+        )["findings"]}
+        assert "rust_dual_kernel_replay_regression" not in _ok_gln_fids, _ok_gln_fids
+        assert "lean4_module_coalescer_regression" not in _ok_gln_fids, _ok_gln_fids
 
         healed_actions: list[str] = []
         mock_handlers = {
