@@ -1092,7 +1092,7 @@ def _call_local_fusen_reviewer(
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
     if (
         endpoint == DEFAULT_FUSEN_ENDPOINT
-        and len(diff_text) < 4000  # thinking escalation applies to large diffs; keep them on _invoke path
+        and len(diff_text) < 16000  # thinking escalation applies to large diffs; keep them on _invoke path
         and model in (DEFAULT_FUSEN_MODEL, 'fusen', 'fusen-local', 'cereworld', 'cereworld-35b', 'claude-fusen', 'claude-fusen-cereworld')
         and os.environ.get("AXON_REVIEW_CRITIC_SPECIALIST", "1") != "0"
     ):
@@ -1202,7 +1202,7 @@ def _call_local_fusen_reviewer(
     try:
         # Attempt 1: adversarial bug-hunting pass. Thinking is enabled for larger diffs so the
         # local model can actually reason about logic before committing to a verdict.
-        use_thinking = len(diff_text) >= 4000
+        use_thinking = len(diff_text) >= 16000
         max_tok = 2048 if use_thinking else 768
         try:
             text, verdict, used_model = _invoke(
@@ -1871,6 +1871,7 @@ def run_dual_review(
         "archevolve_prm_meta": archevolve_prm_meta,
         "local_ok": bool(local_res.get("ok")),
         "local_backend": str(local_res.get("local_backend") or "custom"),
+        "local_model": str(local_res.get("model") or ""),
         "local_adapter_sha256": str(local_res.get("local_adapter_sha256") or ""),
         "local_raw_verdict": raw_lv,
         "local_verdict": lv,
@@ -2928,7 +2929,7 @@ class _SelfTest(unittest.TestCase):
             self.assertFalse(r["false_approve"])  # abstention prevented false approval
 
     def test_local_thinking_timeout_falls_back_to_fast_no_think(self) -> None:
-        """Hermetic: if Attempt 1 (thinking) times out on a >=4KB diff, fast /no_think retry rescues it."""
+        """Hermetic: if Attempt 1 (thinking) times out on a >=16KB diff, fast /no_think retry rescues it."""
         import unittest.mock as _mock
 
         calls: list[dict[str, Any]] = []
@@ -2954,7 +2955,7 @@ class _SelfTest(unittest.TestCase):
             }).encode("utf-8")
             return _FakeResp(body)
 
-        big_diff = "+++ b/sample.py\n@@ -1 +1 @@\n" + ("+x = 1\n" * 700)
+        big_diff = "+++ b/sample.py\n@@ -1 +1 @@\n" + ("+x = 1\n" * 2400)  # ~16.8KB: >=16000 thinking threshold
         with _mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
             res = _call_local_fusen_reviewer(
                 big_diff,
