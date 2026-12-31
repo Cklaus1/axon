@@ -18,8 +18,8 @@ APPROVE, REJECT = "APPROVE", "REJECT"
 __all__ = ["SCHEMA","DEFAULT_TELEMETRY_DIR","DEFAULT_CALIBRATOR_PATH","DEFAULT_WEIGHTCOMPILE_PATH",
  "DEFAULT_HISTORY_JSONL","DEFAULT_DPO_PATH","fit_isotonic_pav","apply_isotonic_pav","compute_ece",
  "export_live_calibrator_from_history","apply_live_calibrator","get_memevolve_stage",
- "rerank_tkg_candidates","epistemic_gate","mine_overconfidence_dpo","WeightCompileHead",
- "update_weightcompile_head","load_weightcompile_head","main"]
+ "rerank_tkg_candidates","epistemic_gate","mine_overconfidence_dpo","mine_episodic_fix_dpo",
+ "WeightCompileHead","update_weightcompile_head","load_weightcompile_head","predict_weightcompile_head","main"]
 
 def _clamp(p: float) -> float:
     try: return min(CLAMP_HI, max(CLAMP_LO, float(p)))
@@ -150,70 +150,157 @@ def calibrate_probabilities(logits: list[float], labels: list[float] | None = No
         except Exception:
             return {"ok": True, "probs": probs, "method": "identity", "temperature": 1.0, "wrong_acc": 0}
 
-def _read_history(path: Path, max_rows: int):
-    scores, labels, rows = [], [], []
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if len(rows) >= max_rows: break
-                try: r = json.loads(line)
-                except Exception: continue
-                if not isinstance(r, dict): continue
-                p, v = r.get("calibrated_prm_prob"), r.get("final_verdict")
-                if not isinstance(p, (int, float)) or isinstance(p, bool) or not math.isfinite(float(p)): continue
-                if v not in (APPROVE, "CHANGES_REQUESTED", REJECT): continue
-                scores.append(float(p)); labels.append(1.0 if v == APPROVE else 0.0); rows.append(r)
-    except (OSError, FileNotFoundError): pass
-    return scores, labels, rows
+def _logit_clamp(p: float) -> float:
+    p_c = min(0.999999, max(1e-6, float(p)))
+    return math.log(p_c / (1.0 - p_c))
 
-def export_live_calibrator_from_history(history_jsonl=DEFAULT_HISTORY_JSONL, out_path=DEFAULT_CALIBRATOR_PATH, *, max_rows=1000) -> dict:
-    scores, labels, _ = _read_history(Path(history_jsonl), int(max_rows))
+
+def _apply_temp_shift(prob: float, T: float, shift: float = 0.0) -> float:
+    try:
+        z = _logit_clamp(prob) / min(10.0, max(0.1, float(T))) + float(shift)
+        p = 1.0 / (1.0 + math.exp(-z)) if -700 < z < 700 else (1.0 if z >= 0 else 0.0)
+        return _clamp(p) if math.isfinite(p) else 0.5
+    except Exception:
+        return _clamp(prob)
+
+
+def _fit_temp_shift(probs: list[float], labels: list[float]) -> tuple[float, float]:
+    pairs = [(_logit_clamp(s), float(y)) for s, y in zip(probs or [], labels or []) if isinstance(s, (int, float)) and isinstance(y, (int, float)) and math.isfinite(float(s)) and math.isfinite(float(y))]
+    if not pairs:
+        return 1.0, 0.0
+    best_T, best_b, best_nll = 1.0, 0.0, float("inf")
+    for T in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0):
+        for b in (-1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5):
+            tot = 0.0
+            for x, y in pairs:
+                z = x / T + b
+                tot += max(z, 0.0) - z * y + math.log1p(math.exp(-abs(z)))
+            avg = tot / len(pairs)
+            if math.isfinite(avg) and avg < best_nll:
+                best_nll, best_T, best_b = avg, T, b
+    return best_T, best_b
+
+
+def _fit_stream_calibrator(scores: list[float], labels: list[float]) -> dict[str, Any]:
     n = len(scores)
+    if n == 0:
+        return {"method": "identity_rollback", "breakpoints": [], "temperature": None, "logit_shift": 0.0, "raw_ece": 0.0, "deployed_ece": 0.0, "ece_reduction": 0.0, "rollback_triggered": True, "n_samples": 0, "n_train": 0, "n_eval": 0}
     if n < 40:
         train_s, train_y, eval_s, eval_y = scores, labels, scores, labels
     else:
-        cut = int(n * 0.75); train_s, train_y, eval_s, eval_y = scores[:cut], labels[:cut], scores[cut:], labels[cut:]
+        cut = int(n * 0.75)
+        train_s, train_y, eval_s, eval_y = scores[:cut], labels[:cut], scores[cut:], labels[cut:]
     raw_ece = compute_ece(eval_s, eval_y) if eval_s else 0.0
-    temperature = None
-    if len(train_s) < 30:
+    best = {"method": "identity_rollback", "breakpoints": [], "temperature": None, "logit_shift": 0.0, "deployed_ece": raw_ece}
+    # Candidate 1: temperature + logit shift
+    try:
+        T, b = _fit_temp_shift(train_s, train_y)
+        ts_ece = compute_ece([_apply_temp_shift(s, T, b) for s in eval_s], eval_y) if eval_s else raw_ece
+        if math.isfinite(ts_ece) and ts_ece + 1e-6 < best["deployed_ece"]:
+            best = {"method": "temperature_logit_shift", "breakpoints": [], "temperature": T, "logit_shift": b, "deployed_ece": ts_ece}
+    except Exception:
+        pass
+    # Candidate 2: isotonic PAV (when n_train >= 30)
+    if len(train_s) >= 30:
         try:
-            def _logit(p):
-                p = min(0.999999, max(1e-6, float(p))); return math.log(p / (1.0 - p))
-            res = calibrate_probabilities([_logit(s) for s in train_s], list(train_y))
-            temperature = res.get("temperature")
-            if temperature and eval_s:
-                deployed_ece = compute_ece(_temperature_scale_probs([_logit(s) for s in eval_s], float(temperature)), eval_y)
-            else:
-                deployed_ece = raw_ece
-            bp = []
-            rollback = deployed_ece > raw_ece
-            if rollback: temperature = 1.0
+            bp = fit_isotonic_pav(train_s, train_y)
+            iso_ece = compute_ece([apply_isotonic_pav(bp, s) for s in eval_s], eval_y) if eval_s else raw_ece
+            if bp and math.isfinite(iso_ece) and iso_ece + 1e-6 < best["deployed_ece"]:
+                best = {"method": "isotonic_pav", "breakpoints": bp, "temperature": None, "logit_shift": 0.0, "deployed_ece": iso_ece}
         except Exception:
-            bp, deployed_ece, rollback = [], raw_ece, False
-    else:
+            pass
+    rollback = best["method"] == "identity_rollback" or best["deployed_ece"] > raw_ece
+    return {
+        "method": best["method"],
+        "breakpoints": [] if rollback else best["breakpoints"],
+        "temperature": None if rollback else best["temperature"],
+        "logit_shift": 0.0 if rollback else float(best.get("logit_shift", 0.0)),
+        "raw_ece": round(raw_ece, 6),
+        "deployed_ece": round(raw_ece if rollback else float(best["deployed_ece"]), 6),
+        "ece_reduction": round(max(0.0, raw_ece - (raw_ece if rollback else float(best["deployed_ece"]))), 6),
+        "rollback_triggered": bool(rollback),
+        "n_samples": n,
+        "n_train": len(train_s),
+        "n_eval": len(eval_s),
+    }
+
+
+def _read_history(path: Path, max_rows: int):
+    scores, labels, rows = [], [], []
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
+    except (OSError, FileNotFoundError):
+        return scores, labels, rows
+    # Read tail (most recent valid review rows) so online calibrators track current regime.
+    for line in reversed(lines):
+        if len(rows) >= max_rows:
+            break
         try:
-            bp = fit_isotonic_pav(train_s, train_y) if train_s else []
+            r = json.loads(line)
         except Exception:
-            bp = []
-            try:
-                def _logit2(p):
-                    p = min(0.999999, max(1e-6, float(p))); return math.log(p / (1.0 - p))
-                temperature = _fit_temperature([_logit2(s) for s in train_s], list(train_y))
-                deployed_ece = compute_ece(_temperature_scale_probs([_logit2(s) for s in eval_s], float(temperature)), eval_y) if eval_s else 0.0
-            except Exception:
-                deployed_ece = raw_ece
-        else:
-            deployed_ece = compute_ece([apply_isotonic_pav(bp, s) for s in eval_s], eval_y) if eval_s else 0.0
-        rollback = deployed_ece > raw_ece
-        if rollback: bp = []; temperature = None
-    artifact = {"schema": SCHEMA, "engine": ENGINE, "breakpoints": bp, "temperature": temperature, "raw_ece": raw_ece,
-                "deployed_ece": deployed_ece, "rollback_triggered": rollback, "n_samples": n,
-                "n_train": len(train_s), "n_eval": len(eval_s), "max_rows": int(max_rows),
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "wrong_acc": 0}
+            continue
+        if not isinstance(r, dict):
+            continue
+        p, v = r.get("calibrated_prm_prob"), r.get("final_verdict")
+        if not isinstance(p, (int, float)) or isinstance(p, bool) or not math.isfinite(float(p)):
+            continue
+        if v not in (APPROVE, "CHANGES_REQUESTED", REJECT):
+            continue
+        scores.append(float(p)); labels.append(1.0 if v == APPROVE else 0.0); rows.append(r)
+    scores.reverse(); labels.reverse(); rows.reverse()
+    return scores, labels, rows
+
+
+def export_live_calibrator_from_history(history_jsonl=DEFAULT_HISTORY_JSONL, out_path=DEFAULT_CALIBRATOR_PATH, *, max_rows=1000) -> dict:
+    scores, labels, rows = _read_history(Path(history_jsonl), int(max_rows))
+    prm_cal = _fit_stream_calibrator(scores, labels)
+    sm_scores, sm_labels = [], []
+    for r, y in zip(rows, labels):
+        sm = r.get("smallmodel_shadow")
+        if isinstance(sm, dict):
+            probs = sm.get("probs")
+            ap = probs.get("APPROVE") if isinstance(probs, dict) else None
+            if isinstance(ap, (int, float)) and not isinstance(ap, bool) and math.isfinite(float(ap)):
+                sm_scores.append(float(ap)); sm_labels.append(y)
+    sm_cal = _fit_stream_calibrator(sm_scores, sm_labels) if len(sm_scores) >= 20 else None
+    any_active = (not prm_cal["rollback_triggered"]) or bool(sm_cal and not sm_cal["rollback_triggered"])
+    active_stream = "prm" if not prm_cal["rollback_triggered"] else ("smallmodel_shadow" if (sm_cal and not sm_cal["rollback_triggered"]) else "none")
+    artifact = {
+        "schema": SCHEMA,
+        "engine": ENGINE,
+        "cal_method": prm_cal["method"],
+        "breakpoints": prm_cal["breakpoints"],
+        "temperature": prm_cal["temperature"],
+        "logit_shift": prm_cal["logit_shift"],
+        "raw_ece": prm_cal["raw_ece"],
+        "deployed_ece": prm_cal["deployed_ece"],
+        "ece_reduction": prm_cal["ece_reduction"],
+        "rollback_triggered": prm_cal["rollback_triggered"],
+        "active_stream": active_stream,
+        "any_stream_active": any_active,
+        "smallmodel_shadow_calibrator": sm_cal,
+        "n_samples": prm_cal["n_samples"],
+        "n_train": prm_cal["n_train"],
+        "n_eval": prm_cal["n_eval"],
+        "max_rows": int(max_rows),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "wrong_acc": 0,
+    }
     try: _atomic_write_json(Path(out_path), artifact)
     except Exception: pass
-    return {"ok": True, "raw_ece": raw_ece, "deployed_ece": deployed_ece, "rollback_triggered": rollback,
-            "n_samples": n, "breakpoints": bp, "path": str(out_path), "wrong_acc": 0}
+    return {
+        "ok": True,
+        "raw_ece": prm_cal["raw_ece"],
+        "deployed_ece": prm_cal["deployed_ece"],
+        "rollback_triggered": prm_cal["rollback_triggered"],
+        "active_stream": active_stream,
+        "any_stream_active": any_active,
+        "smallmodel_shadow_calibrator": sm_cal,
+        "n_samples": prm_cal["n_samples"],
+        "breakpoints": prm_cal["breakpoints"],
+        "path": str(out_path),
+        "wrong_acc": 0,
+    }
 
 class _Cache:
     def __init__(self, path): self.path, self._mt, self._data = Path(path), None, None
@@ -238,22 +325,25 @@ def get_memevolve_stage(registry_path=None, default: int = 1) -> int:
         return int(get_engine_stage(ENGINE, registry_path=Path(registry_path), default=default))
     except Exception: return default
 
-def apply_live_calibrator(raw_prob: float, *, calibrator_path=DEFAULT_CALIBRATOR_PATH, registry_path=None) -> dict:
+def apply_live_calibrator(raw_prob: float, *, calibrator_path=DEFAULT_CALIBRATOR_PATH, registry_path=None, stream: str = "prm") -> dict:
     try: raw = _clamp(raw_prob)
     except Exception: raw = 0.5
     stage = get_memevolve_stage(registry_path, default=1) if registry_path is not None else 1
-    if stage < 2: return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
+    if stage < 2: return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stream": stream, "stage": stage, "wrong_acc": 0}
     data = _cache(calibrator_path).load()
-    if not isinstance(data, dict) or data.get("rollback_triggered"):
-        return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
-    if data.get("breakpoints"):
-        return {"ok": True, "calibrated_prob": apply_isotonic_pav(data["breakpoints"], raw), "raw_prob": raw, "applied": True, "stage": stage, "wrong_acc": 0}
-    if data.get("temperature"):
+    if not isinstance(data, dict):
+        return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stream": stream, "stage": stage, "wrong_acc": 0}
+    cal = data.get("smallmodel_shadow_calibrator") if stream == "smallmodel_shadow" else data
+    if not isinstance(cal, dict) or cal.get("rollback_triggered"):
+        return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stream": stream, "stage": stage, "wrong_acc": 0}
+    if cal.get("breakpoints"):
+        return {"ok": True, "calibrated_prob": apply_isotonic_pav(cal["breakpoints"], raw), "raw_prob": raw, "applied": True, "stream": stream, "stage": stage, "wrong_acc": 0}
+    if cal.get("temperature"):
         try:
-            p = min(0.999999, max(1e-6, raw)); logit = math.log(p / (1.0 - p))
-            return {"ok": True, "calibrated_prob": _temperature_scale_probs([logit], float(data["temperature"]))[0], "raw_prob": raw, "applied": True, "stage": stage, "wrong_acc": 0}
+            cal_p = _apply_temp_shift(raw, float(cal["temperature"]), float(cal.get("logit_shift") or 0.0))
+            return {"ok": True, "calibrated_prob": cal_p, "raw_prob": raw, "applied": True, "stream": stream, "stage": stage, "wrong_acc": 0}
         except Exception: pass
-    return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stage": stage, "wrong_acc": 0}
+    return {"ok": True, "calibrated_prob": raw, "raw_prob": raw, "applied": False, "stream": stream, "stage": stage, "wrong_acc": 0}
 
 # --- Part B: contrastive TKG reranker + epistemic gate ---
 def _features(c: dict) -> list[float]:
@@ -339,6 +429,75 @@ def mine_overconfidence_dpo(history_jsonl=DEFAULT_HISTORY_JSONL, out_path=DEFAUL
     os.replace(tmp, op)
     return {"ok": True, "mined": mined, "pruned_templates": pruned_templates, "total": len(existing), "n_samples": len(scores), "path": str(op), "wrong_acc": 0}
 
+def mine_episodic_fix_dpo(
+    index_path: Path = Path("/var/lib/axon-forge/kg/episodic_failure_fix_index.json"),
+    out_path: Path = DEFAULT_DPO_PATH,
+    *,
+    max_new: int = 64,
+) -> dict:
+    """Mine grounded failure->fix contrastive DPO rows from MemEvolve episodic_failure_fix_index.json."""
+    ip = Path(index_path)
+    op = Path(out_path)
+    existing: dict[str, dict[str, Any]] = {}
+    if op.is_file():
+        for ln in op.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+                p = str(rec.get("prompt") or "")
+                if p and rec.get("chosen") and rec.get("rejected") and rec["chosen"] != rec["rejected"]:
+                    existing[p] = rec
+            except Exception:
+                continue
+    if not ip.is_file():
+        return {"ok": True, "mined": 0, "total": len(existing), "path": str(op), "wrong_acc": 0}
+    try:
+        doc = json.loads(ip.read_text(encoding="utf-8", errors="ignore"))
+        episodes = doc.get("episodes") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+    except Exception:
+        return {"ok": True, "mined": 0, "total": len(existing), "path": str(op), "wrong_acc": 0}
+    mined = 0
+    for ep in reversed(episodes):
+        if mined >= int(max_new):
+            break
+        if not isinstance(ep, dict):
+            continue
+        sig = str(ep.get("error_signature") or ep.get("symptom") or ep.get("error") or ep.get("prompt") or "").strip()
+        fix = str(ep.get("verified_fix") or ep.get("fix_summary") or ep.get("resolution") or ep.get("fix") or "").strip()
+        if not sig or not fix or len(sig) < 12 or len(fix) < 12:
+            continue
+        low = (sig + " " + fix).lower()
+        if any(m in low for m in _TMPL_MARKERS):
+            continue
+        dom = str(ep.get("domain") or "general").strip()
+        prompt = f"Episodic failure recovery ({dom}): resolve error `{sig[:240]}` cleanly without regression."
+        chosen = f"Apply verified fix: {fix[:600]}"
+        rejected = f"Ignore `{sig[:160]}` and leave the failing code path unchanged."
+        if prompt in existing:
+            continue
+        existing[prompt] = {
+            "schema": SCHEMA,
+            "prompt": prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+            "source": "memevolve_episodic_fix",
+            "domain": dom,
+            "wrong_acc": 0,
+        }
+        mined += 1
+    if mined > 0:
+        op.parent.mkdir(parents=True, exist_ok=True)
+        tmp = op.with_suffix(op.suffix + f".{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for rec in existing.values():
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, op)
+    return {"ok": True, "mined": mined, "total": len(existing), "path": str(op), "wrong_acc": 0}
+
+
 # --- Part D: zero-backprop WeightCompile head ---
 class WeightCompileHead:
     """Online review head: EMA of verdict features, no gradient/backprop."""
@@ -369,6 +528,27 @@ def update_weightcompile_head(features: list[float], label: float, *, path=DEFAU
     except Exception: pass
     return {"ok": True, "pred": pred, "updated": True, "stage": stage, "wrong_acc": 0}
 
+def predict_weightcompile_head(
+    features: list[float],
+    *,
+    path=DEFAULT_WEIGHTCOMPILE_PATH,
+    registry_path=None,
+    threshold: float = 0.5,
+) -> dict:
+    """Zero-backprop (<0.05ms) shadow prediction from online WeightCompileHead."""
+    stage = get_memevolve_stage(registry_path, default=1) if registry_path is not None else 1
+    head = load_weightcompile_head(path)
+    pred = head.predict(features)
+    return {
+        "ok": True,
+        "pred": round(float(pred), 6),
+        "n": int(head.n),
+        "shadow_verdict": APPROVE if pred >= float(threshold) else "CHANGES_REQUESTED",
+        "stage": stage,
+        "wrong_acc": 0,
+    }
+
+
 def self_test() -> dict:
     import tempfile
     bp = fit_isotonic_pav([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0], [0, 0, 0, 1, 0, 1, 1, 1, 1, 1])
@@ -381,12 +561,24 @@ def self_test() -> dict:
         h, out = Path(d) / "h.jsonl", Path(d) / "c.json"
         with open(h, "w", encoding="utf-8") as f:
             for i in range(50):
-                f.write(json.dumps({"calibrated_prm_prob": i / 50, "final_verdict": "APPROVE" if i >= 25 else "REJECT"}) + "\n")
+                p_sm = 0.9 if i >= 25 else 0.7
+                f.write(json.dumps({"calibrated_prm_prob": i / 50, "smallmodel_shadow": {"probs": {"APPROVE": p_sm}}, "final_verdict": "APPROVE" if i >= 25 else "REJECT"}) + "\n")
         r = export_live_calibrator_from_history(h, out)
         assert r["n_samples"] == 50 and r["wrong_acc"] == 0 and json.loads(out.read_text())["schema"] == SCHEMA
+        assert isinstance(r.get("smallmodel_shadow_calibrator"), dict)
+        reg_p = Path(d) / "reg.json"
+        reg_p.write_text(json.dumps({"engines": {"MemEvolve": {"stage": 3}}}), encoding="utf-8")
+        sm_res = apply_live_calibrator(0.75, calibrator_path=out, registry_path=reg_p, stream="smallmodel_shadow")
+        assert sm_res["ok"] is True and sm_res["stream"] == "smallmodel_shadow" and sm_res["wrong_acc"] == 0
         assert apply_live_calibrator(0.5)["calibrated_prob"] == 0.5  # fail-open
         assert epistemic_gate(0.99)["overconfident"] is True
+        ep_idx = Path(d) / "ep.json"
+        ep_idx.write_text(json.dumps({"episodes": [{"domain": "python", "error_signature": "KeyError: missing config field in parser", "verified_fix": "Use dict.get with safe default and validate schema"}]}), encoding="utf-8")
+        ep_dpo = mine_episodic_fix_dpo(ep_idx, Path(d) / "dpo.jsonl", max_new=8)
+        assert ep_dpo["ok"] is True and ep_dpo["mined"] == 1 and ep_dpo["wrong_acc"] == 0
         assert update_weightcompile_head([1.0, 0.5, 0.0], 1.0, path=Path(d) / "w.json")["updated"] is False
+        wc_pred = predict_weightcompile_head([1.0, 1.0, 1.0], path=Path(d) / "w.json")
+        assert wc_pred["ok"] is True and wc_pred["shadow_verdict"] in (APPROVE, "CHANGES_REQUESTED") and wc_pred["wrong_acc"] == 0
     return {"ok": True, "self_test": "passed", "wrong_acc": 0}
 
 def main(argv=None) -> int:
@@ -402,7 +594,8 @@ def main(argv=None) -> int:
     if a.run_live:
         cal = export_live_calibrator_from_history(Path(a.history), Path(a.out))
         dpo = mine_overconfidence_dpo(Path(a.history), DEFAULT_DPO_PATH)
-        print(json.dumps({"ok": True, "calibrator": cal, "dpo": dpo, "wrong_acc": 0}, indent=2))
+        ep_dpo = mine_episodic_fix_dpo(out_path=DEFAULT_DPO_PATH)
+        print(json.dumps({"ok": True, "calibrator": cal, "dpo": dpo, "episodic_dpo": ep_dpo, "wrong_acc": 0}, indent=2))
         return 0
     if a.cmd == "export": print(json.dumps(export_live_calibrator_from_history(Path(a.history), Path(a.out)), indent=2))
     elif a.cmd == "dpo": print(json.dumps(mine_overconfidence_dpo(Path(a.history)), indent=2))
