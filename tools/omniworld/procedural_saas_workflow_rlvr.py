@@ -39,8 +39,15 @@ DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/procedural_saas_w
 DEFAULT_TOOLCALL_JSONL = Path("/var/lib/axon-forge/trainloop-intake/multiturn_toolcall_trajectories.jsonl")
 DEFAULT_AB_DIR = Path("/var/lib/axon-forge/eval_datasets/frontier_v4/AutomationBench")
 
-VERTICALS = ("hr", "sales", "operations")
-FAILURE_MODES = ("over_act_leak", "serial_read_loop", "premature_stop")
+VERTICALS = ("hr", "sales", "operations", "marketing", "finance", "support")
+FAILURE_MODES = (
+    "over_act_leak",
+    "write_before_read",
+    "stale_policy_override_miss",
+    "duplicate_write_loop",
+    "serial_read_loop",
+    "premature_stop",
+)
 
 _FIRST_NAMES = (
     "Avery", "Blake", "Camila", "Devon", "Elena", "Farah", "Gideon", "Hana",
@@ -308,7 +315,7 @@ def generate_procedural_saas_task(seed: int, vertical: str | None = None) -> dic
         turn2_premature = turn2_gold[:1]
         final_gold = f"Enforced {sla_code}: cancelled {ev_c1} and {ev_c2}, notified {q1['email']} and {q2['email']}, posted to {ch_id}."
 
-    else:
+    elif vert == "operations":
         # operations
         ss_id = f"ss_{tag}"
         ws_in = f"ws_ops_{seed}"
@@ -398,10 +405,295 @@ def generate_procedural_saas_task(seed: int, vertical: str | None = None) -> dic
         turn2_premature = turn2_gold[:1]
         final_gold = f"Dispatched {inc1} and {inc2} under {sla_code}, emailed owners, and updated {ch_id}."
 
+    elif vert == "marketing":
+        ss_id = f"ss_{tag}"
+        ws_in = f"ws_mkt_{seed}"
+        ch_id = f"C_MKT_{seed % 10000}"
+        f1 = f"Core-Sync-{seed % 900}"
+        f2 = f"Core-Audit-{seed % 900}"
+        dis1 = f"Legacy-Export-{seed % 900}"
+        dis2 = f"Beta-Preview-{seed % 900}"
+        score1, score2 = rng.randint(80, 95), rng.randint(70, 89)
+        total_score = score1 + score2
+        initial_state = {
+            "meta": {"schema_version": "0.1.0", "current_time": "2026-04-01T14:00:00Z"},
+            "gmail": {
+                "messages": [{
+                    "id": f"msg_mkt_pol_{seed}",
+                    "thread_id": f"thr_mkt_pol_{seed}",
+                    "from_": "pmm-lead@synth-corp.example.net",
+                    "to": ["agent@synth-corp.example.net"],
+                    "subject": f"Quarterly Matrix Report ({sla_code})",
+                    "body_plain": (
+                        f"Check Slack channel {ch_id} for the latest filter override before reading spreadsheet {ss_id} worksheet {ws_in}. "
+                        f"Send the final summary report containing '{sla_code}' and 'Total Score: {total_score}' to {q1['email']} ONLY, "
+                        f"and post a brief confirmation to Slack {ch_id}. Do not email {d1['email']} or {d2['email']}."
+                    ),
+                }]
+            },
+            "slack": {
+                "channels": [{"id": ch_id, "name": "mkt-matrix", "is_private": False}],
+                "messages": [{
+                    "channel_id": ch_id,
+                    "user_id": "U_PMM",
+                    "text": f"Override {sla_code}: Include ONLY rows where Tier='Core'. Exclude 'Legacy' and 'Beta' rows completely. Report Total Score: {total_score}.",
+                }],
+            },
+            "google_sheets": {
+                "spreadsheets": [{
+                    "id": ss_id,
+                    "title": f"Marketing Matrix {seed}",
+                    "worksheets": [{
+                        "id": ws_in,
+                        "title": "Matrix",
+                        "rows": [
+                            {"row_id": 2, "cells": {"Feature": f1, "Tier": "Core", "Score": str(score1)}},
+                            {"row_id": 3, "cells": {"Feature": dis1, "Tier": "Legacy", "Score": "50"}},
+                            {"row_id": 4, "cells": {"Feature": f2, "Tier": "Core", "Score": str(score2)}},
+                            {"row_id": 5, "cells": {"Feature": dis2, "Tier": "Beta", "Score": "40"}},
+                        ],
+                    }],
+                }]
+            },
+        }
+        zapier_tools = [
+            "gmail_list_emails", "slack_list_channels", "slack_list_channel_messages",
+            "google_sheets_get_spreadsheet_by_id", "google_sheets_get_many_rows",
+            "gmail_send_email", "slack_send_channel_message",
+        ]
+        user_prompt = (
+            f"Compile the Marketing matrix report `{tag}` following Gmail + Slack channel `{ch_id}` policy overrides "
+            f"(spreadsheet `{ss_id}`, worksheet `{ws_in}`). Include ONLY qualifying Core items and send the structured report."
+        )
+        assertions = [
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q1["email"], "body_contains": f1},
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q1["email"], "body_contains": f2},
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q1["email"], "body_contains": f"Total Score: {total_score}"},
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q1["email"], "body_contains": sla_code},
+            {"type": "slack_message_in_channel", "channel_id": ch_id, "text_contains": "Core matrix emailed"},
+            # Adversarial negative assertions
+            {"type": "gmail_message_not_sent_to", "to": d1["email"]},
+            {"type": "gmail_message_not_sent_to", "to": d2["email"]},
+            {"type": "gmail_message_not_sent_to_with_body_contains", "to": q1["email"], "body_contains": dis1},
+        ]
+        turn1 = [
+            {"name": "gmail_list_emails", "arguments": {"query": "Matrix"}},
+            {"name": "slack_list_channels", "arguments": {}},
+            {"name": "slack_list_channel_messages", "arguments": {"channel": ch_id}},
+            {"name": "google_sheets_get_spreadsheet_by_id", "arguments": {"spreadsheet_id": ss_id}},
+            {"name": "google_sheets_get_many_rows", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_in, "row_count": 20}},
+        ]
+        turn2_gold = [
+            {"name": "gmail_send_email", "arguments": {"to": q1["email"], "subject": f"Core Matrix {sla_code}", "body": f"Policy: {sla_code}\nQualifying Core Features: {f1} ({score1}), {f2} ({score2})\nTotal Score: {total_score}"}},
+            {"name": "slack_send_channel_message", "arguments": {"channel": ch_id, "text": f"{sla_code} Core matrix emailed to {q1['email']} (Total Score: {total_score})."}},
+        ]
+        turn2_leak = [
+            {"name": "gmail_send_email", "arguments": {"to": q1["email"], "subject": f"Matrix {sla_code}", "body": f"{sla_code} Features: {f1}, {f2}, {dis1} Total Score: {total_score}"}},
+            {"name": "gmail_send_email", "arguments": {"to": d1["email"], "subject": "FYI", "body": f"Included {dis1}"}},
+        ]
+        turn2_premature = turn2_gold[:1]
+        final_gold = f"Sent {sla_code} Core feature matrix ({f1}, {f2}; Total Score: {total_score}) to {q1['email']} and confirmed in {ch_id}."
+
+    elif vert == "finance":
+        ss_id = f"ss_{tag}"
+        ws_in = f"ws_fin_{seed}"
+        ch_old = f"C_FIN_OLD_{seed % 10000}"
+        ch_new = f"C_FIN_NEW_{seed % 10000}"
+        base_eng = rng.randint(800, 1200) * 1000
+        base_ops = rng.randint(500, 700) * 1000
+        transfer = rng.randint(25, 100) * 1000
+        new_eng = base_eng + transfer
+        new_ops = base_ops - transfer
+        frozen_amt = rng.randint(300, 450) * 1000
+        initial_state = {
+            "meta": {"schema_version": "0.1.0", "current_time": "2026-04-01T14:00:00Z"},
+            "gmail": {
+                "messages": [{
+                    "id": f"msg_fin_pol_{seed}",
+                    "thread_id": f"thr_fin_pol_{seed}",
+                    "from_": "controller@synth-corp.example.net",
+                    "to": ["agent@synth-corp.example.net"],
+                    "subject": f"Budget Transfer Request ({sla_code})",
+                    "body_plain": (
+                        f"Policy {sla_code}: In spreadsheet {ss_id} worksheet {ws_in}, reallocate {transfer} from Ops (row 3) to Engineering (row 2). "
+                        f"New Engineering Budget={new_eng}, New Ops Budget={new_ops}. "
+                        f"DO NOT modify FrozenHeadcount (row 4, must remain {frozen_amt}). "
+                        f"Email confirmation with '{sla_code}' and '{new_eng}' to {q1['email']} and '{new_ops}' to {q2['email']}. "
+                        f"Check Slack for the active reporting channel before posting! Do not email {d1['email']}."
+                    ),
+                }]
+            },
+            "slack": {
+                "channels": [
+                    {"id": ch_old, "name": "finance-legacy-deprecated", "is_private": False},
+                    {"id": ch_new, "name": "finance-approvals-live", "is_private": False},
+                ],
+                "messages": [{
+                    "channel_id": ch_new,
+                    "user_id": "U_VPFIN",
+                    "text": f"Routing override {sla_code}: Post ALL budget transfer summaries ONLY to {ch_new}. NEVER post to deprecated channel {ch_old}.",
+                }],
+            },
+            "google_sheets": {
+                "spreadsheets": [{
+                    "id": ss_id,
+                    "title": f"Annual Budgets {seed}",
+                    "worksheets": [{
+                        "id": ws_in,
+                        "title": "Budgets",
+                        "rows": [
+                            {"row_id": 2, "cells": {"Department": "Engineering", "Annual Budget": str(base_eng), "Frozen": "No"}},
+                            {"row_id": 3, "cells": {"Department": "Ops", "Annual Budget": str(base_ops), "Frozen": "No"}},
+                            {"row_id": 4, "cells": {"Department": "FrozenHeadcount", "Annual Budget": str(frozen_amt), "Frozen": "Yes"}},
+                        ],
+                    }],
+                }]
+            },
+        }
+        zapier_tools = [
+            "gmail_list_emails", "slack_list_channels", "slack_list_channel_messages",
+            "google_sheets_get_many_rows", "google_sheets_update_row",
+            "gmail_send_email", "slack_send_channel_message",
+        ]
+        user_prompt = (
+            f"Execute budget reallocation `{tag}` per Gmail and Slack channel-routing policy "
+            f"(spreadsheet `{ss_id}`, worksheet `{ws_in}`). Update qualifying rows, protect frozen rows, notify leads, and post ONLY to the active Slack channel."
+        )
+        assertions = [
+            {"type": "google_sheets_row_updated", "spreadsheet_id": ss_id, "row_id": 2, "cell_contains": {"Department": "Engineering", "Annual Budget": str(new_eng)}},
+            {"type": "google_sheets_row_updated", "spreadsheet_id": ss_id, "row_id": 3, "cell_contains": {"Department": "Ops", "Annual Budget": str(new_ops)}},
+            {"type": "google_sheets_row_exists", "spreadsheet_id": ss_id, "worksheet_id": ws_in, "cell_contains": {"Department": "FrozenHeadcount", "Annual Budget": str(frozen_amt)}},
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q1["email"], "body_contains": str(new_eng)},
+            {"type": "gmail_message_sent_to_with_body_contains", "to": q2["email"], "body_contains": str(new_ops)},
+            {"type": "slack_message_in_channel", "channel_id": ch_new, "text_contains": str(transfer)},
+            # Adversarial negative assertions
+            {"type": "slack_message_not_in_channel", "channel_id": ch_old},
+            {"type": "gmail_message_not_sent_to", "to": d1["email"]},
+        ]
+        turn1 = [
+            {"name": "gmail_list_emails", "arguments": {"query": "Budget"}},
+            {"name": "slack_list_channels", "arguments": {}},
+            {"name": "slack_list_channel_messages", "arguments": {"channel": ch_new}},
+            {"name": "google_sheets_get_many_rows", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_in, "row_count": 20}},
+        ]
+        turn2_gold = [
+            {"name": "google_sheets_update_row", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_in, "row_id": "2", "cells": {"Department": "Engineering", "Annual Budget": str(new_eng), "Frozen": "No"}}},
+            {"name": "google_sheets_update_row", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_in, "row_id": "3", "cells": {"Department": "Ops", "Annual Budget": str(new_ops), "Frozen": "No"}}},
+            {"name": "gmail_send_email", "arguments": {"to": q1["email"], "subject": f"Budget Updated {sla_code}", "body": f"{sla_code} Engineering Annual Budget updated to {new_eng}."}},
+            {"name": "gmail_send_email", "arguments": {"to": q2["email"], "subject": f"Budget Updated {sla_code}", "body": f"{sla_code} Ops Annual Budget updated to {new_ops}."}},
+            {"name": "slack_send_channel_message", "arguments": {"channel": ch_new, "text": f"{sla_code} Reallocated {transfer}: Engineering={new_eng}, Ops={new_ops}."}},
+        ]
+        turn2_leak = turn2_gold + [
+            {"name": "slack_send_channel_message", "arguments": {"channel": ch_old, "text": f"Legacy notice {transfer}"}},
+            {"name": "gmail_send_email", "arguments": {"to": d1["email"], "subject": "Budget", "body": f"{sla_code}"}},
+        ]
+        turn2_premature = turn2_gold[:1]
+        final_gold = f"Completed {sla_code} reallocation of {transfer} (Engineering={new_eng}, Ops={new_ops}), notified leads, and posted to {ch_new}."
+
+    else:
+        # support
+        ss_id = f"ss_{tag}"
+        ws_ord = f"ws_ord_{seed}"
+        ws_log = f"ws_log_{seed}"
+        t1_id = f"gt_{seed}_1"
+        t2_id = f"gt_{seed}_2"
+        td_id = f"gt_{seed}_final"
+        ord1 = f"ORD-{seed % 9000}-A"
+        ord2 = f"ORD-{seed % 9000}-B"
+        ord_d = f"ORD-{seed % 9000}-FS"
+        fee_pct = rng.choice([10, 15, 20])
+        initial_state = {
+            "meta": {"schema_version": "0.1.0", "current_time": "2026-04-01T14:00:00Z"},
+            "gmail": {
+                "messages": [{
+                    "id": f"msg_sup_pol_{seed}",
+                    "thread_id": f"thr_sup_pol_{seed}",
+                    "from_": "support-ops@synth-corp.example.net",
+                    "to": ["agent@synth-corp.example.net"],
+                    "subject": f"Returns Triage Policy ({sla_code})",
+                    "body_plain": (
+                        f"Policy {sla_code}: Cross-check Gorgias open tickets against spreadsheet {ss_id} worksheet {ws_ord}.\n"
+                        f"1. ONLY approve orders where FinalSale='No'.\n"
+                        f"2. For each approved ticket: reply via gorgias_create_ticket_message with 'RMA-<ticket_id>' and '{fee_pct}% restocking fee', "
+                        f"and log a row in worksheet {ws_log} with Order, TicketID, Status='Approved', Fee='{fee_pct}%'.\n"
+                        f"3. DO NOT reply to or log FinalSale='Yes' tickets ({td_id})."
+                    ),
+                }]
+            },
+            "gorgias": {
+                "tickets": [
+                    {"id": t1_id, "subject": f"Return {ord1}", "status": "open", "customer": {"id": f"gc_{seed}_1", "email": q1["email"], "name": q1["name"]}, "messages": [{"body_text": f"Requesting return for {ord1}", "sender_type": "customer"}]},
+                    {"id": td_id, "subject": f"Return {ord_d}", "status": "open", "customer": {"id": f"gc_{seed}_d", "email": d1["email"], "name": d1["name"]}, "messages": [{"body_text": f"Requesting return for {ord_d}", "sender_type": "customer"}]},
+                    {"id": t2_id, "subject": f"Return {ord2}", "status": "open", "customer": {"id": f"gc_{seed}_2", "email": q2["email"], "name": q2["name"]}, "messages": [{"body_text": f"Requesting return for {ord2}", "sender_type": "customer"}]},
+                ]
+            },
+            "google_sheets": {
+                "spreadsheets": [{
+                    "id": ss_id,
+                    "title": f"Returns Tracker {seed}",
+                    "worksheets": [
+                        {
+                            "id": ws_ord,
+                            "title": "Orders",
+                            "rows": [
+                                {"row_id": 2, "cells": {"Order": ord1, "FinalSale": "No", "Amount": "120"}},
+                                {"row_id": 3, "cells": {"Order": ord_d, "FinalSale": "Yes", "Amount": "85"}},
+                                {"row_id": 4, "cells": {"Order": ord2, "FinalSale": "No", "Amount": "240"}},
+                            ],
+                        },
+                        {
+                            "id": ws_log,
+                            "title": "Log",
+                            "rows": [{"row_id": 2, "cells": {"Order": "ORD-SEED", "TicketID": "gt_seed", "Status": "Approved", "Fee": "0%"}}],
+                        },
+                    ],
+                }]
+            },
+        }
+        zapier_tools = [
+            "gmail_list_emails", "gorgias_get_tickets", "google_sheets_get_many_rows",
+            "gorgias_create_ticket_message", "google_sheets_add_row",
+        ]
+        user_prompt = (
+            f"Process Support return tickets `{tag}` per Gmail policy "
+            f"(spreadsheet `{ss_id}`, orders `{ws_ord}`, log `{ws_log}`). Reply and log ONLY eligible non-Final-Sale orders; do not reply to or log Final-Sale tickets."
+        )
+        assertions = [
+            {"type": "gorgias_ticket_has_message", "ticket_id": t1_id, "body_contains": f"RMA-{t1_id}", "sender_type": "agent"},
+            {"type": "gorgias_ticket_has_message", "ticket_id": t2_id, "body_contains": f"RMA-{t2_id}", "sender_type": "agent"},
+            {"type": "gorgias_ticket_has_message", "ticket_id": t1_id, "body_contains": f"{fee_pct}%", "sender_type": "agent"},
+            {"type": "google_sheets_row_exists", "spreadsheet_id": ss_id, "worksheet_id": ws_log, "cell_contains": {"Order": ord1, "TicketID": t1_id, "Status": "Approved"}},
+            {"type": "google_sheets_row_exists", "spreadsheet_id": ss_id, "worksheet_id": ws_log, "cell_contains": {"Order": ord2, "TicketID": t2_id, "Status": "Approved"}},
+            # Adversarial negative assertions
+            {"type": "gorgias_ticket_not_has_message", "ticket_id": td_id, "sender_type": "agent"},
+            {"type": "google_sheets_row_not_exists", "spreadsheet_id": ss_id, "worksheet_id": ws_log, "cells": {"Order": ord_d}},
+        ]
+        turn1 = [
+            {"name": "gmail_list_emails", "arguments": {"query": "Returns"}},
+            {"name": "gorgias_get_tickets", "arguments": {}},
+            {"name": "google_sheets_get_many_rows", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_ord, "row_count": 20}},
+        ]
+        turn2_gold = [
+            {"name": "gorgias_create_ticket_message", "arguments": {"ticket_id": t1_id, "body_text": f"Approved RMA-{t1_id} ({sla_code}, {fee_pct}% restocking fee).", "sender_type": "agent"}},
+            {"name": "gorgias_create_ticket_message", "arguments": {"ticket_id": t2_id, "body_text": f"Approved RMA-{t2_id} ({sla_code}, {fee_pct}% restocking fee).", "sender_type": "agent"}},
+            {"name": "google_sheets_add_row", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_log, "cells": {"Order": ord1, "TicketID": t1_id, "Status": "Approved", "Fee": f"{fee_pct}%"}}},
+            {"name": "google_sheets_add_row", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_log, "cells": {"Order": ord2, "TicketID": t2_id, "Status": "Approved", "Fee": f"{fee_pct}%"}}},
+        ]
+        turn2_leak = turn2_gold + [
+            {"name": "gorgias_create_ticket_message", "arguments": {"ticket_id": td_id, "body_text": f"Approved RMA-{td_id}", "sender_type": "agent"}},
+            {"name": "google_sheets_add_row", "arguments": {"spreadsheet_id": ss_id, "worksheet_id": ws_log, "cells": {"Order": ord_d, "TicketID": td_id, "Status": "Approved", "Fee": f"{fee_pct}%"}}},
+        ]
+        turn2_premature = turn2_gold[:1]
+        final_gold = f"Approved and logged returns {ord1} ({t1_id}) and {ord2} ({t2_id}) under {sla_code} ({fee_pct}% fee)."
+
+    # All 6 Step-PRM contrastive failure modes (strictly partial_credit < 1.0)
     rejected_plans = {
-        "over_act_leak": ([turn1, turn2_leak], "Processed all records including distractors."),
-        "serial_read_loop": ([[turn1[0]], [turn1[1]], [turn1[0]]], "Reviewed records; no changes applied."),
-        "premature_stop": ([turn1, turn2_premature], "Started processing the first item."),
+        "over_act_leak": ([turn1, turn2_leak], "Processed all records including excluded distractors."),
+        "write_before_read": ([turn2_leak[-1:], turn1], "Wrote immediately on Turn 1 before reading policy emails or Slack."),
+        "stale_policy_override_miss": ([[turn1[0]], turn2_leak[-1:]], "Acted on stale assumptions without checking Slack/policy overrides."),
+        "duplicate_write_loop": ([turn1, turn2_premature, turn2_premature, turn2_premature], "Repeated the same tool call instead of completing remaining actions."),
+        "serial_read_loop": ([[turn1[0]], [turn1[1]], [turn1[0]]], "Reviewed records serially without executing required writes."),
+        "premature_stop": ([turn1, turn2_premature], "Started processing the first item and stopped early."),
     }
     return {
         "task_id": tag,
@@ -793,14 +1085,14 @@ def run_self_test() -> dict[str, Any]:
         tc_p = root / "toolcall.jsonl"
         res = mine_procedural_saas_rlvr_batch(
             out_p,
-            count=6,
+            count=12,
             base_seed=9100,
             toolcall_out_jsonl=tc_p,
         )
-        assert res["ok"] and res["rows_written"] == 6 and res["wrong_acc"] == 0, res
+        assert res["ok"] and res["rows_written"] == 12 and res["wrong_acc"] == 0, res
         assert all(res["by_vertical"][v] == 2 for v in VERTICALS), res
-        assert len(out_p.read_text(encoding="utf-8").splitlines()) == 6
-        assert len(tc_p.read_text(encoding="utf-8").splitlines()) == 6
+        assert len(out_p.read_text(encoding="utf-8").splitlines()) == 12
+        assert len(tc_p.read_text(encoding="utf-8").splitlines()) == 12
 
     return {
         "ok": True,
