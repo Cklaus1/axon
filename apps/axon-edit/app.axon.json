@@ -1,0 +1,18 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.edit",
+  "version": "0.1.0",
+  "kind": "wasm_ui",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "fs.read",
+    "fs.write",
+    "ui.wayland",
+    "intent.emit"
+  ],
+  "intents": [
+    "axon.edit.open",
+    "axon.edit.review_diff"
+  ]
+}

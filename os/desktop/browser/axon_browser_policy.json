@@ -1,0 +1,12 @@
+{
+  "RemoteDebuggingAllowed": true,
+  "MetricsReportingEnabled": false,
+  "SafeBrowsingProtectionLevel": 1,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "PasswordManagerEnabled": false,
+  "SyncDisabled": true,
+  "DefaultNotificationsSetting": 2,
+  "BackgroundModeEnabled": false,
+  "HardwareAccelerationModeEnabled": true
+}

@@ -1,0 +1,41 @@
+// os/coreutils/axon_uniq_count.ax — Zero-glibc verified Axon OS consecutive-uniq counter.
+// Streams unlimited stdin lines in O(1) registers; prints unique-line count then total-line count.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut total: i64 = 0
+    let mut unique: i64 = 0
+    let mut has_prev: i64 = 0
+    let mut prev_hash: i64 = 0
+    let mut prev_len: i64 = 0
+    let mut cur_hash: i64 = 1469598103934665603
+    let mut cur_len: i64 = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if b == 10 {
+            total += 1
+            if has_prev == 0 || cur_hash != prev_hash || cur_len != prev_len {
+                unique += 1
+                prev_hash = cur_hash
+                prev_len = cur_len
+                has_prev = 1
+            }
+            cur_hash = 1469598103934665603
+            cur_len = 0
+        } else {
+            cur_hash = (cur_hash ^ b) * 1099511628211
+            cur_len += 1
+        }
+        b = sys_read_byte()
+    }
+    if cur_len > 0 {
+        total += 1
+        if has_prev == 0 || cur_hash != prev_hash || cur_len != prev_len {
+            unique += 1
+        }
+    }
+    sys_write_i64(unique)
+    sys_write_i64(total)
+    0
+}

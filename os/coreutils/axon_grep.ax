@@ -1,0 +1,86 @@
+// os/coreutils/axon_grep.ax — Zero-glibc verified Axon OS fixed-string grep (`grep -F -c`).
+// Searches stdin (argc == 2) or file `argv[2]` (argc >= 3) for pattern `argv[1]` (1..=16 bytes)
+// using a zero-alloc SROA `[i64; 16]` circular sliding window; prints matching line count and
+// exits 0 if matches > 0, 1 if 0 matches, 2 on error (exact GNU `grep -F -c` parity).
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-grep <pattern> [file]\n")
+        return 2
+    }
+    let mut pat: [i64; 16] = [0; 16]
+    let mut pat_len = 0
+    while pat_len < 16 {
+        let ch = sys_argv_byte(argv, 1, pat_len)
+        if ch == 0 {
+            break
+        }
+        pat[pat_len] = ch
+        pat_len += 1
+    }
+    if pat_len == 0 {
+        sys_write_str(2, "axon-grep: empty pattern\n")
+        return 2
+    }
+
+    let mut fd = 0
+    let mut opened_file = 0
+    if argc >= 3 {
+        fd = sys_open_argv_ro(argv, 2)
+        if fd < 0 {
+            sys_write_str(2, "axon-grep: open failed\n")
+            return 2
+        }
+        opened_file = 1
+    }
+
+    let mut ring: [i64; 16] = [0; 16]
+    let mut win_pos = 0
+    let mut line_matched = 0
+    let mut line_has_bytes = 0
+    let mut matches = 0
+
+    let mut b = sys_read_fd_byte(fd)
+    while b >= 0 {
+        if b == 10 {
+            if line_matched == 1 {
+                matches += 1
+            }
+            win_pos = 0
+            line_matched = 0
+            line_has_bytes = 0
+        } else {
+            line_has_bytes = 1
+            if line_matched == 0 {
+                ring[win_pos & 15] = b
+                win_pos += 1
+                if win_pos >= pat_len {
+                    let mut ok = 1
+                    let mut k = 0
+                    let start = win_pos - pat_len
+                    while k < pat_len {
+                        if ring[(start + k) & 15] != pat[k] {
+                            ok = 0
+                            break
+                        }
+                        k += 1
+                    }
+                    if ok == 1 {
+                        line_matched = 1
+                    }
+                }
+            }
+        }
+        b = sys_read_fd_byte(fd)
+    }
+    if line_has_bytes == 1 && line_matched == 1 {
+        matches += 1
+    }
+    if opened_file == 1 {
+        sys_close(fd)
+    }
+    sys_write_i64(matches)
+    if matches > 0 { 0 } else { 1 }
+}

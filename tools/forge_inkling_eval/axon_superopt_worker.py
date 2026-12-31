@@ -2276,7 +2276,7 @@ def run_worker_cycle(
             cur_bin_sha = hashlib.sha256(bin_p.read_bytes()).hexdigest()[:16]
             prev_bin_sha = str(state.get("last_polyglot_sha256") or "")
             if prev_bin_sha and prev_bin_sha != cur_bin_sha and state.get("error_cooldowns"):
-                state["error_cooldowns"] = {}
+                state["error_cooldowns"] = {k: v for k, v in state["error_cooldowns"].items() if isinstance(v, dict) and int(v.get("attempts") or 0) >= 3}
                 state["last_cooldown_auto_reset_ts"] = ts_utc
             state["last_polyglot_sha256"] = cur_bin_sha
     except OSError:
@@ -2542,9 +2542,9 @@ def run_worker_cycle(
             # a stuck/unbuildable ticket cannot head-of-line block the remaining backlog.
             cd_map = state.setdefault("error_cooldowns", {})
             prev_cd = cd_map.get(tid) if isinstance(cd_map.get(tid), dict) else {}
-            attempts = int(prev_cd.get("attempts") or 0) + 1
-            is_timeout = isinstance(exc, subprocess.TimeoutExpired)
-            cooldown_h = 12 if (attempts >= 2 or is_timeout) else 0
+            prev_att = int(prev_cd.get("attempts") or 0) if prev_cd.get("source_sha256") == src_sha else 0
+            attempts = prev_att + 1
+            cooldown_h = 24 if attempts >= 2 else 12
             until = (
                 dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=cooldown_h)
             ).strftime("%Y-%m-%dT%H:%M:%SZ") if cooldown_h > 0 else ""
@@ -2555,6 +2555,15 @@ def run_worker_cycle(
                 "cooldown_until_utc": until,
                 "updated_utc": ts_utc,
             }
+            if attempts >= 3:
+                state.setdefault("processed", {})[tid] = {
+                    "ticket_id": tid,
+                    "status": "poison_pill_quarantined",
+                    "source_sha256": src_sha,
+                    "attempts": attempts,
+                    "last_error": str(exc)[:240],
+                    "processed_utc": ts_utc,
+                }
 
     # Quarantine any WrongAcc > 0 counterexamples (deduplicated)
     cx_new, cx_total, cx_keys = quarantine_counterexamples(cx_path, quarantined_batch, dry_run=dry_run)

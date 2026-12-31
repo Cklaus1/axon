@@ -521,7 +521,11 @@ impl<'p> FnEntry<'p> {
                 _ => RetCheck::Plain,
             },
             is_main: def.name == "main",
-            has_epilogue: has_attr("adaptive") || has_attr("experiment") || def.verify.is_some(),
+            has_epilogue: has_attr("adaptive")
+                || has_attr("experiment")
+                || def.verify.is_some()
+                || !def.requires.is_empty()
+                || !def.ensures.is_empty(),
             plain: false,
             compiled: None,
             entered: std::cell::Cell::new(false),
@@ -959,6 +963,14 @@ impl Builder<'_, '_> {
             self.next_lambda = 0;
             self.owner.push_str("::verify");
             self.expr(&v.predicate, &mut None);
+        }
+        for c in &f.requires {
+            self.next_lambda = 0;
+            self.expr(&c.expr, &mut None);
+        }
+        for c in &f.ensures {
+            self.next_lambda = 0;
+            self.expr(&c.expr, &mut None);
         }
     }
 

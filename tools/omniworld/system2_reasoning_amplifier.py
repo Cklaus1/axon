@@ -564,6 +564,12 @@ def make_hf_generator(
         trust_remote_code=True,
     )
     model.eval()
+    _arch_patch_info: Dict[str, Any] = {"applied": False}
+    try:
+        from arch_deployment_loader import auto_patch_loaded_hf_model  # type: ignore
+        _patch_handle, _arch_patch_info = auto_patch_loaded_hf_model(model, model_dir, device=str(dev))
+    except Exception as _exc:
+        _arch_patch_info = {"applied": False, "error": f"{type(_exc).__name__}: {_exc}"}
 
     def _gen(prompt: str, temperature: float, seed: int) -> Tuple[str, int]:
         torch.manual_seed(seed)
@@ -606,6 +612,7 @@ def make_hf_generator(
             torch.cuda.empty_cache()
 
     _gen.unload = _unload  # type: ignore[attr-defined]
+    _gen.arch_patch_info = _arch_patch_info  # type: ignore[attr-defined]
     return _gen
 
 
@@ -640,6 +647,12 @@ def make_hf_prm_scorer(
             trust_remote_code=True,
         )
         model.eval()
+        _prm_patch_info: Dict[str, Any] = {"applied": False}
+        try:
+            from arch_deployment_loader import auto_patch_loaded_hf_model  # type: ignore
+            _prm_handle, _prm_patch_info = auto_patch_loaded_hf_model(model, prm_model_dir, device=str(dev))
+        except Exception as _exc:
+            _prm_patch_info = {"applied": False, "error": f"{type(_exc).__name__}: {_exc}"}
 
         def _prm_score(prompt: str, candidate: str) -> float:
             text = f"{prompt}\n---\n{candidate}"
@@ -650,6 +663,7 @@ def make_hf_prm_scorer(
             score = float(torch.sigmoid(logits).mean().item())
             return round(max(0.0, min(1.0, score)), 4)
 
+        _prm_score.arch_patch_info = _prm_patch_info  # type: ignore[attr-defined]
         return _prm_score
 
     except Exception as exc:

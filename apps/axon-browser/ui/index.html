@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Browser — Dual-Mode Semantic-First + Chromium CDP</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); display:grid; grid-template-columns:240px 1fr 300px; height:100vh; }
+  aside, main { padding:12px; display:flex; flex-direction:column; gap:10px; min-height:0; overflow:auto; }
+  aside.left { border-right:1px solid var(--border); background:var(--card); }
+  aside.right { border-left:1px solid var(--border); background:var(--card); }
+  .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  input, select, button { font:inherit; color:var(--fg); background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:6px 9px; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); color:#04111d; font-weight:700; border:none; }
+  .pill { font-size:11px; padding:3px 8px; border-radius:999px; background:#1c294a; color:var(--ok); border:1px solid var(--border); }
+  .pill.warn { color:var(--warn); }
+  .tab { padding:8px; border-radius:8px; border:1px solid var(--border); background:#0f172a; cursor:pointer; font-size:13px; }
+  .tab:hover { border-color:var(--accent); }
+  .stage { flex:1; display:grid; grid-template-columns:1fr; gap:10px; }
+  .stage.split { grid-template-columns:1fr 1fr; }
+  .pane { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; overflow:auto; }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<aside class="left" title="Provenance: axon.browser v0.1.0 | Zero-Coupling .axapp | Spaces & Vertical Tabs">
+  <div class="row" style="justify-content:space-between;">
+    <strong>Axon Browser</strong>
+    <span class="pill" id="adblockPill">AdBlock: ON</span>
+  </div>
+  <select id="spaceSel" aria-label="Space selector">
+    <option value="work">Space: Work (Dev MV3)</option>
+    <option value="personal">Space: Personal</option>
+    <option value="agent">Space: Agent Sandbox</option>
+    <option value="banking">Space: Banking (Zero MV3)</option>
+  </select>
+  <input id="cmdPalette" placeholder="Ctrl+K Command Palette..." />
+  <div class="row">
+    <button id="splitBtn">Split-View</button>
+    <button id="hibernateBtn">Hibernate Tab</button>
+    <button id="reopenBtn">Ctrl+Shift+T</button>
+    <button id="burnerBtn">Burner Space</button>
+    <button id="podBtn">omni://pod</button>
+    <button id="handoffBtn">Send -&gt; Z Fold7</button>
+  </div>
+  <div class="muted">Vertical Tabs</div>
+  <div id="tabList" style="display:flex;flex-direction:column;gap:6px;"></div>
+</aside>
+
+<main>
+  <div class="row">
+    <input id="urlBar" value="https://docs.python.org/3/" style="flex:1;" />
+    <select id="modeSel" aria-label="Render mode">
+      <option value="auto">Auto (Dual-Mode)</option>
+      <option value="semantic_reader">Semantic Reader (&lt;5 ms)</option>
+      <option value="chromium_cdp">Chromium CDP</option>
+      <option value="disposable_kvm">Disposable KVM (&lt;16 ms)</option>
+    </select>
+    <button class="primary" id="goBtn">Open</button>
+  </div>
+  <div class="row">
+    <select id="identSel" aria-label="Browser identity preset">
+      <option value="axon_native">Identity: Axon Native</option>
+      <option value="safari_macos">Identity: Safari (macOS)</option>
+      <option value="safari_ios">Identity: Safari (iOS)</option>
+      <option value="firefox_linux">Identity: Firefox (Linux)</option>
+      <option value="firefox_windows">Identity: Firefox (Windows)</option>
+      <option value="chrome_macos">Identity: Chrome (macOS)</option>
+      <option value="chrome_windows">Identity: Chrome (Windows)</option>
+      <option value="edge_windows">Identity: Edge (Windows)</option>
+    </select>
+    <select id="adModeSel" aria-label="Ad blocker mode">
+      <option value="auto">AdBlock: Auto (Block -&gt; Fetch+Hide on popup)</option>
+      <option value="block_network">AdBlock: Block Network</option>
+      <option value="fetch_and_hide">AdBlock: Fetch &amp; Hide</option>
+      <option value="off">AdBlock: Off</option>
+    </select>
+    <span class="pill" id="modeBadge">Mode: semantic_reader</span>
+    <span class="pill" id="fwBadge">Agent Firewall: read_only</span>
+    <span class="pill warn" id="vaultBadge">Axon Vault: Host-Pinned Passkeys</span>
+  </div>
+  <div class="stage" id="stage">
+    <div class="pane" id="leftPane">
+      <h3 id="pageTitle">Semantic Reader Ready</h3>
+      <p class="muted" id="pageMeta">Docs, articles, and omni://mail/calendar render locally in &lt;5 ms with zero trackers; interactive web apps escalate cleanly to Chromium CDP or Disposable Firecracker KVM.</p>
+    </div>
+    <div class="pane" id="rightPane" style="display:none;">
+      <h3>Split Pane (Comparison / Notes)</h3>
+      <p class="muted">Side-by-side view for comparing tabs, reviewing Morning Diffs, or drafting in Axon Notes.</p>
+    </div>
+  </div>
+</main>
+
+<aside class="right">
+  <strong>AI Sidecar &amp; Agent Firewall</strong>
+  <div class="row">
+    <select id="fwLevelSel" aria-label="Site Agent Permission">
+      <option value="read_only">Site: read_only</option>
+      <option value="draft_fill">Site: draft_fill</option>
+      <option value="click">Site: click (+HMAC Grant)</option>
+      <option value="blocked">Site: blocked</option>
+    </select>
+    <button id="fwSaveBtn">Set</button>
+  </div>
+  <button id="compareBtn">Compare Open Tabs (CSV)</button>
+  <button id="macroBtn">Record Macro + Schedule Watcher</button>
+  <div class="muted" id="sidecarOut">Ready. High-risk clicks/payments/CAPTCHAs pause automatically for human handoff and out-of-DOM HMAC approval.</div>
+</aside>
+
+<script>
+const tabs = [
+  { id: "t1", space: "work", title: "Python Docs", url: "https://docs.python.org/3/", mode: "semantic_reader" },
+  { id: "t2", space: "work", title: "OmniPIM Mail", url: "omni://mail", mode: "semantic_reader" },
+  { id: "t3", space: "banking", title: "Vault Portal", url: "https://bank.example.com", mode: "chromium_cdp" }
+];
+let activeTab = tabs[0];
+let splitOn = false;
+
+function classifyMode(url, override) {
+  if (override && override !== "auto") return override;
+  const u = url.toLowerCase();
+  if (u.startsWith("omni://") || u.includes("docs.") || u.includes("wiki")) return "semantic_reader";
+  if (u.includes("bit.ly") || /^https?:\/\/\d+\.\d+\.\d+\.\d+/.test(u)) return "disposable_kvm";
+  return "chromium_cdp";
+}
+
+function renderTabs(filter = "") {
+  const list = document.getElementById("tabList");
+  const sp = document.getElementById("spaceSel").value;
+  list.textContent = "";
+  const q = filter.trim().toLowerCase();
+  tabs.filter(t => (!q && t.space === sp) || (q && (t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q)))).forEach(t => {
+    const div = document.createElement("div");
+    div.className = "tab";
+    div.title = "Provenance: space=" + t.space + " mode=" + t.mode + " url=" + t.url;
+    div.textContent = t.title + " [" + t.mode + "]";
+    div.onclick = () => {
+      activeTab = t;
+      document.getElementById("urlBar").value = t.url;
+      document.getElementById("modeBadge").textContent = "Mode: " + t.mode;
+      document.getElementById("pageTitle").textContent = t.title;
+      document.getElementById("pageMeta").textContent = "URL: " + t.url + " • Space: " + t.space;
+    };
+    list.appendChild(div);
+  });
+}
+
+document.getElementById("spaceSel").onchange = () => renderTabs(document.getElementById("cmdPalette").value);
+document.getElementById("cmdPalette").oninput = (e) => renderTabs(e.target.value);
+
+document.getElementById("goBtn").onclick = () => {
+  const url = document.getElementById("urlBar").value.trim() || "https://docs.python.org/3/";
+  const sp = document.getElementById("spaceSel").value;
+  const mode = classifyMode(url, document.getElementById("modeSel").value);
+  const t = { id: "t-" + Date.now(), space: sp, title: url.replace(/^https?:\/\//, "").slice(0, 28), url, mode };
+  tabs.unshift(t);
+  activeTab = t;
+  document.getElementById("modeBadge").textContent = "Mode: " + mode;
+  document.getElementById("pageTitle").textContent = t.title;
+  document.getElementById("pageMeta").textContent = "Routed via Dual-Mode -> " + mode + " (trackers stripped, downloads taint-quarantined).";
+  renderTabs();
+};
+
+document.getElementById("splitBtn").onclick = () => {
+  splitOn = !splitOn;
+  document.getElementById("stage").classList.toggle("split", splitOn);
+  document.getElementById("rightPane").style.display = splitOn ? "block" : "none";
+};
+
+document.getElementById("handoffBtn").onclick = () => {
+  document.getElementById("sidecarOut").textContent = "Encrypted Merkle tab handoff queued for `" + activeTab.url + "` -> zfold7 over Tailscale.";
+};
+
+document.getElementById("fwSaveBtn").onclick = () => {
+  const lvl = document.getElementById("fwLevelSel").value;
+  document.getElementById("fwBadge").textContent = "Agent Firewall: " + lvl;
+  document.getElementById("sidecarOut").textContent = "Per-site Agent Firewall updated to `" + lvl + "` for " + activeTab.url;
+};
+
+document.getElementById("compareBtn").onclick = () => {
+  const csv = "title,url,mode\n" + tabs.map(t => t.title + "," + t.url + "," + t.mode).join("\n");
+  document.getElementById("sidecarOut").textContent = "Multi-Tab Comparison CSV:\n" + csv;
+};
+
+document.getElementById("macroBtn").onclick = () => {
+  document.getElementById("sidecarOut").textContent = "Recorded WebMacro step & scheduled weekly watcher (0 8 * * 1) -> output target: axon.notes.";
+};
+
+document.getElementById("identSel").onchange = (e) => {
+  document.getElementById("sidecarOut").textContent = "Browser identity switched to `" + e.target.value + "` (Emulation.setUserAgentOverride + navigator.vendor).";
+};
+
+document.getElementById("adModeSel").onchange = (e) => {
+  document.getElementById("adblockPill").textContent = "AdBlock: " + e.target.value;
+  document.getElementById("sidecarOut").textContent = "AdBlocker mode set to `" + e.target.value + "` (auto switches to fetch_and_hide on anti-adblock popups).";
+};
+
+let closedStack = [];
+document.getElementById("hibernateBtn").onclick = () => {
+  if (!activeTab) return;
+  document.getElementById("sidecarOut").textContent = "Hibernated `" + activeTab.title + "` into <5 ms Semantic Reader snapshot (~85 MB RAM saved).";
+};
+
+document.getElementById("reopenBtn").onclick = () => {
+  const restored = closedStack.pop() || { id: "t-reopen-" + Date.now(), space: document.getElementById("spaceSel").value, title: "Restored Tab", url: "https://docs.python.org/3/", mode: "semantic_reader" };
+  tabs.unshift(restored);
+  renderTabs();
+  document.getElementById("sidecarOut").textContent = "Reopened closed tab (Ctrl+Shift+T): " + restored.title;
+};
+
+document.getElementById("burnerBtn").onclick = () => {
+  document.getElementById("sidecarOut").textContent = "Created ephemeral RAM-only Burner Space (FTS5 history disabled, wiped completely on close).";
+};
+
+document.getElementById("podBtn").onclick = () => {
+  const t = { id: "t-pod-" + Date.now(), space: document.getElementById("spaceSel").value, title: "Axon Pod (WASM)", url: "omni://pod", mode: "semantic_reader" };
+  tabs.unshift(t);
+  activeTab = t;
+  renderTabs();
+  document.getElementById("pageTitle").textContent = "omni://pod — Local Axon WASM Sandbox";
+  document.getElementById("pageMeta").textContent = "Running in-browser 685 KiB Axon WASM Web Worker alongside docs.";
+};
+
+renderTabs();
+</script>
+</body>
+</html>

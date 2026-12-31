@@ -1,0 +1,53 @@
+// os/coreutils/axon_env.ax — Zero-glibc verified Axon OS `env`.
+// Reads `/proc/self/environ` directly via `SYS_openat` and emits `KEY=VAL\n` lines.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let buf = sys_mmap_anon(65536)
+    if buf <= 0 {
+        return 1
+    }
+    // "/proc/self/environ\0"
+    sys_mem_set_u8(buf, 0, 47)
+    sys_mem_set_u8(buf, 1, 112)
+    sys_mem_set_u8(buf, 2, 114)
+    sys_mem_set_u8(buf, 3, 111)
+    sys_mem_set_u8(buf, 4, 99)
+    sys_mem_set_u8(buf, 5, 47)
+    sys_mem_set_u8(buf, 6, 115)
+    sys_mem_set_u8(buf, 7, 101)
+    sys_mem_set_u8(buf, 8, 108)
+    sys_mem_set_u8(buf, 9, 102)
+    sys_mem_set_u8(buf, 10, 47)
+    sys_mem_set_u8(buf, 11, 101)
+    sys_mem_set_u8(buf, 12, 110)
+    sys_mem_set_u8(buf, 13, 118)
+    sys_mem_set_u8(buf, 14, 105)
+    sys_mem_set_u8(buf, 15, 114)
+    sys_mem_set_u8(buf, 16, 111)
+    sys_mem_set_u8(buf, 17, 110)
+    sys_mem_set_u8(buf, 18, 0)
+
+    let fd = sys_open_cstr(buf, 0, 0)
+    if fd < 0 {
+        sys_munmap(buf, 65536)
+        return 1
+    }
+    let io_buf = buf + 4096
+    let mut n = sys_read_buf(fd, io_buf, 61440)
+    while n > 0 {
+        let mut i = 0
+        while i < n {
+            if sys_mem_get_u8(io_buf, i) == 0 {
+                sys_mem_set_u8(io_buf, i, 10)
+            }
+            i += 1
+        }
+        sys_write_buf(1, io_buf, n)
+        n = sys_read_buf(fd, io_buf, 61440)
+    }
+    sys_close(fd)
+    sys_munmap(buf, 65536)
+    0
+}

@@ -1,0 +1,85 @@
+// os/coreutils/axon_paste.ax — Zero-glibc verified Axon OS `paste` (`paste <f1> <f2>`).
+@[verified]
+@[never_panics]
+fn read_all(fd: i64, dst: i64, cap: i64) -> i64 {
+    let mut tot = 0
+    while tot < cap {
+        let mut w = 65536
+        if cap - tot < w { w = cap - tot }
+        let n = sys_read_buf(fd, dst + tot, w)
+        if n <= 0 { break }
+        tot += n
+    }
+    tot
+}
+
+@[verified]
+@[never_panics]
+fn index_lines(data: i64, len: i64, offs: i64, lens: i64, max_l: i64) -> i64 {
+    let mut n = 0
+    let mut pos = 0
+    let mut st = 0
+    while pos < len {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if n < max_l {
+                sys_mem_set_i64(offs, n, st)
+                sys_mem_set_i64(lens, n, pos - st)
+                n += 1
+            }
+            st = pos + 1
+        }
+        pos += 1
+    }
+    if st < len && n < max_l {
+        sys_mem_set_i64(offs, n, st)
+        sys_mem_set_i64(lens, n, len - st)
+        n += 1
+    }
+    n
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 { return 1 }
+    let fd1 = sys_open_argv_ro(argv, 1)
+    let fd2 = sys_open_argv_ro(argv, 2)
+    if fd1 < 0 || fd2 < 0 {
+        if fd1 >= 0 { sys_close(fd1) }
+        if fd2 >= 0 { sys_close(fd2) }
+        return 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { sys_close(fd1); sys_close(fd2); return 1 }
+    let d1 = arena
+    let d2 = arena + 2097152
+    let o1 = arena + 4194304
+    let l1 = arena + 5242880
+    let o2 = arena + 6291456
+    let l2 = arena + 7340032
+    let s1 = read_all(fd1, d1, 2097152)
+    let s2 = read_all(fd2, d2, 2097152)
+    sys_close(fd1)
+    sys_close(fd2)
+    let n1 = index_lines(d1, s1, o1, l1, 100000)
+    let n2 = index_lines(d2, s2, o2, l2, 100000)
+    let mut mx = n1
+    if n2 > mx { mx = n2 }
+    let mut i = 0
+    while i < mx {
+        if i < n1 {
+            let len1 = sys_mem_get_i64(l1, i)
+            if len1 > 0 { sys_write_buf(1, d1 + sys_mem_get_i64(o1, i), len1) }
+        }
+        sys_write_byte(9)
+        if i < n2 {
+            let len2 = sys_mem_get_i64(l2, i)
+            if len2 > 0 { sys_write_buf(1, d2 + sys_mem_get_i64(o2, i), len2) }
+        }
+        sys_write_byte(10)
+        i += 1
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

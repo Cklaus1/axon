@@ -1,0 +1,18 @@
+// os/coreutils/axon_tee.ax — Zero-glibc verified Axon OS `tee` utility (< 1 KB static ELF64).
+// Duplicates every byte from stdin (fd 0) to BOTH stdout (fd 1) and stderr (fd 2).
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if sys_write_fd(1, b) < 0 {
+            return 1
+        }
+        if sys_write_fd(2, b) < 0 {
+            return 1
+        }
+        b = sys_read_byte()
+    }
+    0
+}

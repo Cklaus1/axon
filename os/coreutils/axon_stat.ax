@@ -1,0 +1,76 @@
+// os/coreutils/axon_stat.ax — Zero-glibc verified Axon OS `stat` via Linux `SYS_statx`.
+// Outputs `size`, `mode` (octal), `uid`, `gid`, and `ino` matching GNU `stat -c`.
+
+@[verified]
+@[never_panics]
+fn write_octal(v: i64) -> i64 {
+    let mut digs: [i64; 8] = [0; 8]
+    let mut n = 0
+    let mut cur = v
+    if cur == 0 {
+        sys_write_byte(48)
+        sys_write_byte(10)
+        return 0
+    }
+    while cur > 0 && n < 8 {
+        digs[n] = cur & 7
+        cur = cur >> 3
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        sys_write_byte(48 + digs[n])
+    }
+    sys_write_byte(10)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-stat <path>\n")
+        return 2
+    }
+    let buf = sys_mmap_anon(8192)
+    if buf <= 0 {
+        return 1
+    }
+    let path_buf = buf
+    let st = buf + 4096
+    let mut k = 0
+    while k < 4095 {
+        let ch = sys_argv_byte(argv, 1, k)
+        if ch <= 0 {
+            break
+        }
+        sys_mem_set_u8(path_buf, k, ch)
+        k += 1
+    }
+    sys_mem_set_u8(path_buf, k, 0)
+
+    if sys_statx_cstr(path_buf, 0, st) != 0 {
+        sys_write_str(2, "axon-stat: statx failed\n")
+        sys_munmap(buf, 8192)
+        return 1
+    }
+    let uid = sys_mem_get_u8(st, 20) + sys_mem_get_u8(st, 21) * 256 + sys_mem_get_u8(st, 22) * 65536 + sys_mem_get_u8(st, 23) * 16777216
+    let gid = sys_mem_get_u8(st, 24) + sys_mem_get_u8(st, 25) * 256 + sys_mem_get_u8(st, 26) * 65536 + sys_mem_get_u8(st, 27) * 16777216
+    let mode = (sys_mem_get_u8(st, 28) + sys_mem_get_u8(st, 29) * 256) & 4095
+    let ino = sys_mem_get_i64(st, 4)
+    let size = sys_mem_get_i64(st, 5)
+
+    sys_write_str(1, "size=")
+    sys_write_i64(size)
+    sys_write_str(1, "mode=")
+    write_octal(mode)
+    sys_write_str(1, "uid=")
+    sys_write_i64(uid)
+    sys_write_str(1, "gid=")
+    sys_write_i64(gid)
+    sys_write_str(1, "ino=")
+    sys_write_i64(ino)
+
+    sys_munmap(buf, 8192)
+    0
+}

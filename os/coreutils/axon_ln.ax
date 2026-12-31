@@ -1,0 +1,22 @@
+// os/coreutils/axon_ln.ax — Zero-glibc verified Axon OS symlink `ln` (SYS_symlinkat).
+// Usage: axon-ln [-s] <target> <link_name>
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut tgt_i = 1
+    let mut lnk_i = 2
+    if argc >= 4 && sys_argv_byte(argv, 1, 0) == 45 && sys_argv_byte(argv, 1, 1) == 115 && sys_argv_byte(argv, 1, 2) == 0 {
+        tgt_i = 2
+        lnk_i = 3
+    }
+    if argc <= lnk_i {
+        sys_write_str(2, "usage: axon-ln [-s] <target> <link>\n")
+        return 2
+    }
+    if sys_symlink_argv(argv, tgt_i, lnk_i) < 0 {
+        sys_write_str(2, "ln: symlink failed\n")
+        return 1
+    }
+    0
+}

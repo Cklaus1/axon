@@ -21,14 +21,20 @@ pub enum SourceUnit {
     TypeScript { name: String, source: String },
     C { name: String, source: String },
     Cpp { name: String, source: String },
+    Go { name: String, source: String },
+    GpuKernel { name: String, source: String },
+    JvmClass { name: String, bytes: Vec<u8> },
+    CilBytecode { name: String, bytes: Vec<u8> },
+    Sql { name: String, source: String },
     Rust { name: String, source: String },
     PolyIr(PolyModule),
+    Axon { name: String, source: String },
 }
 
 impl SourceUnit {
-    /// Load a `SourceUnit` from disk based on file extension (`.py`, `.ts`, `.c`, `.cpp`, `.cc`, `.cxx`, `.rs`, `.json`).
+    /// Load a `SourceUnit` from disk based on file extension
+    /// (`.py`, `.ts`, `.c`, `.cpp`/`.cc`/`.cxx`, `.go`, `.cu`/`.wgsl`, `.class`, `.cil`/`.il`, `.sql`, `.rs`, `.ax`, `.json`).
     pub fn from_file(path: &Path) -> Result<Self> {
-        let source = fs::read_to_string(path)?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -40,13 +46,27 @@ impl SourceUnit {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        if ext == "class" {
+            let bytes = fs::read(path)?;
+            return Ok(SourceUnit::JvmClass { name, bytes });
+        }
+        if matches!(ext.as_str(), "cil" | "il" | "dll") {
+            let bytes = fs::read(path)?;
+            return Ok(SourceUnit::CilBytecode { name, bytes });
+        }
+
+        let source = fs::read_to_string(path)?;
         match ext.as_str() {
             "py" => Ok(SourceUnit::Python { name, source }),
             "ts" | "mts" | "js" => Ok(SourceUnit::TypeScript { name, source }),
             "c" => Ok(SourceUnit::C { name, source }),
             "cpp" | "cc" | "cxx" => Ok(SourceUnit::Cpp { name, source }),
+            "go" => Ok(SourceUnit::Go { name, source }),
+            "cu" | "wgsl" => Ok(SourceUnit::GpuKernel { name, source }),
+            "sql" => Ok(SourceUnit::Sql { name, source }),
             "rs" => Ok(SourceUnit::Rust { name, source }),
             "json" => Ok(SourceUnit::PolyIr(PolyModule::from_json(&source)?)),
+            "ax" => Ok(SourceUnit::Axon { name, source }),
             other => Err(PolyglotError::LinkError(format!(
                 "unsupported source file extension '.{other}' for {}",
                 path.display()
@@ -328,6 +348,49 @@ impl LtoPipeline {
                 }
                 SourceUnit::TypeScript { name, source } => {
                     let m = parse_typescript(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Axon { name, source } => {
+                    let m = crate::frontend_axon::parse_axon_to_poly_module(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Go { name, source } => {
+                    let m = crate::frontend_go::parse_go(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::GpuKernel { name, source } => {
+                    let m = crate::frontend_gpu_kernel::parse_gpu_kernel(name, source)?;
+                    let cpu_m = crate::frontend_gpu_kernel::synthesize_cpu_fallback_module(&m);
+                    for f in &cpu_m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(cpu_m);
+                }
+                SourceUnit::JvmClass { name, bytes } => {
+                    let m = crate::frontend_jvm::parse_jvm_class_bytes(name, bytes)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::CilBytecode { name, bytes } => {
+                    let m = crate::frontend_cil::parse_cil_bytes(name, bytes)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Sql { name, source } => {
+                    let m = crate::frontend_sql::parse_sql_to_poly_module(name, source)?;
                     for f in &m.functions {
                         all_known_fns.insert(f.name.clone());
                     }
@@ -736,6 +799,31 @@ impl LtoPipeline {
                 }
                 SourceUnit::TypeScript { name, source } => {
                     let m = parse_typescript(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Axon { name, source } => {
+                    let m = crate::frontend_axon::parse_axon_to_poly_module(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Go { name, source } => {
+                    let m = crate::frontend_go::parse_go(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::GpuKernel { name, source } => {
+                    let m = crate::frontend_gpu_kernel::parse_gpu_kernel(name, source)?;
+                    let cpu_m = crate::frontend_gpu_kernel::synthesize_cpu_fallback_module(&m);
+                    merged_ir.merge(cpu_m);
+                }
+                SourceUnit::JvmClass { name, bytes } => {
+                    let m = crate::frontend_jvm::parse_jvm_class_bytes(name, bytes)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::CilBytecode { name, bytes } => {
+                    let m = crate::frontend_cil::parse_cil_bytes(name, bytes)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Sql { name, source } => {
+                    let m = crate::frontend_sql::parse_sql_to_poly_module(name, source)?;
                     merged_ir.merge(m);
                 }
                 SourceUnit::PolyIr(m) => {

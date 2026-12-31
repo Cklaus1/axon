@@ -1,0 +1,9 @@
+{
+  "schema": "axon.cerestrat.champion_state/1",
+  "cpu_only": true,
+  "cuda_allocated_bytes": 0,
+  "wrong_acc": 0,
+  "champion_generation": null,
+  "loops": {"A": "dpo_master_sync", "B": "promotion_gate", "C": "leagues", "D": "byod_ax_guard"},
+  "updated_by": "tools/cerestrat/stratevolve_rsi_orchestrator.py"
+}

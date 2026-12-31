@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Axon OS — Mission Control</title>
+<style>
+:root{--bg:#0b0e14;--panel:#141a24;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--danger:#f85149;--ok:#3fb950}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif}
+header{padding:14px 20px;border-bottom:1px solid #30363d;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;padding:20px}
+section{background:var(--panel);border:1px solid #30363d;border-radius:10px;padding:16px}
+h1{font-size:20px;margin:0}h2{font-size:15px;margin-top:0}
+input,select{width:100%;background:#0d1117;color:var(--text);border:1px solid #30363d;border-radius:6px;padding:7px}
+.row{display:flex;gap:8px;align-items:center}.meter{height:10px;background:#0d1117;border-radius:5px;overflow:hidden}.meter>i{display:block;height:100%;background:var(--accent)}
+button{background:var(--accent);color:#04101f;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600}
+button.ok{background:var(--ok);color:#04101f}button.danger{background:var(--danger);color:#fff}
+.card{border:1px solid #30363d;border-radius:8px;padding:10px;margin:8px 0;background:#0d1117}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#21262d;color:var(--ok)}
+</style></head>
+<body>
+<header>
+  <h1>Axon OS — Live Mission Control</h1>
+  <div class="row">
+    <input id="tok" type="password" placeholder="Bearer token (from mc_server.token)" style="width:280px">
+    <button id="btn-connect">Connect</button>
+    <span id="doctor-badge" class="badge">Doctor: --</span>
+    <span id="focus">Focus: CoPilot</span>
+  </div>
+</header>
+<main>
+<section><h2>Semantic Instant Recall (BM25)</h2>
+  <div class="row"><input id="q" placeholder="Search files, benchmarks, history..."><button id="btn-search">Search</button></div>
+  <div id="search-results"></div>
+</section>
+<section><h2>Morning Diff Approval Cards (RSI)</h2><div id="diffs"></div></section>
+<section><h2>Axon Shield &amp; RTR Peer Quarantine</h2>
+  <div id="shield-box" class="card">Connecting...</div>
+  <div class="row"><input id="peer-id" placeholder="Tailscale peer ID"><button id="btn-quarantine" class="danger">Quarantine Peer</button></div>
+</section>
+<section><h2>Agent Rooms &amp; Budget Meters</h2><div id="budgets"></div></section>
+<section><h2>Activity Monitor (Host &amp; RPC)</h2><div id="activity-box" class="card">Connecting...</div></section>
+<section><h2>App Store (Verified Axon Packs)</h2>
+  <div class="row"><input id="app-q" placeholder="Search verified apps/packs..."><button id="btn-app-search">Browse</button></div>
+  <div id="app-results"></div>
+</section>
+<section><h2>System Settings</h2>
+  <div id="settings-box" class="card">Connecting...</div>
+  <div class="row"><label>Power Profile <select id="set-power"><option value="balanced">balanced</option><option value="performance">performance</option><option value="power_saver">power_saver</option></select></label></div>
+  <div class="row"><label>Audio Volume % <input id="set-volume" type="number" min="0" max="100" value="50"></label><label>Display Scale % <input id="set-scale" type="number" min="100" max="300" value="100"></label></div>
+  <div class="row"><label><input id="set-wifi" type="checkbox"> Wi-Fi</label><label><input id="set-hdr" type="checkbox"> HDR</label><button id="btn-settings">Apply Settings</button></div>
+</section>
+<section><h2>World File Explorer</h2>
+  <div class="row"><input id="file-dir" placeholder="Directory (default: world root)"><button id="btn-files">List Files</button></div>
+  <div id="files"></div>
+</section>
+<section><h2>Panic Kill-Switch</h2>
+  <p>Stops all agents and cloud calls immediately.</p>
+  <button id="btn-panic" class="danger">Panic Kill-Switch</button>
+  <div id="panic-status" class="card">Armed</div>
+</section>
+</main>
+<script>
+function authHeaders(){const t=document.getElementById('tok').value.trim();return t?{'Authorization':'Bearer '+t,'Content-Type':'application/json'}:{'Content-Type':'application/json'};}
+function makeCard(text){const d=document.createElement('div');d.className='card';d.textContent=text;return d;}
+async function refresh(){
+  try{
+    const r=await fetch('/api/snapshot',{headers:authHeaders()});
+    if(!r.ok){document.getElementById('shield-box').textContent='Auth required ('+r.status+')';return;}
+    const d=await r.json();
+    renderSettings(d.mission_control.settings);document.getElementById('focus').textContent='Focus: '+String(d.mission_control.focus_mode||'');
+    document.getElementById('doctor-badge').textContent=`Doctor: ${d.doctor.passed_checks}/${d.doctor.total_checks} (${d.doctor.compliance_pct}%) · ${d.doctor.coreutils_installed} .ax`;
+    const bEl=document.getElementById('budgets'); bEl.replaceChildren();
+    const budgets=d.mission_control.budgets||[];
+    if(!budgets.length){bEl.appendChild(makeCard('No active room budgets.'));}
+    else{for(const b of budgets){const c=document.createElement('div');c.className='card';const hdr=document.createElement('b');hdr.textContent=String(b.room);const info=document.createTextNode(` $${Number(b.usd_used).toFixed(2)}/$${Number(b.usd_cap)}`);const m=document.createElement('div');m.className='meter';const bar=document.createElement('i');bar.style.width=`${Math.min(100,b.usd_cap?(b.usd_used/b.usd_cap*100):0)}%`;m.appendChild(bar);c.append(hdr,info,m);bEl.appendChild(c);}}
+    const dEl=document.getElementById('diffs'); dEl.replaceChildren();
+    const diffs=d.pending_diffs||[];
+    if(!diffs.length){dEl.appendChild(makeCard('No pending Morning Diffs.'));}
+    else{for(const item of diffs){const c=document.createElement('div');c.className='card';const t=document.createElement('div');t.textContent=`${item.id} — ${item.title}`;const row=document.createElement('div');row.className='row';row.style.marginTop='8px';const bOk=document.createElement('button');bOk.className='ok';bOk.textContent='Approve';bOk.addEventListener('click',()=>rsiAction('approve',item.id));const bNo=document.createElement('button');bNo.className='danger';bNo.textContent='Dismiss';bNo.addEventListener('click',()=>rsiAction('dismiss',item.id));row.append(bOk,bNo);c.append(t,row);dEl.appendChild(c);}}
+    const qPeers=(d.shield.quarantined_peers||[]).join(', ')||'none';
+    document.getElementById('shield-box').textContent=`SIEM chain valid: ${d.shield.siem_chain_valid} · Events: ${d.shield.siem_events_total} · Quarantined: ${qPeers}`;
+    refreshActivity();
+  }catch(e){}
+}
+async function refreshActivity(){
+  try{
+    const r=await fetch('/api/activity',{headers:authHeaders()});
+    if(!r.ok)return;
+    const d=await r.json();
+    const a=d.activity||d;
+    document.getElementById('activity-box').textContent=`RAM: ${a.mem_used_mb}/${a.mem_total_mb} MiB · Load: ${a.load_1m}/${a.load_5m}/${a.load_15m} · RPC p50/p99: ${a.rpc_p50_us}/${a.rpc_p99_us} us · Rooms: ${a.active_rooms} · Worlds: ${a.active_worlds}`;
+  }catch(e){}
+}
+async function searchAppStore(){
+  const q=encodeURIComponent(document.getElementById('app-q').value);
+  const r=await fetch('/api/app_store?q='+q,{headers:authHeaders()});
+  if(!r.ok)return;
+  const d=await r.json();
+  const el=document.getElementById('app-results'); el.replaceChildren();
+  const apps=d.apps||[];
+  if(!apps.length){el.appendChild(makeCard('No matching apps.'));}
+  else{for(const a of apps){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=`${a.name} (${a.id})`;const br=document.createElement('br');const s=document.createElement('small');s.textContent=`[${a.category}] ${a.description}`;c.append(b,br,s);el.appendChild(c);}}
+}
+async function runSearch(){
+  const q=encodeURIComponent(document.getElementById('q').value);
+  const r=await fetch('/api/search?q='+q,{headers:authHeaders()});
+  if(!r.ok)return;
+  const d=await r.json();
+  const el=document.getElementById('search-results'); el.replaceChildren();
+  const hits=d.hits||[];
+  if(!hits.length){el.appendChild(makeCard('No hits.'));}
+  else{for(const h of hits){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=`${h.path} (score ${h.score})`;const br=document.createElement('br');const s=document.createElement('small');s.textContent=String(h.snippet||'');c.append(b,br,s);el.appendChild(c);}}
+}
+async function rsiAction(act,id){await fetch('/api/rsi/'+act,{method:'POST',headers:authHeaders(),body:JSON.stringify({card_id:id})});refresh();}
+async function quarantinePeer(){const p=document.getElementById('peer-id').value.trim();if(!p)return;await fetch('/api/shield/quarantine',{method:'POST',headers:authHeaders(),body:JSON.stringify({peer_id:p})});refresh();}
+document.getElementById('btn-connect').addEventListener('click',refresh);
+document.getElementById('btn-search').addEventListener('click',runSearch);
+document.getElementById('btn-quarantine').addEventListener('click',quarantinePeer);
+
+function renderSettings(s){const el=document.getElementById('settings-box');if(!s){el.textContent='No settings yet.';return;}el.textContent=`Power Profile: ${s.power_profile} · Audio Volume: ${s.audio_volume_pct}%${s.audio_muted?' (muted)':''} · Display Scale: ${s.display_scale_pct}% · Wi-Fi: ${s.wifi_enabled?'on':'off'} · HDR: ${s.hdr_enabled?'on':'off'}`;const pp=document.getElementById('set-power');if(pp)pp.value=s.power_profile;const v=document.getElementById('set-volume');if(v)v.value=s.audio_volume_pct;const sc=document.getElementById('set-scale');if(sc)sc.value=s.display_scale_pct;const w=document.getElementById('set-wifi');if(w)w.checked=!!s.wifi_enabled;const hd=document.getElementById('set-hdr');if(hd)hd.checked=!!s.hdr_enabled;}
+async function applySettings(){const body={power_profile:document.getElementById('set-power').value,audio_volume_pct:Number(document.getElementById('set-volume').value),audio_muted:false,wifi_enabled:document.getElementById('set-wifi').checked,bluetooth_enabled:false,vpn_mesh_active:false,display_scale_pct:Number(document.getElementById('set-scale').value),hdr_enabled:document.getElementById('set-hdr').checked};try{await fetch('/api/settings',{method:'POST',headers:authHeaders(),body:JSON.stringify(body)});}catch(e){}refresh();}
+async function listFiles(){const el=document.getElementById('files');el.replaceChildren();const dir=document.getElementById('file-dir').value.trim();const r=await fetch('/api/files'+(dir?'?dir='+encodeURIComponent(dir):''),{headers:authHeaders()});if(!r.ok){el.appendChild(makeCard('File listing unavailable ('+r.status+').'));return;}const d=await r.json();const entries=d.entries||d.files||[];if(!entries.length){el.appendChild(makeCard('No files.'));return;}for(const f of entries){const c=document.createElement('div');c.className='card';c.textContent=`${f.name} (${f.is_dir?'dir':'file'}, ${f.size} bytes)`;const prov=f.provenance?`agent=${f.provenance.agent_id} goal=${f.provenance.goal_id} world=${f.provenance.world_id} sha256=${f.sha256||''}`:(f.sha256?`sha256=${f.sha256}`:'no provenance');c.title=prov;c.setAttribute('data-provenance',prov);el.appendChild(c);}}
+async function panicKill(){if(!window.confirm('Panic Kill-Switch: stop all agents?'))return;const el=document.getElementById('panic-status');el.textContent='Kill-Switch triggered...';try{const r=await fetch('/api/panic',{method:'POST',headers:authHeaders(),body:'{}'});el.textContent=r.ok?'Kill-Switch acknowledged.':'Kill-Switch request failed ('+r.status+') — agents may still be running.';}catch(e){el.textContent='Kill-Switch request failed — agents may still be running.';}}
+document.getElementById('btn-settings').addEventListener('click',applySettings);
+document.getElementById('btn-files').addEventListener('click',listFiles);
+document.getElementById('btn-panic').addEventListener('click',panicKill);
+document.getElementById('btn-app-search').addEventListener('click',searchAppStore);
+</script></body></html>

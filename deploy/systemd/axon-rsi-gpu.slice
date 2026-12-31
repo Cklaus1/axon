@@ -1,0 +1,13 @@
+[Unit]
+Description=Axon RSI Background GPU-0 Cgroup Slice (Aggregate CPU/RAM Ceiling; Never Touches GPU-1 Serving)
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+CPUQuota=1200%
+MemoryHigh=40G
+MemoryMax=56G
+IOWeight=50
+TasksMax=512

@@ -104,11 +104,17 @@ ALLOWED_CAPABILITIES: frozenset[str] = frozenset({
     "desktop.surfaces",
     "window.control",
     "window.capture_tile",
+    "window.teleport_crop",
+    "remote.session_switch",
+    "remote.monitor_select",
+    "remote.privacy_curtain",
+    "remote.webrtc_media",
     "audio.route",
     "audio.pipewire",
     "clipboard.sync",
     "terminal.exec",
     "file.beam",
+    "file.chunk_transfer",
     "terminal.session",
     "agent.intent",
     "world.delta",
@@ -826,16 +832,88 @@ class OmniSurfaceNodeEngine:
         elif cap == "clipboard.sync":
             if act == "write":
                 txt = assert_safe_text(str(pl.get("text") or "")[:4096], "clipboard")
-                with self._lock:
-                    prev_clip = self._clipboard_text
-                    self._clipboard_text = txt
-                    self._rev += 1
-                result = {"synced": True, "bytes": len(txt.encode("utf-8")), "preview": txt[:120]}
-                undo_patch = {"capability": "clipboard.sync", "action": "write", "payload": {"text": prev_clip}}
+                mime = str(pl.get("mime_type") or "text/plain;charset=utf-8")
+                explicit_sensitive = bool(pl.get("sensitive", False))
+                try:
+                    from omnisurface_remote_switch import clipboard_prepare_sync  # type: ignore[import-not-found]
+                    clip_plan = clipboard_prepare_sync(txt, mime_type=mime, explicit_sensitive=explicit_sensitive)
+                except Exception:
+                    clip_plan = {"allowed_cross_machine": not explicit_sensitive, "exclude_from_history": explicit_sensitive}
+                if not clip_plan.get("allowed_cross_machine", True):
+                    result = {
+                        "synced": False,
+                        "blocked_cross_machine": True,
+                        "exclude_from_history": True,
+                        "reason": clip_plan.get("reason", "ClipboardSecretExcluded"),
+                    }
+                else:
+                    with self._lock:
+                        prev_clip = self._clipboard_text
+                        self._clipboard_text = txt
+                        self._rev += 1
+                    result = {
+                        "synced": True,
+                        "blocked_cross_machine": False,
+                        "exclude_from_history": False,
+                        "mime_type": mime,
+                        "bytes": len(txt.encode("utf-8")),
+                        "preview": txt[:120],
+                    }
+                    undo_patch = {"capability": "clipboard.sync", "action": "write", "payload": {"text": prev_clip}}
             else:
                 with self._lock:
                     txt = self._clipboard_text
                 result = {"text": txt, "bytes": len(txt.encode("utf-8"))}
+        elif cap == "remote.webrtc_media":
+            from omnisurface_remote_switch import probe_media_plane, route_surface_stream  # type: ignore[import-not-found]
+            mp = probe_media_plane()
+            rt = route_surface_stream(str(pl.get("surface_kind") or "graphical_desktop"), str(pl.get("stream_mode") or "auto_hybrid"))
+            if act == "sdp_offer":
+                from omnisurface_webrtc_sidecar import build_sdp_answer  # type: ignore[import-not-found]
+                ans = build_sdp_answer(str(pl.get("sdp") or ""), codec=str(pl.get("codec") or "H264"))
+                result = {"media_plane": mp, "routing": rt, "sdp_answer": ans}
+            elif act == "benchmark_idr":
+                from omnisurface_webrtc_sidecar import select_safe_vaapi_device  # type: ignore[import-not-found]
+                result = {"media_plane": mp, "routing": rt, "sidecar_probe": select_safe_vaapi_device()}
+            else:
+                result = {"media_plane": mp, "routing": rt}
+        elif cap in ("remote.session_switch", "remote.monitor_select", "remote.privacy_curtain", "window.teleport_crop"):
+            with self._lock:
+                self._rev += 1
+                result = {
+                    "capability": cap,
+                    "action": act,
+                    "payload": dict(pl),
+                    "node_id": self.node_id,
+                    "idr_keyframe": cap == "remote.session_switch",
+                }
+        elif cap == "file.chunk_transfer":
+            from omnisurface_remote_switch import OmniSurfaceRemoteSwitch  # type: ignore[import-not-found]
+            if not hasattr(self, "_chunk_mgr"):
+                self._chunk_mgr = OmniSurfaceRemoteSwitch(transfer_root=self._beam_dir)
+            if act == "init":
+                result = self._chunk_mgr.chunk_init(
+                    self.node_id,
+                    str(pl.get("rel_path") or "upload.bin"),
+                    int(pl.get("total_bytes") or 0),
+                    str(pl.get("expected_sha256") or ""),
+                    int(pl.get("chunk_size") or 65536),
+                )
+            elif act == "put":
+                result = self._chunk_mgr.chunk_put(
+                    str(pl.get("transfer_id") or ""),
+                    int(pl.get("chunk_index") or 0),
+                    str(pl.get("data_b64") or ""),
+                )
+            elif act == "commit":
+                result = self._chunk_mgr.chunk_commit(
+                    str(pl.get("transfer_id") or ""),
+                    dry_run=bool(pl.get("dry_run", False)),
+                )
+            elif act == "rollback":
+                result = self._chunk_mgr.rollback_transfer(str(pl.get("rollback_token") or ""))
+            else:
+                raise NodePolicyError(f"Unknown file.chunk_transfer action {act!r}")
         elif cap == "terminal.exec":
             cmd_id = str(pl.get("cmd_id") or "uptime").strip().lower()
             if cmd_id not in ALLOWED_DIAGNOSTIC_CMDS:

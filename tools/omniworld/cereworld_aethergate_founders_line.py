@@ -1780,54 +1780,57 @@ export function initAethergateFoundersLine(ctx) {{
 
   const interactives = [];
   const limestoneMat = new THREE.MeshStandardMaterial({{ color: 0xbcb3a2, roughness: 0.84, metalness: 0.06 }});
+  // PBR stone albedo/normal maps for the limestone aqueduct (loaded from the media server)
+  {{
+    const _flTexLoader = new THREE.TextureLoader();
+    const _flStoneAlbedo = _flTexLoader.load('/v1/media/files/pbr_stone_albedo_opt.jpg');
+    _flStoneAlbedo.wrapS = _flStoneAlbedo.wrapT = THREE.RepeatWrapping;
+    _flStoneAlbedo.repeat.set(3, 1);
+    _flStoneAlbedo.colorSpace = THREE.SRGBColorSpace;
+    const _flStoneNormal = _flTexLoader.load('/v1/media/files/pbr_stone_normal.jpg');
+    _flStoneNormal.wrapS = _flStoneNormal.wrapT = THREE.RepeatWrapping;
+    _flStoneNormal.repeat.set(3, 1);
+    limestoneMat.map = _flStoneAlbedo;
+    limestoneMat.normalMap = _flStoneNormal;
+    limestoneMat.normalScale = new THREE.Vector2(0.6, 0.6);
+    limestoneMat.needsUpdate = true;
+  }}
   const darkStoneMat = new THREE.MeshStandardMaterial({{ color: 0x5c5852, roughness: 0.88, metalness: 0.1 }});
   const leadLineMat = new THREE.MeshStandardMaterial({{ color: 0x262c34, roughness: 0.45, metalness: 0.72 }});
   const lichenMat = new THREE.MeshStandardMaterial({{ color: 0xd9e0cf, roughness: 0.92, metalness: 0.02 }});
   const woodMat = new THREE.MeshStandardMaterial({{ color: 0x5b3c24, roughness: 0.86 }});
 
-  // 1. Nine-Arch Limestone Aqueduct running West-to-East (x: -18..+18, z: -13.5) with 9 gauge-stones!
+  // 1. Nine-Arch Limestone Aqueduct running West-to-East (x: -18..+18, z: -28.0, clear of the spawn plaza) with 9 gauge-stones!
   const aqueductGroup = new THREE.Group();
   aqueductGroup.name = 'NineArchLimestoneAqueduct';
   const archPillars = [];
   const deck = new THREE.Mesh(new THREE.BoxGeometry(38.0, 0.95, 2.2), limestoneMat);
-  deck.position.set(0, 5.2, -13.5);
+  deck.position.set(0, 5.2, -28.0);
   deck.castShadow = true; deck.receiveShadow = true;
   aqueductGroup.add(deck);
 
   for (let i = 0; i < 9; i++) {{
     const ax = -16.0 + i * 4.0;
-    const gy = groundHeightAt ? groundHeightAt(ax, -13.5) : 0;
+    const gy = groundHeightAt ? groundHeightAt(ax, -28.0) : 0;
     const pier = new THREE.Mesh(new THREE.BoxGeometry(1.15, 5.4, 2.0), limestoneMat);
-    pier.position.set(ax, gy + 2.5, -13.5);
+    pier.position.set(ax, gy + 2.5, -28.0);
     pier.castShadow = true; pier.receiveShadow = true;
     pier.userData.archIndex = i + 1;
     aqueductGroup.add(pier);
     archPillars.push(pier);
 
     const gauge = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.35, 0.25), darkStoneMat);
-    gauge.position.set(ax, gy + 1.8, -12.42);
+    gauge.position.set(ax, gy + 1.8, -26.92);
     aqueductGroup.add(gauge);
     const lead = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.28), leadLineMat);
-    lead.position.set(ax, gy + 1.75, -12.40);
+    lead.position.set(ax, gy + 1.75, -26.90);
     aqueductGroup.add(lead);
     const lichen = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.38, 0.26), lichenMat);
-    lichen.position.set(ax, gy + 2.12, -12.41);
+    lichen.position.set(ax, gy + 2.12, -26.91);
     aqueductGroup.add(lichen);
   }}
-  for (let k = 0; k < 3; k++) {{
-    const peak = new THREE.Mesh(
-      new THREE.ConeGeometry(8.5 + k * 2.0, 22 + k * 4.5, 5),
-      new THREE.MeshStandardMaterial({{ color: k === 1 ? 0x6f7a88 : 0x56606d, roughness: 0.92 }})
-    );
-    peak.position.set(-48 + k * 11, 8, -56 - k * 5);
-    aqueductGroup.add(peak);
-  }}
-  const spire = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.9, 2.6, 19.5, 8),
-    new THREE.MeshStandardMaterial({{ color: 0x3b4252, roughness: 0.65, metalness: 0.32 }})
-  );
-  spire.position.set(0.0, 9.6, -21.0);
-  aqueductGroup.add(spire);
+  // [Wave 3A] Removed 3 primitive ConeGeometry grey pyramids protruding from hills behind castle.
+  // (Flat grey cylinder spire removed — it read as a placeholder slab against the sky.)
   root.add(aqueductGroup);
 
   // 2. Lv.100 Animated Aqueduct Water-Flood Channel
@@ -1835,7 +1838,7 @@ export function initAethergateFoundersLine(ctx) {{
     color: 0x22b8cf, emissive: 0x0b7285, emissiveIntensity: 0.45, roughness: 0.12, metalness: 0.25, transparent: true, opacity: 0.88,
   }});
   const floodStream = new THREE.Mesh(new THREE.BoxGeometry(37.6, 0.42, 1.55), floodMat);
-  floodStream.position.set(0, 5.72, -13.5);
+  floodStream.position.set(0, 5.72, -28.0);
   floodStream.visible = false;
   root.add(floodStream);
 
@@ -1857,7 +1860,7 @@ export function initAethergateFoundersLine(ctx) {{
   siltMound.position.set(-10.5, 0.35, 3.0);
   scarPathBGroup.add(siltMound);
   const ropeWalk = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.14, 1.1), palisadeMat);
-  ropeWalk.position.set(-4.0, 5.15, -13.5);
+  ropeWalk.position.set(-4.0, 5.15, -28.0);
   scarPathBGroup.add(ropeWalk);
   root.add(scarPathBGroup);
 
@@ -1889,8 +1892,12 @@ export function initAethergateFoundersLine(ctx) {{
     const frame = new THREE.Group();
     frame.position.set(ix, iy, iz);
     const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.7 }});
-    const arch = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI), mat);
-    arch.position.y = 1.15;
+    // Flush subtle ground ring instead of a floating macaroni torus
+    const arch = new THREE.Mesh(new THREE.RingGeometry(0.85, 1.05, 24), mat);
+    arch.rotation.x = -Math.PI / 2;
+    arch.position.y = 0.06;
+    arch.material.transparent = true;
+    arch.material.opacity = 0.32;
     arch.userData.baseEmissive = 0.45;
     frame.add(arch);
     frame.userData = {{ kind: 'founders_interior', interiorId: inter.interior_id, label: `Walk Inside: ${{inter.name}}`, mesh: arch }};
@@ -1900,6 +1907,20 @@ export function initAethergateFoundersLine(ctx) {{
 
   // 4b. Five Clickable 3D Fast-Travel Waystone Obelisks + Valley Roads + District Compass HUD Pill
   const roadMat = new THREE.MeshStandardMaterial({{ color: 0x6f685c, roughness: 0.94, metalness: 0.04 }});
+  {{
+    const _roadTexLoader = new THREE.TextureLoader();
+    const _roadAlbedo = _roadTexLoader.load('/v1/media/files/pbr_stone_albedo_opt.jpg');
+    _roadAlbedo.wrapS = _roadAlbedo.wrapT = THREE.RepeatWrapping;
+    _roadAlbedo.repeat.set(2, 8);
+    _roadAlbedo.colorSpace = THREE.SRGBColorSpace;
+    const _roadNormal = _roadTexLoader.load('/v1/media/files/pbr_stone_normal.jpg');
+    _roadNormal.wrapS = _roadNormal.wrapT = THREE.RepeatWrapping;
+    _roadNormal.repeat.set(2, 8);
+    roadMat.map = _roadAlbedo;
+    roadMat.normalMap = _roadNormal;
+    roadMat.normalScale = new THREE.Vector2(0.5, 0.5);
+    roadMat.needsUpdate = true;
+  }}
   for (const ws of FOUNDERS_WAYSTONES) {{
     const wx = ws.pos[0], wz = ws.pos[2];
     const wy = groundHeightAt ? groundHeightAt(wx, wz) : 0;
@@ -1915,13 +1936,24 @@ export function initAethergateFoundersLine(ctx) {{
     root.add(g);
     interactives.push(g);
     // Cobblestone road ribbon linking central valley plaza to each district waystone
+    // (segments only start at r=18m so the central cobblestone spawn plaza stays uncovered)
     const len = Math.hypot(wx, wz);
-    if (len > 10) {{
-      const road = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, len), roadMat);
-      road.position.set(wx * 0.5, (groundHeightAt ? groundHeightAt(wx * 0.5, wz * 0.5) : 0) + 0.03, wz * 0.5);
-      road.rotation.y = Math.atan2(wx, wz);
-      road.receiveShadow = true;
-      root.add(road);
+    if (len > 18) {{
+      const startR = 18.0;
+      const dirX = wx / len, dirZ = wz / len;
+      const totalSeg = len - startR;
+      const nSeg = Math.max(1, Math.ceil(totalSeg / 16));
+      const segLen = totalSeg / nSeg;
+      for (let si = 0; si < nSeg; si++) {{
+        const rMid = startR + segLen * (si + 0.5);
+        const mx = dirX * rMid, mz = dirZ * rMid;
+        const gy = groundHeightAt ? groundHeightAt(mx, mz) : 0;
+        const road = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, segLen), roadMat);
+        road.position.set(mx, gy + 0.06, mz);
+        road.rotation.y = Math.atan2(wx, wz);
+        road.receiveShadow = true;
+        root.add(road);
+      }}
     }}
   }}
   const districtCompass = document.createElement('div');
@@ -1944,22 +1976,59 @@ export function initAethergateFoundersLine(ctx) {{
     return res;
   }}
 
-  // 4c. Act-I Story Boss 3D Meshes + Roadside Encounter Beacons
+  // 4c. Shared GLB mounter (hoisted so Zone 1 bosses, Sable, and patrol guards never hit TDZ)
+  const _zoneGlbCache = new Map();
+  let _zoneMountEpoch = 0;
+  function _mountZoneGlb(glbName, x, y, z, targetHeight, rotY, targetGroup, epoch, fallbackMesh) {{
+    if (!gltfLoader || !glbName) return;
+    const url = '/v1/media/files/' + glbName;
+    const placeClone = (proto) => {{
+      if (epoch !== null && epoch !== undefined && epoch !== _zoneMountEpoch) return;
+      const clone = proto.clone(true);
+      const box = new THREE.Box3().setFromObject(clone);
+      const sz = new THREE.Vector3(); box.getSize(sz);
+      const sc = sz.y > 0.05 ? (targetHeight / sz.y) : 1.0;
+      clone.scale.setScalar(sc);
+      const box2 = new THREE.Box3().setFromObject(clone);
+      clone.position.set(x, y - box2.min.y, z);
+      clone.rotation.y = rotY || 0;
+      clone.userData.isMountedGlb = true;
+      targetGroup.add(clone);
+      if (fallbackMesh) fallbackMesh.visible = false;
+    }};
+    if (_zoneGlbCache.has(url)) {{
+      placeClone(_zoneGlbCache.get(url));
+      return;
+    }}
+    try {{
+      gltfLoader.load(url, (gltf) => {{
+        if (!gltf || !gltf.scene) return;
+        _zoneGlbCache.set(url, gltf.scene);
+        placeClone(gltf.scene);
+      }}, undefined, () => {{}});
+    }} catch (_) {{}}
+  }}
+
+  // Act-I Story Boss 3D Meshes + Roadside Encounter Beacons
   const bossGroup = new THREE.Group();
   bossGroup.name = 'ActIBossMeshes';
-  for (const boss of ACT1_BOSS_ROSTER) {{
+  const _proxyMat = new THREE.MeshBasicMaterial({{ visible: false }});
+  const _proxyGeo = new THREE.CylinderGeometry(0.45, 0.45, 1.8, 8);
+  const _act1BossGlbs = ['boss_sentinel_3d.glb', 'catacomb_bell_boss.glb', 'obsidian_drake_boss.glb'];
+  ACT1_BOSS_ROSTER.forEach((boss, bIdx) => {{
     const [bx, , bz] = boss.pos;
     const by = groundHeightAt ? groundHeightAt(bx, bz) : 0;
     const g = new THREE.Group();
     g.position.set(bx, by, bz);
-    const mat = new THREE.MeshStandardMaterial({{ color: 0x8b2635, emissive: 0x4a1020, emissiveIntensity: 0.6, roughness: 0.4, metalness: 0.7 }});
-    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.55, 1.2, 6, 12), mat);
-    body.position.y = 1.3; body.userData.baseEmissive = 0.6;
+    const body = new THREE.Mesh(_proxyGeo, _proxyMat);
+    body.position.y = 0.9;
     g.add(body);
     g.userData = {{ kind: 'act1_boss', bossId: boss.boss_id, label: `Boss: ${{boss.name}} (Lv.${{boss.level}})`, mesh: body }};
     bossGroup.add(g);
     interactives.push(g);
-  }}
+    const glbFile = _act1BossGlbs[bIdx % _act1BossGlbs.length];
+    _mountZoneGlb(glbFile, 0, 0, 0, bIdx === 2 ? 3.8 : 2.35, 0, g, null, body);
+  }});
   root.add(bossGroup);
 
   const encGroup = new THREE.Group();
@@ -2098,36 +2167,39 @@ export function initAethergateFoundersLine(ctx) {{
   // 6. Feature 3: Walking Companion Sable Ironhand (follows player smoothly + 20 contextual voiced banters!)
   const companionSable = new THREE.Group();
   companionSable.name = 'CompanionSableIronhand';
+  // Invisible click-proxy cylinder; the real sculpted Sable GLB is streamed in locally at (0,0,0) and ground-fitted.
   const sableBody = new THREE.Mesh(
-    new THREE.CapsuleGeometry(0.32, 0.95, 6, 12),
-    new THREE.MeshStandardMaterial({{ color: 0x3e2d24, emissive: 0x24130a, emissiveIntensity: 0.22, roughness: 0.65 }})
+    new THREE.CylinderGeometry(0.45, 0.45, 1.8, 8),
+    new THREE.MeshBasicMaterial({{ visible: false }})
   );
-  sableBody.position.y = 0.95;
-  sableBody.userData.baseEmissive = 0.22;
-  const sableHead = new THREE.Mesh(
-    new THREE.SphereGeometry(0.24, 12, 10),
-    new THREE.MeshStandardMaterial({{ color: 0xd9a882, roughness: 0.55 }})
-  );
-  sableHead.position.y = 1.68;
-  const sableHammer = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.58, 0.24), leadLineMat);
-  sableHammer.position.set(0.44, 1.05, 0.12);
-  companionSable.add(sableBody, sableHead, sableHammer);
+  sableBody.position.y = 0.9;
+  companionSable.add(sableBody);
   companionSable.position.set(-2.4, groundHeightAt ? groundHeightAt(-2.4, 2.0) : 0, 2.0);
   companionSable.userData = {{ kind: 'companion_sable', label: 'Talk to Companion Sable Ironhand', mesh: sableBody }};
   root.add(companionSable);
   interactives.push(companionSable);
+  _mountZoneGlb('sable_npc_3d.glb', 0, 0, 0, 1.75, 0, companionSable, null, sableBody);
   const triggeredBanters = new Set();
 
   // 7. Feature 4: Live Consequence Town Behavior (Patrolling Guards/Crews + Bazaar Price Badge + Overheard Whispers)
   const patrolGroup = new THREE.Group();
   patrolGroup.name = 'FoundersTownConsequencePatrols';
-  const patrolMat = new THREE.MeshStandardMaterial({{ color: 0x4b6584, roughness: 0.6 }});
   const patrolGuards = [];
+  const _patrolGlbs = ['orion_npc_3d.glb', 'detective_vance_npc.glb'];
   for (let g = 0; g < 2; g++) {{
-    const guard = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 5, 10), patrolMat);
-    guard.position.set(-6 + g * 12, 0.9, -9);
-    patrolGroup.add(guard);
-    patrolGuards.push(guard);
+    const gx = -6 + g * 12;
+    const gy0 = groundHeightAt ? groundHeightAt(gx, -9) : 0;
+    const guardGroup = new THREE.Group();
+    guardGroup.position.set(gx, gy0, -9);
+    const guardProxy = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.45, 0.45, 1.8, 8),
+      new THREE.MeshBasicMaterial({{ visible: false }})
+    );
+    guardProxy.position.y = 0.9;
+    guardGroup.add(guardProxy);
+    patrolGroup.add(guardGroup);
+    patrolGuards.push(guardGroup);
+    _mountZoneGlb(_patrolGlbs[g % _patrolGlbs.length], 0, 0, 0, 1.78, 0, guardGroup, null, guardProxy);
   }}
   root.add(patrolGroup);
 
@@ -2342,7 +2414,6 @@ export function initAethergateFoundersLine(ctx) {{
     if (archPillars[3]) archPillars[3].scale.y = sp === 'path_b_turn_ninth_notch' ? 0.25 : 1.0;
     floodStream.visible = !!prog.lv100_flood_active;
     activeConsequence = TOWN_CONSEQUENCES[sp] || TOWN_CONSEQUENCES.undecided;
-    patrolMat.color.setHex(activeConsequence.patrol_color || 0x4b6584);
     conseqBadge.textContent = activeConsequence.banner;
   }}
 
@@ -2754,36 +2825,7 @@ export function initAethergateFoundersLine(ctx) {{
     }}
   }}
 
-  const _zoneGlbCache = new Map();
-  let _zoneMountEpoch = 0;
-  function _mountZoneGlb(glbName, x, y, z, targetHeight, rotY, targetGroup, epoch, fallbackMesh) {{
-    if (!gltfLoader || !glbName) return;
-    const url = '/v1/media/files/' + glbName;
-    const placeClone = (proto) => {{
-      if (epoch !== _zoneMountEpoch) return;
-      const clone = proto.clone(true);
-      const box = new THREE.Box3().setFromObject(clone);
-      const sz = new THREE.Vector3(); box.getSize(sz);
-      const sc = sz.y > 0.05 ? (targetHeight / sz.y) : 1.0;
-      clone.scale.setScalar(sc);
-      const box2 = new THREE.Box3().setFromObject(clone);
-      clone.position.set(x, y - box2.min.y, z);
-      clone.rotation.y = rotY || 0;
-      targetGroup.add(clone);
-      if (fallbackMesh) fallbackMesh.visible = false;
-    }};
-    if (_zoneGlbCache.has(url)) {{
-      placeClone(_zoneGlbCache.get(url));
-      return;
-    }}
-    try {{
-      gltfLoader.load(url, (gltf) => {{
-        if (!gltf || !gltf.scene) return;
-        _zoneGlbCache.set(url, gltf.scene);
-        placeClone(gltf.scene);
-      }}, undefined, () => {{}});
-    }} catch (_) {{}}
-  }}
+  // (_zoneGlbCache, _zoneMountEpoch, _mountZoneGlb hoisted above Section 4c)
 
   function _clearStreamedInteractives() {{
     for (const obj of streamedInteractives) {{
@@ -3068,8 +3110,8 @@ export function initAethergateFoundersLine(ctx) {{
       companionSable.position.x += (tx - companionSable.position.x) * step;
       companionSable.position.z += (tz - companionSable.position.z) * step;
       const gy = groundHeightAt ? groundHeightAt(companionSable.position.x, companionSable.position.z) : 0;
-      companionSable.position.y = gy + Math.abs(Math.sin(tSec * 4.5)) * 0.04;
-      companionSable.lookAt(playerState.x, gy + 1.2, playerState.z);
+      companionSable.position.y = gy + Math.abs(Math.sin(tSec * 4.5)) * 0.03;
+      companionSable.lookAt(playerState.x, companionSable.position.y, playerState.z);
       // Proximity contextual banter triggers
       for (const b of SABLE_BANTER) {{
         if (triggeredBanters.has(b.trigger_id) || !Array.isArray(b.pos_hint)) continue;
@@ -3092,7 +3134,10 @@ export function initAethergateFoundersLine(ctx) {{
       const px = wps[i0][0] + (wps[i1][0] - wps[i0][0]) * f;
       const pz = wps[i0][1] + (wps[i1][1] - wps[i0][1]) * f;
       const gy = groundHeightAt ? groundHeightAt(px, pz) : 0;
-      patrolGuards[i].position.set(px, gy + 0.9, pz);
+      const dx = wps[i1][0] - wps[i0][0];
+      const dz = wps[i1][1] - wps[i0][1];
+      patrolGuards[i].position.set(px, gy, pz);
+      if (dx * dx + dz * dz > 0.001) patrolGuards[i].rotation.y = Math.atan2(dx, dz);
     }}
   }}
 

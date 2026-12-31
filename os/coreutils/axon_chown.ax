@@ -1,0 +1,41 @@
+// os/coreutils/axon_chown.ax — Zero-glibc verified Axon OS `chown` (`chown <uid>[:<gid>] <path>`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-chown <uid>[:<gid>] <path>\n")
+        return 1
+    }
+    let mut uid = 0
+    let mut gid = -1
+    let mut off = 0
+    let mut seen_uid = 0
+    while off < 24 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch <= 0 || ch == 58 { break }
+        if ch < 48 || ch > 57 { return 1 }
+        uid = uid * 10 + (ch - 48)
+        seen_uid = 1
+        off += 1
+    }
+    if seen_uid == 0 { uid = -1 }
+    if sys_argv_byte(argv, 1, off) == 58 {
+        off += 1
+        let mut g = 0
+        let mut seen_g = 0
+        while off < 48 {
+            let ch = sys_argv_byte(argv, 1, off)
+            if ch <= 0 { break }
+            if ch < 48 || ch > 57 { return 1 }
+            g = g * 10 + (ch - 48)
+            seen_g = 1
+            off += 1
+        }
+        if seen_g == 1 { gid = g }
+    }
+    if sys_chown_argv(argv, 2, uid, gid) < 0 {
+        sys_write_str(2, "axon-chown: failed\n")
+        return 1
+    }
+    0
+}

@@ -6,10 +6,10 @@ ticket on GPU 0 (NEVER touches GPU 1 `cere-t4.service` / `:18307`).
 
 Evaluates:
   Part 1 — Zero-Tool Repo-Knowledge Recall (8 Axon repo questions, greedy temp=0):
-           Base `Qwen3.8-Flash-Next` vs. hot-loaded `axon-repo-lora`.
+           Base `cereworld-35b` vs. hot-loaded `axon-repo-lora`.
   Part 2 — Live 3-Arm Agentic Navigation & Verification Benchmark (4 real Axon tasks):
-           Arm A: Base `Qwen3.8-Flash-Next` (Unanchored)
-           Arm B: Base `Qwen3.8-Flash-Next` + MiCode `[AUTO-ANCHOR SYMBOL MAP]`
+           Arm A: Base `cereworld-35b` (Unanchored)
+           Arm B: Base `cereworld-35b` + MiCode `[AUTO-ANCHOR SYMBOL MAP]`
            Arm C: Hot-loaded `axon-repo-lora` + MiCode `[AUTO-ANCHOR SYMBOL MAP]`
 
 Writes empirical report to:
@@ -59,7 +59,7 @@ BASE_URL = "http://127.0.0.1:18309"
 CHAT_URL = f"{BASE_URL}/v1/chat/completions"
 LOAD_URL = f"{BASE_URL}/v1/load_lora_adapter"
 UNLOAD_URL = f"{BASE_URL}/v1/unload_lora_adapter"
-BASE_MODEL = "Qwen3.8-Flash-Next"
+BASE_MODEL = "cereworld-35b"
 LORA_NAME = "axon-repo-lora"
 
 # Part 1: Zero-tool Repo-Knowledge & Architecture Recall (exact file + symbol + invariant checks)

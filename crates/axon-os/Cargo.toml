@@ -20,6 +20,34 @@ path = "src/bin/axonctl.rs"
 name = "axon-install"
 path = "src/bin/axon_install.rs"
 
+[[bin]]
+name = "axon-sh"
+path = "src/bin/axon_sh.rs"
+
+[[bin]]
+name = "axon-launcher"
+path = "src/bin/axon_launcher.rs"
+
+[[bin]]
+name = "axon-hud"
+path = "src/bin/axon_hud.rs"
+
+[[bin]]
+name = "axon-browser"
+path = "src/bin/axon_browser.rs"
+
+[[bin]]
+name = "axon-app"
+path = "src/bin/axon_app.rs"
+
+[[bin]]
+name = "axon-shield"
+path = "src/bin/axon_shield.rs"
+
+[[bin]]
+name = "axon-mc"
+path = "src/bin/axon_mc.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"

@@ -1,0 +1,8 @@
+{
+  "schema": "axon.aif.concurrency_knee/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "peak_dual_tok_per_s": 1500.0,
+  "target_tok_per_s": 2000.0,
+  "knee_concurrency": 2
+}

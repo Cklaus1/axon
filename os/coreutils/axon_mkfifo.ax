@@ -1,0 +1,20 @@
+// os/coreutils/axon_mkfifo.ax — Zero-glibc verified Axon OS `mkfifo`.
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-mkfifo <path...>\n")
+        return 1
+    }
+    // S_IFIFO (0x1000 = 4096) | 0o666 (438) = 4534
+    let mut rc = 0
+    let mut i = 1
+    while i < argc {
+        if sys_mknod_argv(argv, i, 4534, 0) < 0 {
+            sys_write_str(2, "axon-mkfifo: failed\n")
+            rc = 1
+        }
+        i += 1
+    }
+    rc
+}

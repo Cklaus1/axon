@@ -1,0 +1,6 @@
+// os/coreutils/axon_true.ax — Zero-glibc verified Axon OS `true` (< 512 B static ELF64).
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    0
+}

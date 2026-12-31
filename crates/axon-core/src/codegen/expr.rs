@@ -13586,7 +13586,7 @@ mod checked_arith_ir_tests {
         ir
     }
 
-    const IDX_LOOP_SRC: &str = "fn sum(a: &[i64]) -> i64 {\n    let mut s = 0\n    let mut i = 0\n    while i < len(a) {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}\nfn small(x: i64) -> i64 { x + 1 }\nfn main() -> i64 {\n    let v = arr_repeat(3, 8)\n    small(sum(&v))\n}\n";
+    const IDX_LOOP_SRC: &str = "fn sum(a: &[i64]) -> i64 {\n    let mut s = 0\n    let mut i = 0\n    while i < len(a) {\n        s = s + a[i]\n        i = i + 2\n    }\n    s\n}\nfn small(x: i64) -> i64 { x + 1 }\nfn main() -> i64 {\n    let v = arr_repeat(3, 8)\n    small(sum(&v))\n}\n";
 
     /// #301/#302: every bounds check is ONE unsigned compare whose trap edge
     /// carries `branch_weights 1:100000`; the panic fn is `cold noreturn`;

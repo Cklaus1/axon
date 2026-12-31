@@ -267,7 +267,7 @@ def _fit_ridge(X: np.ndarray, y: np.ndarray, lam: float = 4.0) -> tuple[np.ndarr
 
 
 def _predict_hybrid(feats: dict[str, float], domain: str, w: np.ndarray, b: float, mean: np.ndarray, std: np.ndarray) -> float:
-    xs = (_vec(feats) - mean) / std
+    xs = (_vec(feats) - mean) / np.maximum(std, 1e-6)
     base = float(xs @ w + b)
     return float(np.clip(base - _defect_penalty(feats, domain), 0.5, 9.8))
 

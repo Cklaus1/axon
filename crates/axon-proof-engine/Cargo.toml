@@ -1,0 +1,24 @@
+[package]
+name = "axon-proof-engine"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Phases 2-4 Axon Proof Frontier Engine: T1-T14 native tactics, O1 falsifier, O2 SOS/SDP, O3 SAT/LRAT, O4 CAS/LLL, bi-level search, sound @metal extraction, and axon-proof CLI (AXON-PROOF-AI-0.2)"
+
+[lib]
+name = "axon_proof_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "axon-proof"
+path = "src/main.rs"
+
+[dependencies]
+axon-proof-kernel = { path = "../axon-proof-kernel" }
+axon-proof-db = { path = "../axon-proof-db" }
+axon-metal = { path = "../axon-metal" }
+axon-polyglot = { path = "../axon-polyglot" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"

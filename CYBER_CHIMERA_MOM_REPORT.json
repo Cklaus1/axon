@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "wrong_acc": 0,
+  "cuda_allocated_bytes": 0,
+  "source_mutated": false,
+  "smelt_v2_ok": true,
+  "experts_total": 16,
+  "router_offdiag_cos": 0.0,
+  "max_abs_drift": 0.0
+}

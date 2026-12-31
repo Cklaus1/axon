@@ -690,6 +690,7 @@ export function initAaaGameplaySystems(ctx){
     unlockedSkills: [],
     reputation: { syndicate: 0, wardens: 10, artisans: 5 },
     questFlags: {},
+    wayfindingPulse: 0,
     activeModal: null,
     // #1 Combat: Lock-On, 3-Hit Combo, Timed Parry, 4 Status Effects
     combat: {
@@ -1076,10 +1077,11 @@ export function initAaaGameplaySystems(ctx){
   parryFlash.userData.isUtilitySurface = true;
   aaa3dGroup.add(parryFlash);
 
-  // #3 3D Diegetic Wayfinding Motes (16 flowing biome-colored motes — single InstancedMesh, 1 draw call)
-  const wayGeo = new THREE.OctahedronGeometry(0.075, 0);
-  const wayMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4, transparent: true, opacity: 0.88 });
+  // #3 3D Diegetic Wayfinding Motes (on-demand [G] Guiding Wind pulse — hidden by default so player never emits a constant waist stream!)
+  const wayGeo = new THREE.OctahedronGeometry(0.06, 0);
+  const wayMat = new THREE.MeshStandardMaterial({ color: theme.wayColor, emissive: theme.wayColor, emissiveIntensity: 0.85, roughness: 0.25, metalness: 0.35, transparent: true, opacity: 0.0 });
   const wayMotesMesh = new THREE.InstancedMesh(wayGeo, wayMat, 16);
+  wayMotesMesh.visible = false;
   wayMotesMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   wayMotesMesh.userData.isUtilitySurface = true;
   aaa3dGroup.add(wayMotesMesh);
@@ -1145,6 +1147,8 @@ export function initAaaGameplaySystems(ctx){
   qbDiamond.position.y = 2.15;
   questBeacon.add(qbRing, qbBeam, qbDiamond);
   questBeacon.visible = false;
+  qbBeam.visible = false;
+  qbDiamond.visible = false;
   questBeacon.userData.isUtilitySurface = true;
   questBeacon.userData.diamond = qbDiamond;
   questBeacon.userData.ring = qbRing;
@@ -2453,6 +2457,7 @@ export function initAaaGameplaySystems(ctx){
     else if (e.code === kb.saveMenu) { toggleModal('saves'); }
     else if (e.code === kb.dialogue) { openDialogue('lead_contact'); }
     else if (e.code === 'KeyQ') { useHealingPotion(); }
+    else if (e.code === 'KeyG') { state.wayfindingPulse = 4.0; }
     else if (e.code === 'KeyC') { toggleCrouch(); }
     else if (e.code === 'ShiftLeft') { triggerDodgeRoll(); }
     else if (e.code === 'Space') { state.traversal.spaceHeld = true; }
@@ -2674,25 +2679,40 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
     if (s.dialogue.subtitle.timer === 0) inn._renderSubtitle();
   }
 
-  // #3 3D Diegetic Wayfinding Motes flowing from player -> active quest target
-  const q = s.quests.list.find(x => x.id === s.quests.activeId) || s.quests.list[0];
-  const st = q && q.stages[Math.min(q.stage, q.stages.length - 1)];
-  const tx = st ? Number(st.x || 0) : s.boss.x;
-  const tz = st ? Number(st.z || -12) : s.boss.z;
-  const gh = inn.ctx.groundHeightAt || (() => 0);
-  for (let i = 0; i < inn.wayMotes.length; i++) {
-    const frac = 0.16 + 0.84 * (((i / 16) + (elapsed * 0.22)) % 1.0);
-    const mx = px + (tx - px) * frac;
-    const mz = pz + (tz - pz) * frac;
-    const my = gh(mx, mz) + 0.85 + Math.sin(frac * Math.PI) * 1.15 + Math.sin(elapsed * 3.0 + i) * 0.12;
-    const d = inn.wayMotes.dummy;
-    d.position.set(mx, my, mz);
-    d.rotation.y = elapsed * 2.0 + i;
-    d.scale.setScalar(1.0);
-    d.updateMatrix();
-    inn.wayMotes.mesh.setMatrixAt(i, d.matrix);
+  // #3 3D Diegetic Wayfinding Motes — on-demand [G] ground-skimming Guiding Wind pulse (hidden when idle!)
+  if (s.wayfindingPulse > 0) {
+    s.wayfindingPulse = Math.max(0, s.wayfindingPulse - safeDt);
   }
-  inn.wayMotes.mesh.instanceMatrix.needsUpdate = true;
+  if (!s.wayfindingPulse || s.wayfindingPulse <= 0) {
+    inn.wayMotes.mesh.visible = false;
+  } else {
+    inn.wayMotes.mesh.visible = true;
+    if (inn.wayMotes.mesh.material) {
+      inn.wayMotes.mesh.material.opacity = 0.72 * Math.min(1.0, s.wayfindingPulse / 0.8);
+    }
+    const q = s.quests.list.find(x => x.id === s.quests.activeId) || s.quests.list[0];
+    const st = q && q.stages[Math.min(q.stage, q.stages.length - 1)];
+    const tx = st ? Number(st.x || 0) : s.boss.x;
+    const tz = st ? Number(st.z || -12) : s.boss.z;
+    const gh = inn.ctx.groundHeightAt || (() => 0);
+    const dxW = tx - px, dzW = tz - pz;
+    const distW = Math.max(0.01, Math.hypot(dxW, dzW));
+    const perpX = -dzW / distW, perpZ = dxW / distW;
+    for (let i = 0; i < inn.wayMotes.length; i++) {
+      const frac = 0.24 + 0.72 * (((i / 16) + (elapsed * 0.28)) % 1.0);
+      const sway = Math.sin(elapsed * 2.4 + i * 0.9) * 0.55;
+      const mx = px + dxW * frac + perpX * sway;
+      const mz = pz + dzW * frac + perpZ * sway;
+      const my = gh(mx, mz) + 0.28 + Math.sin(frac * Math.PI) * 0.35 + Math.sin(elapsed * 2.6 + i) * 0.08;
+      const d = inn.wayMotes.dummy;
+      d.position.set(mx, my, mz);
+      d.rotation.y = elapsed * 2.0 + i;
+      d.scale.setScalar(0.85);
+      d.updateMatrix();
+      inn.wayMotes.mesh.setMatrixAt(i, d.matrix);
+    }
+    inn.wayMotes.mesh.instanceMatrix.needsUpdate = true;
+  }
 
   // #4 Multi-Phase Boss Attack, Counter-Strike & Player Survival Tick
   const pl = s.player;
@@ -2877,6 +2897,64 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
 """
 
 
+def get_active_worldbuilder_gameplay_deployments() -> dict[str, Any]:
+    """Fail-open: return whether `worldbuilder_boss_intent_mpc` is active in ArchUpgradeBench."""
+    slot_name = "worldbuilder_boss_intent_mpc"
+    summary: dict[str, Any] = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    return {
+        "slot": slot_name,
+        "active": slot_name in summary,
+        "meta": summary.get(slot_name, {}),
+        "fail_open": True,
+    }
+
+
+def predict_boss_player_intent_and_pacing(
+    recent_actions: list[str],
+    boss_hp_frac: float = 0.5,
+    *,
+    alpha: float = 0.4,
+) -> dict[str, Any]:
+    """Strictly causal O(1)-state EWMA player-intent & boss/rival MPC pacing (`worldbuilder_boss_intent_mpc`)."""
+    aggro = 0.5
+    dodge = 0.25
+    trace: list[float] = []
+    for act in recent_actions:
+        tok = str(act or "").strip().lower()
+        a_obs = 1.0 if tok in ("attack", "combo", "burst", "heavy") else 0.0
+        d_obs = 1.0 if tok in ("dodge", "parry", "roll", "block") else 0.0
+        aggro = alpha * a_obs + (1.0 - alpha) * aggro
+        dodge = alpha * d_obs + (1.0 - alpha) * dodge
+        trace.append(round(aggro, 5))
+    hp = max(0.0, min(1.0, float(boss_hp_frac)))
+    feint_prob = round(max(0.05, min(0.85, 0.20 + 0.50 * dodge + 0.15 * (1.0 - hp))), 4)
+    rival_scale = round(max(0.85, min(1.18, 0.96 + 0.18 * aggro)), 4)
+    dep = get_active_worldbuilder_gameplay_deployments()
+    return {
+        "aggro_ewma": round(aggro, 4),
+        "dodge_ewma": round(dodge, 4),
+        "causal_aggro_trace": trace,
+        "boss_feint_prob": feint_prob,
+        "rival_rubberband_scale": rival_scale,
+        "slot_active": bool(dep["active"]),
+    }
+
+
 def render_aaa_gameplay_systems_js() -> str:
     """Return the ES module source for `/v1/media/vendor/cereworld_aaa_gameplay_systems.js`."""
     return AAA_GAMEPLAY_SYSTEMS_JS
@@ -2932,12 +3010,25 @@ def run_self_test() -> dict[str, Any]:
             except (AaaGameplaySafetyError, StudyLibraryPolicyError):
                 pass
 
-    all_ok = bool(node_ok and saves_ok and ghosts_ok and party_ok and photos_ok and refusals_ok)
+    # 6. WorldBuilder ArchEvolve causal intent & deployment check
+    dep = get_active_worldbuilder_gameplay_deployments()
+    p1 = predict_boss_player_intent_and_pacing(["attack", "attack", "parry", "dodge", "attack"], boss_hp_frac=0.35)
+    p2 = predict_boss_player_intent_and_pacing(["attack", "attack", "parry", "dodge", "dodge"], boss_hp_frac=0.35)
+    worldbuilder_ok = bool(
+        dep["fail_open"] is True
+        and isinstance(dep["active"], bool)
+        and p1["causal_aggro_trace"][:4] == p2["causal_aggro_trace"][:4]
+        and 0.05 <= p1["boss_feint_prob"] <= 0.85
+        and 0.85 <= p1["rival_rubberband_scale"] <= 1.18
+    )
+
+    all_ok = bool(node_ok and saves_ok and ghosts_ok and party_ok and photos_ok and refusals_ok and worldbuilder_ok)
     return {
         "schema": SCHEMA,
         "self_test_pass": all_ok,
         "WrongAcc": 0 if all_ok else 1,
         "js_bytes": len(js),
+        "arch_deployments": dep,
         "checks": {
             "es_module_node_check_ok": node_ok,
             "node_stderr": cp.stderr.strip(),
@@ -2946,6 +3037,7 @@ def run_self_test() -> dict[str, Any]:
             "party_boss_phase2_ok": party_ok,
             "photos_jpeg_gallery_ok": photos_ok,
             "gpu1_baseline_traversal_refused": refusals_ok,
+            "worldbuilder_boss_intent_causal_ok": worldbuilder_ok,
         },
     }
 

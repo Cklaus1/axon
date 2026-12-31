@@ -1,0 +1,157 @@
+// os/coreutils/axon_find.ax — Zero-glibc verified Axon OS `find` (`find [root]`).
+// Iterative recursive walk using `SYS_openat(O_DIRECTORY)` + `SYS_getdents64` + `mmap` work-stack.
+
+@[verified]
+@[never_panics]
+fn cstr_len(p: i64) -> i64 {
+    let mut n = 0
+    while n < 4095 {
+        if sys_mem_get_u8(p, n) == 0 {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+@[verified]
+@[never_panics]
+fn is_dot_or_dotdot(p: i64) -> i64 {
+    let b0 = sys_mem_get_u8(p, 0)
+    if b0 != 46 {
+        return 0
+    }
+    let b1 = sys_mem_get_u8(p, 1)
+    if b1 == 0 {
+        return 1
+    }
+    if b1 == 46 && sys_mem_get_u8(p, 2) == 0 {
+        return 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        return 1
+    }
+    let dent_buf = arena
+    let cur_path = arena + 65536
+    let child_path = arena + 69632
+    let stack_ptrs = arena + 73728
+    let str_pool = arena + 524288
+    let max_stack = 50000
+    let max_pool = 7800000
+
+    let mut pool_used = 0
+    let mut sp = 0
+
+    // Seed root path onto stack.
+    let root_dst = str_pool + pool_used
+    let mut rlen = 0
+    if argc < 2 {
+        sys_mem_set_u8(root_dst, 0, 46)
+        sys_mem_set_u8(root_dst, 1, 0)
+        rlen = 1
+    } else {
+        while rlen < 4094 {
+            let ch = sys_argv_byte(argv, 1, rlen)
+            if ch <= 0 {
+                break
+            }
+            sys_mem_set_u8(root_dst, rlen, ch)
+            rlen += 1
+        }
+        // Strip trailing '/' if root length > 1
+        while rlen > 1 && sys_mem_get_u8(root_dst, rlen - 1) == 47 {
+            rlen -= 1
+        }
+        sys_mem_set_u8(root_dst, rlen, 0)
+    }
+    pool_used += rlen + 1
+    sys_mem_set_i64(stack_ptrs, sp, root_dst)
+    sp += 1
+
+    while sp > 0 {
+        sp -= 1
+        let dir_p = sys_mem_get_i64(stack_ptrs, sp)
+        let dlen = cstr_len(dir_p)
+        sys_write_buf(1, dir_p, dlen)
+        sys_write_byte(10)
+
+        // Copy dir_p to cur_path and open O_DIRECTORY (65536).
+        let mut ci = 0
+        while ci <= dlen {
+            sys_mem_set_u8(cur_path, ci, sys_mem_get_u8(dir_p, ci))
+            ci += 1
+        }
+        let fd = sys_open_cstr(cur_path, 65536, 0)
+        if fd < 0 {
+            continue
+        }
+        let mut nread = sys_getdents64(fd, dent_buf, 65536)
+        while nread > 0 {
+            let mut off = 0
+            while off < nread {
+                let lo = sys_mem_get_u8(dent_buf, off + 16)
+                let hi = sys_mem_get_u8(dent_buf, off + 17)
+                let reclen = lo + hi * 256
+                if reclen <= 0 {
+                    break
+                }
+                let dtype = sys_mem_get_u8(dent_buf, off + 18)
+                let name_p = dent_buf + off + 19
+                if is_dot_or_dotdot(name_p) == 0 {
+                    // Build child_path = dir_p + "/" + name
+                    let mut out_len = 0
+                    let mut k = 0
+                    while k < dlen && out_len < 4090 {
+                        sys_mem_set_u8(child_path, out_len, sys_mem_get_u8(dir_p, k))
+                        out_len += 1
+                        k += 1
+                    }
+                    if out_len > 0 && sys_mem_get_u8(child_path, out_len - 1) != 47 {
+                        sys_mem_set_u8(child_path, out_len, 47)
+                        out_len += 1
+                    }
+                    let mut nk = 0
+                    while out_len < 4094 {
+                        let ch = sys_mem_get_u8(name_p, nk)
+                        if ch == 0 {
+                            break
+                        }
+                        sys_mem_set_u8(child_path, out_len, ch)
+                        out_len += 1
+                        nk += 1
+                    }
+                    sys_mem_set_u8(child_path, out_len, 0)
+
+                    if dtype == 4 && sp < max_stack && pool_used + out_len + 1 < max_pool {
+                        let dst = str_pool + pool_used
+                        let mut ck = 0
+                        while ck <= out_len {
+                            sys_mem_set_u8(dst, ck, sys_mem_get_u8(child_path, ck))
+                            ck += 1
+                        }
+                        pool_used += out_len + 1
+                        sys_mem_set_i64(stack_ptrs, sp, dst)
+                        sp += 1
+                    } else {
+                        sys_write_buf(1, child_path, out_len)
+                        sys_write_byte(10)
+                    }
+                }
+                off += reclen
+            }
+            nread = sys_getdents64(fd, dent_buf, 65536)
+        }
+        sys_close(fd)
+    }
+
+    sys_munmap(arena, arena_sz)
+    0
+}

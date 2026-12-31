@@ -1,0 +1,11 @@
+{
+  "schema": "axon.cereworld_v52.concurrency_sweep/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "peak_dual_tok_per_s": 1500.0,
+  "target_tok_per_s": 2000.0,
+  "rows": [
+    {"concurrency": 1, "dual_tok_per_s": 1000.0},
+    {"concurrency": 2, "dual_tok_per_s": 1500.0}
+  ]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "axon-strat-ir"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "StratIR-CPU: Universal AVX-512 native search & quantized INT16 Incremental-NNUE engine"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

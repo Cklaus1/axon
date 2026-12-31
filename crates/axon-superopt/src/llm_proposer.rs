@@ -9,7 +9,7 @@ use thiserror::Error;
 
 pub const DEFAULT_LOOPGATE_TEE_URL: &str = "http://127.0.0.1:18308/v1/chat/completions";
 pub const DEFAULT_FUSEN_ROUTER_URL: &str = "http://127.0.0.1:18496/v1/chat/completions";
-pub const DEFAULT_MODEL: &str = "Qwen3.8-Flash-Next";
+pub const DEFAULT_MODEL: &str = "cereworld-35b";
 
 #[derive(Debug, Error)]
 pub enum LlmProposerError {
@@ -66,7 +66,7 @@ pub struct FailureFeedback {
 }
 
 /// Optional live HTTP client for proposing algorithmic/SIMD rewrites via `axon-loopgate-tee`
-/// (18308 -> `Qwen3.8-Flash-Next`) or `axon-fusen-router` (18496).
+/// (18308 -> `cereworld-35b`) or `axon-fusen-router` (18496).
 ///
 /// Sends `X-Cere-Loop-Gear: 2` on attempt 1 and escalates to `X-Cere-Loop-Gear: 3` on retry
 /// when equivalence verification fails, passing the minimal counterexample in the prompt.

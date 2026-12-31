@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Preview — Spacebar Quick-Look</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); padding:16px; }
+  .box { max-width:860px; margin:0 auto; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+  pre { background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; max-height:60vh; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border:1px solid var(--border); padding:6px 8px; text-align:left; }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<div class="box" title="Provenance: axon.preview v0.1.0 | Read-Only Sandboxed Quick-Look (fs.read + ui.wayland)">
+  <div class="row">
+    <strong>Axon Preview (Spacebar Quick-Look)</strong>
+    <input id="filePicker" type="file" accept=".md,.txt,.json,.csv,.ax,.png,.jpg,.jpeg,.webp">
+    <span class="muted" id="meta">Read-only preview • Markdown, JSON, CSV, Images, and .ax source</span>
+  </div>
+  <div id="stage"><pre>// Drop or select any local Markdown, JSON, CSV, image, or .ax file for instant zero-bloat preview.</pre></div>
+</div>
+<script>
+document.getElementById("filePicker").onchange = async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const stage = document.getElementById("stage");
+  stage.textContent = "";
+  document.getElementById("meta").textContent = file.name + " • " + file.size + " bytes • read-only";
+  if (file.type.startsWith("image/")) {
+    const img = document.createElement("img");
+    img.style.maxWidth = "100%";
+    img.src = URL.createObjectURL(file);
+    stage.appendChild(img);
+    return;
+  }
+  const text = await file.text();
+  if (file.name.endsWith(".csv")) {
+    const tbl = document.createElement("table");
+    text.trim().split(/\r?\n/).slice(0, 100).forEach((line, idx) => {
+      const tr = document.createElement("tr");
+      line.split(",").forEach(cell => {
+        const el = document.createElement(idx === 0 ? "th" : "td");
+        el.textContent = cell.trim();
+        tr.appendChild(el);
+      });
+      tbl.appendChild(tr);
+    });
+    stage.appendChild(tbl);
+    return;
+  }
+  const pre = document.createElement("pre");
+  if (file.name.endsWith(".json")) {
+    try { pre.textContent = JSON.stringify(JSON.parse(text), null, 2); }
+    catch { pre.textContent = text; }
+  } else {
+    pre.textContent = text;
+  }
+  stage.appendChild(pre);
+};
+</script>
+</body>
+</html>

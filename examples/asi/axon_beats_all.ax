@@ -1,0 +1,38 @@
+// examples/asi/axon_beats_all.ax
+// End-to-end showcase of Axon vs. C / Rust / Rattle / Python:
+// - Zero-byte ghost struct invariants (Wave R3B + A1)
+// - Named requires/ensures + old() prophecy (Wave R3B + A4)
+// - Instant first-call VerifiedSandbox metal-jit tiering on @[verified] @[total] (Wave A2)
+// - Fast native 4-way unrolled tensor_dot_f64 + AF_UNIX os_axond_rpc (Wave A5)
+
+type Point2 = {
+    x: i64,
+    y: i64,
+    ghost non_neg: _.x >= 0 && _.y >= 0,
+}
+
+@[verified]
+@[total]
+@[never_panics]
+fn fast_mix(n: i64) -> i64
+    requires bounded { n >= 0 }
+    ensures monotone { result >= old(n) }
+{
+    let acc = n
+    for i in 0..n {
+        acc = acc + (i * 3 + 1)
+    }
+    acc
+}
+
+fn main() {
+    let p = Point2 { x: 10, y: 20 }
+    let mixed = fast_mix(100)
+    let dot = tensor_dot_f64([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0])
+    let hud_probe = os_axond_rpc("/run/axon-os/not-started.sock", "desktop.hud", "{{}}")
+    println("point_sum=" + to_str(p.x + p.y))
+    println("fast_mix_100=" + to_str(mixed))
+    println("tensor_dot=" + to_str(dot))
+    println("os_rpc_fail_closed=" + hud_probe)
+    println("AXON_BEATS_ALL_OK")
+}

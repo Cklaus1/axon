@@ -314,9 +314,11 @@ def evaluate_live_memory_stores(
     }
 
     ep_ms_vals = [float(r.get("episodic_fix_ms") or 0.0) for r in receipts if int(r.get("episodic_fix_hits") or 0) > 0]
+    ep_recent = ep_ms_vals[-100:]
     episodic_usage = {
         "n_with_hits": len(ep_ms_vals),
         "avg_ms": round(sum(ep_ms_vals) / len(ep_ms_vals), 3) if ep_ms_vals else 0.0,
+        "recent_100_avg_ms": round(sum(ep_recent) / len(ep_recent), 3) if ep_recent else 0.0,
     }
 
     # Metric 2: Repeat-Failure Rate (Episodic Learning)
@@ -1000,46 +1002,89 @@ class DualPoolContrastiveRerankMemory(MemoryAlgorithm):
         self._items: list[dict[str, Any]] = []
         self._word_vecs: list[list[float]] = []
         self._char_vecs: list[list[float]] = []
+        self._stem_sets: list[set[str]] = []
+        self._stem_postings: dict[str, list[int]] = {}
+        self._stem_idf: dict[str, float] = {}
         self._all_ids: list[str] = []
 
     def index(self, items: list[dict[str, Any]]) -> None:
         self._items = list(items)
         self._all_ids = [str(it["id"]) for it in items]
+        self._word_vecs = []
+        self._char_vecs = []
+        self._stem_sets = []
+        self._stem_postings = defaultdict(list)
         self._engram.index(items)
         import episodic_memory_retriever as emr
-        for it in items:
+        n_docs = max(1, len(items))
+        for i, it in enumerate(items):
             title = str(it.get("title", ""))
             text = str(it.get("text", it.get("summary", "")))
             tags = " ".join(str(t) for t in it.get("tags", []))
             full = f"{title} {text} {tags}"
             # Word-vector embedding via PRH
             self._word_vecs.append(emr.embed_text_prh(full, dim=self._DIM))
-            # Char-ngram salience: embed just the ngrams
-            ngrams = _char_ngrams(full, 4)
-            self._char_vecs.append(emr.embed_text_prh(" ".join(ngrams[:30]), dim=self._DIM))
+            # Bounded char-4gram salience covering title + body without blowing index_ms
+            ngrams = _char_ngrams(full, 4)[:64]
+            self._char_vecs.append(emr.embed_text_prh(" ".join(ngrams), dim=self._DIM))
+            # 4-char & 5-char stem-prefix postings for morphological/paraphrase recall
+            stems: set[str] = set()
+            for t in _tokenize_text(full):
+                if t not in _STOPWORDS and len(t) >= 4:
+                    stems.add(_stem_prefix(t, 4))
+                    if len(t) >= 5:
+                        stems.add(_stem_prefix(t, 5))
+            self._stem_sets.append(stems)
+            for st in stems:
+                self._stem_postings[st].append(i)
+        self._stem_idf = {
+            st: math.log((n_docs + 1.0) / (len(post) + 1.0)) + 1.0
+            for st, post in self._stem_postings.items()
+        }
 
     def query(self, text: str, k: int = 3) -> list[str]:
-        # Stage 1: Fast Engram recall (top-12 by internal index)
-        recall_indices = self._engram._recall_top_n(text, 12)
-        if not recall_indices:
+        # Stage 1: Union of Engram recall + IDF-weighted stem-prefix postings
+        cand_idx: set[int] = set(int(s) for s in self._engram._recall_top_n(text, 24))
+        q_toks = [t for t in _tokenize_text(text) if t not in _STOPWORDS and len(t) >= 4]
+        q_stems: set[str] = set()
+        for t in q_toks:
+            q_stems.add(_stem_prefix(t, 4))
+            if len(t) >= 5:
+                q_stems.add(_stem_prefix(t, 5))
+        stem_scores: dict[int, float] = defaultdict(float)
+        for st in q_stems:
+            idf = self._stem_idf.get(st, 0.0)
+            if idf <= 0.0:
+                continue
+            for idx in self._stem_postings.get(st, ()):
+                stem_scores[idx] += idf
+        for idx, _ in sorted(stem_scores.items(), key=lambda x: x[1], reverse=True)[:24]:
+            cand_idx.add(idx)
+        if not cand_idx:
             return []
 
-        # Stage 2: Dual-pool reranking using internal indices
+        # Stage 2: Dual-pool + IDF-stem contrastive reranking
         import episodic_memory_retriever as emr
         q_full = emr.embed_text_prh(text, dim=self._DIM)
-        q_ngrams = " ".join(_char_ngrams(text, 4)[:30])
-        q_char = emr.embed_text_prh(q_ngrams, dim=self._DIM)
+        q_char = emr.embed_text_prh(" ".join(_char_ngrams(text, 4)[:64]), dim=self._DIM)
+        q_idf_total = sum(self._stem_idf.get(st, 1.0) for st in q_stems) if q_stems else 1.0
 
         scored: list[tuple[float, int]] = []
-        for idx_str in recall_indices:
-            idx = int(idx_str)
+        for idx in sorted(cand_idx):
             if idx < 0 or idx >= len(self._items):
                 continue
             word_sim = emr.cosine_sim(q_full, self._word_vecs[idx])
             char_sim = emr.cosine_sim(q_char, self._char_vecs[idx])
-            # Max-pool salience: take the max of word and char similarity
-            combined = max(word_sim, char_sim)
-            if combined >= 0.35:
+            base = max(word_sim, char_sim)
+            matched_toks = sum(
+                1 for t in q_toks
+                if _stem_prefix(t, 4) in self._stem_sets[idx]
+                or (len(t) >= 5 and _stem_prefix(t, 5) in self._stem_sets[idx])
+            )
+            idf_recall = stem_scores.get(idx, 0.0) / max(1e-6, q_idf_total) if q_stems else 0.0
+            combined = max(base, 0.60 * idf_recall + 0.40 * base)
+            # Strict calibration gate: require >=2 matched distinct tokens with IDF recall + dense alignment OR strong dense similarity
+            if (matched_toks >= 2 and idf_recall >= 0.45 and base >= 0.20 and combined >= 0.40) or base >= 0.45:
                 scored.append((combined, idx))
 
         scored.sort(key=lambda x: x[0], reverse=True)

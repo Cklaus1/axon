@@ -475,7 +475,7 @@ class Test89RepoToolSpendTracker(unittest.TestCase):
                         "session_id": "s-omp-1",
                         "ts": "2026-12-02T14:10:00Z",
                         "route": "model-substitute",
-                        "upstream_model": "Qwen3.8-Flash-Next",
+                        "upstream_model": "cereworld-35b",
                         "input": {"harness": "omp", "cwd": "/home/cklaus/projects/axon"},
                         "output": {"usage": {"input_tokens": 10_000, "output_tokens": 1_000}},
                     }

@@ -1,0 +1,121 @@
+// os/coreutils/axon_join.ax — Zero-glibc verified Axon OS `join` (`join <f1> <f2>` on sorted field 1).
+@[verified]
+@[never_panics]
+fn read_all(fd: i64, dst: i64, cap: i64) -> i64 {
+    let mut tot = 0
+    while tot < cap {
+        let mut w = 65536
+        if cap - tot < w { w = cap - tot }
+        let n = sys_read_buf(fd, dst + tot, w)
+        if n <= 0 { break }
+        tot += n
+    }
+    tot
+}
+
+@[verified]
+@[never_panics]
+fn index_lines(data: i64, len: i64, offs: i64, lens: i64, max_l: i64) -> i64 {
+    let mut n = 0
+    let mut pos = 0
+    let mut st = 0
+    while pos < len {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if n < max_l {
+                sys_mem_set_i64(offs, n, st)
+                sys_mem_set_i64(lens, n, pos - st)
+                n += 1
+            }
+            st = pos + 1
+        }
+        pos += 1
+    }
+    if st < len && n < max_l {
+        sys_mem_set_i64(offs, n, st)
+        sys_mem_set_i64(lens, n, len - st)
+        n += 1
+    }
+    n
+}
+
+@[verified]
+@[never_panics]
+fn key_len(data: i64, off: i64, len: i64) -> i64 {
+    let mut k = 0
+    while k < len {
+        let ch = sys_mem_get_u8(data, off + k)
+        if ch == 32 || ch == 9 { break }
+        k += 1
+    }
+    k
+}
+
+@[verified]
+@[never_panics]
+fn cmp_keys(d1: i64, o1: i64, l1: i64, d2: i64, o2: i64, l2: i64) -> i64 {
+    let mut lim = l1
+    if l2 < lim { lim = l2 }
+    let mut k = 0
+    while k < lim {
+        let a = sys_mem_get_u8(d1, o1 + k)
+        let b = sys_mem_get_u8(d2, o2 + k)
+        if a != b { return a - b }
+        k += 1
+    }
+    l1 - l2
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 { return 1 }
+    let fd1 = sys_open_argv_ro(argv, 1)
+    let fd2 = sys_open_argv_ro(argv, 2)
+    if fd1 < 0 || fd2 < 0 {
+        if fd1 >= 0 { sys_close(fd1) }
+        if fd2 >= 0 { sys_close(fd2) }
+        return 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { sys_close(fd1); sys_close(fd2); return 1 }
+    let d1 = arena
+    let d2 = arena + 2097152
+    let o1 = arena + 4194304
+    let l1 = arena + 5242880
+    let o2 = arena + 6291456
+    let l2 = arena + 7340032
+    let s1 = read_all(fd1, d1, 2097152)
+    let s2 = read_all(fd2, d2, 2097152)
+    sys_close(fd1)
+    sys_close(fd2)
+    let n1 = index_lines(d1, s1, o1, l1, 100000)
+    let n2 = index_lines(d2, s2, o2, l2, 100000)
+
+    let mut i = 0
+    let mut j = 0
+    while i < n1 && j < n2 {
+        let p1 = sys_mem_get_i64(o1, i)
+        let len1 = sys_mem_get_i64(l1, i)
+        let k1 = key_len(d1, p1, len1)
+        let p2 = sys_mem_get_i64(o2, j)
+        let len2 = sys_mem_get_i64(l2, j)
+        let k2 = key_len(d2, p2, len2)
+        let c = cmp_keys(d1, p1, k1, d2, p2, k2)
+        if c < 0 {
+            i += 1
+        } else if c > 0 {
+            j += 1
+        } else {
+            if len1 > 0 { sys_write_buf(1, d1 + p1, len1) }
+            if len2 > k2 {
+                sys_write_buf(1, d2 + p2 + k2, len2 - k2)
+            }
+            sys_write_byte(10)
+            i += 1
+            j += 1
+        }
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

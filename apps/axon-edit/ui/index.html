@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Edit — Code &amp; Morning Diff Reviewer</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --bad:#f87171; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; justify-content:space-between; align-items:center; padding:12px 16px; background:var(--card); border-bottom:1px solid var(--border); gap:8px; flex-wrap:wrap; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input, button, textarea { font:inherit; color:var(--fg); background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:7px 10px; }
+  button { cursor:pointer; }
+  button.approve { background:var(--ok); color:#042014; font-weight:700; border:none; }
+  button.dismiss { background:#3b1822; color:var(--bad); border-color:#692839; }
+  .panes { display:grid; grid-template-columns:1fr 1fr; gap:12px; padding:12px; flex:1; min-height:0; }
+  .pane { display:flex; flex-direction:column; gap:6px; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:10px; }
+  textarea { flex:1; resize:none; line-height:1.45; }
+  .muted { color:var(--muted); font-size:12px; padding:0 12px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <strong>Axon Edit</strong>
+    <span title="Provenance: axon.edit v0.1.0 | 3-Way Morning Diff & Merkle Conflict Viewer">Morning Diff Reviewer</span>
+  </div>
+  <div class="row">
+    <input id="mcUrl" placeholder="http://127.0.0.1:18777" style="width:200px">
+    <input id="mcToken" type="password" placeholder="Bearer Token" style="width:140px">
+    <input id="cardId" placeholder="diff_id (e.g. diff-001)" style="width:150px">
+    <button id="loadBtn">Load Pending Diffs</button>
+    <button class="approve" id="approveBtn">Approve &amp; CAS Promote</button>
+    <button class="dismiss" id="dismissBtn">Dismiss</button>
+  </div>
+</header>
+<div class="panes">
+  <div class="pane">
+    <div>Base (Active Slot A)</div>
+    <textarea id="leftPane">fn sum(xs: &[i64]) -> i64 {
+    let mut acc = 0;
+    for x in xs { acc = acc + x; }
+    acc
+}</textarea>
+  </div>
+  <div class="pane">
+    <div>Candidate (Verified Shadow World / .conflict.&lt;peer&gt;)</div>
+    <textarea id="rightPane">// ABBA Verified +22% | WrongAcc == 0 | Disjoint Adjudicator OS-I5 PASS
+fn sum(xs: &[i64]) -> i64 {
+    xs.iter().fold(0, |a, x| a + x)
+}</textarea>
+  </div>
+</div>
+<div class="muted" id="status">Zero-coupling editor &amp; Morning Diff viewer ready. Connects strictly via public /api/snapshot, /api/rsi/approve, and /api/rsi/dismiss.</div>
+<script>
+async function callMc(path, method = "GET", payload = null) {
+  const base = document.getElementById("mcUrl").value.trim().replace(/\/$/, "");
+  const tok = document.getElementById("mcToken").value.trim();
+  if (!base || !tok) {
+    document.getElementById("status").textContent = "Enter Mission Control URL and Bearer token to connect live.";
+    return null;
+  }
+  const opts = { method, headers: { "Authorization": "Bearer " + tok } };
+  if (payload) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(payload); }
+  const res = await fetch(base + path, opts);
+  return { ok: res.ok, json: await res.json().catch(() => ({})) };
+}
+
+document.getElementById("loadBtn").onclick = async () => {
+  const r = await callMc("/api/snapshot");
+  if (!r) return;
+  const diffs = (r.json && r.json.pending_diffs) || [];
+  if (diffs.length > 0) {
+    document.getElementById("cardId").value = diffs[0].diff_id || "";
+    document.getElementById("rightPane").value = JSON.stringify(diffs[0], null, 2);
+    document.getElementById("status").textContent = "Loaded " + diffs.length + " pending Morning Diff card(s).";
+  } else {
+    document.getElementById("status").textContent = "No pending Morning Diff cards right now.";
+  }
+};
+
+document.getElementById("approveBtn").onclick = async () => {
+  const id = document.getElementById("cardId").value.trim();
+  if (!id) return;
+  const r = await callMc("/api/rsi/approve", "POST", { card_id: id });
+  if (r) document.getElementById("status").textContent = r.ok ? "Approved & atomically promoted " + id : "Approve failed.";
+};
+
+document.getElementById("dismissBtn").onclick = async () => {
+  const id = document.getElementById("cardId").value.trim();
+  if (!id) return;
+  const r = await callMc("/api/rsi/dismiss", "POST", { card_id: id });
+  if (r) document.getElementById("status").textContent = r.ok ? "Dismissed " + id : "Dismiss failed.";
+};
+</script>
+</body>
+</html>

@@ -993,6 +993,11 @@ def get_specialists_status() -> dict[str, Any]:
             "omniparser_weights_present": (OMNIPARSER_DIR / "icon_detect" / "model.pt").is_file(),
             "uitars_7b_present": UITARS_DIR.is_dir(),
         },
+        "specialist_arch_deployments": (
+            __import__("arch_deployment_loader").get_specialist_slots_status()
+            if (Path(__file__).resolve().parent / "arch_deployment_loader.py").is_file()
+            else {}
+        ),
         "lane2_audio_music_taste": {
             "endpoint": "/v1/audio/taste",
             "clap_present": CLAP_DIR.is_dir(),

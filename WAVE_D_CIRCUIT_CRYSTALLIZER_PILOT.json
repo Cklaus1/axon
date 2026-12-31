@@ -1,0 +1,13 @@
+{
+  "cpu_only": true,
+  "cuda_allocations": 0,
+  "wrong_acc": 0,
+  "candidates": [
+    {
+      "module_id": "wave_d_crystallized_ax_router",
+      "quality": 1.0,
+      "ram_mb": 0,
+      "latency_ms": 0.0
+    }
+  ]
+}

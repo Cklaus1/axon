@@ -1,0 +1,12 @@
+{
+  "schema": "axon.cogevolve.repair_playbooks/1",
+  "playbooks": [
+    {"id": "pb_shape_mismatch", "signature": "shape/tensor mismatch"},
+    {"id": "pb_syntax_indent", "signature": "syntax/indent"},
+    {"id": "pb_import_env", "signature": "import/env_missing"},
+    {"id": "pb_arity_type", "signature": "arity/type"},
+    {"id": "pb_timeout_stall", "signature": "timeout/stall"},
+    {"id": "pb_undefined_sym", "signature": "undefined_sym"}
+  ],
+  "wrong_acc": 0
+}

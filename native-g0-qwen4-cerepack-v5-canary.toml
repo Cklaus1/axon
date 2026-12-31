@@ -1,0 +1,173 @@
+# QwenChainCoupled (tasks/qwen-chain-coupled-spec.md, O541, build/qwen-chain-coupled): the opt-in -v102 on the
+# GPU0 lane. It is -v95 (native-g0-rows16-v95.toml, QwenChainDefault phase 2: the dev -v58 composition of
+# configs/runtime/prod-t4.toml at 16 decode rows with drafter "mtp+lookup+chain" (Chains, O123), sampled_chains "on"
+# (CERE_WORK_SAMPLED_CHAINS, bit 9) and sampled_chains_below_temperature 1.0) with coupled_accept "on"
+# (CERE_WORK_COUPLED_ACCEPT, bit 10, QwenCoupledAccept -v101): a sampled ticket's verify rows commit plain decoding's
+# seeded draws, so its seeded reply does not depend on the drafts its rounds verify (chains or not) nor on the load.
+# Profile native-g0-qwen38-flash-next-v102 on the deployment qwen38-flash-next-native-rows16-v102 (the -v58 one under
+# its own id), max_backend_inflight 16, per_scope_inflight 16, queue_depth 16 and a KV pool of one context. Nothing
+# else differs from -v95. Lane fields are GPU0's (bind 127.0.0.1:18309, device_uuid and scheduler.devices GPU0,
+# ledger.state_dir /var/lib/cere/native-g0) and the scopes are native_backend's native-a (keyless, production's DRR
+# weight 4) and native-b. scripts/native/lock_native.py pins its library with this config.
+schema_version = "2"
+planning_only = false
+
+[server]
+bind = "127.0.0.1:18309"
+
+[[deployments]]
+mode = "native"
+kind = "native_cuda"
+profile_id = "native-g0-qwen4-35b-a3b-cerepack-v5-canary"
+served_model_name = "Qwen4-35B-A3B"
+deployment = "configs/deployments/qwen4-35b-a3b-native-cerepack-v5-canary"
+shared_backend_tenancy = "exclusive"
+# The executor's prefix cache (tasks/m210-spec.md D2) namespaces each scope's sessions by its cache_salt, so nothing
+# is shared across scopes.
+allow_cross_scope_prefix_cache = false
+prefix_cache_isolation = "cache_salt"
+# M2.14 D3: POST /v1/messages and /v1/messages/count_tokens (restart class; RUNBOOK "Production T4" window 1).
+api_compat_anthropic = true
+
+# library_sha256 equals the deployment lock's backend_build_sha256; scripts/native/lock_native.py updates both.
+[deployments.native]
+library = "/opt/cere/libcere_executor.so"
+library_sha256 = "0184252b20f3c75607475ecbd1dfd949f203b838a57520b258d9948f2da16e7d"
+artifact_dir = "/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v5-staged"
+expected_manifest_sha256 = "56c895321c29bbd545774a741074b05e03ea7e2078bfb6fff863e60b047af56a"
+device_uuid = "GPU-ed413a2a-2b6a-bfeb-b541-78e1769769c3"
+max_context_tokens = 262144
+# One KV pool shared by the 16 rows (Q2 (a)): each session reserves min(context, ceil64(prompt + max_tokens)) pages at
+# create; a request that does not fit waits in cered's queue. R16 grows the plan by 3,413.3 MiB over R4 at 48 prefix
+# slots (cere_ktest_plan_layout_slots: 15,013.6 vs 11,600.3 MiB device at prod's 524,288 pool), 13,056 B per pool
+# token, so the pool goes to the context, the smallest pool a 262,144-token session fits (plan 11,749.6 MiB). 0 or
+# absent would derive rows x context = 4,194,304.
+kv_pool_tokens = 1048576
+# The prefix cache's device state pool (tasks/m210-spec.md D6, OQ3 (b)): 48 x 59,031,808 B; 0 = cache off. PT0b
+# (bench/reports/prefix-slots-20261024T2303Z) recommends 48, at the 10,240 MiB free floor on GPU0; window 5 keeps 48
+# when GPU1's free at peak measures >= 10,240 MiB, else it installs the parent commit (40, ~450 MiB less).
+prefix_state_slots = 48
+# tasks/m210-spec.md D15''''' stage 2a + O112: a drafting PREFILL also captures its end state (two slots); end states
+# take free slots or other end states only, so they never evict another session's draft state.
+prefix_end_state = true
+# tasks/m210-spec.md D17: alternative edges, one per conversation over its own pages beside another's edge over the
+# same tokens; LRU evicts them like any leaf. Needs prefix_state_slots > 0 and a library exporting
+# cere_model_set_prefix_alt_edges.
+prefix_alt_edges = true
+sidecar = ["python3", "/src/scripts/native/tokenizer_sidecar.py", "--artifact", "/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v2-48expert-aa3bb9bbd8fdea35"]
+# tasks/m29-spec.md D11: the MTP draft (4 tokens per round) on DEVICE with the artifact's draft token map.
+speculative_draft_tokens = 4
+# tasks/m29-spec.md M29S2-02 (ledger M1): the drafts' ~6.3 GiB raise the executor limit above the 80 GiB default.
+# Projection (D10'): executor ~85,200 MiB -> 86,016 MiB; the integrator replaces it with the R3-measured peak + 512 MiB.
+# The GPU0 free floor (10,240 MiB) is unchanged.
+executor_memory_limit_bytes = 90194313216
+# MixedPD (tasks/mixed-pd-spec.md, -v47): a prefill call pauses at a layer boundary after about 200 ms while decode
+# rows are ready (cere_executor_set_prefill_slice, set before the model is created). Bit-identical.
+prefill_slice_ms = 200
+# The M2.10 host tier's pinned arena (tasks/sessions-spec.md SE-07 (b)): 8 GiB, reserved at ALLOCATE (mlocked: the
+# unit's --ulimit memlock) and counted in the host floor; spilled prefix edges keep their MTP rows. With
+# prefix_state_slots > 0 it is passed only with [state] host_spill_enabled (config.rs desc_snapshot_host_bytes).
+snapshot_host_bytes = 8589934592
+# O47 persistent host PLE segment in /dev/shm (skips reading 19.1 GiB host PLE on restart)
+host_share_dir = "/dev/shm/cere-host-q4"
+keep_host_share = true
+# Recorded evidence only: the image that provides CUDA user space and the tokenizer libraries.
+image_digest = "sha256:6af86bea9baebe6c15fe91cb23cc7d33c362943d11c01daaf65a12b8218a8c69"
+# QwenChainDefault phase 2 (O534): sampled_chains below this temperature only; a sampled ticket at T >= 1.0 (Claude
+# Code's and every request without a temperature: the artifact's default 1.0) keeps -v58's bits, where -v93's chains
+# measured -3.35 % pooled coding (T1). Absent, sampled chains run at every temperature (-v93).
+sampled_chains_below_temperature = 1.0
+
+# The profile's kernel and drafter selections (crates/cere-runtime/src/levers.rs): decode_step, verify_attention and
+# draft_policy are bit-identical to the registry default; k2_gemm small_m changes numerics (plain twin: -v14), so
+# spec == plain holds against native-g0-k2s.toml; drafter mtp+lookup+chain is lossless (the target verifies every
+# draft): a chain holds up to min(15, verify rows - 1, 3 undo snapshots x sessions) drafts, 15 on the 16-row plan.
+
+[deployments.native.lora]
+max_adapters = 4
+max_rank = 64
+adapter_root = "/root/cere/lora"
+
+[model_management]
+load_on_demand = false
+single_flight_loads = true
+unload_idle = false
+idle_unload_seconds = 0
+min_resident_seconds = 0
+max_loaded_models_per_device = 1
+max_concurrent_loads = 1
+eviction_policy = "manual_only"
+drain_timeout_ms = 30000
+preload_recipe_ids = []
+
+[scheduler]
+mode = "replica"
+devices = ["gpu0"]
+
+[state]
+# Evicted prefix edges spill to the 8 GiB host arena (snapshot_host_bytes) instead of being dropped (SE-07 (b)).
+host_spill_enabled = true
+nvme_spill_enabled = true
+allow_cross_device_resume = false
+
+[telemetry]
+level = "metadata"
+raw_content = false
+
+[safety]
+fail_on_unknown_capability = true
+allow_tool_execution = false
+allow_power_changes = false
+allow_cloud_fallback = false
+
+# Prompt plus max_tokens must fit the 262,144-token context (tasks/ctx262-spec.md CX-07). The output cap is 32,768
+# and the deadline for requests without one is 900 s (ApiFit AF-10; trainloop's max_tokens_cap follows,
+# tasks/api-fit-spec.md).
+[api]
+max_request_body_bytes = 8388608
+max_messages = 4096
+default_max_output_tokens = 1024
+max_output_tokens = 32768
+default_deadline_ms = 900000
+max_deadline_ms = 1800000
+stream_buffer_events = 256
+stall_timeout_ms = 30000
+shutdown_drain_ms = 30000
+
+# Sixteen executor rows (the profile's decode_batch_max, owner Q1 (b)); one scope may fill the card (Q8), 16 more wait
+# (Q1). A request with n choices costs n.
+[admission]
+max_backend_inflight = 16
+per_scope_inflight = 16
+queue_depth = 16
+# trainloop sends X-Cere-Priority (route key admission_priority): main sessions high, subagents and tool-less helpers
+# low. A low waiter queued longer than aging_ms is served as high, its starvation bound (tasks/priority-spec.md).
+aging_ms = 30000
+
+[auth]
+# The operator routes, incl. POST /v1/cere/workers/{worker_id}/flush_cache (tasks/m210-spec.md D11, N2 (a)); the
+# flush empties this profile's prefix cache (its prefix_state_slots states and their pages).
+operator_token_env = "CERE_OPERATOR_TOKEN"
+# production's keyless trainloop scope, served as native_backend's native-a (qe1_tickets.RETARGET); bind is loopback.
+keyless_scope = "native-a"
+
+[[auth.scopes]]
+# production's trainloop weight (4 of every 5 contended grants against a weight-1 scope).
+weight = 4
+scope_id = "native-a"
+token_env = "CERE_TOKEN_NATIVE_A"
+
+[[auth.scopes]]
+scope_id = "native-b"
+token_env = "CERE_TOKEN_NATIVE_B"
+
+[ledger]
+state_dir = "/var/lib/cere/native-g0-qwen4"
+# One record per accepted request, rejected ones included, kept for terminal_retention_ms: 10,000 filled at ~167
+# requests/min (production held ~6,000 at ~99/min) and a full ledger answers every scope 503 `overloaded`. 100,000
+# is ~1,670/min for an hour; about 0.7 KiB of RSS per record (config.rs allows up to 1,000,000).
+max_records = 100000
+terminal_retention_ms = 3600000
+max_sessions_per_scope = 1024
+session_ttl_ms = 86400000
+max_revisions_per_session = 1024

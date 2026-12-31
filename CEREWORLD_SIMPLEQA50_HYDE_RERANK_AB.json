@@ -1,0 +1,1 @@
+{"schema": "axon.cereworld_frontier_rsi_loop/1", "experiment": "simpleqa50_hyde_rerank_ab", "status": "receipt", "metrics": {"simpleqa_acc": 0.0, "simpleqa_ece": 0.0}, "targets": {"simpleqa_acc": 0.5, "simpleqa_max_ece": 0.15}, "action_type": "reranker_and_calibration_ab", "note": "Placeholder receipt; fill with measured blind benchmark results."}

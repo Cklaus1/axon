@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::microvm_task::{
     bundle_ldd_libs, find_firecracker, hex_decode, hex_encode, resolve_axond_binary,
@@ -97,6 +98,21 @@ pub struct WarmPoolStatus {
     pub pool_hits: u64,
     pub snapshot_bytes: u64,
     pub last_total_ms: Option<f64>,
+    #[serde(default)]
+    pub snapshot_cache_hit: bool,
+    #[serde(default)]
+    pub warm_ms: f64,
+}
+
+const GOLDEN_SNAPSHOT_SCHEMA: &str = "axon.os.golden_snapshot/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GoldenSnapshotManifest {
+    schema: String,
+    key_sha256: String,
+    vmstate_sha256: String,
+    mem_bytes: u64,
+    bundled_programs: Vec<String>,
 }
 
 struct StandbySlot {
@@ -132,20 +148,14 @@ pub struct MicroVmPool {
     total_runs: AtomicU64,
     pool_hits: AtomicU64,
     last_total_ms: Mutex<Option<f64>>,
+    snapshot_cache_hit: bool,
+    warm_ms: f64,
     shutdown: AtomicBool,
 }
 
 impl Drop for MicroVmPool {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut q) = self.standby.lock() {
-            q.clear(); // Drops every StandbySlot, killing & reaping every Firecracker child.
-        }
-        if let Ok(mut handles) = self.bg_threads.lock() {
-            for h in handles.drain(..) {
-                let _ = h.join();
-            }
-        }
+        self.shutdown();
         let _ = fs::remove_dir_all(&self.pool_dir);
     }
 }
@@ -295,234 +305,432 @@ fn collect_world_files(
     Ok(())
 }
 
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    hex_encode(&d)
+}
+
+/// Resolve an optional statically linked `x86_64-unknown-linux-musl` `axon-run` binary so
+/// real `.ax` programs can execute natively inside the `< 15 ms` warm Firecracker KVM pool.
+pub fn resolve_axon_run_binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AXON_RUN_STATIC_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(fs::canonicalize(&pb).unwrap_or(pb));
+        }
+    }
+    let rel = Path::new("target/x86_64-unknown-linux-musl/release/axon-run");
+    if rel.is_file() {
+        return Some(fs::canonicalize(rel).unwrap_or_else(|_| rel.to_path_buf()));
+    }
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let cand = Path::new(&manifest_dir)
+            .join("../..")
+            .join("target/x86_64-unknown-linux-musl/release/axon-run");
+        if cand.is_file() {
+            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    let repo_cand = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target/x86_64-unknown-linux-musl/release/axon-run");
+    if repo_cand.is_file() {
+        return Some(fs::canonicalize(&repo_cand).unwrap_or(repo_cand));
+    }
+    None
+}
+
+fn compute_golden_snapshot_key(
+    kernel_path: &Path,
+    axond_bin: &Path,
+    busybox_host: Option<&Path>,
+    axon_run_host: Option<&Path>,
+) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut h = Sha256::new();
+    h.update(b"axon_golden_snap_v1\0");
+    let k_canon = fs::canonicalize(kernel_path).unwrap_or_else(|_| kernel_path.to_path_buf());
+    h.update(k_canon.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    let k_meta = fs::metadata(&k_canon)
+        .map_err(|e| format!("stat kernel `{}`: {e}", k_canon.display()))?;
+    h.update(k_meta.len().to_le_bytes());
+    h.update(k_meta.mtime().to_le_bytes());
+    h.update(k_meta.mtime_nsec().to_le_bytes());
+    // Hash first 64 KiB of kernel image to catch in-place rewrites without reading 39 MiB every time.
+    {
+        let mut kf = fs::File::open(&k_canon)
+            .map_err(|e| format!("open kernel `{}`: {e}", k_canon.display()))?;
+        let mut head = vec![0u8; 64 * 1024];
+        let n = kf.read(&mut head).unwrap_or(0);
+        h.update(&head[..n]);
+    }
+    h.update(b"\0axond\0");
+    let axond_bytes = fs::read(axond_bin)
+        .map_err(|e| format!("read axond `{}`: {e}", axond_bin.display()))?;
+    h.update(&axond_bytes);
+    if let Some(bb) = busybox_host {
+        h.update(b"\0busybox\0");
+        let bb_bytes = fs::read(bb)
+            .map_err(|e| format!("read busybox `{}`: {e}", bb.display()))?;
+        h.update(&bb_bytes);
+    }
+    if let Some(ar) = axon_run_host {
+        h.update(b"\0axon_run\0");
+        let ar_bytes = fs::read(ar)
+            .map_err(|e| format!("read axon-run `{}`: {e}", ar.display()))?;
+        h.update(&ar_bytes);
+    }
+    Ok(hex_encode(&h.finalize()))
+}
+
+fn try_load_verified_golden_cache(
+    entry_dir: &Path,
+    expected_key: &str,
+) -> Option<(PathBuf, PathBuf, BTreeSet<String>, u64)> {
+    let manifest_path = entry_dir.join("manifest.json");
+    let vmstate_path = entry_dir.join("vm.state");
+    let mem_path = entry_dir.join("vm.mem");
+    let raw_manifest = fs::read(&manifest_path).ok()?;
+    let manifest: GoldenSnapshotManifest = serde_json::from_slice(&raw_manifest).ok()?;
+    if manifest.schema != GOLDEN_SNAPSHOT_SCHEMA || manifest.key_sha256 != expected_key {
+        return None;
+    }
+    let vmstate_bytes = fs::read(&vmstate_path).ok()?;
+    if sha256_bytes_hex(&vmstate_bytes) != manifest.vmstate_sha256 {
+        return None;
+    }
+    let mem_meta = fs::metadata(&mem_path).ok()?;
+    if !mem_meta.is_file() || mem_meta.len() != manifest.mem_bytes || mem_meta.len() == 0 {
+        return None;
+    }
+    let snapshot_bytes = (vmstate_bytes.len() as u64) + mem_meta.len();
+    let bundled: BTreeSet<String> = manifest.bundled_programs.into_iter().collect();
+    Some((vmstate_path, mem_path, bundled, snapshot_bytes))
+}
+
 impl MicroVmPool {
-    /// Boot one template Firecracker microVM running `axond --pid1-warm-agent`, capture an
-    /// immutable memory+vmstate snapshot right at `AF_VSOCK::accept`, and pre-restore
-    /// `standby_target` isolated standby VMs ready for <20ms zero-carryover task execution.
+    /// Warm a Firecracker MicroVM pool using the default persistent content-addressed golden
+    /// snapshot cache (`AXON_MICROVM_SNAPSHOT_CACHE` or `<tmp>/axon_os_golden_snapshots`).
     pub fn warm(
         pool_dir: &Path,
         standby_target: usize,
         kernel_override: Option<&Path>,
     ) -> Result<Arc<Self>, String> {
+        let cache_dir = std::env::var_os("AXON_MICROVM_SNAPSHOT_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("axon_os_golden_snapshots"));
+        Self::warm_cached(pool_dir, &cache_dir, standby_target, kernel_override)
+    }
+
+    /// Warm a Firecracker MicroVM pool backed by a tamper-checked content-addressed golden
+    /// snapshot in `cache_dir`. On cache hit, skips template initrd packing and Firecracker
+    /// template boot completely, restoring `standby_target` paused slots directly in milliseconds.
+    pub fn warm_cached(
+        pool_dir: &Path,
+        cache_dir: &Path,
+        standby_target: usize,
+        kernel_override: Option<&Path>,
+    ) -> Result<Arc<Self>, String> {
+        let warm_t0 = Instant::now();
         if !Path::new("/dev/kvm").exists() {
             return Err("MicroVmUnavailable: /dev/kvm not present".into());
         }
         let fc_bin = find_firecracker()
             .ok_or_else(|| "MicroVmUnavailable: firecracker binary not found".to_string())?;
         let kernel_path = kernel_override
-            .map(Path::to_path_buf)
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
             .or_else(resolve_default_kernel)
             .ok_or_else(|| "MicroVmUnavailable: guest vmlinux kernel not found".to_string())?;
         let axond_bin = resolve_axond_binary()
             .ok_or_else(|| "MicroVmUnavailable: axond binary not found".to_string())?;
-
-        let _ = fs::remove_dir_all(pool_dir);
-        let template_dir = pool_dir.join("template");
-        let initrd = template_dir.join("initrd");
-        for dir in ["sbin", "bin", "usr/bin", "proc", "sys", "dev", "run", "tmp", "etc", "work"] {
-            fs::create_dir_all(initrd.join(dir))
-                .map_err(|e| format!("mkdir template initrd/{dir}: {e}"))?;
-        }
-
-        // 1. Bundle static axond + static busybox (zero glibc .so bloat!) with applet symlinks.
-        let mut bundled_programs = BTreeSet::new();
-        copy_guest_binary(&axond_bin, "/sbin/axond", &initrd)?;
-        let _ = std::os::unix::fs::symlink("/sbin/axond", initrd.join("sbin/axond_warm"));
-        bundled_programs.insert("/sbin/axond".to_string());
-
         let busybox_host = [Path::new("/bin/busybox"), Path::new("/usr/bin/busybox")]
             .into_iter()
             .find(|p| p.is_file());
-        if let Some(bb) = busybox_host {
-            copy_guest_binary(bb, "/bin/busybox", &initrd)?;
-            bundled_programs.insert("/bin/busybox".to_string());
-            for &(guest_path, _applet) in BUSYBOX_APPLETS {
-                let link_dst = initrd.join(guest_path.trim_start_matches('/'));
-                if let Some(parent) = link_dst.parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        let axon_run_host = resolve_axon_run_binary();
+
+        let _ = fs::remove_dir_all(pool_dir);
+        fs::create_dir_all(pool_dir)
+            .map_err(|e| format!("mkdir pool_dir `{}`: {e}", pool_dir.display()))?;
+        fs::create_dir_all(cache_dir)
+            .map_err(|e| format!("mkdir cache_dir `{}`: {e}", cache_dir.display()))?;
+
+        let snap_key = compute_golden_snapshot_key(
+            &kernel_path,
+            &axond_bin,
+            busybox_host,
+            axon_run_host.as_deref(),
+        )?;
+        let cache_entry_dir = cache_dir.join(&snap_key[..24]);
+
+        let (vmstate_path, mem_file_path, bundled_programs, snapshot_bytes, snapshot_cache_hit) =
+            if let Some((vs, mem, progs, bytes)) =
+                try_load_verified_golden_cache(&cache_entry_dir, &snap_key)
+            {
+                (vs, mem, progs, bytes, true)
+            } else {
+                // Remove any stale/tampered entry before rebuilding cleanly.
+                if cache_entry_dir.exists() {
+                    let _ = fs::remove_dir_all(&cache_entry_dir);
                 }
-                if !link_dst.exists() {
-                    std::os::unix::fs::symlink("/bin/busybox", &link_dst)
-                        .map_err(|e| format!("symlink {} -> /bin/busybox: {e}", link_dst.display()))?;
+                static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+                let stage_id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let stage_dir = cache_dir.join(format!(
+                    ".stage_{}_{}_{}",
+                    &snap_key[..12],
+                    std::process::id(),
+                    stage_id
+                ));
+                let _ = fs::remove_dir_all(&stage_dir);
+                let template_dir = stage_dir.join("template");
+                let initrd = template_dir.join("initrd");
+                for dir in [
+                    "sbin", "bin", "usr/bin", "proc", "sys", "dev", "run", "tmp", "etc", "work",
+                ] {
+                    fs::create_dir_all(initrd.join(dir))
+                        .map_err(|e| format!("mkdir template initrd/{dir}: {e}"))?;
                 }
-                bundled_programs.insert(guest_path.to_string());
-                if let Some(name) = guest_path.strip_prefix("/bin/") {
-                    let usr_p = format!("/usr/bin/{name}");
-                    let usr_dst = initrd.join(usr_p.trim_start_matches('/'));
-                    if !usr_dst.exists() {
-                        let _ = std::os::unix::fs::symlink("/bin/busybox", &usr_dst);
-                    }
-                    bundled_programs.insert(usr_p);
-                } else if let Some(name) = guest_path.strip_prefix("/usr/bin/") {
-                    let bin_p = format!("/bin/{name}");
-                    let bin_dst = initrd.join(bin_p.trim_start_matches('/'));
-                    if !bin_dst.exists() {
-                        let _ = std::os::unix::fs::symlink("/bin/busybox", &bin_dst);
-                    }
-                    bundled_programs.insert(bin_p);
-                }
-            }
-        } else if Path::new("/bin/sh").is_file() {
-            copy_guest_binary(Path::new("/bin/sh"), "/bin/sh", &initrd)?;
-            bundled_programs.insert("/bin/sh".to_string());
-        }
 
-        // Pack template initrd.cpio.gz
-        let initrd_gz = template_dir.join("initrd.cpio.gz");
-        let pack_cmd = format!(
-            "cd '{}' && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > '{}'",
-            initrd.display(),
-            initrd_gz.display()
-        );
-        let pack = Command::new("bash")
-            .arg("-c")
-            .arg(&pack_cmd)
-            .status()
-            .map_err(|e| format!("pack warm template initrd: {e}"))?;
-        if !pack.success() {
-            return Err("pack warm template initrd failed".into());
-        }
+                // 1. Bundle static axond + static busybox (zero glibc .so bloat!) with applet symlinks.
+                let mut bundled_programs = BTreeSet::new();
+                copy_guest_binary(&axond_bin, "/sbin/axond", &initrd)?;
+                let _ = std::os::unix::fs::symlink("/sbin/axond", initrd.join("sbin/axond_warm"));
+                bundled_programs.insert("/sbin/axond".to_string());
 
-        // 2. Boot template Firecracker VM with relative 4 MiB virtio-blk mailbox (`task.img`)
-        let tpl_mailbox = template_dir.join("task.img");
-        {
-            let f = fs::File::create(&tpl_mailbox)
-                .map_err(|e| format!("create template mailbox: {e}"))?;
-            f.set_len(MAILBOX_BYTES)
-                .map_err(|e| format!("size template mailbox: {e}"))?;
-        }
-
-        let api_sock = template_dir.join("fc.sock");
-        let mut tpl_child = Command::new(&fc_bin)
-            .current_dir(&template_dir)
-            .arg("--api-sock")
-            .arg("fc.sock")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn template firecracker: {e}"))?;
-
-        let vmstate_path = pool_dir.join("vm.state");
-        let mem_file_path = pool_dir.join("vm.mem");
-
-        let snap_res: Result<(), String> = (|| {
-            wait_for_unix_socket(&api_sock, Duration::from_secs(3))?;
-            fc_api_request(
-                &api_sock,
-                "PUT",
-                "/machine-config",
-                &serde_json::json!({
-                    "vcpu_count": 1,
-                    "mem_size_mib": 64,
-                    "smt": false,
-                    "track_dirty_pages": true
-                }),
-            )?;
-            fc_api_request(
-                &api_sock,
-                "PUT",
-                "/boot-source",
-                &serde_json::json!({
-                    "kernel_image_path": kernel_path.display().to_string(),
-                    "initrd_path": initrd_gz.display().to_string(),
-                    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off acpi=off nomodules quiet rdinit=/sbin/axond_warm"
-                }),
-            )?;
-            fc_api_request(
-                &api_sock,
-                "PUT",
-                "/drives/task",
-                &serde_json::json!({
-                    "drive_id": "task",
-                    "path_on_host": "task.img",
-                    "is_root_device": false,
-                    "is_read_only": false
-                }),
-            )?;
-            fc_api_request(
-                &api_sock,
-                "PUT",
-                "/actions",
-                &serde_json::json!({ "action_type": "InstanceStart" }),
-            )?;
-
-            // Wait for guest to bind AF_VSOCK and emit AXOND_WARM_POOL_READY on serial console.
-            let stdout = tpl_child
-                .stdout
-                .take()
-                .ok_or("template firecracker missing stdout")?;
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
-            let tail = Arc::new(Mutex::new(Vec::<String>::new()));
-            let tail_bg = Arc::clone(&tail);
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
-                let mut notified = false;
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 {
-                        break;
-                    }
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        if let Ok(mut t) = tail_bg.lock() {
-                            if t.len() >= 20 {
-                                t.remove(0);
+                if let Some(bb) = busybox_host {
+                    copy_guest_binary(bb, "/bin/busybox", &initrd)?;
+                    bundled_programs.insert("/bin/busybox".to_string());
+                    for &(guest_path, _applet) in BUSYBOX_APPLETS {
+                        let link_dst = initrd.join(guest_path.trim_start_matches('/'));
+                        if let Some(parent) = link_dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                        }
+                        if !link_dst.exists() {
+                            std::os::unix::fs::symlink("/bin/busybox", &link_dst).map_err(|e| {
+                                format!("symlink {} -> /bin/busybox: {e}", link_dst.display())
+                            })?;
+                        }
+                        bundled_programs.insert(guest_path.to_string());
+                        if let Some(name) = guest_path.strip_prefix("/bin/") {
+                            let usr_p = format!("/usr/bin/{name}");
+                            let usr_dst = initrd.join(usr_p.trim_start_matches('/'));
+                            if !usr_dst.exists() {
+                                let _ = std::os::unix::fs::symlink("/bin/busybox", &usr_dst);
                             }
-                            t.push(trimmed);
+                            bundled_programs.insert(usr_p);
+                        } else if let Some(name) = guest_path.strip_prefix("/usr/bin/") {
+                            let bin_p = format!("/bin/{name}");
+                            let bin_dst = initrd.join(bin_p.trim_start_matches('/'));
+                            if !bin_dst.exists() {
+                                let _ = std::os::unix::fs::symlink("/bin/busybox", &bin_dst);
+                            }
+                            bundled_programs.insert(bin_p);
                         }
                     }
-                    if !notified && line.contains(WARM_POOL_READY_MARKER) {
-                        notified = true;
-                        let _ = tx.send(true);
-                    }
-                    line.clear();
+                } else if Path::new("/bin/sh").is_file() {
+                    copy_guest_binary(Path::new("/bin/sh"), "/bin/sh", &initrd)?;
+                    bundled_programs.insert("/bin/sh".to_string());
                 }
-            });
-            rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
-                let recent = tail
-                    .lock()
-                    .map(|t| t.join(" | "))
-                    .unwrap_or_default();
-                format!(
-                    "MicroVmPoolWarmTimeout: guest never emitted AXOND_WARM_POOL_READY (serial: {recent})"
-                )
-            })?;
-            // Give guest PID 1 a few ms to enter blocking accept() cleanly.
-            std::thread::sleep(Duration::from_millis(15));
 
-            // Pause VM and capture immutable golden snapshot (vm.state + vm.mem).
-            fc_api_request(
-                &api_sock,
-                "PATCH",
-                "/vm",
-                &serde_json::json!({ "state": "Paused" }),
-            )
-            .map_err(|e| {
-                let recent = tail.lock().map(|t| t.join(" | ")).unwrap_or_default();
-                format!("{e} (serial: {recent})")
-            })?;
-            fc_api_request(
-                &api_sock,
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": vmstate_path.display().to_string(),
-                    "mem_file_path": mem_file_path.display().to_string(),
-                }),
-            )?;
-            Ok(())
-        })();
+                // Wave D: bundle static musl `axon-run` when present so real `.ax` scripts
+                // execute directly inside the `< 15 ms` warm Firecracker KVM pool.
+                if let Some(ref ar) = axon_run_host {
+                    if copy_guest_binary(ar, "/usr/bin/axon-run", &initrd)? {
+                        bundled_programs.insert("/usr/bin/axon-run".to_string());
+                        bundled_programs.insert("axon-run".to_string());
+                    }
+                }
 
-        // Always kill & reap template VM and remove template working directory.
-        let _ = tpl_child.kill();
-        let _ = tpl_child.wait();
-        let _ = fs::remove_dir_all(&template_dir);
-        snap_res?;
+                // Pack template initrd.cpio.gz
+                let initrd_gz = template_dir.join("initrd.cpio.gz");
+                let pack_cmd = format!(
+                    "cd '{}' && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -1 > '{}'",
+                    initrd.display(),
+                    initrd_gz.display()
+                );
+                let pack = Command::new("bash")
+                    .arg("-c")
+                    .arg(&pack_cmd)
+                    .status()
+                    .map_err(|e| format!("pack warm template initrd: {e}"))?;
+                if !pack.success() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err("pack warm template initrd failed".into());
+                }
 
-        let snapshot_bytes = fs::metadata(&vmstate_path).map(|m| m.len()).unwrap_or(0)
-            + fs::metadata(&mem_file_path).map(|m| m.len()).unwrap_or(0);
+                // 2. Boot template Firecracker VM with relative 4 MiB virtio-blk mailbox (`task.img`)
+                let tpl_mailbox = template_dir.join("task.img");
+                {
+                    let f = fs::File::create(&tpl_mailbox)
+                        .map_err(|e| format!("create template mailbox: {e}"))?;
+                    f.set_len(MAILBOX_BYTES)
+                        .map_err(|e| format!("size template mailbox: {e}"))?;
+                }
+
+                let api_sock = template_dir.join("fc.sock");
+                let mut tpl_child = Command::new(&fc_bin)
+                    .current_dir(&template_dir)
+                    .arg("--api-sock")
+                    .arg("fc.sock")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("spawn template firecracker: {e}"))?;
+
+                let stage_vmstate = stage_dir.join("vm.state");
+                let stage_mem = stage_dir.join("vm.mem");
+
+                let snap_res: Result<(), String> = (|| {
+                    wait_for_unix_socket(&api_sock, Duration::from_secs(3))?;
+                    let guest_mem_mib: u64 = if axon_run_host.is_some() { 96 } else { 64 };
+                    fc_api_request(
+                        &api_sock,
+                        "PUT",
+                        "/machine-config",
+                        &serde_json::json!({
+                            "vcpu_count": 1,
+                            "mem_size_mib": guest_mem_mib,
+                            "smt": false,
+                            "track_dirty_pages": true
+                        }),
+                    )?;
+                    fc_api_request(
+                        &api_sock,
+                        "PUT",
+                        "/boot-source",
+                        &serde_json::json!({
+                            "kernel_image_path": kernel_path.display().to_string(),
+                            "initrd_path": initrd_gz.display().to_string(),
+                            "boot_args": "console=ttyS0 reboot=k panic=1 pci=off acpi=off nomodules quiet rdinit=/sbin/axond_warm"
+                        }),
+                    )?;
+                    fc_api_request(
+                        &api_sock,
+                        "PUT",
+                        "/drives/task",
+                        &serde_json::json!({
+                            "drive_id": "task",
+                            "path_on_host": "task.img",
+                            "is_root_device": false,
+                            "is_read_only": false
+                        }),
+                    )?;
+                    fc_api_request(
+                        &api_sock,
+                        "PUT",
+                        "/actions",
+                        &serde_json::json!({ "action_type": "InstanceStart" }),
+                    )?;
+
+                    let stdout = tpl_child
+                        .stdout
+                        .take()
+                        .ok_or("template firecracker missing stdout")?;
+                    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+                    let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let tail_bg = Arc::clone(&tail);
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stdout);
+                        let mut line = String::new();
+                        let mut notified = false;
+                        while let Ok(n) = reader.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut t) = tail_bg.lock() {
+                                    if t.len() >= 20 {
+                                        t.remove(0);
+                                    }
+                                    t.push(trimmed);
+                                }
+                            }
+                            if !notified && line.contains(WARM_POOL_READY_MARKER) {
+                                notified = true;
+                                let _ = tx.send(true);
+                            }
+                            line.clear();
+                        }
+                    });
+                    rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+                        let recent = tail.lock().map(|t| t.join(" | ")).unwrap_or_default();
+                        format!(
+                            "MicroVmPoolWarmTimeout: guest never emitted AXOND_WARM_POOL_READY (serial: {recent})"
+                        )
+                    })?;
+                    std::thread::sleep(Duration::from_millis(15));
+
+                    fc_api_request(
+                        &api_sock,
+                        "PATCH",
+                        "/vm",
+                        &serde_json::json!({ "state": "Paused" }),
+                    )
+                    .map_err(|e| {
+                        let recent = tail.lock().map(|t| t.join(" | ")).unwrap_or_default();
+                        format!("{e} (serial: {recent})")
+                    })?;
+                    fc_api_request(
+                        &api_sock,
+                        "PUT",
+                        "/snapshot/create",
+                        &serde_json::json!({
+                            "snapshot_type": "Full",
+                            "snapshot_path": stage_vmstate.display().to_string(),
+                            "mem_file_path": stage_mem.display().to_string(),
+                        }),
+                    )?;
+                    Ok(())
+                })();
+
+                // Always kill & reap template VM and remove template staging directory.
+                let _ = tpl_child.kill();
+                let _ = tpl_child.wait();
+                let _ = fs::remove_dir_all(&template_dir);
+                if let Err(e) = snap_res {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(e);
+                }
+
+                let vmstate_bytes = fs::read(&stage_vmstate)
+                    .map_err(|e| format!("read captured vm.state: {e}"))?;
+                let mem_bytes = fs::metadata(&stage_mem).map(|m| m.len()).unwrap_or(0);
+                let manifest = GoldenSnapshotManifest {
+                    schema: GOLDEN_SNAPSHOT_SCHEMA.to_string(),
+                    key_sha256: snap_key.clone(),
+                    vmstate_sha256: sha256_bytes_hex(&vmstate_bytes),
+                    mem_bytes,
+                    bundled_programs: bundled_programs.iter().cloned().collect(),
+                };
+                let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+                    .map_err(|e| format!("encode golden manifest: {e}"))?;
+                fs::write(stage_dir.join("manifest.json"), &manifest_bytes)
+                    .map_err(|e| format!("write golden manifest: {e}"))?;
+
+                // Atomically publish staging dir into cache_entry_dir (handling concurrent creator).
+                if fs::rename(&stage_dir, &cache_entry_dir).is_err() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    if let Some((vs, mem, progs, bytes)) =
+                        try_load_verified_golden_cache(&cache_entry_dir, &snap_key)
+                    {
+                        (vs, mem, progs, bytes, true)
+                    } else {
+                        return Err("failed to publish golden snapshot cache entry".into());
+                    }
+                } else {
+                    let snapshot_bytes = (vmstate_bytes.len() as u64) + mem_bytes;
+                    (
+                        cache_entry_dir.join("vm.state"),
+                        cache_entry_dir.join("vm.mem"),
+                        bundled_programs,
+                        snapshot_bytes,
+                        false,
+                    )
+                }
+            };
 
         let target = standby_target.clamp(1, 16);
         let pool = Arc::new(Self {
@@ -539,6 +747,8 @@ impl MicroVmPool {
             total_runs: AtomicU64::new(0),
             pool_hits: AtomicU64::new(0),
             last_total_ms: Mutex::new(None),
+            snapshot_cache_hit,
+            warm_ms: 0.0,
             shutdown: AtomicBool::new(false),
         });
 
@@ -548,8 +758,15 @@ impl MicroVmPool {
                 q.push_back(slot);
             }
         }
+        let elapsed_warm_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
+        let pool_final = Arc::try_unwrap(pool)
+            .map(|mut p| {
+                p.warm_ms = elapsed_warm_ms;
+                Arc::new(p)
+            })
+            .unwrap_or_else(|p| p);
 
-        Ok(pool)
+        Ok(pool_final)
     }
 
     fn restore_fresh_slot(&self) -> Result<StandbySlot, String> {
@@ -569,6 +786,10 @@ impl MicroVmPool {
         }
 
         let api_sock = slot_dir.join("fc.sock");
+        if self.shutdown.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&slot_dir);
+            return Err("MicroVmPoolShutdown".into());
+        }
 
         let child = Command::new(&self.fc_bin)
             .current_dir(&slot_dir)
@@ -588,6 +809,10 @@ impl MicroVmPool {
             child,
             restore_ms: 0.0,
         };
+        // Re-check AFTER wrapping `child` in `StandbySlot` so `Drop` kills/reaps on early return!
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("MicroVmPoolShutdown".into());
+        }
 
         wait_for_unix_socket(&api_sock, Duration::from_secs(2))?;
         // Keep standby slot PAUSED (0% idle CPU!) until a task arrives and resumes it.
@@ -608,6 +833,26 @@ impl MicroVmPool {
 
         slot.restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(slot)
+    }
+
+    /// Cleanly halt all background replenisher threads and kill/reap every standby Firecracker VM.
+    /// Must be called on daemon shutdown before `main()` exits so zero orphan Firecracker processes remain.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut q) = self.standby.lock() {
+            q.clear();
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = self
+            .bg_threads
+            .lock()
+            .map(|mut h| h.drain(..).collect())
+            .unwrap_or_default();
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Ok(mut q) = self.standby.lock() {
+            q.clear();
+        }
     }
 
     pub fn supports_program(&self, program: &str) -> bool {
@@ -637,6 +882,8 @@ impl MicroVmPool {
             pool_hits: self.pool_hits.load(Ordering::Relaxed),
             snapshot_bytes: self.snapshot_bytes,
             last_total_ms: last,
+            snapshot_cache_hit: self.snapshot_cache_hit,
+            warm_ms: self.warm_ms,
         }
     }
 
@@ -1120,6 +1367,154 @@ mod tests {
         assert!(inline_m.pool_hit, "expected warm pool hit for inline script");
         eprintln!("WAVE_L1_INLINE_SCRIPT total_ms={:.2}", inline_m.total_ms);
 
+        drop(pool);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_b_persistent_golden_snapshot_cache() {
+        if !Path::new("/dev/kvm").exists()
+            || find_firecracker().is_none()
+            || resolve_default_kernel().is_none()
+            || resolve_axond_binary().is_none()
+        {
+            return;
+        }
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_b_cache_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("golden_cache");
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        // 1. Cold warm -> cache miss -> captures golden snapshot
+        let p1 = MicroVmPool::warm_cached(&tmp.join("pool1"), &cache_dir, 2, None)
+            .expect("cold warm_cached");
+        let st1 = p1.status();
+        assert!(!st1.snapshot_cache_hit, "first warm must be a cache miss");
+        assert_eq!(st1.standby_ready, 2);
+        let (e1, _) = p1
+            .run_task_in_dir(
+                &work_dir,
+                &TaskSpec {
+                    world_id: "wb1".into(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo COLD_OK".into()],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 4096,
+                },
+                "wb_1".into(),
+            )
+            .expect("cold task");
+        assert_eq!(e1.stdout.trim(), "COLD_OK");
+        p1.shutdown();
+        drop(p1);
+
+        // 2. Second warm -> cache HIT -> skips template boot completely!
+        let p2 = MicroVmPool::warm_cached(&tmp.join("pool2"), &cache_dir, 2, None)
+            .expect("cached warm_cached");
+        let st2 = p2.status();
+        assert!(st2.snapshot_cache_hit, "second warm must hit golden snapshot cache");
+        assert_eq!(st2.standby_ready, 2);
+        let (e2, m2) = p2
+            .run_task_in_dir(
+                &work_dir,
+                &TaskSpec {
+                    world_id: "wb2".into(),
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "echo CACHED_OK".into()],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 4096,
+                },
+                "wb_2".into(),
+            )
+            .expect("cached task");
+        assert_eq!(e2.stdout.trim(), "CACHED_OK");
+        assert!(m2.pool_hit && m2.zero_state_carryover);
+        let vmstate_file = p2.vmstate_path.clone();
+        p2.shutdown();
+        drop(p2);
+
+        eprintln!(
+            "WAVE_B_GOLDEN_CACHE cold_warm_ms={:.2} cached_warm_ms={:.2} speedup_x={:.2}",
+            st1.warm_ms,
+            st2.warm_ms,
+            st1.warm_ms / st2.warm_ms.max(0.01)
+        );
+        assert!(
+            st2.warm_ms < st1.warm_ms,
+            "cached warm ({:.2}ms) must be faster than cold warm ({:.2}ms)",
+            st2.warm_ms,
+            st1.warm_ms
+        );
+
+        // 3. Tamper with cached vm.state -> must reject fail-closed and rebuild cleanly!
+        let mut raw = fs::read(&vmstate_file).unwrap();
+        raw[0] ^= 0xFF;
+        fs::write(&vmstate_file, &raw).unwrap();
+        let p3 = MicroVmPool::warm_cached(&tmp.join("pool3"), &cache_dir, 1, None)
+            .expect("rebuild after tamper");
+        assert!(
+            !p3.status().snapshot_cache_hit,
+            "tampered vm.state must fail verification and rebuild cleanly"
+        );
+        p3.shutdown();
+        drop(p3);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d_warm_kvm_native_ax_execution() {
+        if !Path::new("/dev/kvm").exists()
+            || find_firecracker().is_none()
+            || resolve_default_kernel().is_none()
+            || resolve_axond_binary().is_none()
+            || resolve_axon_run_binary().is_none()
+        {
+            return;
+        }
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d_ax_kvm_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(
+            work_dir.join("fib.ax"),
+            "fn fib(n: i64) -> i64 {\n  if n <= 1 { return n; }\n  return fib(n - 1) + fib(n - 2);\n}\nfn main() -> i64 {\n  println(to_str(fib(10)));\n  return 0;\n}\n",
+        )
+        .unwrap();
+
+        let pool = MicroVmPool::warm(&tmp.join("pool"), 1, None).expect("warm pool with axon-run");
+        assert!(
+            pool.supports_program("axon-run") && pool.supports_program("/usr/bin/axon-run"),
+            "expected axon-run bundled in warm Firecracker KVM snapshot"
+        );
+
+        let (exit, metrics) = pool
+            .run_task_in_dir(
+                &work_dir,
+                &TaskSpec {
+                    world_id: "wd_ax".into(),
+                    program: "axon-run".into(),
+                    args: vec!["fib.ax".into()],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 4096,
+                },
+                "wd_ax_1".into(),
+            )
+            .expect("warm kvm axon-run fib.ax");
+        assert_eq!(exit.exit_code, Some(0), "stderr: {}", exit.stderr);
+        assert_eq!(exit.stdout.trim(), "55");
+        assert!(metrics.pool_hit && metrics.zero_state_carryover);
+        eprintln!(
+            "WAVE_D_WARM_KVM_AX total_ms={:.2} rpc_ms={:.2} pool_hit={}",
+            metrics.total_ms, metrics.rpc_ms, metrics.pool_hit
+        );
+
+        pool.shutdown();
         drop(pool);
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -85,6 +85,34 @@ def assert_safe_path(path: Path) -> Path:
     return p
 
 
+DEFAULT_ARCH_DEPLOYMENT_MANIFEST = Path(
+    "/var/lib/axon-forge/arch_deployments/active_arch_deployments.json"
+)
+TEMPORAL_REFINER_SLOT = "media_layerb_gpu0_refiner"
+
+
+def is_temporal_refiner_promoted(
+    manifest_path: Path = DEFAULT_ARCH_DEPLOYMENT_MANIFEST,
+) -> bool:
+    """Fail-open check: True iff slot `media_layerb_gpu0_refiner` has an active entry.
+
+    Returns False on any missing file, parse error, or unexpected schema — never raises.
+    """
+    try:
+        p = Path(manifest_path)
+        if not p.is_file():
+            return False
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        slots = doc.get("slots") or {}
+        rec = slots.get(TEMPORAL_REFINER_SLOT)
+        if not isinstance(rec, dict):
+            return False
+        active = rec.get("active")
+        return isinstance(active, dict) and bool(active)
+    except Exception:
+        return False
+
+
 def probe_environment() -> dict[str, Any]:
     """Report isolated venv package versions, Diffusers pipeline support, GPU-0 VRAM, and NAS assets."""
     pkgs: dict[str, str | None] = {}
@@ -140,6 +168,7 @@ def probe_environment() -> dict[str, Any]:
         "gpu0": gpu0_info,
         "nas_assets": nas,
         "wan2_native_wrapper": wan2_native_ok,
+        "temporal_refiner_promoted": is_temporal_refiner_promoted(),
     }
 
 
@@ -687,8 +716,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Isolated Layer-B Diffusion Worker (GPU 0 only)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--probe", action="store_true")
-    ap.add_argument("--mode", default="probe", choices=["probe", "gpu0_tensor", "wan2_i2v", "flux2", "img2img", "auto", "zimage", "wan2_native"])
+    ap.add_argument("--mode", default="probe", choices=["probe", "gpu0_tensor", "gpu0_temporal_sequence", "wan2_i2v", "flux2", "img2img", "auto", "zimage", "wan2_native"])
     ap.add_argument("--input-png", default="")
+    ap.add_argument("--input-pngs", default="", help="Comma-separated PNG paths for gpu0_temporal_sequence mode")
     ap.add_argument("--out-path", default="")
     ap.add_argument("--prompt", default="cinematic photoreal 3d scene, volumetric lighting, crisp details")
     ap.add_argument("--model-dir", default="")
@@ -714,6 +744,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0 if out["ok"] else 1
+
+    if args.mode == "gpu0_temporal_sequence":
+        if not args.input_pngs:
+            print(json.dumps({"ok": False, "error": "--input-pngs required for gpu0_temporal_sequence"}))
+            return 1
+        png_paths = [Path(p.strip()) for p in args.input_pngs.split(",") if p.strip()]
+        if not png_paths:
+            print(json.dumps({"ok": False, "error": "--input-pngs contained no valid paths"}))
+            return 1
+        out_dir = Path(args.out_path) if args.out_path else Path(tempfile.mkdtemp(prefix="layerb_temporal_"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = run_gpu0_temporal_sequence_refine(
+            png_paths, out_dir, steps=args.steps, strength=args.strength, device=args.device
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok") else 1
 
     if args.mode == "wan2_native":
         out = run_wan2_native_ti2v(

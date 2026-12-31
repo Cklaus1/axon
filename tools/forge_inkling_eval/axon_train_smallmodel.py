@@ -185,6 +185,13 @@ class AxonSmallModelConfig:
     # Default False keeps all existing checkpoints bit-identical (uses _rms_norm instead).
     # QK-Norm always uses _rms_norm regardless of this flag.
     use_layernorm: bool = False
+    # Dec-2026 frontier architectures (all opt-in, defaults bit-identical):
+    swiglu_limit: float | None = None  # clamp SwiGLU gate/up to [-limit, +limit] before SiLU/act
+    use_sandwich_norms: bool = False  # learnable RMSNorm after attn/gdn out-proj and MLP down-proj
+    use_compressed_sparse_indexer: bool = False  # CompressedGatedSparseAttention on non-GDN layers
+    sparse_block_size: int = 4
+    sparse_top_k_blocks: int = 8
+    use_engram_cpu_sidecar: bool = False  # zero-VRAM CPU-RAM EngramIHCCPUSidecar in forward_hidden
     grad_ckpt: bool = False
     # Zero-drift Mish damped residual refiner for decision head pooling.
     # When > 0, a zero-init fc2 makes the refiner an exact identity at step 0,
@@ -252,6 +259,14 @@ class AxonSmallModelConfig:
             feats.append("fp8_scaled_mm")
         if self.use_layernorm:
             feats.append("layernorm")
+        if self.swiglu_limit is not None:
+            feats.append(f"swiglu_limit={self.swiglu_limit}")
+        if self.use_sandwich_norms:
+            feats.append("sandwich_norms")
+        if self.use_compressed_sparse_indexer:
+            feats.append(f"cgspi(blocks={self.sparse_block_size},k={self.sparse_top_k_blocks})")
+        if self.use_engram_cpu_sidecar:
+            feats.append("engram_cpu_sidecar")
         if self.eagle_hidden_dim > 0:
             feats.append(f"eagle_hidden(r={self.eagle_hidden_dim})")
         if self.use_engram:
@@ -269,6 +284,19 @@ class AxonSmallModelConfig:
 
 
 _AXON_MODEL_CLASS = None
+
+
+def _load_cgi():
+    """Lazily import CompressedGatedSparseAttention from tools/cere_intelligence."""
+    try:
+        _cgi_dir = Path(__file__).resolve().parents[1] / "cere_intelligence"
+        if _cgi_dir.is_dir() and str(_cgi_dir) not in sys.path:
+            sys.path.insert(0, str(_cgi_dir))
+        import compressed_gated_sparse_indexer as _cgi
+
+        return _cgi
+    except Exception:
+        return None
 
 
 def _get_axon_model_class():
@@ -305,7 +333,30 @@ def _get_axon_model_class():
                 pass
         return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
 
-    def _swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    def _rmsnorm_weighted(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        # Learnable RMSNorm (weight params); fp32 PyTorch fallback when Metal path unavailable.
+        if (
+            _metal_ops is not None
+            and x.is_cuda
+            and x.device.index == 0
+            and x.numel() > 0
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                return _metal_ops.metal_rmsnorm(x, w, eps)
+            except Exception:
+                pass
+        if x.dtype not in (torch.float32, torch.float64):
+            xd = x.float()
+        else:
+            xd = x
+        return (xd * torch.rsqrt((xd * xd).mean(dim=-1, keepdim=True) + eps) * w.float()).to(x.dtype)
+
+    def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float | None = None) -> torch.Tensor:
+        if limit is not None:
+            lim = float(limit)
+            gate = gate.clamp(-lim, lim)
+            up = up.clamp(-lim, lim)
         if (
             _metal_ops is not None
             and gate.is_cuda
@@ -522,6 +573,7 @@ def _get_axon_model_class():
             super().__init__()
             self.use_relu_squared = cfg.use_relu_squared
             self.use_swiglu = cfg.use_swiglu
+            self.swiglu_limit = cfg.swiglu_limit
             if cfg.use_swiglu:
                 # SmallModelArchBench #1 winner MLP shape: SwiGLU with a 64-multiple
                 # hidden size (~8/3 * n_embd) instead of the ReLU^2/GELU 4x expansion.
@@ -539,7 +591,7 @@ def _get_axon_model_class():
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if self.use_swiglu:
-                return self.w2(_swiglu(self.w3(x), self.w1(x)))
+                return self.w2(_swiglu(self.w3(x), self.w1(x), limit=self.swiglu_limit))
             h = self.fc(x)
             h = F.relu(h).square() if self.use_relu_squared else F.gelu(h)
             return self.proj(h)
@@ -726,9 +778,30 @@ def _get_axon_model_class():
                 use_gdn = cfg.use_gated_deltanet and (
                     cfg.gdn_ratio == 0 or ((layer_idx + 1) % max(2, cfg.gdn_ratio) != 0)
                 )
-                self.attn = HybridGDNMixer(cfg, layer_idx=layer_idx) if use_gdn else CausalSelfAttn(cfg, has_ve=has_ve)
+                if (not use_gdn) and bool(getattr(cfg, "use_compressed_sparse_indexer", False)):
+                    _cgi = _load_cgi()
+                    if _cgi is not None:
+                        self.attn = _cgi.CompressedGatedSparseAttention(
+                            d_model=cfg.n_embd,
+                            n_heads=cfg.n_head,
+                            use_qk_norm=cfg.use_qk_norm,
+                            block_size=int(getattr(cfg, "sparse_block_size", 4)),
+                            top_k_blocks=int(getattr(cfg, "sparse_top_k_blocks", 8)),
+                            use_post_proj_norm=False,
+                        )
+                    else:
+                        self.attn = CausalSelfAttn(cfg, has_ve=has_ve)
+                else:
+                    self.attn = HybridGDNMixer(cfg, layer_idx=layer_idx) if use_gdn else CausalSelfAttn(cfg, has_ve=has_ve)
             self.mlp = MLP(cfg)
             self._use_ln = cfg.use_layernorm
+            self._sandwich = bool(getattr(cfg, "use_sandwich_norms", False))
+            if self._sandwich:
+                self.post_proj_norm = nn.Parameter(torch.ones(cfg.n_embd))
+                self.post_fc2_norm = nn.Parameter(torch.ones(cfg.n_embd))
+            else:
+                self.post_proj_norm = None
+                self.post_fc2_norm = None
 
         def forward(
             self,
@@ -749,22 +822,41 @@ def _get_axon_model_class():
                     attn_out = self.attn(h_in, cos, sin, ve_low=ve_low)
                 ssm_out = self.parallel_gdn(h_in, cos, sin)
                 base_delta = self.alpha_attn * attn_out + self.alpha_ssm * ssm_out
+                if self._sandwich and self.post_proj_norm is not None:
+                    base_delta = _rmsnorm_weighted(base_delta, self.post_proj_norm)
                 x = x + base_delta + self.coco_gate(h_in, base_delta)
                 if self.v8_dynamic_coco is not None:
                     x = x + self.v8_dynamic_coco(h_in)
                 if self.v8_ttt_fw is not None:
                     x = x + self.v8_ttt_fw(h_in)
-                x = x + self.mlp(_norm(x, self._use_ln))
+                mlp_out = self.mlp(_norm(x, self._use_ln))
+                if self._sandwich and self.post_fc2_norm is not None:
+                    mlp_out = _rmsnorm_weighted(mlp_out, self.post_fc2_norm)
+                x = x + mlp_out
                 if return_kv:
                     return x, new_kv
                 return x
             if return_kv:
-                attn_out, new_kv = self.attn(h_in, cos, sin, ve_low=ve_low, past_kv=past_kv, return_kv=True)
+                if hasattr(self.attn, "ve_up"):
+                    attn_out, new_kv = self.attn(h_in, cos, sin, ve_low=ve_low, past_kv=past_kv, return_kv=True)
+                else:
+                    attn_out, new_kv = self.attn(h_in, cos, sin, past_kv=past_kv, return_kv=True)
+                if self._sandwich and self.post_proj_norm is not None:
+                    attn_out = _rmsnorm_weighted(attn_out, self.post_proj_norm)
                 x = x + attn_out
-                x = x + self.mlp(_norm(x, self._use_ln))
+                mlp_out = self.mlp(_norm(x, self._use_ln))
+                if self._sandwich and self.post_fc2_norm is not None:
+                    mlp_out = _rmsnorm_weighted(mlp_out, self.post_fc2_norm)
+                x = x + mlp_out
                 return x, new_kv
-            x = x + self.attn(h_in, cos, sin, ve_low=ve_low)
-            x = x + self.mlp(_norm(x, self._use_ln))
+            attn_out = self.attn(h_in, cos, sin, ve_low=ve_low) if hasattr(self.attn, "ve_up") else self.attn(h_in, cos, sin)
+            if self._sandwich and self.post_proj_norm is not None:
+                attn_out = _rmsnorm_weighted(attn_out, self.post_proj_norm)
+            x = x + attn_out
+            mlp_out = self.mlp(_norm(x, self._use_ln))
+            if self._sandwich and self.post_fc2_norm is not None:
+                mlp_out = _rmsnorm_weighted(mlp_out, self.post_fc2_norm)
+            x = x + mlp_out
             return x
 
     class _EngramNgramMemory(nn.Module):
@@ -795,6 +887,17 @@ def _get_axon_model_class():
             return x + (gate * mem).to(x.dtype)
 
     class AxonSmallModel(nn.Module):
+        def _load_engram_sidecar(self):
+            try:
+                _es_dir = Path(__file__).resolve().parents[1] / "cere_intelligence"
+                if _es_dir.is_dir() and str(_es_dir) not in sys.path:
+                    sys.path.insert(0, str(_es_dir))
+                import engram_ihc_cpu_sidecar as _es
+
+                return _es
+            except Exception:
+                return None
+
         def __init__(self, cfg: AxonSmallModelConfig) -> None:
             super().__init__()
             cfg.validate_specialist_scope()
@@ -803,6 +906,21 @@ def _get_axon_model_class():
             self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)
             if cfg.tie_embeddings:
                 nn.init.normal_(self.wte.weight, mean=0.0, std=0.02)
+
+            # CPU-only Engram IHC sidecar (zero GPU VRAM); exact step-0 identity
+            self._engram_cpu_sidecar_enabled: bool = True
+            self.engram_cpu_sidecar = None
+            if bool(getattr(cfg, "use_engram_cpu_sidecar", False)):
+                _es = self._load_engram_sidecar()
+                if _es is not None:
+                    _n_heads = min(8, max(1, int(cfg.n_embd) // 4) if int(cfg.n_embd) >= 4 else 1)
+                    while _n_heads > 1 and int(cfg.n_embd) % _n_heads != 0:
+                        _n_heads -= 1
+                    self.engram_cpu_sidecar = _es.EngramIHCCPUSidecar(
+                        vocab_size=int(cfg.vocab_size),
+                        d_model=int(cfg.n_embd),
+                        n_heads=_n_heads,
+                    ).to(device="cpu", dtype=torch.float32)
 
             self.half = cfg.n_layer // 2
             self.n_ve_layers = min(3, max(1, self.half)) if cfg.use_value_embeds else 0
@@ -863,6 +981,16 @@ def _get_axon_model_class():
             self.register_buffer("rope_cos", ang.cos()[None, None, :, :], persistent=False)
             self.register_buffer("rope_sin", ang.sin()[None, None, :, :], persistent=False)
 
+        def to(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+            res = super().to(*args, **kwargs)
+            if getattr(res, "engram_cpu_sidecar", None) is not None:
+                try:
+                    gate_device = res.wte.weight.device
+                except Exception:
+                    gate_device = torch.device("cpu")
+                res.engram_cpu_sidecar.to_split_tier(gate_device)
+            return res
+
         def _layer_uses_ve(self, idx: int) -> bool:
             if not self.cfg.use_value_embeds or self.n_ve_layers <= 0:
                 return False
@@ -896,6 +1024,11 @@ def _get_axon_model_class():
             if T > self.rope_cos.shape[2]:
                 raise ValueError(f"Sequence length {T} exceeds max_seq_len={self.rope_cos.shape[2]}")
             x = _norm(self.wte(ids), self.cfg.use_layernorm)
+            if getattr(self, "engram_cpu_sidecar", None) is not None and getattr(self, '_engram_cpu_sidecar_enabled', True):
+                _x = self.engram_cpu_sidecar(x, ids)
+                if _x.device != x.device or _x.dtype != x.dtype:
+                    _x = _x.to(device=x.device, dtype=x.dtype)
+                x = _x
             if self.engram is not None:
                 x = self.engram(ids, x)
             if self.eagle_proj is not None and teacher_hidden is not None:
@@ -1388,6 +1521,13 @@ def train_axon_smallmodel(
     mtp_aux_weight: float = 0.0,
     mtp_stride: int = 1,
     use_layernorm: bool = False,
+    swiglu_limit: float | None = None,
+    use_sandwich_norms: bool = False,
+    use_compressed_sparse_indexer: bool = False,
+    sparse_block_size: int = 4,
+    sparse_top_k_blocks: int = 8,
+    use_engram_cpu_sidecar: bool = False,
+    engram_cpu_attach_frac: float = 0.0,
     coconut_latent_steps: int = 0,
     use_falcon_coconut_v6: bool = False,
     use_cere_v8_adaptive_concept: bool = False,
@@ -1486,6 +1626,12 @@ def train_axon_smallmodel(
         mtp_aux_weight=mtp_aux_weight,
         mtp_stride=mtp_stride,
         use_layernorm=use_layernorm,
+        swiglu_limit=swiglu_limit,
+        use_sandwich_norms=use_sandwich_norms,
+        use_compressed_sparse_indexer=use_compressed_sparse_indexer,
+        sparse_block_size=sparse_block_size,
+        sparse_top_k_blocks=sparse_top_k_blocks,
+        use_engram_cpu_sidecar=use_engram_cpu_sidecar,
         coconut_latent_steps=coconut_latent_steps,
         use_falcon_coconut_v6=use_falcon_coconut_v6,
         use_cere_v8_adaptive_concept=use_cere_v8_adaptive_concept,
@@ -1587,8 +1733,17 @@ def train_axon_smallmodel(
         model = raw_model
 
     # Split 2D non-embedding matrices (Muon) vs embeddings/scalars (AdamW)
-    mat_params = [p for p in unique_params if p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size]
-    other_params = [p for p in unique_params if not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size)]
+    # Under use_engram_cpu_sidecar the engram stays pinned on CPU while the model
+    # runs on `dev`; keep each optimizer device-local so cross-device params never mix.
+    mat_params = [
+        p for p in unique_params
+        if p.device == dev and p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size
+    ]
+    other_params = [
+        p for p in unique_params
+        if p.device == dev and not (p.ndim == 2 and min(p.shape) >= 2 and p.shape[0] != cfg.vocab_size)
+    ]
+    cpu_other_params = [p for p in unique_params if p.device != dev]
     shape_groups: dict[tuple[int, int], list[torch.nn.Parameter]] = {}
     for p in mat_params:
         shape_groups.setdefault((p.shape[0], p.shape[1]), []).append(p)
@@ -1600,6 +1755,11 @@ def train_axon_smallmodel(
     eff_muon_lr = muon_lr if muon_lr is not None else (0.025 if use_gated_deltanet else 0.045)
     opt_other = torch.optim.AdamW(
         other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0, fused=(dev.type == "cuda")
+    )
+    # Non-fused CPU AdamW for CPU-pinned params (engram cpu sidecar); None when all on dev.
+    opt_cpu = (
+        torch.optim.AdamW(cpu_other_params, lr=base_other_lr, betas=(0.9, 0.95), weight_decay=0.0)
+        if cpu_other_params else None
     )
     mom_groups = {
         sh: torch.zeros((len(ps), sh[0], sh[1]), device=dev, dtype=ps[0].dtype)
@@ -1648,12 +1808,17 @@ def train_axon_smallmodel(
         torch.set_float32_matmul_precision("high")
         torch.cuda.reset_peak_memory_stats(dev)
 
+    attach_step = int(steps_i * max(0.0, min(0.95, float(engram_cpu_attach_frac)))) if use_engram_cpu_sidecar and float(engram_cpu_attach_frac) > 0.0 else 0
+    if attach_step > 0 and getattr(raw_model, 'engram_cpu_sidecar', None) is not None:
+        raw_model._engram_cpu_sidecar_enabled = False
     t0 = time.perf_counter()
     tokens_seen = 0
     eval_interval = max(1, steps_i // 4)
     val_curve: list[dict[str, Any]] = [{"step": 0, "wall_s": 0.0, "val_loss": init_val}]
 
     for s in range(steps_i):
+        if s == attach_step and attach_step > 0:
+            raw_model._engram_cpu_sidecar_enabled = True
         tracker.begin_step()
         with tracker.phase("data"):
             x, y = _batch(train_t, g_tr)
@@ -1670,6 +1835,9 @@ def train_axon_smallmodel(
         lr_m = eff_muon_lr * scale
         for g_opt in opt_other.param_groups:
             g_opt["lr"] = base_other_lr * scale
+        if opt_cpu is not None:
+            for g_opt in opt_cpu.param_groups:
+                g_opt["lr"] = base_other_lr * scale
 
         with tracker.phase("optimizer"):
             with torch.no_grad():
@@ -1712,6 +1880,9 @@ def train_axon_smallmodel(
                             p.grad = None
             opt_other.step()
             opt_other.zero_grad(set_to_none=True)
+            if opt_cpu is not None and getattr(raw_model, '_engram_cpu_sidecar_enabled', True):
+                opt_cpu.step()
+                opt_cpu.zero_grad(set_to_none=True)
 
         step_num = s + 1
         tracker.end_step(
@@ -1778,6 +1949,8 @@ def train_axon_smallmodel(
         "trace_path": str(trace_path),
         "val_curve": val_curve,
     }
+    if use_engram_cpu_sidecar:
+        result["engram_cpu_attach_step"] = attach_step
     if save_dir is not None:
         result["checkpoint"] = save_smallmodel_checkpoint(raw_model, cfg, result, save_dir)
     return result
@@ -2775,6 +2948,71 @@ class _SelfTest(unittest.TestCase):
             parity = (chunked_y.float() - torch.tanh(blk.residual_scale) * nn.functional.linear(y_ref, blk.out_proj.weight)).abs().max().item()
         self.assertLess(parity, 1e-5, f"chunked/recurrent parity gap={parity}")
 
+    def test_frontier_arch_wiring(self) -> None:
+        """Verify Dec-2026 frontier: swiglu_limit clamps, sandwich norms, CGS, Engram sidecar identity."""
+        import torch  # noqa: PLC0415
+
+        cfg = AxonSmallModelConfig(
+            vocab_size=256, n_layer=2, n_head=4, n_embd=64, max_seq_len=64,
+            use_swiglu=True, swiglu_limit=10.0, use_sandwich_norms=True,
+            use_compressed_sparse_indexer=True, sparse_block_size=4, sparse_top_k_blocks=4,
+            use_engram_cpu_sidecar=True, use_layernorm=False, use_zero_init_out=False,
+        )
+        cls = _get_axon_model_class()
+        model = cls(cfg)
+        self.assertIsNotNone(model.engram_cpu_sidecar)
+        self.assertIn("swiglu_limit=10.0", cfg.active_features())
+        self.assertIn("sandwich_norms", cfg.active_features())
+        self.assertIn("engram_cpu_sidecar", cfg.active_features())
+
+        # (a) swiglu_limit=10.0 bounds extreme inputs cleanly and produces finite grads
+        extreme = torch.full((2, 8, 64), 1e4)
+        mlp_out = model.blocks[0].mlp(extreme)
+        self.assertTrue(torch.isfinite(mlp_out).all())
+        ids = torch.randint(0, cfg.vocab_size, (2, 12))
+        targets = torch.randint(0, cfg.vocab_size, (2, 12))
+        _, loss = model(ids, targets=targets)
+        self.assertIsNotNone(loss)
+        self.assertTrue(torch.isfinite(loss).all())
+        loss.backward()
+        for pname, p in model.named_parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all(), f"non-finite grad for {pname}")
+        model.zero_grad(set_to_none=True)
+
+        # (b)+(c) sandwich norms + compressed sparse indexer: exact 0.0 causal future leak
+        model.eval()
+        with torch.no_grad():
+            xa = torch.randint(0, cfg.vocab_size, (1, 16))
+            ya = model.forward_hidden(xa)
+            xb = xa.clone()
+            xb[0, 8:] = (xb[0, 8:] + 1) % cfg.vocab_size
+            yb = model.forward_hidden(xb)
+            leak = (ya[:, :8] - yb[:, :8]).abs().max().item()
+            self.assertEqual(leak, 0.0, f"CGS future leak: {leak}")
+            self.assertGreater((ya[:, 8:] - yb[:, 8:]).abs().max().item(), 0.0)
+
+        # (d) engram CPU sidecar exact step-0 identity vs matching base config + pure CPU params
+        cfg_base = dataclasses.replace(cfg, use_engram_cpu_sidecar=False)
+        model_base = cls(cfg_base)
+        base_sd = {k: v for k, v in model.state_dict().items() if not k.startswith("engram_cpu_sidecar.")}
+        model_base.load_state_dict(base_sd, strict=True)
+        model.eval()
+        model_base.eval()
+        with torch.no_grad():
+            ids_id = torch.randint(0, cfg.vocab_size, (2, 12))
+            o1 = model.forward_hidden(ids_id)
+            o2 = model_base.forward_hidden(ids_id)
+            diff = (o1 - o2).abs().max().item()
+            self.assertEqual(diff, 0.0, f"engram sidecar step-0 identity diff={diff}")
+        for pname, p in model.named_parameters():
+            if pname.startswith("engram_cpu_sidecar."):
+                self.assertEqual(p.device.type, "cpu", f"sidecar param {pname} on {p.device}")
+        # (e) two-stage CPU Engram attachment: frac=0.5 of 6 steps -> attach at step 3, finite loss
+        _r = train_axon_smallmodel(preset='smoke', device='cpu', steps=6, use_compile=False, use_swiglu=True, swiglu_limit=10.0, use_engram_cpu_sidecar=True, engram_cpu_attach_frac=0.5)
+        self.assertTrue(math.isfinite(float(_r['final_val_loss'])))
+        self.assertEqual(_r.get('engram_cpu_attach_step'), 3)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Axon Small-Model From-Scratch Trainer (GPU 0 only)")
@@ -2808,6 +3046,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mtp-aux-weight", type=float, default=0.0, help="MTP-2 auxiliary training loss weight (0.0 = off)")
     ap.add_argument("--mtp-stride", type=int, default=1, help="Compute the MTP-2 aux head on every stride-th token (1 = exact existing behavior)")
     ap.add_argument("--layernorm", action="store_true", help="Use F.layer_norm (no extra weight keys) for hidden norms instead of _rms_norm")
+    ap.add_argument("--swiglu-limit", type=float, default=None, help="Clamp SwiGLU gate/up to [-limit, +limit]")
+    ap.add_argument("--sandwich-norms", action="store_true", help="Learnable RMSNorm after attn/gdn out-proj and MLP down-proj")
+    ap.add_argument("--compressed-sparse-indexer", action="store_true", help="Use CompressedGatedSparseAttention on non-GDN layers")
+    ap.add_argument("--sparse-block-size", type=int, default=4)
+    ap.add_argument("--sparse-top-k-blocks", type=int, default=8)
+    ap.add_argument("--engram-cpu-sidecar", action="store_true", help="Zero-VRAM CPU Engram IHC sidecar in forward_hidden")
+    ap.add_argument("--engram-cpu-attach-frac", type=float, default=0.0, help="Attach CPU Engram sidecar at this fraction of steps (0.0 = enabled throughout)")
     ap.add_argument("--coconut-latent-steps", type=int, default=0, help="ConceptPred: continuous latent refinement steps before lm_head (0 = off, bit-identical default)")
     ap.add_argument("--falcon-coconut-v6", action="store_true", help="Enable Real-248K-BPE scale-300m champion: Falcon-Coconut-v6 parallel GDN+attn with zero-init surprise gate")
     ap.add_argument("--cere-v8-adaptive-concept", action="store_true", default=False, help="Enable Cere v8 adaptive-depth DynamicCoconut (0-3 steps) + TTTMuon fast-weight blocks")
@@ -2851,6 +3096,13 @@ def main(argv: list[str] | None = None) -> int:
         mtp_aux_weight=args.mtp_aux_weight,
         mtp_stride=args.mtp_stride,
         use_layernorm=args.layernorm,
+        swiglu_limit=args.swiglu_limit,
+        use_sandwich_norms=args.sandwich_norms,
+        use_compressed_sparse_indexer=args.compressed_sparse_indexer,
+        sparse_block_size=args.sparse_block_size,
+        sparse_top_k_blocks=args.sparse_top_k_blocks,
+        use_engram_cpu_sidecar=args.engram_cpu_sidecar,
+        engram_cpu_attach_frac=args.engram_cpu_attach_frac,
         coconut_latent_steps=args.coconut_latent_steps,
         use_falcon_coconut_v6=args.falcon_coconut_v6,
         use_cere_v8_adaptive_concept=args.cere_v8_adaptive_concept,

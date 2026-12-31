@@ -1872,7 +1872,18 @@ impl<'a> Resolver<'a> {
     // ── Attribute validation ──────────────────────────────────────────────
 
     fn validate_attrs(&mut self, f: &FnDef) {
-        const KNOWN_ATTRS: &[&str] = &["test", "target", "inline", "allow", "derive"];
+        const KNOWN_ATTRS: &[&str] = &[
+            "test",
+            "target",
+            "inline",
+            "allow",
+            "derive",
+            "total",
+            "never_panics",
+            "unconfined",
+            "checked",
+            "verified",
+        ];
 
         for attr in &f.attrs {
             if DEFERRED_ATTRS.contains(&attr.name.as_str()) {
@@ -3734,6 +3745,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         })
     }
@@ -3758,6 +3771,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         })
     }
@@ -3781,6 +3796,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         })
     }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Axon Math 5-Suite Multi-Axis RSI Evaluator & Closed-Loop Harvester (Pure CPU, WrongAcc==0)
+Documentation=file:///home/cklaus/projects/axon/tools/omniworld/axon_math_rsi_eval_suite.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cklaus/projects/axon
+Environment="HOME=/root"
+Environment="PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/omniworld/axon_math_rsi_eval_suite.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=1G
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal

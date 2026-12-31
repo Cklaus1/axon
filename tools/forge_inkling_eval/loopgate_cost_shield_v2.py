@@ -2026,7 +2026,7 @@ class LocalPreCompactor:
     def _call_qwen_endpoint(self, endpoint_url: str, transcript: str, timeout_s: float = 4.0) -> str | None:
         payload = json.dumps(
             {
-                "model": "Qwen3.8-Flash-Next",
+                "model": "cereworld-35b",
                 "max_tokens": 512,
                 "temperature": 0.0,
                 "messages": [

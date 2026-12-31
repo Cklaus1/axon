@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Axon OS OOBE</title></head><body>
+<h1>Axon OS — 60-second setup</h1>
+<form id="oobe"><label>Hostname <input name="hostname" required pattern="[A-Za-z0-9-]{1,63}"></label>
+<label>Username <input name="username" required pattern="[a-z_][a-z0-9_-]*"></label>
+<label>Install <select name="install_mode"><option>ubuntu_overlay_rollback</option><option>clean_bare_metal</option></select></label>
+<label>Keymap <select name="keymap"><option>ubuntu</option><option>vim</option></select></label>
+<label>Shield <select name="shield_level"><option>standard</option><option>strict</option><option>paranoid</option></select></label>
+<p>LUKS2 TPM PCRs: 7 (required), 8</p><button>Finish</button></form>
+<script>document.getElementById('oobe').addEventListener('submit',e=>{e.preventDefault();const params=Object.assign(Object.fromEntries(new FormData(e.target)),{luks2_tpm_pcrs:[7,8]});fetch('/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method:'oobe.plan',params})})});</script>
+</body></html>

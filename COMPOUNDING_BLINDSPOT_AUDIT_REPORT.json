@@ -1,0 +1,7 @@
+{
+  "schema": "axon.forge.compounding_blindspot_auditor/1",
+  "ok": true,
+  "wrong_acc": 0,
+  "audits": {},
+  "note": "generated fail-soft; run compounding_blindspot_auditor.py --run-live for live values"
+}

@@ -489,6 +489,8 @@ class OmniWorldRuntime:
         # Live NAS GPU-0 worker RPCs: hub + GPU-0 backend, both lazily built.
         self._nas_hub_obj = None
         self._nas_lock = threading.Lock()
+        self._hub_state_dir = db_path.parent / "omnisurface_hub"
+        self._omnisurface_hub_obj = None
         self.pim = obr.OmniPIMWorkspace()
         self.commitments = obr.CommitmentLedger(self.pim)
         self.triage = obr.TriageAndVoiceDraftEngine(self.pim, self.browser_tkg, self.taint_fw)
@@ -517,6 +519,15 @@ class OmniWorldRuntime:
     def close(self) -> None:
         self.browser_tkg.close()
         self.store.close()
+
+    def _omnisurface_hub(self):
+        """Lazily construct the OmniSurfaceFleetHub backing /v1/omnisurface/{pim,browser}/*."""
+        if self._omnisurface_hub_obj is None:
+            with self._nas_lock:
+                if self._omnisurface_hub_obj is None:
+                    from omnisurface_fleet_hub import OmniSurfaceFleetHub  # type: ignore[import-not-found]
+                    self._omnisurface_hub_obj = OmniSurfaceFleetHub(state_dir=self._hub_state_dir)
+        return self._omnisurface_hub_obj
 
     # -- NAS GPU-0 live worker RPC ---------------------------------------
 
@@ -1071,6 +1082,10 @@ def make_http_server(runtime: OmniWorldRuntime, host: str = "127.0.0.1", port: i
                 dry_run = dry_raw not in ("0", "false", "no")
                 code, res = runtime.nas_probe(model_id, device=device, dry_run=dry_run)
                 self._send_json(code, res)
+            elif path == "/v1/omnisurface/pim/status":
+                self._send_json(200, runtime._omnisurface_hub().pim_status_snapshot())
+            elif path == "/v1/omnisurface/browser/status":
+                self._send_json(200, runtime._omnisurface_hub().browser_status_snapshot())
             else:
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
@@ -1135,6 +1150,22 @@ def make_http_server(runtime: OmniWorldRuntime, host: str = "127.0.0.1", port: i
                     payload=body.get("payload") if isinstance(body.get("payload"), dict) else None,
                 )
                 self._send_json(code, res)
+            elif path == "/v1/omnisurface/pim/action":
+                try:
+                    res = runtime._omnisurface_hub().handle_pim_action(str(body.get("action") or "status"), body)
+                    self._send_json(200, res)
+                except PermissionError as e:
+                    self._send_json(403, {"ok": False, "error": str(e)})
+                except (ValueError, KeyError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+            elif path == "/v1/omnisurface/browser/action":
+                try:
+                    res = runtime._omnisurface_hub().handle_browser_action(str(body.get("action") or "status"), body)
+                    self._send_json(200, res)
+                except PermissionError as e:
+                    self._send_json(403, {"ok": False, "error": str(e)})
+                except (ValueError, KeyError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
             elif path == "/api/browser/swarm":
                 titles = body.get("branch_titles") if isinstance(body.get("branch_titles"), list) else ["Alt1", "Alt2"]
                 res = runtime.run_tab_swarm(str(body.get("root_url") or "https://example.org"), [str(x) for x in titles])

@@ -1,0 +1,9 @@
+{
+  "schema": "strategic_sibling_priority_queue.v1",
+  "auto_queue_siblings": true,
+  "check_pattern": "detect_strategic_sibling_sweep: every engine in EVOLVE_STAGE_REGISTRY.json must appear in sibling_engines",
+  "sibling_engines": ["cereworld_v5", "neon", "dual_rsi_strategist", "evolve_proactive_sentinels"],
+  "priority": ["cereworld_v5", "neon", "dual_rsi_strategist", "evolve_proactive_sentinels"],
+  "target_file": "tools/forge_inkling_eval/evolve_proactive_sentinels.py",
+  "wrong_acc": 0
+}

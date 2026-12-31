@@ -57,6 +57,8 @@ ALL_WORLDS: tuple[str, ...] = (
     "zen_sanctuary",
     "sunset_speedway",
     "sunken_catacombs",
+    "chat_sandbox",
+    "founders_campus",
     "taste_arena",
 )
 
@@ -153,20 +155,25 @@ DIM_LABELS: dict[int, str] = {
     72: "next_top200_aaa_qa_issues",
     # Dim 73: Gate 56 — v4.9 Bible <-> World Parity & Story-to-Map Alignment
     73: "bible_world_parity_story_map_alignment",
+    # Dims 74-77: Gates 57-60 — v5.0 4-Lens Blockbuster Suite (WorldBench v5.0)
+    74: "game_designer_feel_sightlines_crosstalk",
+    75: "art_director_composition_grounding_temporal",
+    76: "critic_antislop_pacing_peak_moments",
+    77: "tech_axongfx_tail_latency_abr_navsweep",
 }
 
 PILLARS: dict[str, list[int]] = {
-    "graphics_visual_craft": [1, 2, 3, 11, 12, 13],
+    "graphics_visual_craft": [1, 2, 3, 11, 12, 13, 75],
     "audio_music_foley_voice": [9, 17, 18, 30, 50],
-    "gameplay_l1_10_economy_ux": [4, 7, 8, 10, 19, 20, 25, 26, 27],
-    "narrative_dialogue_consequence": [5, 6, 16, 21, 33, 73],
+    "gameplay_l1_10_economy_ux": [4, 7, 8, 10, 19, 20, 25, 26, 27, 74],
+    "narrative_dialogue_consequence": [5, 6, 16, 21, 33, 73, 76],
     "beyond_aaa_ai_rsi": [14, 15, 22, 23, 24],
     "world_creator_flexibility": [28],
     "neural_6head_critics": [29, 31, 32, 34],
     "craft_soak_security_scale": [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
     "liveops_monetization_seasonal": [48, 49, 54],
     "content_depth_craft_pacing": [51, 52, 53, 68, 69],
-    "aaa_blockbuster_platform_and_compression": [55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 71, 72],
+    "aaa_blockbuster_platform_and_compression": [55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 71, 72, 77],
 }
 
 GATE_META: list[dict[str, Any]] = [
@@ -226,6 +233,10 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 54, "name": "top100_realworld_3d_qa_combat_bbox_v47", "suite": "v4.7", "dims": [71]},
     {"gate": 55, "name": "next_top200_aaa_qa_issues_v48", "suite": "v4.8", "dims": [72]},
     {"gate": 56, "name": "bible_world_parity_story_map_alignment_v49", "suite": "v4.9", "dims": [73]},
+    {"gate": 57, "name": "4lens_game_designer_feel_sightlines_crosstalk_v50", "suite": "v5.0", "dims": [74]},
+    {"gate": 58, "name": "4lens_art_director_composition_grounding_temporal_v50", "suite": "v5.0", "dims": [75]},
+    {"gate": 59, "name": "4lens_critic_antislop_pacing_peak_moments_v50", "suite": "v5.0", "dims": [76]},
+    {"gate": 60, "name": "4lens_tech_axongfx_tail_latency_abr_navsweep_v50", "suite": "v5.0", "dims": [77]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -287,6 +298,10 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_54": {71: "dim71_top100_qa_score"},
     "gate_55": {72: "dim72_next_top200_qa_score"},
     "gate_56": {73: "dim73_bible_world_parity_score"},
+    "gate_57": {74: "dim74_game_designer_feel_sightlines_crosstalk"},
+    "gate_58": {75: "dim75_art_director_composition_grounding_temporal"},
+    "gate_59": {76: "dim76_critic_antislop_pacing_peak_moments"},
+    "gate_60": {77: "dim77_tech_axongfx_tail_latency_abr_navsweep"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -318,6 +333,10 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_54": 71,
     "gate_55": 72,
     "gate_56": 73,
+    "gate_57": 74,
+    "gate_58": 75,
+    "gate_59": 76,
+    "gate_60": 77,
 }
 
 # Gate pass fields per suite shape.
@@ -633,6 +652,19 @@ def _run_v3_gates(
             "gate": 56, "skipped": True, "error": str(exc),
             "per_world": {w: {} for w in worlds}, "honest_gaps": [],
         }
+
+    try:
+        import cereworld_blockbuster_4lens_bench as bl4
+        _r4 = bl4.run_all_4lens(worlds=worlds, live=with_browser, write_json=True)
+        for _gk in ("gate_57", "gate_58", "gate_59", "gate_60"):
+            results["gates"][_gk] = _r4["gates"][_gk]
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully
+        for _gn, _gd in ((57, 74), (58, 75), (59, 76), (60, 77)):
+            results["gates"][f"gate_{_gn}"] = {
+                "gate": _gn, "skipped": True, "error": str(exc),
+                "per_world": {w: {} for w in worlds}, "honest_gaps": [],
+                "mean_dim{_gd}": 0.0, "gate_pass": False,
+            }
 
     results["wall_s"] = round(time.perf_counter() - t0, 2)
     return results
@@ -2049,6 +2081,19 @@ def _run_self_test(out_dir: Path) -> int:
         },
         "honest_gaps": ["gate_56_global_gap"],
     }
+    for _gnum, _dim in ((57, 74), (58, 75), (59, 76), (60, 77)):
+        fake_gates[f"gate_{_gnum}"] = {
+            "gate": _gnum,
+            "gate_pass": True,
+            "per_world": {
+                wid: {
+                    f"dim{_dim}_blk_score": 90.0 + (hash(wid) % 5),
+                    "honest_gaps": [f"gate_{_gnum}_gap_for_{wid}"],
+                }
+                for wid in ALL_WORLDS
+            },
+            "honest_gaps": [f"gate_{_gnum}_global_gap"],
+        }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
@@ -2057,7 +2102,7 @@ def _run_self_test(out_dir: Path) -> int:
 
     scorecard = _extract_50dim_scorecard(fake_v2, fake_v3)
     assert scorecard["dimensions_count"] == len(DIM_LABELS)
-    assert len(scorecard["per_world"]) == 6
+    assert len(scorecard["per_world"]) == len(ALL_WORLDS)
     for wid, wdata in scorecard["per_world"].items():
         assert len(wdata["dimensions"]) == len(DIM_LABELS), f"{wid} missing dims"
         assert 0.0 <= wdata["composite_50dim"] <= 100.0

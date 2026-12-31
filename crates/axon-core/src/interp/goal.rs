@@ -653,6 +653,163 @@ impl<'p> Interp<'p> {
         Ok(best_score)
     }
 
+    /// PUCT/MCTS hierarchical interval tree search: recursively split the
+    /// widest dimension of the best-scoring box, evaluating box midpoints.
+    pub(super) fn run_goal_puct(
+        &self,
+        name: &str,
+        target: f64,
+        max_evals: i64,
+        lo: i64,
+        hi: i64,
+    ) -> Result<f64, Flow> {
+        nest_guard!(self, RUN_GOAL);
+        let _goal_guard = self.enter_goal(name);
+        if hi <= lo {
+            return panic(format!("goal puct: hi ({hi}) must be greater than lo ({lo})"));
+        }
+        let f = match self.fns.get(name) {
+            Some(f) => *f,
+            None if self.k().provenance.borrow().contains_key(name) => {
+                return Ok(self.best_observed(name, target, 0));
+            }
+            None => return Err(self.unknown_goal_name(name)),
+        };
+        self.seal_call(f)?;
+        let is_adaptive = f.attrs.iter().any(|a| a.name == "adaptive");
+        let all_i64_params = !f.params.is_empty() && f.params.iter().all(|p| is_i64_type(&p.ty));
+        let i64_ret = f.return_type.as_ref().map(is_i64_scored_ret).unwrap_or(false);
+        if !is_adaptive || !all_i64_params || !i64_ret {
+            return Ok(self.best_observed(name, target, 0));
+        }
+        let n_dims = f.params.len();
+        struct PuctNode {
+            bounds: Vec<(i64, i64)>,
+            visits: u64,
+            value_sum: f64,
+            children: Vec<usize>,
+        }
+        let mut nodes = vec![PuctNode {
+            bounds: vec![(lo, hi); n_dims],
+            visits: 0,
+            value_sum: 0.0,
+            children: Vec::new(),
+        }];
+        let mut best_score = f64::NAN;
+        let mut best_dist = f64::INFINITY;
+        let mut spent: i64 = 0;
+        let total = max_evals.max(1);
+        // Evaluate box midpoint; returns `(reward, score, dist)` without mutably capturing bests.
+        let eval_mid = |bounds: &[(i64, i64)]| -> Result<(f64, f64, f64), Flow> {
+            let args: Vec<Value> = bounds
+                .iter()
+                .map(|&(l, h)| Value::Int(l + ((h as i128 - l as i128) / 2) as i64))
+                .collect();
+            let other = self.call_fn(f, args.clone())?;
+            self.t_loop_pc();
+            let raw = match numeric_score(&other) {
+                Some(s) => s,
+                None => {
+                    return panic(format!(
+                        "@[adaptive] fn `{}` must return a number, got {}",
+                        f.name,
+                        other.type_name()
+                    ));
+                }
+            };
+            let score = self.apply_goal_constraint(&args, raw)?;
+            let d = (score - target).abs();
+            // Scale-smooth bounded reward in (0, 1] so basin differences aren't drowned by exploration.
+            let scale = target.abs().max(10.0) * 0.2;
+            Ok((1.0 / (1.0 + d / scale), score, d))
+        };
+        while spent < total {
+            // Selection: root -> leaf by PUCT (optimistic mean + bounded exploration bonus).
+            let mut path: Vec<usize> = vec![0];
+            loop {
+                let cur = *path.last().unwrap();
+                if nodes[cur].children.is_empty() {
+                    break;
+                }
+                let parent_visits = nodes[cur].visits.max(1) as f64;
+                let mut best_child = nodes[cur].children[0];
+                let mut best_puct = f64::NEG_INFINITY;
+                for &c in &nodes[cur].children {
+                    let mean = nodes[c].value_sum / nodes[c].visits.max(1) as f64;
+                    let explore = 0.35 * ((parent_visits.ln()) / (nodes[c].visits.max(1) as f64)).sqrt();
+                    let v = mean + explore;
+                    if v > best_puct {
+                        best_puct = v;
+                        best_child = c;
+                    }
+                }
+                path.push(best_child);
+            }
+            let leaf = *path.last().unwrap();
+            // Widest splittable dim (overflow-safe i128 width).
+            let mut widest: Option<usize> = None;
+            let mut widest_w: i128 = 1;
+            for (d, &(l, h)) in nodes[leaf].bounds.iter().enumerate() {
+                let w = h as i128 - l as i128;
+                if w > widest_w {
+                    widest_w = w;
+                    widest = Some(d);
+                }
+            }
+            if let Some(d) = widest {
+                let (l, h) = nodes[leaf].bounds[d];
+                let mid = l + ((h as i128 - l as i128) / 2) as i64;
+                let mut child_bounds = nodes[leaf].bounds.clone();
+                child_bounds[d] = (l, mid);
+                let left = nodes.len();
+                nodes.push(PuctNode { bounds: child_bounds, visits: 0, value_sum: 0.0, children: Vec::new() });
+                let mut child_bounds = nodes[leaf].bounds.clone();
+                child_bounds[d] = (mid, h);
+                let right = nodes.len();
+                nodes.push(PuctNode { bounds: child_bounds, visits: 0, value_sum: 0.0, children: Vec::new() });
+                nodes[leaf].children = vec![left, right];
+                for child in [left, right] {
+                    if spent >= total {
+                        break;
+                    }
+                    let cb = nodes[child].bounds.clone();
+                    let (reward, score, dist) = eval_mid(&cb)?;
+                    spent += 1;
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_score = score;
+                    }
+                    for &idx in path.iter().chain(std::iter::once(&child)) {
+                        nodes[idx].visits += 1;
+                        nodes[idx].value_sum += reward;
+                    }
+                    if best_dist <= f64::EPSILON {
+                        return Ok(best_score);
+                    }
+                }
+            } else {
+                let lb = nodes[leaf].bounds.clone();
+                let (reward, score, dist) = eval_mid(&lb)?;
+                spent += 1;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_score = score;
+                }
+                for &idx in &path {
+                    nodes[idx].visits += 1;
+                    nodes[idx].value_sum += reward;
+                }
+                if best_dist <= f64::EPSILON {
+                    return Ok(best_score);
+                }
+            }
+        }
+        if best_score.is_nan() {
+            best_score = target;
+        }
+        Ok(best_score)
+    }
+
     pub(super) fn run_goal(&self, name: &str, target: f64, max_evals: i64) -> Result<f64, Flow> {
         nest_guard!(self, RUN_GOAL);
         let _goal_guard = self.enter_goal(name);
@@ -1491,5 +1648,45 @@ impl<'p> Interp<'p> {
             .cloned()
             .unwrap_or_default();
         Value::Array(Rc::new(dims.into_iter().map(Value::Float).collect()))
+    }
+}
+
+#[cfg(test)]
+mod puct_tests {
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    #[test]
+    fn goal_puct_escapes_bimodal_local_optimum() {
+        let src = r#"
+@[adaptive]
+fn bimodal(x: i64) -> i64 {
+    let d1 = if x > 10 { x - 10 } else { 10 - x }
+    let d2 = if x > 85 { x - 85 } else { 85 - x }
+    let peak1 = 50 - d1
+    let peak2 = 100 - d2 * 2
+    if peak2 > peak1 { peak2 } else { peak1 }
+}
+
+@[goal(metric: bimodal, target: 100, strategy: puct, lo: 0, hi: 100, max_evals: 40)]
+fn solve() -> i64 {
+    goal_met
+}
+
+fn main() -> i64 {
+    solve()
+}
+"#;
+        let tokens: Vec<_> = Lexer::tokenize(src)
+            .expect("lexes")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        let program = Parser::new(tokens).parse_program().expect("parses");
+        let errs = crate::checker::CheckCtx::new("<test>", Default::default(), Default::default())
+            .check_program(&program, std::collections::HashMap::new());
+        assert!(errs.is_empty(), "check errors: {errs:?}");
+        let out = crate::interp::run_program_unmapped(&program);
+        assert_eq!(out, 1, "PUCT should reach global target 100 at x=85");
     }
 }

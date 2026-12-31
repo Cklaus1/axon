@@ -1,0 +1,40 @@
+2026-12-27 11:52:26-0500: Running with following config:
+allowResignation = true
+lagBuffer = 1.0
+logAllGTPCommunication = true
+logDir = gtp_logs
+logSearchInfo = true
+logSearchInfoForChosenMove = false
+logToStderr = false
+maxTimePondering = 60.0
+maxVisits = 16
+numSearchThreads = 2
+ponderingEnabled = false
+resignConsecTurns = 3
+resignThreshold = -0.90
+rules = tromp-taylor
+searchFactorAfterOnePass = 0.50
+searchFactorAfterTwoPass = 0.25
+searchFactorWhenWinning = 0.40
+searchFactorWhenWinningThreshold = 0.95
+
+2026-12-27 11:52:26-0500: GTP Engine starting...
+2026-12-27 11:52:26-0500: KataGo v1.19.0
+2026-12-27 11:52:26-0500: Using TrompTaylor rules initially, unless GTP/GUI overrides this
+2026-12-27 11:52:26-0500: Using 2 CPU thread(s) for search
+2026-12-27 11:52:26-0500: nnRandSeed0 = 577993763870862157
+2026-12-27 11:52:26-0500: After dedups: nnModelFile0 = /mnt/nas/Models/usie-engines/katago/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz useFP16 auto
+2026-12-27 11:52:26-0500: Initializing neural net buffer to be size 19 * 19 exactly
+2026-12-27 11:52:29-0500: Eigen (CPU) backend thread 1: Model version 14
+2026-12-27 11:52:29-0500: Eigen (CPU) backend thread 1: Model name: kata1-b18c384nbt-s9996604416-d4316597426 (nbt convnet, 26326985 params)
+2026-12-27 11:52:35-0500: Eigen (CPU) backend thread 0: Model version 14
+2026-12-27 11:52:35-0500: Eigen (CPU) backend thread 0: Model name: kata1-b18c384nbt-s9996604416-d4316597426 (nbt convnet, 26326985 params)
+2026-12-27 11:52:35-0500: Loaded neural net with nnXLen 19 nnYLen 19
+2026-12-27 11:52:35-0500: Initializing board with boardXSize 19 boardYSize 19
+2026-12-27 11:52:35-0500: Loaded config /mnt/nas/Models/usie-engines/katago/default_gtp.cfg and/or command-line and query overrides
+2026-12-27 11:52:35-0500: Loaded model /mnt/nas/Models/usie-engines/katago/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz
+2026-12-27 11:52:35-0500: Config override: logToStderr = false
+2026-12-27 11:52:35-0500: Config override: maxVisits = 16
+2026-12-27 11:52:35-0500: Config override: numSearchThreads = 2
+2026-12-27 11:52:35-0500: Model name: kata1-b18c384nbt-s9996604416-d4316597426
+2026-12-27 11:52:35-0500: GTP ready, beginning main protocol loop

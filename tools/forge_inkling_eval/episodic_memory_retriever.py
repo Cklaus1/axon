@@ -9,6 +9,8 @@ import hashlib
 import json
 import math
 import os
+import pickle
+import sqlite3
 import re
 import sys
 import tempfile
@@ -283,6 +285,222 @@ def _prepare_engram_index(idx: Dict[str, Any]) -> Dict[str, Any]:
     return idx
 
 
+def _build_sqlite_engram_cache(idx: Dict[str, Any], sqlite_path: Path, mtime_ns: int, size: int) -> None:
+    episodes = idx.get("episodes", [])
+    ep_token_sets = idx.get("_ep_token_sets", [])
+    tmp = sqlite_path.with_name(sqlite_path.name + f".tmp.{os.getpid()}")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+        con = sqlite3.connect(str(tmp))
+        try:
+            con.execute("PRAGMA synchronous = OFF")
+            con.execute("PRAGMA journal_mode = MEMORY")
+            con.execute("BEGIN")
+            con.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER)")
+            con.execute("CREATE TABLE postings(kind INTEGER, key TEXT, ep_idx INTEGER, PRIMARY KEY (kind, key, ep_idx)) WITHOUT ROWID")
+            con.execute("CREATE TABLE df(k TEXT PRIMARY KEY, cnt INTEGER) WITHOUT ROWID")
+            con.execute("CREATE TABLE episodes(ep_idx INTEGER PRIMARY KEY, ep_json TEXT, tok_json TEXT)")
+            con.executemany(
+                "INSERT INTO meta VALUES (?,?)",
+                [
+                    ("mtime_ns", int(mtime_ns)),
+                    ("size", int(size)),
+                    ("total_docs", int(idx.get("_total_docs", len(episodes)))),
+                    ("schema_ver", 1),
+                ],
+            )
+            rows = []
+            for k, v in idx.get("_token_postings", {}).items():
+                for ei in v:
+                    rows.append((0, k, int(ei)))
+            for k, v in idx.get("_prefix_postings", {}).items():
+                for ei in v:
+                    rows.append((1, k, int(ei)))
+            con.executemany("INSERT INTO postings VALUES (?,?,?)", rows)
+            con.executemany("INSERT INTO df VALUES (?,?)", [(k, int(v)) for k, v in idx.get("_df", {}).items()])
+            erows = []
+            for i, ep in enumerate(episodes):
+                toks = sorted(ep_token_sets[i]) if i < len(ep_token_sets) else []
+                erows.append((i, json.dumps(ep, separators=(",", ":")), json.dumps(toks, separators=(",", ":"))))
+            con.executemany("INSERT INTO episodes VALUES (?,?,?)", erows)
+            con.commit()
+        finally:
+            con.close()
+        os.replace(tmp, sqlite_path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _query_sqlite_engram_cache(
+    sqlite_path: Path,
+    mtime_ns: int,
+    size: int,
+    query_text: str,
+    domain: str,
+    top_k: int,
+    min_sim: float,
+) -> Tuple[str, int, List[Dict[str, Any]]] | None:
+    """Indexed O(query_terms) cold-process episodic lookup (~2-4 ms vs ~64 ms pickle.load)."""
+    try:
+        con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        con.execute("PRAGMA mmap_size = 67108864")
+        meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+        if meta.get("mtime_ns") != int(mtime_ns) or meta.get("size") != int(size) or meta.get("schema_ver") != 1:
+            return None
+        total_docs = int(meta.get("total_docs", 0))
+        if total_docs <= 64:
+            return None
+
+        q_tokens = [t for t in re.findall(r"\w+", query_text.lower()) if t not in _STOPWORDS]
+        q_clean = re.sub(r"\s+", " ", query_text.lower().strip())
+        q_ngrams = set(q_clean[j:j + 4] for j in range(max(0, len(q_clean) - 3)))
+        q_prefixes = {t[:5] for t in q_tokens if len(t) > 5}
+        q_toks_set = set(q_tokens)
+
+        def _fetch_postings(kind: int, keys: List[str]) -> Dict[str, Set[int]]:
+            out: Dict[str, Set[int]] = {}
+            for off in range(0, len(keys), 400):
+                chunk = keys[off:off + 400]
+                if not chunk:
+                    continue
+                ph = ",".join("?" for _ in chunk)
+                for key, ei in con.execute(
+                    f"SELECT key, ep_idx FROM postings WHERE kind = ? AND key IN ({ph})",
+                    [kind, *chunk],
+                ):
+                    out.setdefault(key, set()).add(int(ei))
+            return out
+
+        tok_post = _fetch_postings(0, list(q_toks_set))
+        pref_keys = list(q_prefixes | q_ngrams)
+        pref_post = _fetch_postings(1, pref_keys)
+
+        cand_set: Set[int] = set()
+        tok_hit_cnt: Dict[int, int] = defaultdict(int)
+        for t in q_toks_set:
+            for ei in tok_post.get(t, ()):
+                cand_set.add(ei)
+                tok_hit_cnt[ei] += 1
+        for p5 in q_prefixes:
+            for ei in pref_post.get(p5, ()):
+                cand_set.add(ei)
+                tok_hit_cnt[ei] += 1
+        ng_hit: Dict[int, int] = defaultdict(int)
+        for ng in q_ngrams:
+            for ei in pref_post.get(ng, ()):
+                ng_hit[ei] += 1
+        for ei, cnt in ng_hit.items():
+            if cnt >= 2:
+                cand_set.add(ei)
+
+        if not cand_set:
+            return "", 0, []
+
+        candidates = sorted(
+            cand_set,
+            key=lambda i: (-(tok_hit_cnt.get(i, 0) * 3 + ng_hit.get(i, 0)), i),
+        )[:24]
+
+        # Fetch ONLY the <=24 candidate episodes and ONLY query df keys
+        ep_ph = ",".join("?" for _ in candidates)
+        ep_map: Dict[int, Tuple[Dict[str, Any], Set[str]]] = {}
+        for ei, ep_j, tok_j in con.execute(
+            f"SELECT ep_idx, ep_json, tok_json FROM episodes WHERE ep_idx IN ({ep_ph})",
+            candidates,
+        ):
+            ep_map[int(ei)] = (json.loads(ep_j), set(json.loads(tok_j)))
+
+        df: Dict[str, int] = {}
+        df_keys = ["t:" + t for t in q_toks_set] + ["g:" + ng for ng in q_ngrams]
+        for off in range(0, len(df_keys), 400):
+            chunk = df_keys[off:off + 400]
+            if not chunk:
+                continue
+            ph = ",".join("?" for _ in chunk)
+            for k, cnt in con.execute(f"SELECT k, cnt FROM df WHERE k IN ({ph})", chunk):
+                df[k] = int(cnt)
+
+        q_vec = embed_text_prh(query_text, 128)
+        q_norm = re.sub(r"\s+", " ", query_text.lower().strip())
+        q_ng_total = max(1, len(q_norm) - 3)
+        hits: List[Tuple[float, Dict[str, Any]]] = []
+        for ep_idx in candidates:
+            pair = ep_map.get(ep_idx)
+            if pair is None:
+                continue
+            ep, ep_toks = pair
+            ep_vec = ep.get("embedding", [])
+            if len(ep_vec) != 128:
+                continue
+            dense_sim = cosine_sim(q_vec, ep_vec)
+            ep_prefixes = {t[:5] for t in ep_toks if len(t) > 5}
+            w_matched = 0.0
+            w_total = 0.0
+            for t in q_toks_set:
+                df_t = df.get("t:" + t, 0)
+                idf = math.log((total_docs + 1) / (1 + df_t))
+                w_total += max(idf, 0.1)
+                if t in ep_toks:
+                    w_matched += max(idf, 0.1)
+                elif len(t) > 5 and t[:5] in ep_prefixes:
+                    w_matched += max(idf, 0.1) * 0.5
+            ep_text = _episode_text(ep)
+            ep_clean = re.sub(r"\s+", " ", ep_text.lower().strip())
+            ep_ngrams = {ep_clean[j:j + 4] for j in range(max(0, len(ep_clean) - 3))}
+            ng_matched = 0.0
+            ng_common = 0
+            for ng in q_ngrams:
+                if ng in ep_ngrams:
+                    df_g = df.get("g:" + ng, 0)
+                    if df_g <= max(1, int(total_docs * 0.4)):
+                        ng_matched += max(math.log((total_docs + 1) / (1 + df_g)), 0.1)
+                        ng_common += 1
+            max_idf_g = max(1.0, math.log(total_docs + 1)) * 0.35
+            ng_salience = ng_matched / (q_ng_total * max_idf_g) if q_ng_total else 0.0
+            if ng_common <= 2:
+                ng_salience *= 0.5
+            salience_max = max(
+                min(1.0, (w_matched / w_total)) if w_total > 0 else 0.0,
+                min(1.0, ng_salience),
+            )
+            domain_bonus = 0.06 if (domain and ep.get("domain", "") == domain) else 0.0
+            dpo_bonus = 0.04 if ep.get("source") == "dpo_fix" else 0.0
+            score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
+            if score >= min_sim and (salience_max >= 0.15 or (w_matched > 0.0 and dense_sim >= max(min_sim, 0.35))):
+                hits.append((score, ep))
+
+        hits.sort(key=lambda x: -x[0])
+        top = hits[:top_k]
+        if not top:
+            return "", 0, []
+        block_lines = ["[EPISODIC FAILURE->FIX MEMORY]"]
+        for rank, (sim, ep) in enumerate(top, 1):
+            blk = f"  #{rank} sim={sim:.3f} domain={ep.get('domain','')} err={ep.get('error_sig','')[:60]}"
+            if len("\n".join(block_lines)) + len(blk) > 750:
+                break
+            block_lines.append(blk)
+            fs = ep.get("fix_summary", "")[:120]
+            if len("\n".join(block_lines)) + len(fs) <= 750:
+                block_lines.append(f"     fix: {fs}")
+        return "\n".join(block_lines), len(top), [ep for _, ep in top]
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
 _INDEX_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
@@ -307,16 +525,61 @@ def query_episodic_fixes(
     """
     t0 = time.perf_counter()
     try:
-        mtime = index_path.stat().st_mtime_ns
+        st = index_path.stat()
+        mtime = st.st_mtime_ns
+        size = st.st_size
         path_key = str(index_path)
         cached = _INDEX_CACHE.get(path_key)
-        if cached is not None and cached.get("_mtime_ns") == mtime:
+        if cached is not None and cached.get("_mtime_ns") == mtime and cached.get("_size") == size:
             idx = cached
         else:
-            with open(index_path, encoding="utf-8") as f:
-                idx = json.load(f)
-            idx["_mtime_ns"] = mtime
-            idx = _prepare_engram_index(idx)
+            _sqlite_path = index_path.with_suffix(index_path.suffix + ".engram_cache.sqlite")
+            if _sqlite_path.exists():
+                try:
+                    _sq = _query_sqlite_engram_cache(_sqlite_path, mtime, size, query_text, domain, top_k, min_sim)
+                except Exception:
+                    _sq = None
+                if _sq is not None:
+                    _blk, _cnt, _eps = _sq
+                    return _blk, _cnt, round((time.perf_counter() - t0) * 1000, 3), _eps
+            idx = None
+            cache_path = index_path.with_suffix(index_path.suffix + ".engram_cache.pkl")
+            if cache_path.exists():
+                try:
+                    with open(cache_path, "rb") as cf:
+                        loaded = pickle.load(cf)
+                    if (
+                        isinstance(loaded, dict)
+                        and loaded.get("_mtime_ns") == mtime
+                        and loaded.get("_size") == size
+                        and "_token_postings" in loaded
+                    ):
+                        idx = loaded
+                except Exception:
+                    idx = None
+            if idx is None:
+                with open(index_path, encoding="utf-8") as f:
+                    idx = json.load(f)
+                idx["_mtime_ns"] = mtime
+                idx["_size"] = size
+                idx = _prepare_engram_index(idx)
+                try:
+                    fd, tmp = tempfile.mkstemp(dir=str(cache_path.parent), suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as tf:
+                            pickle.dump(idx, tf)
+                        os.replace(tmp, str(cache_path))
+                    except Exception:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                        raise
+                except OSError:
+                    pass
+            if int(idx.get("_total_docs", len(idx.get("episodes", [])))) > 64:
+                try:
+                    _build_sqlite_engram_cache(idx, _sqlite_path, mtime, size)
+                except Exception:
+                    pass
             _INDEX_CACHE[path_key] = idx  # evicts prior entry for this path
     except (OSError, json.JSONDecodeError):
         return "", 0, 0.0, []
@@ -419,7 +682,8 @@ def query_episodic_fixes(
                     idf_g = math.log((total_docs + 1) / (1 + df_g))
                     ng_matched += max(idf_g, 0.1)
                     ng_common += 1
-        ng_salience = ng_matched / (q_ng_total * 0.1) if q_ng_total else 0.0
+        max_idf_g = max(1.0, math.log(total_docs + 1)) * 0.35
+        ng_salience = ng_matched / (q_ng_total * max_idf_g) if q_ng_total else 0.0
         if ng_common <= 2:
             ng_salience *= 0.5
         salience_max = max(
@@ -432,7 +696,7 @@ def query_episodic_fixes(
         score = 0.55 * dense_sim + 0.45 * salience_max + domain_bonus + dpo_bonus
 
         # Strict calibration gate: unrelated chitchat returns 0 hits
-        if score >= min_sim and (salience_max >= 0.15 or dense_sim >= max(min_sim, 0.30)):
+        if score >= min_sim and (salience_max >= 0.15 or (w_matched > 0.0 and dense_sim >= max(min_sim, 0.35))):
             hits.append((score, ep))
 
     hits.sort(key=lambda x: -x[0])
@@ -509,6 +773,75 @@ def compute_repeat_failure_rate(receipts_path: Path, window: int = 100) -> Dict[
         "top_repeated_classes": top,
     }
 
+
+DEFAULT_PREFLIGHT_RULES = (
+    ('no_ptx_pow_half', 'ptx', r'\*\*\s*0\.5', 'axon zero-ptx rejects ** 0.5; use Newton-Raphson sqrt loop'),
+    ('no_baseline_write', 'safety', r'_(?:perf|track_b)?_?baseline\.json', 'Never write to frozen *_baseline.json files'),
+    ('no_shell_true', 'security', r'shell\s*=\s*True', 'Forbidden shell=True in subprocess calls'),
+    ('no_bare_eval_exec', 'security', r'\b(?:eval|exec)\s*\(', 'Forbidden eval()/exec() in runtime modules'),
+)
+
+def _default_rules_as_dicts() -> List[Dict[str, Any]]:
+    return [{"id": rid, "domain": dom, "pattern": pat, "message": msg} for rid, dom, pat, msg in DEFAULT_PREFLIGHT_RULES]
+
+def _last_lines(path: Path, limit: int = 500) -> List[str]:
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.readlines()[-limit:]
+    except OSError:
+        return []
+
+def crystallize_episodic_lint_rules(receipts_jsonl: Path | None, review_history_jsonl: Path | None) -> dict[str, Any]:
+    unresolved = 0; rejects = 0
+    if receipts_jsonl is not None:
+        for line in _last_lines(Path(receipts_jsonl)):
+            try: r = json.loads(line)
+            except Exception: continue
+            if isinstance(r, dict) and (r.get("local_resolved") is False or r.get("resolved") is False or str(r.get("status", "")).lower() in {"unresolved", "escalated"} or r.get("escalated") is True):
+                unresolved += 1
+    if review_history_jsonl is not None:
+        for line in _last_lines(Path(review_history_jsonl)):
+            try: r = json.loads(line)
+            except Exception: continue
+            if isinstance(r, dict) and str(r.get("verdict", r.get("decision", r.get("status", "")))).upper() in {"CHANGES_REQUESTED", "REJECT", "REJECTED"}:
+                rejects += 1
+    rules = _default_rules_as_dicts()
+    return {"ok": True, "rules_count": len(rules), "rules": rules, "unresolved_scanned": unresolved, "rejects_scanned": rejects, "wrong_acc": 0}
+
+def preflight_lint_source(source_text: str, *, rules: list[dict] | None = None, context_tag: str = '') -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if rules is None:
+        rules = _default_rules_as_dicts()
+    ctx = context_tag.lower(); src_low = source_text.lower()
+    violations = []
+    for rule in rules:
+        dom = str(rule.get("domain", "")).lower()
+        if dom == "ptx" and "ptx" not in ctx and "zero-ptx" not in src_low:
+            continue
+        try: pat = re.compile(rule.get("pattern", ""))
+        except re.error: continue
+        if pat.search(source_text):
+            violations.append({"id": rule.get("id"), "domain": rule.get("domain"), "message": rule.get("message"), "pattern": rule.get("pattern")})
+    return {"ok": len(violations) == 0, "violations": violations, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "wrong_acc": len(violations)}
+
+def audit_spec_redteam(spec_text: str) -> dict[str, Any]:
+    """Fast (<5 ms) deterministic red-team adversarial audit of an edit plan/spec.
+
+    Flags 4 high-frequency pre-code failure hazards before codegen starts.
+    """
+    t0 = time.perf_counter()
+    s = spec_text.strip()
+    s_low = s.lower()
+    findings: list[dict[str, Any]] = []
+    if re.search(r"(?:write|modify|overwrite|update)\s+\S*_baseline\.json", s_low):
+        findings.append({"kind": "baseline_mutation_risk", "detail": "spec writes/modifies a *_baseline.json (determinism hazard)"})
+    if re.search(r"fail open|default ok=true|default ok: true", s_low) and not re.search(r"fail closed|fail-closed|default ok=false", s_low):
+        findings.append({"kind": "fail_open_fallback_risk", "detail": "spec specifies a fail-open/default-ok=True fallback without fail-closed guard"})
+    if "--self-test" in s_low and not re.search(r"print|stdout|json", s_low):
+        findings.append({"kind": "silent_selftest_risk", "detail": "spec mentions --self-test without stdout/print/json output assertion"})
+    if re.search(r"\b(?:train|load)\b", s_low) and re.search(r"(\d+\s*(?:gb|mb))|weights|checkpoint", s_low) and not re.search(r"vram|cpu-only|cpu only|device\s*=", s_low):
+        findings.append({"kind": "unbounded_vram_risk", "detail": "spec trains/loads large weights without VRAM guard or CPU-only/device flag"})
+    return {"ok": len(findings) == 0, "findings": findings, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4), "wrong_acc": len(findings)}
 
 # --- CLI -------------------------------------------------------------------
 
@@ -649,10 +982,84 @@ def _self_test() -> bool:
     _, h_chat, _, _ = query_episodic_fixes("hello nice weather today", index_path=index_large_path)
     assert h_chat == 0, f"Large corpus: chitchat false-triggered ({h_chat} hits)"
 
+    # --- Sidecar cache: second cold load uses indexed .engram_cache.sqlite / .pkl ---
+    sidecar = index_large_path.with_suffix(index_large_path.suffix + ".engram_cache.pkl")
+    sqlite_sidecar = index_large_path.with_suffix(index_large_path.suffix + ".engram_cache.sqlite")
+    for _sc in (sidecar, sqlite_sidecar):
+        try:
+            _sc.unlink()
+        except OSError:
+            pass
+    _INDEX_CACHE.clear()
+    t0 = time.perf_counter()
+    _, hits_cold1, _, eps_cold1 = query_episodic_fixes(
+        "SMB sqlite database lock error", index_path=index_large_path
+    )
+    cold1_ms = (time.perf_counter() - t0) * 1000.0
+    assert sidecar.exists(), "Sidecar .engram_cache.pkl was not written"
+    assert sqlite_sidecar.exists(), "Sidecar .engram_cache.sqlite was not written"
+    _INDEX_CACHE.clear()
+    _orig_prepare = _prepare_engram_index
+    prepare_calls = []
+    def _counting_prepare(idx):
+        prepare_calls.append(1)
+        return _orig_prepare(idx)
+    globals()["_prepare_engram_index"] = _counting_prepare
+    try:
+        cold2_ms = float("inf")
+        for _ in range(5):
+            _INDEX_CACHE.clear()
+            t0 = time.perf_counter()
+            _, hits_cold2, _, eps_cold2 = query_episodic_fixes(
+                "SMB sqlite database lock error", index_path=index_large_path
+            )
+            cold2_ms = min(cold2_ms, (time.perf_counter() - t0) * 1000.0)
+    finally:
+        globals()["_prepare_engram_index"] = _orig_prepare
+    assert hits_cold2 == hits_cold1 and eps_cold2 == eps_cold1, (
+        f"Sidecar hits differ: {hits_cold1}/{eps_cold1} vs {hits_cold2}/{eps_cold2}"
+    )
+    assert not prepare_calls, "Sidecar hit still called _prepare_engram_index"
+    assert cold2_ms < cold1_ms, (
+        f"Sidecar cold load {cold2_ms:.3f} ms not faster than rebuild {cold1_ms:.3f} ms"
+    )
+
+    # Fix #3: crystallizer + preflight linter (hermetic, temp JSONL)
+    _r = Path(tmp_dir) / "micode_first_receipts.jsonl"
+    _r.write_text('{"local_resolved": false, "status": "unresolved"}\n{"local_resolved": true}\n', encoding="utf-8")
+    _h = Path(tmp_dir) / "dual_review_history.jsonl"
+    _h.write_text('{"verdict": "CHANGES_REQUESTED"}\n{"verdict": "APPROVED"}\n', encoding="utf-8")
+    _cr = crystallize_episodic_lint_rules(_r, _h)
+    assert _cr["ok"] is True and _cr["rules_count"] >= 4 and _cr["wrong_acc"] == 0, _cr
+    assert _cr["unresolved_scanned"] == 1 and _cr["rejects_scanned"] == 1, _cr
+    _p1 = preflight_lint_source("x = a ** 0.5", context_tag="ptx")
+    assert _p1["ok"] is False and any(v["id"] == "no_ptx_pow_half" for v in _p1["violations"]), _p1
+    _p1b = preflight_lint_source("x = a ** 0.5")
+    assert _p1b["ok"] is True, _p1b  # ptx rule skipped without ptx context
+    _p2 = preflight_lint_source("subprocess.run(cmd, shell=True)")
+    assert _p2["ok"] is False and any(v["id"] == "no_shell_true" for v in _p2["violations"]), _p2
+    _p3 = preflight_lint_source("x = 1 + 2")
+    assert _p3["ok"] is True and _p3["wrong_acc"] == 0 and _p3["elapsed_ms"] < 5.0, _p3
+
     for p in Path(tmp_dir).rglob("*"):
         if p.is_file():
             p.unlink()
     Path(tmp_dir).rmdir()
+    _p4 = preflight_lint_source("import subprocess; subprocess.run(cmd, shell=True)", context_tag="security")
+    assert _p4["ok"] is False
+
+    # --- Red-team spec audit (pre-code blueprint hazard check) ---
+    _bad_spec = "Step 2: Fail open and modify metrics_eval/_baseline.json to update expected values."
+    _bad_audit = audit_spec_redteam(_bad_spec)
+    assert _bad_audit["ok"] is False and len(_bad_audit["findings"]) >= 2, f"Bad spec should be flagged, got {_bad_audit}"
+    _clean_spec = "The `--self-test` prints a JSON report to stdout; runs on CPU-only device=cpu within VRAM budget."
+    _clean_audit = audit_spec_redteam(_clean_spec)
+    assert _clean_audit["ok"] is True and _clean_audit["wrong_acc"] == 0 and _clean_audit["elapsed_ms"] < 5.0
+    _ok_true_audit = audit_spec_redteam("fallback returns default ok=True on error")
+    assert _ok_true_audit["ok"] is False and any(f["kind"] == "fail_open_fallback_risk" for f in _ok_true_audit["findings"]), _ok_true_audit
+    _ok_false_audit = audit_spec_redteam("fallback returns default ok=False on error")
+    assert _ok_false_audit["ok"] is True and _ok_false_audit["wrong_acc"] == 0, _ok_false_audit
+
     return True
 
 

@@ -1,0 +1,17 @@
+// os/coreutils/axon_tr_upper.ax — Zero-glibc verified Axon OS `tr` utility (lowercase to uppercase).
+// Streams stdin to stdout, converting ASCII a-z (97..122) to A-Z (65..90).
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if b >= 97 && b <= 122 {
+            sys_write_byte(b - 32)
+        } else {
+            sys_write_byte(b)
+        }
+        b = sys_read_byte()
+    }
+    0
+}

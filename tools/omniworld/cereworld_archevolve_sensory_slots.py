@@ -156,14 +156,28 @@ class HyperNetWorldLoRAGen(nn.Module):
         self.d_model = d_model
         self.rank = rank
         self.world_emb = nn.Embedding(n_worlds, d_model)
-        self.ctx_proj = nn.Sequential(nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+        self.norm = nn.LayerNorm(d_model, eps=1e-6)
+        self.pred_proj = nn.Linear(d_model, d_model, bias=False)
+        self.err_proj = nn.Linear(d_model, d_model, bias=False)
+        self.mem_proj = nn.Linear(d_model, d_model, bias=False)
+        self.hyper_gate = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.hyper_gate.bias)
         self.gen_a = nn.Linear(d_model, d_model * rank)
         self.gen_b = nn.Linear(d_model, rank * d_model)
         self.world_cls = nn.Linear(d_model * d_model, n_worlds)
 
     def forward(self, world_idx: torch.Tensor) -> Dict[str, torch.Tensor]:
         B = world_idx.shape[0]
-        ctx = self.ctx_proj(self.world_emb(world_idx))
+        raw = self.world_emb(world_idx)
+        h = self.norm(raw)
+        mem = self.norm(self.world_emb.weight).mean(dim=0, keepdim=True).expand(B, -1)
+        pred = self.pred_proj(mem)
+        err = h - pred
+        fused = self.err_proj(err) + self.mem_proj(mem)
+        gate = torch.tanh(self.hyper_gate(h)) * 0.5
+        ctx = raw + gate * self.out_proj(F.silu(fused))
         a = self.gen_a(ctx).view(B, self.d_model, self.rank) * 0.25
         b = self.gen_b(ctx).view(B, self.rank, self.d_model) * 0.25
         delta_w = torch.bmm(a, b)  # [B, d, d]
@@ -193,7 +207,7 @@ def _make_flight_batch(batch_size: int, seq_len: int, gen: torch.Generator, dev:
     return torch.cat([pos, yaw, spd, hp, lvl, zone, hud], dim=-1).to(dev)
 
 
-def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch.device, action_excitation_sigma: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # state: [level_norm, xp_norm, fps_norm, stuck_pct, hud_sync, flow, frust, console_err]
     s = torch.rand(batch_size, 8, generator=gen)
     s[:, 2] = 0.6 + 0.4 * s[:, 2]  # healthy fps
@@ -202,6 +216,8 @@ def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch
     s[:, 7] = 0.0
     # diff_action: [xp_delta, dmg_delta, spawn_delta, hud_sync_delta, lod_delta, cam_delta]
     a = torch.randn(batch_size, 6, generator=gen) * 0.25
+    if action_excitation_sigma > 0.0:
+        a = (a + action_excitation_sigma * torch.randn(batch_size, 6, generator=gen)).clamp(-3.0, 3.0)
     anomaly = (torch.rand(batch_size, 1, generator=gen) < 0.45).float()
     # Inject real buggy diff patterns (Lv.20 spike, FPS collapse, HUD break)
     bug_mask = anomaly.squeeze(-1) > 0.5
@@ -236,7 +252,9 @@ def train_layer1_sensory_slots(
     assert_safe_target(manifest_out, "layer1_manifest")
 
     bundle = Layer1SensoryBundle().to(dev)
-    opt = torch.optim.AdamW(bundle.parameters(), lr=lr)
+    idm_head = nn.Sequential(nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 3)).to(dev)
+    causal_idx = torch.tensor([0, 3, 4], dtype=torch.long, device=dev)
+    opt = torch.optim.AdamW(list(bundle.parameters()) + list(idm_head.parameters()), lr=lr)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(4242)
 
@@ -251,7 +269,7 @@ def train_layer1_sensory_slots(
         loss_codec = F.mse_loss(co["recon"], xf)
 
         # 2. Counterfactual world-diff rollout + anomaly loss
-        s, a, ns, anom = _make_counterfactual_batch(batch_size, gen, dev)
+        s, a, ns, anom = _make_counterfactual_batch(batch_size, gen, dev, action_excitation_sigma=0.35)
         cf = bundle.counterfactual(s, a)
         loss_cf = F.mse_loss(cf["next_state"], ns) + F.binary_cross_entropy_with_logits(cf["anomaly_logit"], anom)
 
@@ -265,7 +283,11 @@ def train_layer1_sensory_slots(
         eye = torch.eye(len(WORLD_IDS), device=dev)
         loss_h_orth = ((gram - eye) ** 2).mean()
 
-        loss = loss_codec + loss_cf + loss_h_cls + 1.5 * loss_h_orth
+        # Training-only A2-JEPA IDM loss: anchor on true (s, ns) -> a and backprop through (s, pred) -> a
+        # Only causal action dims [0, 3, 4] affect next_state; dims [1, 2, 5] are unobservable.
+        a_obs = a.index_select(-1, causal_idx)
+        loss_idm = 0.005 * F.mse_loss(idm_head(torch.cat([s, cf["next_state"]], dim=-1)), a_obs) + 0.1 * F.mse_loss(idm_head(torch.cat([s, ns], dim=-1)), a_obs)
+        loss = loss_codec + loss_cf + loss_h_cls + 1.5 * loss_h_orth + loss_idm
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -285,6 +307,8 @@ def train_layer1_sensory_slots(
         vcf = bundle.counterfactual(vs, va)
         cf_mse = float(F.mse_loss(vcf["next_state"], vns))
         cf_auc = _roc_auc(vcf["anomaly_prob"], vanom)
+        vcf_alt = bundle.counterfactual(vs, -va)
+        counterfactual_shifted_goal_acc = float(((vcf["next_state"] - vns).pow(2).sum(-1) < (vcf_alt["next_state"] - vns).pow(2).sum(-1)).float().mean().item())
 
         w_eval = torch.arange(len(WORLD_IDS), device=dev)
         vh = bundle.hypernet(w_eval)
@@ -299,6 +323,7 @@ def train_layer1_sensory_slots(
         "codec_codebook_util": codebook_util,
         "counterfactual_mse": round(cf_mse, 5),
         "counterfactual_anomaly_auc": round(cf_auc, 4),
+        "counterfactual_shifted_goal_acc": round(counterfactual_shifted_goal_acc, 4),
         "hypernet_world_acc": round(h_acc, 4),
         "hypernet_orthogonality_sep": h_sep,
     }
@@ -312,7 +337,7 @@ def train_layer1_sensory_slots(
         "slots": {
             "codec_fsq_perceiver": {"source": "codec_fsq_perceiver_bridge", "n_slots": 4, "vocab": 625, "latent_dim": 64},
             "counterfactual_world_diff": {"source": "counterfactual_ctrl_world_block", "state_dim": 8, "action_dim": 6},
-            "hypernet_world_lora": {"source": "hypernet_lora_cross_context_gen", "n_worlds": 6, "rank": 4},
+            "hypernet_world_lora": {"source": "ext_llm_synth_hypernet_d4429070", "n_worlds": 6, "rank": 4},
             "human_tom_player_mind": {"source": "human_tom_mind_core.pt", "latent_dim": 64},
         },
         "metrics": metrics,
@@ -334,7 +359,18 @@ def _get_bundle(ckpt_path: Path = DEFAULT_CKPT) -> Tuple[Layer1SensoryBundle, bo
     loaded = False
     if p.is_file():
         obj = torch.load(p, map_location="cpu", weights_only=False)
-        b.load_state_dict(obj["state_dict"])
+        try:
+            b.load_state_dict(obj["state_dict"], strict=True)
+        except RuntimeError as exc:
+            # Legacy checkpoint missing the d4429070 predictive-coding keys — lenient.
+            # Dropping legacy ctx_proj weights alters outputs; warn so retraining is triggered.
+            import warnings
+            warnings.warn(
+                f"Legacy checkpoint {p} lacks d4429070 predictive-coding keys ({exc}); "
+                "loading with strict=False — retrain to restore full fidelity.",
+                RuntimeWarning, stacklevel=2,
+            )
+            b.load_state_dict(obj["state_dict"], strict=False)
         loaded = True
     b.eval()
     _CACHED_BUNDLE = (p, b, loaded)
@@ -419,12 +455,67 @@ def bench_layer1_sensory_slots(ckpt_path: Path = DEFAULT_CKPT) -> Dict[str, Any]
     }
 
 
+def get_stage4_gen_champions(device: str = "cpu") -> Dict[str, Any]:
+    """Fail-soft loader for the 8 generative / sensory / world / VLA / graft Stage-4 slots.
+
+    JSON-safe: never raises, never returns nn.Module objects. Returns
+    ``{"loaded_count": int, "slots": {name: {"loaded": bool, ...}}}``; unavailable stage4 dir or
+    import marks every slot ``{"loaded": False, "error": ...}``."""
+    out: Dict[str, Any] = {"loaded_count": 0, "slots": {}}
+    slots = (
+        "sensory_image_2d_dit",
+        "sensory_diffusion_flow",
+        "temporal_video_av_dit",
+        "rigging_geom_3d_motion",
+        "codec_fsq_bridge",
+        "olm_jepa_pde",
+        "vla_motor_champion",
+        "frozen_backbone_graft_champion",
+    )
+    try:
+        eval_dir = str(THIS_DIR.parent / "forge_inkling_eval")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        from archevolve_stage4_promoter import load_stage4_champion_operator
+        for slot in slots:
+            info = load_stage4_champion_operator(slot, device=device)
+            info = {k: v for k, v in info.items() if k != "module"}
+            out["slots"][slot] = {"loaded": bool(info.get("available")), **{k: v for k, v in info.items() if k != "available"}}
+            if info.get("available"):
+                out["loaded_count"] += 1
+    except Exception as exc:
+        for slot in slots:
+            out["slots"][slot] = {"loaded": False, "error": str(exc)[:200]}
+    return out
+
+
+def eight_frame_temporal_fitness(frames: Optional[Sequence[Any]] = None, *, photorealism: float = 1.0,
+                                 identity_ssim: float = 1.0, contact_shadow_lock: float = 1.0,
+                                 temporal_stability: float = 1.0, ms: float = 1.0) -> Dict[str, Any]:
+    """8-frame temporal fitness = Photorealism x Identity_SSIM x ContactShadow_Lock x Temporal_Stability / ms.
+    If frames given (8 arrays), derive stability from mean abs frame diff and photorealism from mean brightness."""
+    if frames is not None:
+        if len(frames) != 8:
+            raise ValueError("need exactly 8 frames")
+        import numpy as _np
+        stack = _np.stack([_np.asarray(f, dtype=float) for f in frames])
+        temporal_stability = float(1.0 - min(1.0, float(_np.mean(_np.abs(_np.diff(stack, axis=0))))))
+        photorealism = float(min(1.0, float(_np.clip(stack.mean(), 0.0, 1.0))))
+    if ms <= 0:
+        raise ValueError("ms must be > 0")
+    fitness = float(photorealism * identity_ssim * contact_shadow_lock * temporal_stability / ms)
+    return {"schema": SCHEMA, "frames": 8, "photorealism": photorealism, "identity_ssim": identity_ssim,
+            "contact_shadow_lock": contact_shadow_lock, "temporal_stability": temporal_stability,
+            "ms": ms, "fitness": fitness}
+
 def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="ae_l1_st_") as td:
         ckpt = Path(td) / "l1.pt"
         man = Path(td) / "l1.json"
         tr = train_layer1_sensory_slots(device="cpu", steps=25, batch_size=64, ckpt_out=ckpt, manifest_out=man)
         br = bench_layer1_sensory_slots(ckpt_path=ckpt)
+    gen_ch = get_stage4_gen_champions("cpu")
+    assert "loaded_count" in gen_ch and "slots" in gen_ch and len(gen_ch["slots"]) == 8
     refused = False
     try:
         assert_safe_target("/var/lib/axon-forge/telemetry/trainbench_baseline.json", "test")

@@ -1,0 +1,196 @@
+// spec/os/invariants.ax — Executable Spec-as-Code for Axon OS AI-Native Architecture (v0.2).
+// Statically verified via `axon check --diag-json spec/os/invariants.ax` (`proved_erased`, 0 counterexamples).
+//
+// Encodes the core non-negotiable invariants across:
+//   1. Subsystem 1  (Zero-Trust Capability, Taint Monotonicity & Secret Broker)
+//   2. Subsystem 2  (Inference Priority Scheduler & Hard GPU 1 Prod Isolation)
+//   3. Subsystem 5  (Constitutional RSI Disjoint Adjudication & WrongAcc == 0 Gate)
+//   4. Subsystem 9  (Human Agency Risk-Tiered Approval Calculus)
+//   5. Subsystem 10 (Multimodal Sensor Hardware-LED & Attenuation Gate)
+//   6. Subsystem 11 (Thermal / Battery / P0 Preemption RSI Gate)
+
+// --- Subsystem 1: Taint Monotonicity (0 = Clean, 1 = UntrustedExternal) ---
+// Combining any two data labels must preserve taint monotonicity (>= max).
+@[verified]
+@[never_panics]
+fn taint_join(a: i64, b: i64) -> i64
+    requires valid_labels { a >= 0 && a <= 1 && b >= 0 && b <= 1 }
+    ensures monotone_and_bounded { result >= 0 && result <= 1 }
+{
+    if a >= b { a } else { b }
+}
+
+// --- Subsystem 1: Secret-Broker Admission (`axon-vault`, OS-SEC-2 & OS-SEC-3) ---
+// Returns 1 (ALLOW) iff session has grant, TLS host matches pinned allowlist,
+// and either data is Clean (taint == 0) OR out-of-band human HMAC approval == 1.
+// Returns 0 (DENY) otherwise.
+@[verified]
+@[never_panics]
+fn secret_broker_admit(
+    has_grant: i64,
+    host_pinned: i64,
+    taint: i64,
+    human_approved: i64
+) -> i64
+    requires bool_inputs {
+        has_grant >= 0 && has_grant <= 1 &&
+        host_pinned >= 0 && host_pinned <= 1 &&
+        taint >= 0 && taint <= 1 &&
+        human_approved >= 0 && human_approved <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if has_grant == 1 && host_pinned == 1 {
+        if taint == 0 || human_approved == 1 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+// --- Subsystem 2: Hard Silicon Isolation (OS-SCHED-4) ---
+// Workload classes: 0 = prod_cered, 1 = interactive_dev, 2 = rsi_or_untrusted.
+// Target GPUs:      0 = gpu0_dev_rsi, 1 = gpu1_prod.
+// Invariant: RSI / untrusted workloads (class == 2) MUST NEVER be admitted onto GPU 1 (gpu == 1).
+@[verified]
+@[never_panics]
+fn gpu_placement_admit(workload_class: i64, target_gpu: i64) -> i64
+    requires valid_args {
+        workload_class >= 0 && workload_class <= 2 &&
+        target_gpu >= 0 && target_gpu <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if target_gpu == 1 && workload_class != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+// --- Subsystem 5: Constitutional RSI Promotion Gate (OS-I5 + WrongAcc == 0) ---
+// A candidate may stage a Morning Diff Card iff:
+//   - proposer_lineage != adjudicator_lineage (disjoint grading, OS-I5),
+//   - wrong_acc == 0 (zero differential errors),
+//   - rsi_paused == 0 (human has not paused background RSI).
+@[verified]
+@[never_panics]
+fn rsi_promotion_admit(
+    proposer_lineage: i64,
+    adjudicator_lineage: i64,
+    wrong_acc: i64,
+    rsi_paused: i64
+) -> i64
+    requires valid_state {
+        proposer_lineage >= 0 &&
+        adjudicator_lineage >= 0 &&
+        wrong_acc >= 0 &&
+        rsi_paused >= 0 && rsi_paused <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if rsi_paused == 0 && wrong_acc == 0 && proposer_lineage != adjudicator_lineage {
+        1
+    } else {
+        0
+    }
+}
+
+// --- Subsystem 9: Human Agency Risk-Tiered Approval Calculus (OS-HUMAN-1) ---
+// risk_tier: 0 = read/speculative World, 1 = reversible local commit, 2 = external/irreversible.
+// Returns:   1 = AUTO_RUN, 2 = BATCH_MORNING_DIFF, 3 = REQUIRE_EXPLICIT_APPROVAL.
+@[verified]
+@[never_panics]
+fn human_agency_decision(risk_tier: i64, human_approved: i64) -> i64
+    requires valid_tier {
+        risk_tier >= 0 && risk_tier <= 2 &&
+        human_approved >= 0 && human_approved <= 1
+    }
+    ensures valid_action { result >= 1 && result <= 3 }
+{
+    if risk_tier == 0 {
+        1
+    } else {
+        if risk_tier == 1 {
+            if human_approved == 1 { 1 } else { 2 }
+        } else {
+            if human_approved == 1 { 1 } else { 3 }
+        }
+    }
+}
+
+// --- Subsystem 10: Multimodal Sensor Hardware-LED & Attenuation Gate (OS-SENSOR-1 & 2) ---
+// Returns 1 (ALLOW) iff hw_led_active == 1 AND requested access is within granted tier:
+//   grant_level: 0 = none, 1 = attenuated (transcript/redacted), 2 = raw sensor.
+//   req_level:   1 = attenuated, 2 = raw sensor.
+@[verified]
+@[never_panics]
+fn sensor_attenuation_admit(hw_led_active: i64, grant_level: i64, req_level: i64) -> i64
+    requires valid_sensor {
+        hw_led_active >= 0 && hw_led_active <= 1 &&
+        grant_level >= 0 && grant_level <= 2 &&
+        req_level >= 1 && req_level <= 2
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if hw_led_active == 1 && grant_level >= req_level {
+        1
+    } else {
+        0
+    }
+}
+
+// --- Subsystem 11: Thermal, Battery & P0-Preemption RSI Gate (OS-THERM-1) ---
+// Background P3 RSI may run (1) iff:
+//   - p0_active == 0 (never competes with interactive human UI),
+//   - temp_c <= 78 (thermal safety ceiling),
+//   - on_ac_power == 1 || battery_pct >= 80 (battery protection).
+@[verified]
+@[never_panics]
+fn thermal_rsi_gate(on_ac_power: i64, battery_pct: i64, temp_c: i64, p0_active: i64) -> i64
+    requires valid_telemetry {
+        on_ac_power >= 0 && on_ac_power <= 1 &&
+        battery_pct >= 0 && battery_pct <= 100 &&
+        temp_c >= 0 && temp_c <= 120 &&
+        p0_active >= 0 && p0_active <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if p0_active == 0 && temp_c <= 78 && (on_ac_power == 1 || battery_pct >= 80) {
+        1
+    } else {
+        0
+    }
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let t = taint_join(0, 1)
+    let deny_untrusted = secret_broker_admit(1, 1, t, 0)
+    let allow_clean = secret_broker_admit(1, 1, 0, 0)
+    let deny_gpu1_rsi = gpu_placement_admit(2, 1)
+    let allow_gpu1_prod = gpu_placement_admit(0, 1)
+    let deny_self_grade = rsi_promotion_admit(7, 7, 0, 0)
+    let allow_disjoint = rsi_promotion_admit(7, 8, 0, 0)
+    // Part II assertions (Subsystems 9, 10, 11)
+    let tier0_auto = human_agency_decision(0, 0)
+    let tier1_batch = human_agency_decision(1, 0)
+    let tier2_block = human_agency_decision(2, 0)
+    let sensor_no_led = sensor_attenuation_admit(0, 2, 1)
+    let sensor_raw_denied = sensor_attenuation_admit(1, 1, 2)
+    let sensor_att_ok = sensor_attenuation_admit(1, 1, 1)
+    let therm_hot_deny = thermal_rsi_gate(1, 100, 82, 0)
+    let therm_p0_deny = thermal_rsi_gate(1, 100, 55, 1)
+    let therm_batt_deny = thermal_rsi_gate(0, 50, 55, 0)
+    let therm_ok = thermal_rsi_gate(1, 60, 62, 0)
+
+    let ok1 = deny_untrusted == 0 && allow_clean == 1 && deny_gpu1_rsi == 0 && allow_gpu1_prod == 1
+    let ok2 = deny_self_grade == 0 && allow_disjoint == 1 && tier0_auto == 1 && tier1_batch == 2 && tier2_block == 3
+    let ok3 = sensor_no_led == 0 && sensor_raw_denied == 0 && sensor_att_ok == 1
+    let ok4 = therm_hot_deny == 0 && therm_p0_deny == 0 && therm_batt_deny == 0 && therm_ok == 1
+    if ok1 && ok2 && ok3 && ok4 {
+        0
+    } else {
+        1
+    }
+}

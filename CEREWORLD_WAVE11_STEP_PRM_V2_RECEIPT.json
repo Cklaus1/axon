@@ -1,0 +1,1 @@
+{"schema": "axon.cereworld_frontier_rsi_loop/1", "experiment": "wave11_step_prm_v2", "status": "receipt", "metrics": {"step_prm_auc": 0.0}, "targets": {"step_prm_auc": 0.75}, "action_type": "retrain_qwen3emb_step_prm", "note": "Placeholder receipt; fill with measured blind benchmark results."}

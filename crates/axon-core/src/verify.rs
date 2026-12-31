@@ -72,6 +72,9 @@ pub struct Discharged {
     pub verify_fns: std::collections::HashSet<String>,
     /// Function names whose refinement-RETURN postcondition is proven ∀-inputs.
     pub refine_return_fns: std::collections::HashSet<String>,
+    /// Wave B2 (Option B): Function names whose `ensures` postconditions are
+    /// statically discharged ∀-inputs (enabling zero-overhead runtime erasure).
+    pub ensures_fns: std::collections::HashSet<String>,
     /// R20: the kernel capability-mint obligation (O1 attenuation + O2 budget
     /// carve) is SMT-proven ∀-inputs. A TCB-level lemma about the fixed
     /// `PrincipalRegistry::mint` primitive — not a per-user-fn obligation — so
@@ -88,6 +91,10 @@ impl Discharged {
     pub fn refine_return_proven(&self, fn_name: &str) -> bool {
         self.refine_return_fns.contains(fn_name)
     }
+    /// True iff all `ensures` clauses of `fn_name` were statically discharged (Wave B2).
+    pub fn ensures_proven(&self, fn_name: &str) -> bool {
+        self.ensures_fns.contains(fn_name)
+    }
     /// True iff the kernel mint obligation (R20 O1∧O2) was SMT-proven this build.
     pub fn mint_proven(&self) -> bool {
         self.mint_obligations_proven
@@ -96,7 +103,7 @@ impl Discharged {
     /// line). Excludes the global kernel mint lemma — that is a TCB-level
     /// invariant, not a per-program obligation, surfaced via `mint_proven()`.
     pub fn total(&self) -> usize {
-        self.verify_fns.len() + self.refine_return_fns.len()
+        self.verify_fns.len() + self.refine_return_fns.len() + self.ensures_fns.len()
     }
 }
 
@@ -724,6 +731,603 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+// ── Wave B2 (Option B): Static Contract Discharge + Counterexample FixHint JSON ─
+
+/// Verification outcome for a single `ensures` clause (Wave B2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractStatus {
+    /// Statically proved for all inputs satisfying `requires` (runtime check erased).
+    ProvedErased,
+    /// Concrete input satisfying `requires` violates `ensures` (with witness + FixHint).
+    CounterexampleFound,
+    /// Sound fail-closed fallback: keep the runtime `ensures` guard.
+    RuntimeFallback,
+}
+
+impl ContractStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContractStatus::ProvedErased => "proved_erased",
+            ContractStatus::CounterexampleFound => "counterexample_found",
+            ContractStatus::RuntimeFallback => "runtime_fallback",
+        }
+    }
+}
+
+/// Machine-actionable repair suggestion for AI coding agents & IDE tooling (`axon.diag/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractFixHint {
+    pub kind: String,
+    pub suggestion: String,
+}
+
+/// Structured contract-discharge diagnostic entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractCheckEntry {
+    pub fn_name: String,
+    pub clause_name: String,
+    pub status: ContractStatus,
+    pub counterexample: Option<String>,
+    pub fix_hint: Option<ContractFixHint>,
+    pub reason: String,
+}
+
+/// Aggregated result of `discharge_requires_ensures`.
+#[derive(Debug, Clone, Default)]
+pub struct ContractDischargeReport {
+    pub discharged: Discharged,
+    pub entries: Vec<ContractCheckEntry>,
+}
+
+fn escape_diag_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl ContractDischargeReport {
+    /// Render a deterministic `axon.diag/1` JSON report (zero external deps).
+    pub fn to_diag_json(&self) -> String {
+        let mut s = String::from("{\"schema\":\"axon.diag/1\",\"discharged_ensures_count\":");
+        s.push_str(&self.discharged.ensures_fns.len().to_string());
+        s.push_str(",\"entries\":[");
+        for (idx, e) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"fn\":\"{}\",\"clause\":\"{}\",\"status\":\"{}\",\"reason\":\"{}\"",
+                escape_diag_json(&e.fn_name),
+                escape_diag_json(&e.clause_name),
+                e.status.as_str(),
+                escape_diag_json(&e.reason),
+            ));
+            if let Some(ref cx) = e.counterexample {
+                s.push_str(&format!(",\"counterexample\":\"{}\"", escape_diag_json(cx)));
+            } else {
+                s.push_str(",\"counterexample\":null");
+            }
+            if let Some(ref fh) = e.fix_hint {
+                s.push_str(&format!(
+                    ",\"fix_hint\":{{\"kind\":\"{}\",\"suggestion\":\"{}\"}}",
+                    escape_diag_json(&fh.kind),
+                    escape_diag_json(&fh.suggestion),
+                ));
+            } else {
+                s.push_str(",\"fix_hint\":null");
+            }
+            s.push('}');
+        }
+        s.push_str("]}");
+        s
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AbsInt {
+    lo: i128,
+    hi: i128,
+    /// When `Some((param, delta))`, this expression is provably `param + delta` (overflow-free).
+    affine: Option<(String, i128)>,
+}
+
+impl AbsInt {
+    fn const_val(k: i128) -> Option<Self> {
+        Self::checked(k, k, None)
+    }
+
+    fn checked(lo: i128, hi: i128, affine: Option<(String, i128)>) -> Option<Self> {
+        if lo > hi || lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+            return None;
+        }
+        Some(Self { lo, hi, affine })
+    }
+
+    fn join(&self, other: &Self) -> Option<Self> {
+        let aff = if self.affine == other.affine {
+            self.affine.clone()
+        } else {
+            None
+        };
+        Self::checked(self.lo.min(other.lo), self.hi.max(other.hi), aff)
+    }
+}
+
+fn extract_int_lit_i128(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Literal(Literal::Int(k)) => Some(*k as i128),
+        Expr::UnaryOp {
+            op: crate::ast::UnaryOp::Neg,
+            operand,
+        } => extract_int_lit_i128(operand).and_then(|k| k.checked_neg()),
+        _ => None,
+    }
+}
+
+fn refine_interval_from_pred(expr: &Expr, env: &mut HashMap<String, AbsInt>, negate: bool) {
+    match expr {
+        Expr::BinOp {
+            op: BinOp::And,
+            left,
+            right,
+        } if !negate => {
+            refine_interval_from_pred(left, env, false);
+            refine_interval_from_pred(right, env, false);
+        }
+        Expr::BinOp { op, left, right } => {
+            let eff_op = if !negate {
+                op.clone()
+            } else {
+                match op {
+                    BinOp::GtEq => BinOp::Lt,
+                    BinOp::Gt => BinOp::LtEq,
+                    BinOp::LtEq => BinOp::Gt,
+                    BinOp::Lt => BinOp::GtEq,
+                    BinOp::Eq => BinOp::NotEq,
+                    BinOp::NotEq => BinOp::Eq,
+                    _ => return,
+                }
+            };
+            let (name, norm_op, k) = if let (Expr::Ident(n), Some(k)) =
+                (left.as_ref(), extract_int_lit_i128(right))
+            {
+                (n.clone(), eff_op, k)
+            } else if let (Some(k), Expr::Ident(n)) =
+                (extract_int_lit_i128(left), right.as_ref())
+            {
+                let flipped = match eff_op {
+                    BinOp::GtEq => BinOp::LtEq,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::LtEq => BinOp::GtEq,
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Eq => BinOp::Eq,
+                    BinOp::NotEq => BinOp::NotEq,
+                    _ => return,
+                };
+                (n.clone(), flipped, k)
+            } else {
+                return;
+            };
+            if let Some(slot) = env.get_mut(&name) {
+                match norm_op {
+                    BinOp::GtEq => slot.lo = slot.lo.max(k),
+                    BinOp::Gt => slot.lo = slot.lo.max(k + 1),
+                    BinOp::LtEq => slot.hi = slot.hi.min(k),
+                    BinOp::Lt => slot.hi = slot.hi.min(k - 1),
+                    BinOp::Eq => {
+                        slot.lo = slot.lo.max(k);
+                        slot.hi = slot.hi.min(k);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_i64_type(ty: &crate::ast::AxonType) -> bool {
+    matches!(ty, crate::ast::AxonType::Named(n) if n == "i64")
+}
+
+fn eval_abs_int(expr: &Expr, env: &mut HashMap<String, AbsInt>, is_tail: bool) -> Option<AbsInt> {
+    match expr {
+        Expr::Literal(Literal::Int(k)) => AbsInt::const_val(*k as i128),
+        Expr::Ident(n) => env.get(n).cloned(),
+        Expr::UnaryOp {
+            op: crate::ast::UnaryOp::Neg,
+            operand,
+        } => {
+            let v = eval_abs_int(operand, env, false)?;
+            AbsInt::checked(-v.hi, -v.lo, None)
+        }
+        Expr::BinOp { op, left, right } => {
+            let l = eval_abs_int(left, env, false)?;
+            let r = eval_abs_int(right, env, false)?;
+            match op {
+                BinOp::Add => {
+                    let aff = match (&l.affine, &r.affine) {
+                        (Some((p, d)), None) if r.lo == r.hi => Some((p.clone(), d + r.lo)),
+                        (None, Some((p, d))) if l.lo == l.hi => Some((p.clone(), d + l.lo)),
+                        _ => None,
+                    };
+                    AbsInt::checked(l.lo + r.lo, l.hi + r.hi, aff)
+                }
+                BinOp::Sub => {
+                    let aff = match (&l.affine, &r.affine) {
+                        (Some((p, d)), None) if r.lo == r.hi => Some((p.clone(), d - r.lo)),
+                        _ => None,
+                    };
+                    AbsInt::checked(l.lo - r.hi, l.hi - r.lo, aff)
+                }
+                BinOp::Mul => {
+                    let cands = [l.lo * r.lo, l.lo * r.hi, l.hi * r.lo, l.hi * r.hi];
+                    let lo = *cands.iter().min()?;
+                    let hi = *cands.iter().max()?;
+                    AbsInt::checked(lo, hi, None)
+                }
+                _ => None,
+            }
+        }
+        Expr::If { cond, then, else_ } => {
+            let eb = else_.as_ref()?;
+            let mut then_env = env.clone();
+            refine_interval_from_pred(cond, &mut then_env, false);
+            let mut else_env = env.clone();
+            refine_interval_from_pred(cond, &mut else_env, true);
+            let then_dead = then_env.values().any(|v| v.lo > v.hi);
+            let else_dead = else_env.values().any(|v| v.lo > v.hi);
+            match (then_dead, else_dead) {
+                (true, true) => None,
+                (false, true) => eval_abs_int(then, &mut then_env, is_tail),
+                (true, false) => eval_abs_int(eb, &mut else_env, is_tail),
+                (false, false) => {
+                    let vt = eval_abs_int(then, &mut then_env, is_tail)?;
+                    let ve = eval_abs_int(eb, &mut else_env, is_tail)?;
+                    vt.join(&ve)
+                }
+            }
+        }
+        Expr::Block(stmts) => {
+            let mut local = env.clone();
+            let mut last = None;
+            let n = stmts.len();
+            for (idx, st) in stmts.iter().enumerate() {
+                let stmt_is_tail = is_tail && idx + 1 == n;
+                match &st.expr {
+                    Expr::Let { name, value, .. } => {
+                        let v = eval_abs_int(value, &mut local, false)?;
+                        local.insert(name.clone(), v);
+                        last = None;
+                    }
+                    // Soundness (fail-closed): mutation in nested scopes/branches is not
+                    // tracked across cloned environments, so decline static discharge on Assign.
+                    Expr::Assign { .. } | Expr::AssignTo { .. } => return None,
+                    // Soundness (fail-closed): only allow Return in exact tail position so
+                    // early returns inside nested branches can never be swallowed.
+                    Expr::Return(Some(e)) if stmt_is_tail => {
+                        return eval_abs_int(e, &mut local, false);
+                    }
+                    Expr::Return(_) => return None,
+                    other => {
+                        last = Some(eval_abs_int(other, &mut local, stmt_is_tail)?);
+                    }
+                }
+            }
+            last
+        }
+        _ => None,
+    }
+}
+
+fn prove_ensures_pred(pred: &Expr, res: &AbsInt) -> bool {
+    match pred {
+        Expr::BinOp {
+            op: BinOp::And,
+            left,
+            right,
+        } => prove_ensures_pred(left, res) && prove_ensures_pred(right, res),
+        Expr::BinOp { op, left, right } => {
+            // 1. `result OP K`
+            if matches!(left.as_ref(), Expr::Ident(n) if n == "result") {
+                if let Some(k) = extract_int_lit_i128(right) {
+                    return match op {
+                        BinOp::GtEq => res.lo >= k,
+                        BinOp::Gt => res.lo > k,
+                        BinOp::LtEq => res.hi <= k,
+                        BinOp::Lt => res.hi < k,
+                        BinOp::Eq => res.lo == k && res.hi == k,
+                        BinOp::NotEq => res.hi < k || res.lo > k,
+                        _ => false,
+                    };
+                }
+                // 2. `result OP __old_<p>` or `result OP (__old_<p> + K)`
+                if let Some((ref aff_p, aff_d)) = res.affine {
+                    if let Expr::Ident(rhs_n) = right.as_ref() {
+                        if rhs_n.strip_prefix("__old_") == Some(aff_p.as_str()) {
+                            return match op {
+                                BinOp::GtEq => aff_d >= 0,
+                                BinOp::Gt => aff_d > 0,
+                                BinOp::LtEq => aff_d <= 0,
+                                BinOp::Lt => aff_d < 0,
+                                BinOp::Eq => aff_d == 0,
+                                BinOp::NotEq => aff_d != 0,
+                                _ => false,
+                            };
+                        }
+                    }
+                    if let Expr::BinOp {
+                        op: BinOp::Add,
+                        left: rl,
+                        right: rr,
+                    } = right.as_ref()
+                    {
+                        if let (Expr::Ident(rn), Some(k)) =
+                            (rl.as_ref(), extract_int_lit_i128(rr))
+                        {
+                            if rn.strip_prefix("__old_") == Some(aff_p.as_str()) {
+                                return match op {
+                                    BinOp::Eq => aff_d == k,
+                                    BinOp::GtEq => aff_d >= k,
+                                    BinOp::Gt => aff_d > k,
+                                    BinOp::LtEq => aff_d <= k,
+                                    BinOp::Lt => aff_d < k,
+                                    _ => false,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn eval_concrete_int(expr: &Expr, env: &mut HashMap<String, i64>) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Int(k)) => Some(*k),
+        Expr::Ident(n) => env.get(n).copied(),
+        Expr::UnaryOp {
+            op: crate::ast::UnaryOp::Neg,
+            operand,
+        } => eval_concrete_int(operand, env)?.checked_neg(),
+        Expr::BinOp { op, left, right } => {
+            let l = eval_concrete_int(left, env)?;
+            let r = eval_concrete_int(right, env)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div => if r == 0 { None } else { l.checked_div(r) },
+                BinOp::Rem => if r == 0 { None } else { l.checked_rem(r) },
+                _ => None,
+            }
+        }
+        Expr::If { cond, then, else_ } => {
+            let c = eval_concrete_bool(cond, env)?;
+            if c {
+                eval_concrete_int(then, env)
+            } else {
+                eval_concrete_int(else_.as_ref()?, env)
+            }
+        }
+        Expr::Block(stmts) => {
+            let mut local = env.clone();
+            let mut last = None;
+            for st in stmts {
+                match &st.expr {
+                    Expr::Let { name, value, .. } => {
+                        let v = eval_concrete_int(value, &mut local)?;
+                        local.insert(name.clone(), v);
+                        last = None;
+                    }
+                    Expr::Assign { .. } | Expr::AssignTo { .. } | Expr::Return(_) => return None,
+                    other => last = Some(eval_concrete_int(other, &mut local)?),
+                }
+            }
+            last
+        }
+        _ => None,
+    }
+}
+
+fn eval_concrete_bool(expr: &Expr, env: &mut HashMap<String, i64>) -> Option<bool> {
+    match expr {
+        Expr::Literal(Literal::Bool(b)) => Some(*b),
+        Expr::UnaryOp {
+            op: crate::ast::UnaryOp::Not,
+            operand,
+        } => Some(!eval_concrete_bool(operand, env)?),
+        Expr::BinOp { op, left, right } => match op {
+            BinOp::And => Some(eval_concrete_bool(left, env)? && eval_concrete_bool(right, env)?),
+            BinOp::Or => Some(eval_concrete_bool(left, env)? || eval_concrete_bool(right, env)?),
+            BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let l = eval_concrete_int(left, env)?;
+                let r = eval_concrete_int(right, env)?;
+                Some(match op {
+                    BinOp::Eq => l == r,
+                    BinOp::NotEq => l != r,
+                    BinOp::Lt => l < r,
+                    BinOp::LtEq => l <= r,
+                    BinOp::Gt => l > r,
+                    BinOp::GtEq => l >= r,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn search_counterexample(f: &FnDef, ens: &Expr) -> Option<(String, ContractFixHint)> {
+    const PROBES: &[i64] = &[0, 1, -1, 2, -2, 7, -7, 100, -100];
+    if f.params.is_empty() || f.params.len() > 2 {
+        return None;
+    }
+    let check_point = |vals: &[i64]| -> Option<(String, ContractFixHint)> {
+        let mut env = HashMap::new();
+        for (p, &v) in f.params.iter().zip(vals.iter()) {
+            env.insert(p.name.clone(), v);
+            env.insert(format!("__old_{}", p.name), v);
+        }
+        for req in &f.requires {
+            if eval_concrete_bool(&req.expr, &mut env) != Some(true) {
+                return None;
+            }
+        }
+        let res = eval_concrete_int(&f.body, &mut env)?;
+        env.insert("result".into(), res);
+        if eval_concrete_bool(ens, &mut env) == Some(false) {
+            let args_str: String = f
+                .params
+                .iter()
+                .zip(vals.iter())
+                .map(|(p, v)| format!("{}={v}", p.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let witness = format!("{args_str} -> result={res}");
+            let neg_param = f.params.iter().zip(vals.iter()).find(|(_, &v)| v < 0);
+            let hint = if let Some((p, _)) = neg_param {
+                ContractFixHint {
+                    kind: "AddRequires".into(),
+                    suggestion: format!("requires non_neg {{ {} >= 0 }}", p.name),
+                }
+            } else {
+                ContractFixHint {
+                    kind: "FixBodyOrEnsures".into(),
+                    suggestion: format!(
+                        "adjust `{}` body or tighten `requires` to exclude `{args_str}`",
+                        f.name
+                    ),
+                }
+            };
+            return Some((witness, hint));
+        }
+        None
+    };
+
+    if f.params.len() == 1 {
+        for &a in PROBES {
+            if let Some(hit) = check_point(&[a]) {
+                return Some(hit);
+            }
+        }
+    } else {
+        for &a in PROBES {
+            for &b in PROBES {
+                if let Some(hit) = check_point(&[a, b]) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Wave B2 (Option B): Statically discharge `.ax` `requires`/`ensures` contracts using
+/// overflow-sound `i128` interval + symbolic affine analysis, with bounded concrete
+/// counterexample search and machine-actionable `FixHint` diagnostics (`axon.diag/1`).
+pub fn discharge_requires_ensures(program: &Program) -> ContractDischargeReport {
+    let mut report = ContractDischargeReport::default();
+    for item in &program.items {
+        let Item::FnDef(f) = item else { continue };
+        if f.ensures.is_empty() {
+            continue;
+        }
+        // Soundness: only discharge pure integer functions (all params & return type `i64`);
+        // float NaN/Inf or composite types fall back cleanly to runtime guards.
+        let all_i64_sig = f.params.iter().all(|p| is_i64_type(&p.ty))
+            && f.return_type.as_ref().map_or(false, is_i64_type);
+        let abs_res = if all_i64_sig {
+            let mut init_env: HashMap<String, AbsInt> = HashMap::new();
+            for p in &f.params {
+                init_env.insert(
+                    p.name.clone(),
+                    AbsInt {
+                        lo: i64::MIN as i128,
+                        hi: i64::MAX as i128,
+                        affine: Some((p.name.clone(), 0)),
+                    },
+                );
+            }
+            for req in &f.requires {
+                refine_interval_from_pred(&req.expr, &mut init_env, false);
+            }
+            if init_env.values().any(|v| v.lo > v.hi) {
+                None
+            } else {
+                eval_abs_int(&f.body, &mut init_env, true)
+            }
+        } else {
+            None
+        };
+        let mut all_proved = true;
+        for (idx, ens) in f.ensures.iter().enumerate() {
+            let clause_name = ens
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("clause_{idx}"));
+            if let Some(ref res) = abs_res {
+                if prove_ensures_pred(&ens.expr, res) {
+                    report.entries.push(ContractCheckEntry {
+                        fn_name: f.name.clone(),
+                        clause_name,
+                        status: ContractStatus::ProvedErased,
+                        counterexample: None,
+                        fix_hint: None,
+                        reason: format!(
+                            "interval/affine proof discharged: result in [{}, {}]",
+                            res.lo, res.hi
+                        ),
+                    });
+                    continue;
+                }
+            }
+            all_proved = false;
+            if let Some((cx, hint)) = if all_i64_sig {
+                search_counterexample(f, &ens.expr)
+            } else {
+                None
+            } {
+                report.entries.push(ContractCheckEntry {
+                    fn_name: f.name.clone(),
+                    clause_name,
+                    status: ContractStatus::CounterexampleFound,
+                    counterexample: Some(cx),
+                    fix_hint: Some(hint),
+                    reason: "concrete input satisfying requires violates ensures".into(),
+                });
+            } else {
+                report.entries.push(ContractCheckEntry {
+                    fn_name: f.name.clone(),
+                    clause_name,
+                    status: ContractStatus::RuntimeFallback,
+                    counterexample: None,
+                    fix_hint: None,
+                    reason: "undecided statically; retaining runtime ensures guard (OptFallback)".into(),
+                });
+            }
+        }
+        if all_proved {
+            report.discharged.ensures_fns.insert(f.name.clone());
+        }
+    }
+    report
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -763,6 +1367,8 @@ mod tests {
                 span: Span::dummy(),
             }),
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         }
     }
@@ -1139,5 +1745,97 @@ mod tests {
         };
         let errors = check_verify(&prog);
         assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    #[test]
+    fn test_wave_b2_static_ensures_discharge_counterexample_and_fixhint_json() {
+        let src = r#"
+fn abs_i64(x: i64) -> i64
+    requires bounded { x >= -1000 && x <= 1000 }
+    ensures non_neg { result >= 0 }
+{
+    if x >= 0 { x } else { -x }
+}
+
+fn inc_pos(x: i64) -> i64
+    requires bounded { x >= 0 && x <= 1000000 }
+    ensures grows { result > old(x) }
+{
+    x + 1
+}
+
+fn buggy_double(x: i64) -> i64
+    ensures non_neg { result >= 0 }
+{
+    x + x
+}
+"#;
+        let tokens: Vec<_> = crate::lexer::Lexer::tokenize(src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        let report = discharge_requires_ensures(&prog);
+
+        assert!(report.discharged.ensures_proven("abs_i64"), "abs_i64 must be statically proved");
+        assert!(report.discharged.ensures_proven("inc_pos"), "inc_pos must be statically proved");
+        assert!(!report.discharged.ensures_proven("buggy_double"), "buggy_double must NOT be proved");
+
+        let e_bug = report
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "buggy_double")
+            .expect("buggy_double entry");
+        assert_eq!(e_bug.status, ContractStatus::CounterexampleFound);
+        assert!(
+            e_bug.counterexample.as_deref().unwrap_or("").contains("x=-1"),
+            "expected x=-1 witness: {:?}",
+            e_bug.counterexample
+        );
+        let fh = e_bug.fix_hint.as_ref().expect("FixHint required");
+        assert_eq!(fh.kind, "AddRequires");
+        assert!(fh.suggestion.contains("x >= 0"));
+
+        let json = report.to_diag_json();
+        assert!(json.contains("\"schema\":\"axon.diag/1\""));
+        assert!(json.contains("\"discharged_ensures_count\":2"));
+        assert!(json.contains("\"status\":\"proved_erased\""));
+        assert!(json.contains("\"status\":\"counterexample_found\""));
+        assert!(json.contains("\"kind\":\"AddRequires\""));
+
+        // Soundness adversarial regressions (must NEVER falsely discharge):
+        let adv_src = r#"
+fn nested_assign(x: i64) -> i64
+    ensures non_neg { result >= 0 }
+{
+    let y = 1
+    { y = -5 }
+    y
+}
+
+fn early_ret(x: i64) -> i64
+    ensures non_neg { result >= 0 }
+{
+    if x < 0 { return -1 } else { 0 }
+    1
+}
+
+fn float_abs(x: f64) -> f64
+    ensures non_neg { result >= 0 }
+{
+    if x >= 0 { x } else { -x }
+}
+"#;
+        let adv_toks: Vec<_> = crate::lexer::Lexer::tokenize(adv_src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let adv_prog = crate::parser::Parser::new(adv_toks).parse_program().unwrap();
+        let adv_rep = discharge_requires_ensures(&adv_prog);
+        assert!(!adv_rep.discharged.ensures_proven("nested_assign"));
+        assert!(!adv_rep.discharged.ensures_proven("early_ret"));
+        assert!(!adv_rep.discharged.ensures_proven("float_abs"));
     }
 }

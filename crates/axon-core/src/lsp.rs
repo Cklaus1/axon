@@ -257,6 +257,37 @@ pub fn analyse_source(source: &str, uri: &str) -> crate::AnalysisResult {
         }
     }
 
+    // ── Static contract discharge (`requires`/`ensures`, Wave B2 + D4) ────
+    let contract_report = crate::verify::discharge_requires_ensures(&program);
+    for entry in &contract_report.entries {
+        if entry.status == crate::verify::ContractStatus::CounterexampleFound {
+            let fn_span = program
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    ast::Item::FnDef(f) if f.name == entry.fn_name => Some(f.span),
+                    _ => None,
+                })
+                .unwrap_or_else(span::Span::dummy);
+            let mut msg = format!(
+                "contract `ensures {}` in `{}` can fail: {}",
+                entry.clause_name, entry.fn_name, entry.reason
+            );
+            if let Some(ref ce) = entry.counterexample {
+                msg.push_str(&format!(" (counterexample: {ce})"));
+            }
+            if let Some(ref hint) = entry.fix_hint {
+                msg.push_str(&format!("\n  help: {}", hint.suggestion));
+            }
+            diagnostics.push(LspDiagnostic {
+                code: "E1102".to_string(),
+                message: msg,
+                span: fn_span,
+                severity: 1,
+            });
+        }
+    }
+
     crate::AnalysisResult {
         program: Some(program),
         infer_ctx: Some(infer_ctx),
@@ -310,6 +341,7 @@ pub fn run_lsp() {
                             "completionProvider": {
                                 "triggerCharacters": [".", ":"]
                             },
+                            "codeActionProvider": true,
                             "diagnosticProvider": {
                                 "interFileDependencies": false,
                                 "workspaceDiagnostics": false
@@ -456,6 +488,32 @@ pub fn run_lsp() {
                             "isIncomplete": false,
                             "items": items_json
                         }
+                    }),
+                );
+            }
+
+            // ── Code Actions (Wave D4: static contract FixHint quick-fixes) ──
+            "textDocument/codeAction" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let actions: Vec<Value> =
+                    if let (Some(src), Some(res)) = (documents.get(&uri), last_result.get(&uri)) {
+                        if let Some(prog) = &res.program {
+                            compute_code_actions(prog, src, &uri)
+                        } else {
+                            vec![]
+                        }
+                    } else {
+                        vec![]
+                    };
+                send_message(
+                    &mut out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": actions
                     }),
                 );
             }
@@ -1036,6 +1094,53 @@ fn byte_offset_to_lsp_pos(source: &str, byte_offset: usize) -> Value {
 /// Compute a hover string for the identifier at `byte_offset` in `source`.
 ///
 /// Returns `None` if no hover information is available.
+/// Wave D4: Compute LSP `CodeAction` quick-fixes from Wave B2 static contract
+/// `FixHint`s (`requires`/`ensures` counterexamples).
+pub fn compute_code_actions(program: &ast::Program, source: &str, uri: &str) -> Vec<Value> {
+    let report = crate::verify::discharge_requires_ensures(program);
+    let mut actions = Vec::new();
+    for entry in &report.entries {
+        let Some(ref hint) = entry.fix_hint else {
+            continue;
+        };
+        if entry.status != crate::verify::ContractStatus::CounterexampleFound {
+            continue;
+        }
+        // Locate insertion offset right before the function's opening `{` (or `ensures`).
+        let fn_start = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ast::Item::FnDef(f) if f.name == entry.fn_name => Some(f.span.start),
+                _ => None,
+            })
+            .or_else(|| source.find(&format!("fn {}", entry.fn_name)))
+            .unwrap_or(0);
+        let tail = source.get(fn_start..).unwrap_or("");
+        let insert_off = tail
+            .find("ensures")
+            .or_else(|| tail.find('{'))
+            .map(|rel| fn_start + rel)
+            .unwrap_or(fn_start);
+        let pos_range = span_to_lsp_range(source, span::Span::new(insert_off, insert_off));
+        let new_text = format!("{} ", hint.suggestion.trim());
+        actions.push(json!({
+            "title": format!("Axon Verify ({}): {}", hint.kind, hint.suggestion),
+            "kind": "quickfix",
+            "isPreferred": true,
+            "edit": {
+                "changes": {
+                    uri: [{
+                        "range": pos_range,
+                        "newText": new_text
+                    }]
+                }
+            }
+        }));
+    }
+    actions
+}
+
 pub fn compute_hover(
     program: &ast::Program,
     infer_ctx: &infer::InferCtx,
@@ -1263,5 +1368,42 @@ mod tests {
         assert_eq!(r["end"], json!({"line": 0, "character": 9}));
         let r = span_to_lsp_range(src, span::Span::new(mid, src.len() + 5));
         assert_eq!(r["end"], json!({"line": 1, "character": 1}));
+    }
+
+    #[test]
+    fn test_wave_d4_lsp_contract_counterexample_and_code_action() {
+        let src = "fn bad_dbl(x: i64) -> i64\n    ensures pos { result >= 0 }\n{\n    x + x\n}\n";
+        let uri = "file:///tmp/bad_dbl.ax";
+        let res = analyse_source(src, uri);
+        let e1102 = res
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E1102")
+            .expect("expected E1102 static contract counterexample diagnostic");
+        assert!(
+            e1102.message.contains("bad_dbl") && e1102.message.contains("counterexample"),
+            "unexpected E1102 message: {}",
+            e1102.message
+        );
+        let prog = res.program.as_ref().expect("program parsed");
+        let actions = compute_code_actions(prog, src, uri);
+        assert!(
+            !actions.is_empty(),
+            "expected at least one LSP quickfix CodeAction from FixHint"
+        );
+        assert_eq!(actions[0]["kind"], "quickfix");
+        assert_eq!(actions[0]["isPreferred"], true);
+        let edits = actions[0]["edit"]["changes"][uri]
+            .as_array()
+            .expect("workspace edit array");
+        assert!(!edits.is_empty());
+        assert!(
+            edits[0]["newText"]
+                .as_str()
+                .unwrap_or("")
+                .contains("requires"),
+            "expected requires insertion text, got {:?}",
+            edits[0]["newText"]
+        );
     }
 }

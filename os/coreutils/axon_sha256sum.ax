@@ -1,0 +1,243 @@
+// os/coreutils/axon_sha256sum.ax — Zero-glibc verified Axon OS FIPS 180-4 `sha256sum`.
+// Computes exact 64-hex SHA-256 digest over stdin or `argv[1]` (up to 16 MiB); `WrongAcc == 0` vs GNU.
+
+@[verified]
+@[never_panics]
+fn rotr32(x: i64, n: i64) -> i64 {
+    let u = x & 0xffffffff
+    ((u >> n) | ((u << (32 - n)) & 0xffffffff)) & 0xffffffff
+}
+
+@[verified]
+@[never_panics]
+fn init_k(k: i64) -> i64 {
+    sys_mem_set_i64(k, 0, 0x428a2f98)
+    sys_mem_set_i64(k, 1, 0x71374491)
+    sys_mem_set_i64(k, 2, 0xb5c0fbcf)
+    sys_mem_set_i64(k, 3, 0xe9b5dba5)
+    sys_mem_set_i64(k, 4, 0x3956c25b)
+    sys_mem_set_i64(k, 5, 0x59f111f1)
+    sys_mem_set_i64(k, 6, 0x923f82a4)
+    sys_mem_set_i64(k, 7, 0xab1c5ed5)
+    sys_mem_set_i64(k, 8, 0xd807aa98)
+    sys_mem_set_i64(k, 9, 0x12835b01)
+    sys_mem_set_i64(k, 10, 0x243185be)
+    sys_mem_set_i64(k, 11, 0x550c7dc3)
+    sys_mem_set_i64(k, 12, 0x72be5d74)
+    sys_mem_set_i64(k, 13, 0x80deb1fe)
+    sys_mem_set_i64(k, 14, 0x9bdc06a7)
+    sys_mem_set_i64(k, 15, 0xc19bf174)
+    sys_mem_set_i64(k, 16, 0xe49b69c1)
+    sys_mem_set_i64(k, 17, 0xefbe4786)
+    sys_mem_set_i64(k, 18, 0x0fc19dc6)
+    sys_mem_set_i64(k, 19, 0x240ca1cc)
+    sys_mem_set_i64(k, 20, 0x2de92c6f)
+    sys_mem_set_i64(k, 21, 0x4a7484aa)
+    sys_mem_set_i64(k, 22, 0x5cb0a9dc)
+    sys_mem_set_i64(k, 23, 0x76f988da)
+    sys_mem_set_i64(k, 24, 0x983e5152)
+    sys_mem_set_i64(k, 25, 0xa831c66d)
+    sys_mem_set_i64(k, 26, 0xb00327c8)
+    sys_mem_set_i64(k, 27, 0xbf597fc7)
+    sys_mem_set_i64(k, 28, 0xc6e00bf3)
+    sys_mem_set_i64(k, 29, 0xd5a79147)
+    sys_mem_set_i64(k, 30, 0x06ca6351)
+    sys_mem_set_i64(k, 31, 0x14292967)
+    sys_mem_set_i64(k, 32, 0x27b70a85)
+    sys_mem_set_i64(k, 33, 0x2e1b2138)
+    sys_mem_set_i64(k, 34, 0x4d2c6dfc)
+    sys_mem_set_i64(k, 35, 0x53380d13)
+    sys_mem_set_i64(k, 36, 0x650a7354)
+    sys_mem_set_i64(k, 37, 0x766a0abb)
+    sys_mem_set_i64(k, 38, 0x81c2c92e)
+    sys_mem_set_i64(k, 39, 0x92722c85)
+    sys_mem_set_i64(k, 40, 0xa2bfe8a1)
+    sys_mem_set_i64(k, 41, 0xa81a664b)
+    sys_mem_set_i64(k, 42, 0xc24b8b70)
+    sys_mem_set_i64(k, 43, 0xc76c51a3)
+    sys_mem_set_i64(k, 44, 0xd192e819)
+    sys_mem_set_i64(k, 45, 0xd6990624)
+    sys_mem_set_i64(k, 46, 0xf40e3585)
+    sys_mem_set_i64(k, 47, 0x106aa070)
+    sys_mem_set_i64(k, 48, 0x19a4c116)
+    sys_mem_set_i64(k, 49, 0x1e376c08)
+    sys_mem_set_i64(k, 50, 0x2748774c)
+    sys_mem_set_i64(k, 51, 0x34b0bcb5)
+    sys_mem_set_i64(k, 52, 0x391c0cb3)
+    sys_mem_set_i64(k, 53, 0x4ed8aa4a)
+    sys_mem_set_i64(k, 54, 0x5b9cca4f)
+    sys_mem_set_i64(k, 55, 0x682e6ff3)
+    sys_mem_set_i64(k, 56, 0x748f82ee)
+    sys_mem_set_i64(k, 57, 0x78a5636f)
+    sys_mem_set_i64(k, 58, 0x84c87814)
+    sys_mem_set_i64(k, 59, 0x8cc70208)
+    sys_mem_set_i64(k, 60, 0x90befffa)
+    sys_mem_set_i64(k, 61, 0xa4506ceb)
+    sys_mem_set_i64(k, 62, 0xbef9a3f7)
+    sys_mem_set_i64(k, 63, 0xc67178f2)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn write_hex32(val: i64) -> i64 {
+    let mut sh = 28
+    while sh >= 0 {
+        let nib = ((val & 0xffffffff) >> sh) & 15
+        if nib < 10 {
+            sys_write_byte(48 + nib)
+        } else {
+            sys_write_byte(87 + nib)
+        }
+        sh -= 4
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut fd = 0
+    let mut has_file = 0
+    if argc >= 2 {
+        fd = sys_open_argv_ro(argv, 1)
+        if fd < 0 {
+            sys_write_str(2, "axon-sha256sum: open failed\n")
+            return 1
+        }
+        has_file = 1
+    }
+
+    let arena_sz = 16785408
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        if has_file == 1 { sys_close(fd) }
+        return 1
+    }
+    let k_tbl = arena
+    let w_tbl = arena + 1024
+    let h_tbl = arena + 2048
+    let data = arena + 4096
+    let max_data = 16777000
+
+    init_k(k_tbl)
+    sys_mem_set_i64(h_tbl, 0, 0x6a09e667)
+    sys_mem_set_i64(h_tbl, 1, 0xbb67ae85)
+    sys_mem_set_i64(h_tbl, 2, 0x3c6ef372)
+    sys_mem_set_i64(h_tbl, 3, 0xa54ff53a)
+    sys_mem_set_i64(h_tbl, 4, 0x510e527f)
+    sys_mem_set_i64(h_tbl, 5, 0x9b05688c)
+    sys_mem_set_i64(h_tbl, 6, 0x1f83d9ab)
+    sys_mem_set_i64(h_tbl, 7, 0x5be0cd19)
+
+    let mut total = 0
+    while total < max_data {
+        let mut want = 65536
+        if max_data - total < want {
+            want = max_data - total
+        }
+        let n = sys_read_buf(fd, data + total, want)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+    if has_file == 1 {
+        sys_close(fd)
+    }
+
+    // FIPS 180-4 padding: 0x80, zeros until len % 64 == 56, then 64-bit big-endian bit length.
+    let bit_len = total * 8
+    let mut padded = total
+    sys_mem_set_u8(data, padded, 128)
+    padded += 1
+    while (padded & 63) != 56 {
+        sys_mem_set_u8(data, padded, 0)
+        padded += 1
+    }
+    let mut bi = 7
+    while bi >= 0 {
+        let shift = bi * 8
+        sys_mem_set_u8(data, padded, (bit_len >> shift) & 255)
+        padded += 1
+        bi -= 1
+    }
+
+    // Process each 64-byte block.
+    let mut blk = 0
+    while blk < padded {
+        let mut i = 0
+        while i < 16 {
+            let base = blk + i * 4
+            let b0 = sys_mem_get_u8(data, base)
+            let b1 = sys_mem_get_u8(data, base + 1)
+            let b2 = sys_mem_get_u8(data, base + 2)
+            let b3 = sys_mem_get_u8(data, base + 3)
+            let word = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xffffffff
+            sys_mem_set_i64(w_tbl, i, word)
+            i += 1
+        }
+        while i < 64 {
+            let w15 = sys_mem_get_i64(w_tbl, i - 15) & 0xffffffff
+            let w2 = sys_mem_get_i64(w_tbl, i - 2) & 0xffffffff
+            let s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & 0xffffffff
+            let s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)) & 0xffffffff
+            let wv = (sys_mem_get_i64(w_tbl, i - 16) + s0 + sys_mem_get_i64(w_tbl, i - 7) + s1) & 0xffffffff
+            sys_mem_set_i64(w_tbl, i, wv)
+            i += 1
+        }
+
+        let mut a = sys_mem_get_i64(h_tbl, 0)
+        let mut b = sys_mem_get_i64(h_tbl, 1)
+        let mut c = sys_mem_get_i64(h_tbl, 2)
+        let mut d = sys_mem_get_i64(h_tbl, 3)
+        let mut e = sys_mem_get_i64(h_tbl, 4)
+        let mut f = sys_mem_get_i64(h_tbl, 5)
+        let mut g = sys_mem_get_i64(h_tbl, 6)
+        let mut h = sys_mem_get_i64(h_tbl, 7)
+
+        let mut r = 0
+        while r < 64 {
+            let s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & 0xffffffff
+            let ch = ((e & f) ^ ((e ^ 0xffffffff) & g)) & 0xffffffff
+            let t1 = (h + s1 + ch + sys_mem_get_i64(k_tbl, r) + sys_mem_get_i64(w_tbl, r)) & 0xffffffff
+            let s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & 0xffffffff
+            let maj = ((a & b) ^ (a & c) ^ (b & c)) & 0xffffffff
+            let t2 = (s0 + maj) & 0xffffffff
+            h = g
+            g = f
+            f = e
+            e = (d + t1) & 0xffffffff
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & 0xffffffff
+            r += 1
+        }
+
+        sys_mem_set_i64(h_tbl, 0, (sys_mem_get_i64(h_tbl, 0) + a) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 1, (sys_mem_get_i64(h_tbl, 1) + b) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 2, (sys_mem_get_i64(h_tbl, 2) + c) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 3, (sys_mem_get_i64(h_tbl, 3) + d) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 4, (sys_mem_get_i64(h_tbl, 4) + e) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 5, (sys_mem_get_i64(h_tbl, 5) + f) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 6, (sys_mem_get_i64(h_tbl, 6) + g) & 0xffffffff)
+        sys_mem_set_i64(h_tbl, 7, (sys_mem_get_i64(h_tbl, 7) + h) & 0xffffffff)
+        blk += 64
+    }
+
+    let mut hi = 0
+    while hi < 8 {
+        write_hex32(sys_mem_get_i64(h_tbl, hi))
+        hi += 1
+    }
+    sys_write_str(1, "  ")
+    if has_file == 1 {
+        sys_write_argv(1, argv, 1)
+    } else {
+        sys_write_str(1, "-")
+    }
+    sys_write_byte(10)
+    sys_munmap(arena, arena_sz)
+    0
+}

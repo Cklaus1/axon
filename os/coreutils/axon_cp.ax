@@ -1,0 +1,31 @@
+// os/coreutils/axon_cp.ax — Zero-glibc verified Axon OS `cp` with CoW FICLONE fast-path.
+// Usage: axon-cp <src> <dst>
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-cp <src> <dst>\n")
+        return 2
+    }
+    let rfd = sys_open_argv_ro(argv, 1)
+    if rfd < 0 {
+        sys_write_str(2, "cp: open src failed\n")
+        return 1
+    }
+    let wfd = sys_open_argv_create(argv, 2, 420)
+    if wfd < 0 {
+        sys_close(rfd)
+        sys_write_str(2, "cp: create dst failed\n")
+        return 1
+    }
+    let mut rc = 0
+    if sys_ioctl_ficlone(wfd, rfd) < 0 {
+        if sys_copy_fd(rfd, wfd) < 0 {
+            rc = 1
+        }
+    }
+    sys_close(rfd)
+    sys_close(wfd)
+    rc
+}

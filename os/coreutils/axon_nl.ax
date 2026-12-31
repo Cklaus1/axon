@@ -1,0 +1,50 @@
+// os/coreutils/axon_nl.ax — Zero-glibc verified Axon OS `nl` utility (< 2 KB static ELF64).
+// Numbers every line from stdin as `<line_no>\t<line>`, matching `nl -ba -w1 -s $'\t'`.
+// Uses Wave D1 unboxed `[i64; 16]` SROA stack array for zero-alloc decimal formatting.
+
+@[verified]
+@[never_panics]
+fn write_u64_inline(val: i64) -> i64 {
+    let mut digits: [i64; 16] = [0; 16]
+    let mut n = val
+    let mut len = 0
+    if n <= 0 {
+        sys_write_byte(48)
+        return 1
+    }
+    while n > 0 && len < 16 {
+        let q = n / 10
+        let rem = n - (q * 10)
+        digits[len] = 48 + rem
+        n = q
+        len += 1
+    }
+    let mut i = len - 1
+    while i >= 0 {
+        sys_write_byte(digits[i])
+        i -= 1
+    }
+    len
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut lineno = 0
+    let mut at_bol = 1
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if at_bol == 1 {
+            lineno += 1
+            write_u64_inline(lineno)
+            sys_write_byte(9)
+            at_bol = 0
+        }
+        sys_write_byte(b)
+        if b == 10 {
+            at_bol = 1
+        }
+        b = sys_read_byte()
+    }
+    0
+}

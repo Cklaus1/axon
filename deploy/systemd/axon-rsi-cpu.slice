@@ -1,0 +1,13 @@
+[Unit]
+Description=Axon RSI Background CPU Cgroup Slice (Aggregate CPU/RAM Ceiling)
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+CPUQuota=1800%
+MemoryHigh=32G
+MemoryMax=48G
+IOWeight=50
+TasksMax=512

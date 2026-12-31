@@ -736,20 +736,32 @@ impl<'p> Interp<'p> {
     #[cfg(feature = "metal-jit")]
     fn pure_metal_try(&self, idx: u32, regs: &[i64]) -> Option<i64> {
         const METAL_HOT_THRESHOLD: u32 = 64;
+        let entry = &self.fn_table[idx as usize];
+        // Wave A2 (Option D): `@[verified]` / `@[total]` pure functions auto-tier
+        // into VerifiedSandbox native x86-64 on their very first call ("pit of success").
+        let instant_verified = entry
+            .def
+            .attrs
+            .iter()
+            .any(|a| matches!(a.name.as_str(), "verified" | "total"));
+        let threshold = if instant_verified {
+            1
+        } else {
+            METAL_HOT_THRESHOLD
+        };
         let slot = &self.pure_slots[idx as usize];
         slot.metal_calls.set(slot.metal_calls.get().saturating_add(1));
-        if slot.metal_calls.get() < METAL_HOT_THRESHOLD {
+        if slot.metal_calls.get() < threshold {
             return None;
         }
         let tier = slot.metal.get_or_init(|| {
-            let entry = &self.fn_table[idx as usize];
             super::metal_tier::MetalPureTier::try_compile(
                 &entry.def.name,
                 entry.params.len(),
                 &super::purefn::pure_code(&self.pure_slots, idx)?.code,
             )
         });
-        let np = self.fn_table[idx as usize].params.len();
+        let np = entry.params.len();
         let val = tier.as_ref()?.call_checked(&regs[..np])?;
         slot.metal_hits.set(slot.metal_hits.get().saturating_add(1));
         Some(val)
@@ -952,4 +964,35 @@ fn code_at(table: &[PureSlot], f: u32) -> Option<&[FIns]> {
 #[inline(never)]
 fn grow(regs: &mut Vec<i64>, end: usize) {
     regs.resize(end.max(regs.len() * 2), 0);
+}
+
+#[cfg(all(test, feature = "metal-jit"))]
+mod wave_a2_tests {
+    use crate::interp::run_program_capturing;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    #[test]
+    fn test_wave_a2_verified_total_instant_first_call_metal_jit() {
+        let src = r#"
+@[verified]
+@[total]
+fn fast_affine(a: i64, b: i64, c: i64) -> i64 {
+    a * b + c
+}
+
+fn main() {
+    println(to_str(fast_affine(6, 7, 8)))
+}
+"#;
+        let tokens: Vec<_> = Lexer::tokenize(src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = Parser::new(tokens).parse_program().unwrap();
+        let (code, out) = run_program_capturing(&prog);
+        assert_eq!(code, 0, "expected exit 0, out={out}");
+        assert_eq!(out.trim(), "50");
+    }
 }

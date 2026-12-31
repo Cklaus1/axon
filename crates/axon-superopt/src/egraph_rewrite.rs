@@ -2,10 +2,11 @@
 //! and differential equivalence verification.
 
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 
 // ─── AST ───────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Const(i64),
     Var(String),
@@ -256,8 +257,12 @@ pub fn saturate_and_extract(expr: &Expr) -> Expr {
 struct XorShift64(u64);
 
 impl XorShift64 {
-    fn new(seed: u64) -> Self {
-        XorShift64(seed | 1) // ensure non-zero
+    /// Construct the PRNG state from an arbitrary u64 seed (canonicalized to non-zero
+    /// so the xorshift64 recurrence cannot degenerate to an all-zero fixed point).
+    pub fn new(seed: u64) -> Self {
+        // NOTE: canonicalizing `seed | 1` breaks `seed == 0` round-trip, which is
+        // intentional: the all-zero state is unreachable for this PRNG.
+        XorShift64(seed | 1)
     }
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -293,6 +298,50 @@ pub fn verify_differential_equiv(orig: &Expr, opt: &Expr, vars: &[&str], trials:
         }
     }
     true
+}
+
+
+// ─── Utilities ─────────────────────────────────────────────────────────────────
+
+/// Collect unique variable names appearing in `expr`, in first-encounter order.
+pub fn free_vars(expr: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    fn rec(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Const(_) => {}
+            Expr::Var(name) => {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Shl(a, b) | Expr::Div(a, b) => {
+                rec(a, out);
+                rec(b, out);
+            }
+        }
+    }
+    rec(expr, &mut out);
+    out
+}
+
+/// Stable canonical string rendering of `expr` (fully parenthesized, used for
+/// structural equivalence checks and content-addressed caching).
+#[allow(dead_code)]
+pub fn to_canonical_str(expr: &Expr) -> String {
+    let mut s = String::new();
+    fn rec(e: &Expr, s: &mut String) {
+        match e {
+            Expr::Const(c) => s.push_str(&c.to_string()),
+            Expr::Var(n) => s.push_str(n),
+            Expr::Add(a, b) => { s.push('('); rec(a, s); s.push_str(" + "); rec(b, s); s.push(')'); }
+            Expr::Sub(a, b) => { s.push('('); rec(a, s); s.push_str(" - "); rec(b, s); s.push(')'); }
+            Expr::Mul(a, b) => { s.push('('); rec(a, s); s.push_str(" * "); rec(b, s); s.push(')'); }
+            Expr::Shl(a, b) => { s.push('('); rec(a, s); s.push_str(" << "); rec(b, s); s.push(')'); }
+            Expr::Div(a, b) => { s.push('('); rec(a, s); s.push_str(" / "); rec(b, s); s.push(')'); }
+        }
+    }
+    rec(expr, &mut s);
+    s
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────────

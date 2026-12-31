@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Axon OS Desktop
+Comment=AI-Native Wayland Desktop backed by axond Worlds & Firecracker KVM
+Exec=/usr/local/bin/axon-desktop-session
+Type=Application
+DesktopNames=AxonOS;Hyprland

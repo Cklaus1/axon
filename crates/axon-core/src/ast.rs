@@ -82,6 +82,22 @@ pub struct FnDef {
     /// preserved here; enforcement (E1300–E1308) lands in later Phase-6 slices.
     #[cfg_attr(feature = "serde-json", serde(default))]
     pub effect_row: Option<EffectRow>,
+    /// Wave R3B (Rattle-inspired): named `requires` preconditions checked at call entry.
+    #[cfg_attr(feature = "serde-json", serde(default))]
+    pub requires: Vec<FnContract>,
+    /// Wave R3B (Rattle-inspired): named `ensures` postconditions checked on return
+    /// (with `result` bound and `old(param)` snapshots available as `__old_<param>`).
+    #[cfg_attr(feature = "serde-json", serde(default))]
+    pub ensures: Vec<FnContract>,
+    pub span: Span,
+}
+
+/// Wave R3B: a named `requires` or `ensures` contract clause attached to a function.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde-json", derive(Serialize, Deserialize))]
+pub struct FnContract {
+    pub name: Option<String>,
+    pub expr: Box<Expr>,
     pub span: Span,
 }
 

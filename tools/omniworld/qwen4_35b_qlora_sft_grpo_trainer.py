@@ -54,7 +54,42 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 SCHEMA = "axon.omniworld.qwen4_35b_qlora_sft_grpo/1"
-CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
+
+
+def _resolve_active_cerepack_dir() -> Path:
+    """Resolve the active v5 CerePack dir in priority order, requiring a real `tokenizer.json`."""
+    env_dir = os.environ.get("AXON_CEREPACK_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    # Live pointer: prefer the verified live CerePack over stale fallbacks.
+    # Only prepend when ok, wrong_acc==0, and tokenizer.json is present;
+    # missing/corrupt pointer preserves existing fallbacks/order.
+    try:
+        _ptr = Path(os.environ.get("AXON_LIVE_CEREPACK_POINTER", "/var/lib/axon-forge/telemetry/LIVE_CEREPACK_POINTER.json"))
+        _d = json.loads(_ptr.read_text())
+    except Exception:
+        _d = {}
+    if isinstance(_d, dict) and _d.get("ok") is True:
+        try:
+            _valid = int(_d.get("wrong_acc", 1)) == 0 and isinstance(_d.get("cerepack_dir"), str) and (Path(_d["cerepack_dir"]) / "tokenizer.json").is_file()
+        except Exception:
+            _valid = False
+        if _valid:
+            # Prepend before fallbacks, but an explicit AXON_CEREPACK_DIR wins.
+            candidates.insert(1 if env_dir else 0, Path(_d["cerepack_dir"]))
+    base = Path("/var/lib/axon-forge/stage/cere-artifacts")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v52-mtp-nvfp4-staged")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v5-cyber-grpo-v1-l15-top24-pure-staged")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v5-staged")
+    candidates.append(base / "qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
+    for p in candidates:
+        if (p / "tokenizer.json").is_file():
+            return p
+    return candidates[-1]
+
+
+CEREPACK_DIR = _resolve_active_cerepack_dir()
 DEFAULT_ZPD_JSONL = Path("/var/lib/axon-forge/trainloop-intake/omniworld_multiview_zpd_master.jsonl")
 DEFAULT_DPO_JSONL = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.jsonl")
 DEFAULT_SFT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl")
@@ -130,6 +165,20 @@ def assert_safe_output_path(path: Path) -> Path:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _load_shard_tensors(shard_path: Path, keys: Sequence[str], dev: torch.device) -> dict[str, torch.Tensor]:
+    if dev.type == "cuda" and (dev.index in (None, 0)) and os.environ.get("AXON_FUTURETENSOR_DISABLE", "0") != "1":
+        try:
+            import futuretensor
+            with futuretensor.safe_open(str(shard_path), device=0, tensor_filter=list(keys)) as w:
+                out = {k: v for k, v in w.tensors()}
+            if set(keys) <= set(out):
+                return out
+        except (ImportError, RuntimeError):
+            pass
+    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+        return {k: sf.get_tensor(k) for k in keys}
 
 
 # ---------------------------------------------------------------------------
@@ -331,23 +380,59 @@ class Qwen4FullAttnQLoRALayer(nn.Module):
         return x + mlp_out
 
 
+class Qwen4GdnSharedExpertQLoRALayer(nn.Module):
+    """GDN-layer shared-expert SwiGLU with QLoRA (natively supported by cered lora.h across all 30 GDN layers)."""
+
+    def __init__(self, geom: Qwen4Geom, layer_idx: int, weights: dict[str, torch.Tensor] | None = None) -> None:
+        super().__init__()
+        self.geom = geom
+        self.layer_idx = layer_idx
+        w = weights or {}
+        h = geom.hidden_size
+        sh = geom.shared_expert_intermediate
+        self.post_norm = RMSNorm(h)
+        self.gate_proj = QLoRA4BitLinear(h, sh, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.gate_proj"))
+        self.up_proj = QLoRA4BitLinear(h, sh, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.up_proj"))
+        self.down_proj = QLoRA4BitLinear(sh, h, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.down_proj"))
+
+    def lora_modules(self) -> dict[str, QLoRA4BitLinear]:
+        return {
+            "mlp.shared_expert.gate_proj": self.gate_proj,
+            "mlp.shared_expert.up_proj": self.up_proj,
+            "mlp.shared_expert.down_proj": self.down_proj,
+        }
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xm = self.post_norm(x)
+        return x + self.down_proj(F.silu(self.gate_proj(xm)) * self.up_proj(xm))
+
+
 class Qwen4BackboneQLoRA(nn.Module):
-    """Real Qwen4-35B-A3B 10-full-attention-layer QLoRA backbone (cered-ABI native)."""
+    """Real Qwen4-35B-A3B QLoRA backbone (10 full-attention layers, or all 40 layers with GDN shared_expert)."""
 
     def __init__(
         self,
         geom: Qwen4Geom,
         cerepack_dir: Path | None = None,
         device: str = "cpu",
+        *,
+        grad_checkpoint: bool = False,
+        adapt_gdn_shared_experts: bool = False,
     ) -> None:
         super().__init__()
         self.geom = geom
         self.loaded_real_tensors = 0
+        self.grad_checkpoint = bool(grad_checkpoint)
+        self.adapt_gdn_shared_experts = bool(adapt_gdn_shared_experts)
         dev = torch.device(device)
+
+        full_set = set(geom.full_attention_layers)
+        active_layers = list(range(geom.total_layers)) if self.adapt_gdn_shared_experts else list(geom.full_attention_layers)
+        shared_only_mods = ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj")
 
         embed_w: torch.Tensor | None = None
         lm_head_w: torch.Tensor | None = None
-        layer_weights: dict[int, dict[str, torch.Tensor]] = {L: {} for L in geom.full_attention_layers}
+        layer_weights: dict[int, dict[str, torch.Tensor]] = {L: {} for L in active_layers}
 
         if cerepack_dir is not None and (cerepack_dir / "model.safetensors.index.json").is_file():
             idx = json.loads((cerepack_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
@@ -358,8 +443,9 @@ class Qwen4BackboneQLoRA(nn.Module):
             ):
                 if key in idx:
                     wanted.setdefault(idx[key], []).append((key, dest[1], dest[2]))
-            for L in geom.full_attention_layers:
-                for mod in CERED_LORA_MODULES:
+            for L in active_layers:
+                mods = CERED_LORA_MODULES if L in full_set else shared_only_mods
+                for mod in mods:
                     key = f"model.language_model.layers.{L}.{mod}.weight"
                     if key in idx:
                         wanted.setdefault(idx[key], []).append((key, L, mod))
@@ -368,16 +454,18 @@ class Qwen4BackboneQLoRA(nn.Module):
                 shard_path = cerepack_dir / shard_name
                 if not shard_path.is_file():
                     continue
-                with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
-                    for key, L, mod in items:
-                        t = sf.get_tensor(key)
-                        self.loaded_real_tensors += 1
-                        if L is None and mod == "embed":
-                            embed_w = t
-                        elif L is None and mod == "lm_head":
-                            lm_head_w = t
-                        elif L is not None:
-                            layer_weights[L][mod] = t
+                loaded = _load_shard_tensors(shard_path, [k for k, _, _ in items], dev)
+                for key, L, mod in items:
+                    if key not in loaded:
+                        continue
+                    t = loaded[key]
+                    self.loaded_real_tensors += 1
+                    if L is None and mod == "embed":
+                        embed_w = t
+                    elif L is None and mod == "lm_head":
+                        lm_head_w = t
+                    elif L is not None:
+                        layer_weights[L][mod] = t
 
         self.embed_tokens = nn.Embedding(geom.vocab_size, geom.hidden_size)
         if embed_w is not None and tuple(embed_w.shape) == (geom.vocab_size, geom.hidden_size):
@@ -386,7 +474,10 @@ class Qwen4BackboneQLoRA(nn.Module):
             self.embed_tokens.weight.requires_grad_(False)
 
         self.layers = nn.ModuleList([
-            Qwen4FullAttnQLoRALayer(geom, L, layer_weights[L]) for L in geom.full_attention_layers
+            Qwen4FullAttnQLoRALayer(geom, L, layer_weights[L])
+            if L in full_set
+            else Qwen4GdnSharedExpertQLoRALayer(geom, L, layer_weights[L])
+            for L in active_layers
         ])
         self.final_norm = RMSNorm(geom.hidden_size)
         self.lm_head = nn.Linear(geom.hidden_size, geom.vocab_size, bias=False)
@@ -416,8 +507,12 @@ class Qwen4BackboneQLoRA(nn.Module):
 
     def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
         for layer in self.layers:
-            x = layer(x)
+            if use_ckpt:
+                x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False)
+            else:
+                x = layer(x)
         return self.final_norm(x)
 
     def sequence_logprob_and_loss(
@@ -955,6 +1050,11 @@ def run_qlora_sft(
     seed: int = 42,
 ) -> dict[str, Any]:
     dev = next(model.parameters()).device
+    # Avoid torch's `Optimizer.step()` accelerator-graph health check probing the CURRENT CUDA
+    # device (which can OOM even when this model is CPU) during hermetic CPU self-tests.
+    _prev_hc = torch.optim.Optimizer._accelerator_graph_capture_health_check
+    if dev.type == "cpu":
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = lambda self: None
     before = evaluate_sft_val(model, tok, val_items, dev, max_len=max_len)
 
     rng = random.Random(seed)
@@ -965,17 +1065,20 @@ def run_qlora_sft(
     t0 = time.perf_counter()
     train_losses: list[float] = []
     weights = [float(it.get("weight", 1.0)) for it in train_items]
-    for _step in range(steps):
-        picked = rng.choices(train_items, weights=weights, k=min(batch_size, len(train_items)))
-        batch, plens = _pack_batch(tok, picked, max_len=max_len, device=dev)
-        loss, _, _ = model.sequence_logprob_and_loss(batch, plens)
-        total_loss = loss + l2_anchor * model.lora_l2_anchor()
-        opt.zero_grad(set_to_none=True)
-        total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
-        opt.step()
-        sched.step()
-        train_losses.append(float(loss.item()))
+    try:
+        for _step in range(steps):
+            picked = rng.choices(train_items, weights=weights, k=min(batch_size, len(train_items)))
+            batch, plens = _pack_batch(tok, picked, max_len=max_len, device=dev)
+            loss, _, _ = model.sequence_logprob_and_loss(batch, plens)
+            total_loss = loss + l2_anchor * model.lora_l2_anchor()
+            opt.zero_grad(set_to_none=True)
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+            opt.step()
+            sched.step()
+            train_losses.append(float(loss.item()))
+    finally:
+        torch.optim.Optimizer._accelerator_graph_capture_health_check = _prev_hc
 
     after = evaluate_sft_val(model, tok, val_items, dev, max_len=max_len)
     return {

@@ -24,6 +24,7 @@ import ast
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -49,7 +50,7 @@ DEFAULT_AXON_METAL_TKG_DB = Path("/var/lib/axon-forge/cere-tkg/axon_lang_metal.s
 DEFAULT_CODING_DPO_SIDECAR_URL = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_CEREWORLD_GRAFT_URL = "http://127.0.0.1:18499/v1/cereworld_graft/rank"
 DEFAULT_CEREWORLD_ROUTER_URL = "http://127.0.0.1:18496"
-DEFAULT_CEREWORLD_MODEL = "cereworld"
+DEFAULT_CEREWORLD_MODEL = "claude-fusen-cereworld"
 DEFAULT_ACTIVE_MODEL_POINTER = DEFAULT_FORGE_DIR / "telemetry" / "active_model_pointer.json"
 DEFAULT_TRAJECTORY_JSONL = DEFAULT_FORGE_DIR / "trainloop-intake" / "micode_exec_trajectories.jsonl"
 DEFAULT_CODING_SUPER_TKG_DB = Path("/var/lib/axon-forge/kg/coding_super_v2_optimized/tiered/tkg_hot.sqlite")
@@ -263,6 +264,59 @@ def _build_axon_metal_tkg_context(
         return (text, len(rows))
     except Exception:
         return ("", 0)
+
+
+def plan_multifile_shard_targets(prompt: str, files: list[str] | None = None) -> dict[str, Any]:
+    """S4 (pure, zero IO): dedup repo-relative code file targets from `files`/`prompt`
+    and propose per-file sequential sharding when >=2 distinct targets exist.
+    Filters out `/var/lib/...` and `/tmp/...` telemetry/scratch paths."""
+    ext = r"[\w./-]+\.(?:py|rs|ax|cuh|cu|cpp|h|ts|js|json)"
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in (files or []) + re.findall(ext, prompt or ""):
+        c = str(cand).strip()
+        if not c or c.startswith("/var/lib/") or c.startswith("/tmp/"):
+            continue
+        while c.startswith("./"):
+            c = c[2:]
+        if not c:
+            continue
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    if len(out) >= 2:
+        return {
+            "should_shard": True,
+            "targets": out[:8],
+            "hint": "Edit each target file cleanly in order (" + ", ".join(out[:8]) + ") and never create duplicate files at repo root.",
+            "wrong_acc": 0,
+        }
+    return {"should_shard": False, "targets": out, "hint": "", "wrong_acc": 0}
+
+
+def recommend_strat_ir_edit_move(
+    *,
+    attempt_idx: int,
+    task_class: str,
+    bandit_tier: str = "standard",
+    repeated_error_count: int = 0,
+    multifile_count: int = 1,
+) -> dict[str, Any]:
+    """S5 (pure deterministic, zero IO, <0.05ms): ReBeL/POMDP belief-state shadow
+    controller for strategic IR edit moves."""
+    if int(repeated_error_count) >= 2:
+        action = "early_abort_escalate"
+        confidence = 0.90
+    elif int(attempt_idx) == 1 and task_class == "greenfield_large" and int(multifile_count) >= 2:
+        action = "file_shard"
+        confidence = 0.80
+    elif int(attempt_idx) >= 2 and bandit_tier == "deep_specialist":
+        action = "muse_escalation"
+        confidence = 0.82
+    else:
+        action = "surgical_retry"
+        confidence = 0.72
+    return {"ok": True, "shadow_only": True, "action": action, "confidence": confidence, "attempt_idx": int(attempt_idx), "wrong_acc": 0}
 
 
 def _consult_coding_dpo_sidecar(
@@ -589,14 +643,20 @@ def assign_strategy_ab_arm(
 ) -> dict[str, Any]:
     """Deterministically assign strategy A/B arm for holdout-gated verify retry budget.
 
+    ``orch_persistent_hybrid`` is graduated to the 80% treatment arm
+    (``strategy='causal'``, ``max_verify_retries=4``); ``seq_k1_fast_control``
+    is the 20% holdout arm (``strategy='holdout'``, ``max_verify_retries=2``).
+    With the default ``holdout_rate=0.20``, ``u < rate`` selects the 20%
+    holdout and the ``else`` branch selects the 80% graduated treatment.
+
     Clamps ``holdout_rate`` to ``[0.0, 0.5]`` to prevent full-holdout scenarios.
     Raises ``ValueError`` for ``holdout_rate < 0.0``.
 
     Returns a dict with keys:
       - ``strategy``: "holdout" or "causal"
       - ``ab_arm``: "holdout" or "causal"
-      - ``arm``: "orch_persistent_hybrid" (treatment), "seq_k1_fast_control" (control), or "unrandomized"
-      - ``max_verify_retries``: 4 for treatment, 2 for control/unrandomized
+      - ``arm``: "orch_persistent_hybrid" (80% treatment), "seq_k1_fast_control" (20% holdout), or "unrandomized"
+      - ``max_verify_retries``: 4 for treatment, 2 for holdout/unrandomized
       - ``assigned_holdout_rate``: the clamped holdout rate (rounded to 4 decimals)
       - ``assignment_key_sha256``: SHA-256 hash of the assignment key
       - ``assignment_basis``: the hash input string used for assignment
@@ -622,12 +682,12 @@ def assign_strategy_ab_arm(
         max_retries = 2
     elif u < rate:
         strategy = "holdout"
-        arm = "orch_persistent_hybrid"
-        max_retries = 4
-    else:
-        strategy = "causal"
         arm = "seq_k1_fast_control"
         max_retries = 2
+    else:
+        strategy = "causal"
+        arm = "orch_persistent_hybrid"
+        max_retries = 4
 
     return {
         "strategy": strategy,
@@ -867,8 +927,57 @@ def _compute_merkle_impact_cone(repo: Path, files: Sequence[str] | None) -> dict
     skipped (Holdout-B sealing guard) and never analyzed. A per-file failure is
     skipped, never fatal.
     """
-    if not _MERKLE_AVAILABLE or _merkle_decl_verifier is None or not files:
+    if not files:
         return None
+    if not _MERKLE_AVAILABLE or _merkle_decl_verifier is None:
+        # Fall back to MerkleImpactGraph grouped by each changed .py file's parent directory
+        try:
+            _here = Path(__file__).resolve().parent
+            if str(_here) not in sys.path:
+                sys.path.insert(0, str(_here))
+            from cereworld_runtime_stack_opt import MerkleImpactGraph
+            groups: dict[Path, set[str]] = {}
+            files_analyzed = 0
+            for rel in files:
+                rel_str = str(rel)
+                low = rel_str.lower()
+                if "holdout_b" in low or "holdout-b" in low:
+                    continue
+                p = Path(rel_str)
+                if p.is_absolute() or ".." in p.parts:
+                    continue
+                if p.suffix != ".py":
+                    continue
+                groups.setdefault((repo / p).parent, set()).add(p.name)
+                files_analyzed += 1
+            if files_analyzed == 0:
+                return None
+            total_cone = 0
+            impacted: set[str] = set()
+            reduction_sum = 0.0
+            analyzed_dirs = 0
+            merkle_root = ""
+            for d in sorted(groups):
+                if d.exists():
+                    g = MerkleImpactGraph(d).impact_cone(sorted(groups[d]))
+                    total_cone += len(g.get("impacted_modules") or [])
+                    impacted.update(g.get("impacted_modules") or [])
+                    reduction_sum += float(g.get("verify_reduction_x") or 0.0)
+                    analyzed_dirs += 1
+                    merkle_root = str(g.get("merkle_root") or merkle_root)
+            if analyzed_dirs == 0:
+                return None
+            return {
+                "backend": "merkle_impact_graph_ast",
+                "files_analyzed": files_analyzed,
+                "impact_cone_size": total_cone,
+                "impacted_modules": sorted(impacted),
+                "verify_reduction_x": round(reduction_sum / analyzed_dirs, 3),
+                "merkle_root": merkle_root,
+                "comment_only": False,
+            }
+        except Exception:
+            return None
     try:
         files_analyzed = 0
         total_decls = 0
@@ -940,6 +1049,34 @@ def _compute_merkle_impact_cone(repo: Path, files: Sequence[str] | None) -> dict
         return None
 
 
+def decompose_and_select_best_of_2(
+    prompt: str,
+    target_files: Sequence[str] | None,
+    cand_a: dict[str, Any],
+    cand_b: dict[str, Any],
+) -> dict[str, Any]:
+    """Delegate to PlanDecomposer.decompose() and DualLaneBestOf2Selector.select().
+
+    Gracefully falls back if the import fails. Returns {'plan_steps': [...], 'selection': {...}}.
+    """
+    try:
+        _here = Path(__file__).resolve().parent
+        if str(_here) not in sys.path:
+            sys.path.insert(0, str(_here))
+        from cereworld_runtime_stack_opt import DualLaneBestOf2Selector, PlanDecomposer
+    except Exception:
+        return {"plan_steps": [], "selection": {"winner_id": "cand_a", "hard_gate_passed": False}}
+    try:
+        steps = PlanDecomposer.decompose(prompt, list(target_files or []))
+    except Exception:
+        steps = []
+    try:
+        sel = DualLaneBestOf2Selector.select(cand_a, cand_b)
+    except Exception:
+        sel = {"winner_id": "cand_a", "hard_gate_passed": False}
+    return {"plan_steps": steps, "selection": sel}
+
+
 def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[bool, str]:
     if not verify_cmd.strip():
         return False, "empty verify_cmd (fail-closed)"
@@ -960,6 +1097,22 @@ def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[b
         return False, f"verify_cmd failed to spawn: {exc}"
 
 
+def _git_head_sha(repo: Path) -> str:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except OSError:
+        pass
+    return "unknown-head"
+
+
 def _run_dual_review(
     diff_text: str,
     verify_cmd: str,
@@ -967,6 +1120,12 @@ def _run_dual_review(
     reviewer_script: Path = DEFAULT_DUAL_REVIEWER,
     neon_effort: str = "low",
     timeout_s: int = 240,
+    hidden_verify_cmds: Sequence[str] | None = None,
+    allowed_prefixes: Sequence[str] | None = None,
+    immutable_tests: bool = False,
+    grant_snapshot: str | None = None,
+    current_snapshot: str | None = None,
+    cwd: Path | str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     if not diff_text.strip():
         return False, "CHANGES_REQUESTED", {"error": "empty diff"}
@@ -974,18 +1133,30 @@ def _run_dual_review(
         tf.write(diff_text)
         diff_path = Path(tf.name)
     try:
+        cmd = [
+            sys.executable,
+            str(reviewer_script),
+            "--diff-file",
+            str(diff_path),
+            "--verify-cmd",
+            verify_cmd,
+            "--neon-effort",
+            neon_effort,
+            "--json",
+        ]
+        if immutable_tests:
+            cmd.append("--immutable-tests")
+        for pref in (allowed_prefixes or []):
+            cmd.extend(["--allowed-prefix", str(pref)])
+        if grant_snapshot:
+            cmd.extend(["--grant-snapshot", str(grant_snapshot)])
+        if current_snapshot:
+            cmd.extend(["--current-snapshot", str(current_snapshot)])
+        for hcmd in (hidden_verify_cmds or []):
+            cmd.extend(["--hidden-verify-cmd", str(hcmd)])
         cp = subprocess.run(
-            [
-                sys.executable,
-                str(reviewer_script),
-                "--diff-file",
-                str(diff_path),
-                "--verify-cmd",
-                verify_cmd,
-                "--neon-effort",
-                neon_effort,
-                "--json",
-            ],
+            cmd,
+            cwd=(str(cwd) if cwd is not None else None),
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -998,10 +1169,12 @@ def _run_dual_review(
         data = json.loads(raw[start:])
         receipt = data.get("receipt") or {}
         verdict = str(receipt.get("final_verdict") or "UNKNOWN").upper()
+        hidden_ok = receipt.get("hidden_verify_ok")
         ok = bool(
             verdict == "APPROVE"
             and receipt.get("static_ok") is True
             and receipt.get("verify_ok") is True
+            and (hidden_ok is None or hidden_ok is True)
         )
         return ok, verdict, data
     except Exception as exc:
@@ -1024,6 +1197,8 @@ def _load_active_model_pointer(
                 url = str(data.get("router_url") or DEFAULT_CEREWORLD_ROUTER_URL).strip()
                 mdl = str(data.get("model") or DEFAULT_CEREWORLD_MODEL).strip()
                 if url and mdl:
+                    if mdl == "cereworld":
+                        mdl = DEFAULT_CEREWORLD_MODEL
                     return url, mdl
     except Exception:
         pass
@@ -1106,6 +1281,19 @@ def _append_micode_rsi_flags(
     return cmd
 
 
+import threading
+
+_PARALLEL_LANE_TLS = threading.local()
+
+
+def _get_dual_gpu_prm_search() -> Any:
+    try:
+        import dual_gpu_prm_search as _dgps  # type: ignore[import-not-found]
+        return _dgps
+    except Exception:
+        return None
+
+
 def _build_micode_cereworld_env(
     base_env: dict[str, str] | None = None,
     model: str | None = None,
@@ -1119,7 +1307,8 @@ def _build_micode_cereworld_env(
     """
     ptr_url, ptr_model = _load_active_model_pointer()
     env = _build_tool_env(base_env)
-    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or ptr_url).strip()
+    tls_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or tls_lane or ptr_url).strip()
     url_lower = effective_url.lower()
     for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
         if forbidden in url_lower:
@@ -1134,6 +1323,542 @@ def _build_micode_cereworld_env(
     return env
 
 
+DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
+DEFAULT_MUSE_ROUTER_MODEL = "muse-1.5"
+DEFAULT_MUSE_CLI_MODEL = "claude-fusen-muse"
+_MICODE_MODELS_CACHE: set[str] | None = None
+MUSE_GRADUATE_MIN_SAMPLES = 20
+MUSE_GRADUATE_OFF_RATE = 0.85
+MUSE_GRADUATE_REARM_RATE = 0.75
+PARALLEL_K4_MIN_REMAINING_S = 45
+
+
+def _is_muse_local_healthy(url: str | None = None, timeout_s: float = 0.5) -> bool:
+    """Fast health check for local Tier-1.5 Muse-Glimmer-1.5 specialist (:18315)."""
+    if os.environ.get("MICODE_MUSE_TIER15", "1").strip() == "0":
+        return False
+    base = (url or os.environ.get("FUSEN_MUSE_URL") or DEFAULT_MUSE_LOCAL_URL).strip().rstrip("/")
+    if not base:
+        return False
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def _gpu0_util_pct() -> float | None:
+    """Fast non-blocking GPU 0 utilization probe (returns None if unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        first = (proc.stdout or "").strip().splitlines()
+        if not first:
+            return None
+        return float(first[0].strip())
+    except Exception:
+        return None
+
+
+def _resolve_edit_plan_preflight_model(muse_graduated: bool) -> str:
+    """Resolve model-agnostic edit-plan preflight backend (retires Muse automatically on graduation)."""
+    override = os.environ.get("AXON_EDIT_PLAN_MODEL", "").strip()
+    if override:
+        return override
+    return "cereworld-35b" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+
+def _list_micode_models() -> set[str]:
+    """List available micode model IDs from `micode models` (cached, fail-open)."""
+    global _MICODE_MODELS_CACHE
+    if _MICODE_MODELS_CACHE is not None:
+        return _MICODE_MODELS_CACHE
+    models: set[str] = set()
+    try:
+        cp = subprocess.run(
+            ["micode", "models"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        for line in (cp.stdout or "").splitlines():
+            if "│" in line:
+                parts = [x.strip() for x in line.split("│") if x.strip()]
+                if parts and parts[0].lower() != "model":
+                    models.add(parts[0])
+    except Exception:
+        return set()
+    _MICODE_MODELS_CACHE = models
+    return models
+
+
+def resolve_valid_micode_cli_model(
+    preferred: str,
+    *,
+    fallback: str | None = "claude-fusen-cereworld",
+    micode_bin: str = "micode",
+    available_models: set[str] | None = None,
+) -> str | None:
+    """Resolve to a model the micode CLI actually has; None => let micode use its default."""
+    if available_models is None:
+        if micode_bin != "micode":
+            try:
+                cp = subprocess.run(
+                    [micode_bin, "models"],
+                    capture_output=True, text=True, timeout=3.0, check=False,
+                )
+                available_models = set()
+                for line in (cp.stdout or "").splitlines():
+                    if "│" in line:
+                        parts = [x.strip() for x in line.split("│") if x.strip()]
+                        if parts and parts[0].lower() != "model":
+                            available_models.add(parts[0])
+            except Exception:
+                return preferred
+        else:
+            available_models = _list_micode_models()
+    if preferred in available_models:
+        return preferred
+    if fallback and fallback in available_models:
+        return fallback
+    return None
+
+
+_SAFE_OUTPUT_EXT: tuple[str, ...] = (
+    ".py", ".rs", ".ts", ".tsx", ".js", ".toml", ".json", ".md", ".sh", ".cu", ".h", ".cpp",
+)
+_SAFE_FILE_TOKEN_RX = re.compile(
+    r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|rs|tsx?|jsx?|toml|json|md|sh|cu|h|cpp)\b"
+)
+
+
+def _extract_required_output_files(prompt: str, verify_cmd: str, repo: Path) -> list[tuple[str, bool]]:
+    """Extract safe relative code/test file paths from verify_cmd (priority) then prompt."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _SAFE_FILE_TOKEN_RX.finditer((verify_cmd or "") + "\n" + (prompt or "")):
+        cand = m.group(0).strip().strip("'\"")
+        if not cand or ".." in cand or cand.startswith("/"):
+            continue
+        if not any(cand.lower().endswith(ext) for ext in _SAFE_OUTPUT_EXT):
+            continue
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+        if len(out) >= 8:
+            break
+    return [(p, (repo / p).exists()) for p in out]
+
+
+def _build_required_files_contract(prompt: str, verify_cmd: str, repo: Path) -> str:
+    files = _extract_required_output_files(prompt, verify_cmd, repo)
+    if not files:
+        return ""
+    lines = [f"  - [{'EDIT EXISTING FILE' if exists else 'CREATE NEW FILE'}] {path}" for path, exists in files]
+    body = "[REQUIRED OUTPUT FILES — MUST EXIST BEFORE VERIFYING]\n" + "\n".join(lines) + (
+        "\nStart editing/creating the first listed file within 30s; avoid broad repo exploration."
+    )
+    return body[:1200]
+
+
+def _build_local_execution_guardrail(context_files: list[str] | None, verify_cmd: str) -> str:
+    lines = [
+        "[LOCAL EXECUTION GUARDRAILS]",
+        "(a) Keep edits minimal and strictly scoped to the target file(s); do not leave duplicate blocks, TODOs or scratch/temp files behind.",
+        "(b) Before editing, verify the exact local variable/function names in the target file to prevent NameError/KeyError at runtime.",
+        f"(c) Before finishing, run the exact verify command: `{verify_cmd}` (with CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1).",
+    ]
+    if len(context_files or []) > 1:
+        lines.append("(d) Edit and syntax-check one file at a time atomically to avoid multi-file drift.")
+    return "\n".join(lines)
+
+
+def detect_stray_untracked_files(
+    before_untracked: set[str],
+    after_untracked: set[str],
+    target_files: Sequence[str] | None = None,
+) -> list[str]:
+    """Return sorted newly-created untracked files that are not declared targets or allowed scratch.
+
+    Stray root scratch artifacts (`_baseline.json`, `*.bak`, root `fusen_router.py`) are always
+    flagged. When `target_files` is non-empty, files outside it are also flagged as stray.
+    """
+    targets = set(target_files or [])
+    strays: list[str] = []
+    for path in sorted(after_untracked - before_untracked):
+        if targets and path not in targets:
+            strays.append(path)
+            continue
+        base = path.rsplit("/", 1)[-1]
+        if base == "_baseline.json" or base.endswith(".bak"):
+            strays.append(path)
+        elif "/" not in path and path == "fusen_router.py":
+            strays.append(path)
+    return strays
+
+
+_ERROR_SIG_NORM_RX = re.compile(r"([0-9a-fA-F]{8,}|/tmp/\S+|\b\d+\b)", re.IGNORECASE)
+
+
+def _error_signature(err: str) -> str:
+    """Canonical, line/path/digit-insensitive signature of an error message (16 hex chars)."""
+    norm = " ".join((err or "").strip().split())[:240]
+    if not norm:
+        return ""
+    norm = _ERROR_SIG_NORM_RX.sub("#", norm)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _consult_stratevolve_shadow_arm_hint(
+    domain: str, ledger_path: Path | None = None, min_samples: int = 30
+) -> tuple[str, dict[str, Any] | None]:
+    """Return a read-only advisory (str, meta) from the last JSON line of the
+    StratEvolve RSI orchestrator ledger. Fail-closed: missing/invalid file or
+    non-dict shadow -> ("", None)."""
+    _t0_se = time.perf_counter()
+    path = ledger_path or (DEFAULT_FORGE_DIR / "telemetry" / "STRATEVOLVE_RSI_ORCHESTRATOR_LEDGER.jsonl")
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return ("", None)
+    if not lines:
+        return ("", None)
+    try:
+        rec = json.loads(lines[-1])
+    except ValueError:
+        return ("", None)
+    if not isinstance(rec, dict):
+        return ("", None)
+    shadow = rec.get("coding_strategy_shadow")
+    if not isinstance(shadow, dict):
+        return ("", None)
+    sc = int(shadow.get("sample_count", 0))
+    if sc < int(min_samples):
+        return ("", None)
+    arms_map = shadow.get("recommended_arms_by_domain") or {}
+    if not isinstance(arms_map, dict):
+        return ("", None)
+    used_fallback = domain not in arms_map
+    rec_arm = arms_map.get(domain) or arms_map.get("default")
+    if not isinstance(rec_arm, str) or not rec_arm.strip():
+        return ("", None)
+    try:
+        win_rate = float(shadow.get("local_win_rate", 0.0))
+    except (TypeError, ValueError):
+        win_rate = 0.0
+    # Option D: deterministic 80/20 randomized holdout so causal ATE can be audited
+    _ab_byte = hashlib.sha256(f"stratevolve_ab:{domain}:{sc}".encode("utf-8")).digest()[0]
+    strat_ab_arm = "control" if _ab_byte < 51 else "treatment"
+    if ledger_path is None:
+        try:
+            import evolve_stage_gate as _esg_se  # type: ignore
+            _esg_se.record_stage_consumption(
+                "StratEvolve",
+                matched=(strat_ab_arm == "treatment"),
+                latency_ms=round((time.perf_counter() - _t0_se) * 1000.0, 2),
+            )
+        except Exception:
+            pass
+    hint = (
+        f"[STRATEVOLVE ADVISORY HINT] For domain {domain!r} (n={sc}, "
+        f"local_win_rate={win_rate:.2f}), StratEvolve recommends arm {rec_arm.strip()!r}. "
+        f"Keep edits tightly scoped to match this arm."
+    ) if strat_ab_arm == "treatment" else ""
+    meta = {
+        "domain": domain,
+        "recommended_arm": rec_arm.strip(),
+        "used_default_fallback": used_fallback,
+        "evolve_holdout_arm": strat_ab_arm,
+        "sample_count": sc,
+        "local_win_rate": round(win_rate, 4),
+        "advisory_only": True,
+    }
+    return (hint, meta)
+
+
+def _build_stall_cut_recovery_prompt(
+    prompt: str,
+    attempt: int,
+    rc: int,
+    last_error: str,
+    required_contract: str = "",
+    edit_blueprint: str = "",
+) -> str:
+    directive = (
+        f"[STALL-CUT RECOVERY] Attempt {attempt} stalled with 0 file edits (rc={rc}). "
+        "Skip broad exploration immediately and apply your first edit to the target file(s) now."
+    )
+    parts = [directive]
+    if required_contract and required_contract.strip():
+        parts.append(required_contract.strip()[:900])
+    if edit_blueprint and edit_blueprint.strip():
+        parts.append(edit_blueprint.strip()[:900])
+    # CogEvolve live bridge: fail-open, hermetic unless live receipt env set.
+    try:
+        try:
+            from cogevolve_live_bridge import lookup_cogevolve_repair_playbook, record_live_consumption
+        except Exception:
+            _d = str(Path(__file__).resolve().parent)
+            if _d not in sys.path:
+                sys.path.insert(0, _d)
+            from cogevolve_live_bridge import lookup_cogevolve_repair_playbook, record_live_consumption
+        _t0_cog = time.perf_counter()
+        _res = lookup_cogevolve_repair_playbook(last_error or "", max_chars=400)
+        if isinstance(_res, dict):
+            if os.environ.get("AXON_UNIT_TEST") != "1" and (last_error or "").strip():
+                try:
+                    import evolve_stage_gate as _esg_cog  # type: ignore
+                    _esg_cog.record_stage_consumption(
+                        "CogEvolve",
+                        matched=bool(_res.get("matched")),
+                        latency_ms=round((time.perf_counter() - _t0_cog) * 1000.0, 2),
+                    )
+                except Exception:
+                    pass
+            if _res.get("matched") and str(_res.get("hint") or "").strip():
+                parts.append(f"[COGEVOLVE PLAYBOOK {_res.get('playbook_id') or ''}] {_res['hint']}".strip())
+                _receipt = os.environ.get("AXON_COGEVOLVE_LIVE_RECEIPT", "").strip()
+                if _receipt:
+                    try:
+                        record_live_consumption(Path(_receipt), "stall_cut_recovery", True)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    parts.append((prompt or "").strip()[:2000])
+    return "\n\n".join(p for p in parts if p)
+
+
+def _edit_plan_preflight(
+    prompt: str,
+    domain: str,
+    repo: str | Path,
+    files: list[str] | None = None,
+    *,
+    url: str = "http://127.0.0.1:18496/v1/chat/completions",
+    model: str = DEFAULT_MUSE_ROUTER_MODEL,
+    timeout_s: float = 12.0,
+) -> tuple[str, float]:
+    """Fast 5-line edit blueprint pre-flight to eliminate Attempt-1 0-edit stalls."""
+    t0 = time.perf_counter()
+    files_hint = (", ".join(files[:8])) if files else "(infer from prompt)"
+    user_msg = (
+        f"Domain: {domain} | Repo: {Path(repo).name} | Target files: {files_hint}\n"
+        f"Task:\n{prompt[:1800]}\n\n"
+        "Output EXACTLY 5 concise numbered lines (no prose, no markdown fences):\n"
+        "1. Target file(s)\n"
+        "2. Exact symbol/anchor to edit\n"
+        "3. Minimal code change\n"
+        "4. Key edge-case invariant\n"
+        "5. Verification check"
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Emit only a concise 5-line code edit blueprint. Zero prose."},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "reasoning_effort": "low",
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+        plan = str(msg.get("content") or "").strip()[:900]
+        return plan, round((time.perf_counter() - t0) * 1000.0, 2)
+    except Exception:
+        return "", round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _consult_bucket1_live_oracles(prompt: str, diff_text: str = "") -> dict[str, Any]:
+    """Fail-soft bridge into `tools/omniworld/bucket1_live_oracles.py` (90 compiled Bucket-1 oracles + 218K TKG)."""
+    out: dict[str, Any] = {
+        "active": False,
+        "tkg_200k_block": "",
+        "tkg_200k_hits": 0,
+        "tkg_200k_ms": 0.0,
+        "formal_ok": True,
+        "formal_banned_hits": [],
+    }
+    try:
+        omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+        if omni_dir not in sys.path:
+            sys.path.insert(0, omni_dir)
+        import bucket1_live_oracles as _b1
+
+        out["active"] = True
+        if prompt:
+            blk, hits, ms = _b1.query_cere_tkg_200k(prompt, limit=2)
+            out["tkg_200k_block"] = blk
+            out["tkg_200k_hits"] = int(hits)
+            out["tkg_200k_ms"] = float(ms)
+        if diff_text:
+            f_ok, f_hits = _b1.check_formal_banned_axioms(diff_text)
+            out["formal_ok"] = bool(f_ok)
+            out["formal_banned_hits"] = list(f_hits)
+    except Exception:
+        pass
+    return out
+
+
+def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
+    """Attempt-1 0-edit stall cut. High GPU-0 util means active decoding, not a stall,
+    so never shrink below base on gpu0_util_pct."""
+    _ = gpu0_util_pct
+    return min(75, max(45, int(effective_timeout_s) // 3))
+
+
+def harvest_muse_tier15_win_dpo(
+    dpo_path: Path,
+    *,
+    prompt: str,
+    chosen_diff: str,
+    rejected_summary: str,
+    domain: str,
+    repo: str | Path,
+    verify_cmd: str,
+    ts_et: str,
+) -> bool:
+    """Emit a verified DPO pair when local Muse-1.5 Tier-1.5 solves a task CereWorld missed on Attempt 1."""
+    if not prompt.strip() or not chosen_diff.strip():
+        return False
+    dedup_key = _sha256("muse_tier15_win", prompt.strip(), chosen_diff.strip())
+    rejected_text = (rejected_summary or "").strip() or "Attempt 1 failed or stalled before Muse Tier-1.5 solve"
+    row = {
+        "schema": "cereworld.muse15_editswap_dpo.v1",
+        "ts_et": ts_et,
+        "source": "micode_muse_tier15_win",
+        "teacher": "muse-glimmer-1.5-30b-nvfp4",
+        "category": domain,
+        "domain": domain,
+        "repo": str(repo),
+        "verify_cmd": verify_cmd,
+        "prompt": prompt,
+        "chosen": chosen_diff,
+        "rejected": rejected_text,
+        "split": "train",
+        "verified": True,
+        "wrong_accepted": False,
+        "verify_ok": True,
+        "approved": True,
+        "wrong_acc": 0,
+        "reward": 1.0,
+        "chosen_chars": len(chosen_diff),
+        "rejected_chars": len(rejected_text),
+    }
+    w_main = _append_jsonl_dedup(dpo_path, row, dedup_key)
+    muse_dpo_path = dpo_path.parent / "muse_glimmer15_editswap_dpo.jsonl"
+    w_muse = _append_jsonl_dedup(muse_dpo_path, row, dedup_key)
+    return bool(w_main or w_muse)
+
+
+def evaluate_muse_graduation(
+    receipts_path: Path,
+    domain: str,
+    *,
+    window: int = 30,
+    previously_graduated: bool | None = None,
+) -> dict[str, Any]:
+    """Hysteresis-guarded auto-graduation gate to retire Muse-1.5 once CereWorld masters a domain.
+
+    Computes CereWorld's rolling Attempt-1 pass rate (excluding Muse-1.5 rescues) over the
+    most recent `window` `micode_run` receipts:
+      - Uses domain-specific receipts when >= MUSE_GRADUATE_MIN_SAMPLES exist, else global.
+      - Graduates OFF (`graduated=True`) at Attempt-1 pass rate >= 0.85 over >= 20 samples.
+      - Hysteresis: when `previously_graduated` is None, derives prior state from the most
+        recent matching receipt's `muse_graduated` field; stays graduated while rate >= 0.75
+        and re-arms Muse-1.5 immediately if rate dips below 0.75.
+    """
+    dom_low = (domain or "").strip().lower()
+    dom_runs: list[dict[str, Any]] = []
+    all_runs: list[dict[str, Any]] = []
+    if receipts_path.is_file():
+        try:
+            with receipts_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        o = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(o, dict) or "local_resolved" not in o or "attempts" not in o:
+                        continue
+                    if o.get("event") not in (None, "micode_run"):
+                        continue
+                    all_runs.append(o)
+                    if str(o.get("domain") or "").strip().lower() == dom_low:
+                        dom_runs.append(o)
+        except Exception:
+            pass
+
+    if len(dom_runs) >= MUSE_GRADUATE_MIN_SAMPLES:
+        sample = dom_runs[-window:]
+        scope = f"domain:{dom_low}"
+    else:
+        sample = all_runs[-window:]
+        scope = "global"
+
+    n = len(sample)
+    if n == 0:
+        return {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": scope}
+
+    prev_grad = (
+        bool(previously_graduated)
+        if previously_graduated is not None
+        else bool(sample[-1].get("muse_graduated", False))
+    )
+    cw_a1_ok = sum(
+        1
+        for r in sample
+        if bool(r.get("local_resolved"))
+        and int(r.get("attempts") or 0) == 1
+        and not bool(r.get("muse_tier15_resolved"))
+    )
+    rate = cw_a1_ok / float(n)
+    if n < MUSE_GRADUATE_MIN_SAMPLES:
+        graduated = False
+    elif prev_grad:
+        graduated = rate >= MUSE_GRADUATE_REARM_RATE
+    else:
+        graduated = rate >= MUSE_GRADUATE_OFF_RATE
+
+    return {
+        "graduated": bool(graduated),
+        "samples": n,
+        "attempt1_pass_rate": round(rate, 4),
+        "scope": scope,
+    }
+
+
+def detect_process_stall(
+    elapsed_s: float,
+    changed_files_count: int,
+    stall_cut_s: int | None,
+) -> bool:
+    """Step-level Process PRM stall rule: cut an attempt when 0 edits occur past stall_cut_s."""
+    if stall_cut_s is None or stall_cut_s <= 0:
+        return False
+    return changed_files_count == 0 and float(elapsed_s) >= float(stall_cut_s)
+
+
 def _default_invoke_micode(
     prompt: str,
     repo: Path,
@@ -1144,19 +1869,21 @@ def _default_invoke_micode(
     files: Sequence[str] | None = None,
     trajectory_path: Path | None = None,
     max_verify_retries: int = 2,
+    stall_cut_s: int | None = None,
+    baseline_dirty: set[str] | None = None,
+    baseline_hashes: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     _ptr_url, ptr_model = _load_active_model_pointer()
     effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
+    resolved_model = resolve_valid_micode_cli_model(effective_model, fallback=DEFAULT_CEREWORLD_MODEL, micode_bin=str(micode_bin))
     cmd = [
         str(micode_bin),
         "--no-skills",
         "--no-mcp",
-        "--model",
-        effective_model,
-        "exec",
-        "--format",
-        "jsonl",
     ]
+    if resolved_model is not None:
+        cmd.extend(["--model", resolved_model])
+    cmd.extend(["exec", "--format", "jsonl"])
     if _micode_supports_rsi_flags(micode_bin):
         _append_micode_rsi_flags(
             cmd,
@@ -1171,15 +1898,66 @@ def _default_invoke_micode(
     cmd.append(prompt)
     try:
         env = _build_micode_cereworld_env(model=effective_model)
-        cp = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-        return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+        if stall_cut_s is None or stall_cut_s <= 0:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env=env,
+            )
+            return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+
+        t_start = time.monotonic()
+        b_dirty = baseline_dirty or set()
+        b_hashes = baseline_hashes or {}
+        with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f,
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f,
+        ):
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(repo),
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+                env=env,
+            )
+            while True:
+                ret = proc.poll()
+                if ret is not None:
+                    out_f.seek(0)
+                    err_f.seek(0)
+                    out = out_f.read()
+                    err = err_f.read()
+                    return ret, out[-MAX_ERROR_CHARS:], err[-MAX_ERROR_CHARS:]
+                elapsed_run = time.monotonic() - t_start
+                if elapsed_run >= float(timeout_s):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    return 124, "", f"micode timed out after {timeout_s}s"
+                if elapsed_run >= float(stall_cut_s):
+                    now_d = _git_changed_files(repo)
+                    newly = [
+                        f
+                        for f in now_d
+                        if not _is_ignored_diff_path(f)
+                        and (f not in b_dirty or _snapshot_file_hashes(repo, {f}).get(f, "") != b_hashes.get(f, ""))
+                    ]
+                    if detect_process_stall(elapsed_run, len(newly), stall_cut_s):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        return 125, "", f"process_prm_stall_cut: 0 file edits after {stall_cut_s}s"
+                time.sleep(2.0)
     except subprocess.TimeoutExpired:
         return 124, "", f"micode timed out after {timeout_s}s"
     except (OSError, ValueError) as exc:
@@ -1233,6 +2011,60 @@ def _format_verify_triage(
             )
 
     return ""
+
+
+def _infer_target_files_from_prompt(prompt: str, verify_cmd: str, repo: Path, max_files: int = 4) -> list[str]:
+    """Infer existing repo-relative target files mentioned in prompt/verify_cmd."""
+    repo_res = repo.resolve()
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"(?:[A-Za-z0-9_./-]+\.(?:py|rs|tsx?|jsx?|cpp|cu|h))\b", (prompt or "") + "\n" + (verify_cmd or "")):
+        cand = m.group(0).strip().strip("'\"")
+        try:
+            fp = Path(cand).resolve() if Path(cand).is_absolute() else (repo_res / cand).resolve()
+            fp.relative_to(repo_res)
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(repo_res).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel not in seen:
+            seen.add(rel); out.append(rel)
+        if len(out) >= max_files:
+            break
+    return out
+
+
+def _build_target_anchor_context(repo: Path, context_files: Sequence[str], prompt: str, max_chars: int = 1800) -> str:
+    """Compact [TARGET_ANCHORS] block: heading lines whose identifier appears in prompt."""
+    repo_res = repo.resolve()
+    lines: list[str] = []
+    pat = re.compile(r"^\s*(?:async\s+def|def|class|fn|struct|impl)\s+([A-Za-z_]\w*)")
+    for rel in list(context_files)[:2]:
+        if not str(rel).endswith((".py", ".rs")):
+            continue
+        try:
+            fp = (repo_res / rel).resolve(); fp.relative_to(repo_res)
+            if not fp.is_file(): continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            continue
+        headings = [(i+1, ln.strip(), m.group(1)) for i, ln in enumerate(text.splitlines()) if (m := pat.match(ln))]
+        matched = [h for h in headings if h[2] in (prompt or "")]
+        chosen = matched if matched else headings[:12]
+        for ln_no, heading, _ident in chosen:
+            lines.append(f"{rel}:{ln_no}: {heading}")
+    if not lines:
+        return ""
+    block = "[TARGET_ANCHORS]\n" + "\n".join(lines)
+    block += "\nUse these exact line anchors directly with targeted line-range reads and make your first edit_file/write_file call within 2 tool turns."
+    return block[:max_chars]
+
+
+def should_grant_verify_repair_grace(attempt: int, elapsed_s: float, budget_s: float, last_diff: str, last_error: str, already_granted: bool) -> int:
+    if not already_granted and attempt == 2 and elapsed_s >= budget_s and bool((last_diff or "").strip()) and "verify failed" in (last_error or "").lower():
+        return 90
+    return 0
 
 
 def _build_symbol_context(
@@ -1468,6 +2300,23 @@ def check_objdump_no_bad_insns(obj_path: Path, runner: Any = None) -> tuple[bool
 
 
 
+def _detect_stray_untracked_files(untracked_paths: Sequence[str], allowed_paths: Sequence[str] | None = None) -> list[str]:
+    """Flag untracked scratch/stray files (root baseline .json/.bak/.tmp, root .json not in allowed) before Dual Code Review."""
+    allowed = {p.strip('./') for p in (allowed_paths or ())}
+    flagged: set[str] = set()
+    for raw in untracked_paths:
+        rel = raw.strip('./').strip()
+        if not rel or rel in allowed:
+            continue
+        base = rel.rsplit('/', 1)[-1]
+        is_scratch = base.endswith('_baseline.json') or base.endswith('.bak') or base.endswith('.tmp')
+        at_root = '/' not in rel
+        root_json = at_root and rel.endswith('.json')
+        if is_scratch or root_json:
+            flagged.add(rel)
+    return sorted(flagged)
+
+
 def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', verify_cmd: str = '') -> str:
     """Return a Stage-B greenfield guard hint when appropriate, else empty string."""
     if task_class == 'greenfield_large' and '300-400' not in prompt and 'concise' not in prompt.lower():
@@ -1477,13 +2326,218 @@ def _greenfield_bounded_hint(task_class: str, prompt: str, domain: str = '', ver
                 'Keep modules focused, avoid .unwrap() in non-test code, '
                 'and run cargo check/test after edits.'
             )
-        return (
+        base_hint = (
             '[CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT] '
             '1) Write interface + safety-guard skeleton (<=120 LOC) and run py_compile. '
             '2) Add verified functional blocks (<=150 LOC each) and run py_compile. '
-            '3) Run --self-test before exiting.'
+            '3) Run --self-test before exiting. '
+            'Keep each edit chunk <=120 LOC and leave zero stray files in repo root.'
         )
+        try:
+            from cereworld_runtime_stack_opt import PlanDecomposer
+            steps = PlanDecomposer.decompose(prompt)
+            if steps and any(s.get('target_file', 'primary_module.py') != 'primary_module.py' for s in steps):
+                base_hint += ' [PLAN] ' + ' -> '.join(f"{s['step_idx'] + 1}:{s['target_file']}" for s in steps)
+        except Exception:
+            pass
+        return base_hint
     return ''
+
+
+def _collect_target_names(target: ast.AST | None, out: set[str]) -> None:
+    if target is None:
+        return
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            out.add(sub.id)
+
+
+def _fast_python_semantic_prescreen(src: str) -> tuple[bool, list[str]]:
+    """Instant (<5ms) AST semantic pre-check catching undefined-name/NameError bugs."""
+    import builtins as _builtins
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return (False, [f"SyntaxError: {exc}"])
+
+    module_bounds: set[str] = set(dir(_builtins)) | {
+        "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__",
+    }
+    # Strictly module-level bindings only (no leakage from function bodies)
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            module_bounds.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for al in stmt.names:
+                module_bounds.add(al.asname or al.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for al in stmt.names:
+                module_bounds.add(al.asname or al.name.split(".")[0])
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                _collect_target_names(tgt, module_bounds)
+        elif isinstance(stmt, ast.AnnAssign):
+            _collect_target_names(stmt.target, module_bounds)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _collect_target_names(stmt.target, module_bounds)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _collect_target_names(item.optional_vars, module_bounds)
+
+    errors: list[str] = []
+    # Check top-level functions only (skip methods inside classes to avoid false positives)
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        local: set[str] = set()
+        for a in list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs):
+            local.add(a.arg)
+        if fn.args.vararg:
+            local.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            local.add(fn.args.kwarg.arg)
+
+        ann_ids: set[int] = set()
+        if fn.returns is not None:
+            for sub in ast.walk(fn.returns):
+                ann_ids.add(id(sub))
+        for a in list(fn.args.posonlyargs) + list(fn.args.args) + list(fn.args.kwonlyargs):
+            if a.annotation is not None:
+                for sub in ast.walk(a.annotation):
+                    ann_ids.add(id(sub))
+        for extra_a in (fn.args.vararg, fn.args.kwarg):
+            if extra_a is not None and extra_a.annotation is not None:
+                for sub in ast.walk(extra_a.annotation):
+                    ann_ids.add(id(sub))
+
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    _collect_target_names(tgt, local)
+            elif isinstance(node, ast.AnnAssign):
+                _collect_target_names(node.target, local)
+                if node.annotation is not None:
+                    for sub in ast.walk(node.annotation):
+                        ann_ids.add(id(sub))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    _collect_target_names(item.optional_vars, local)
+            elif isinstance(node, ast.NamedExpr):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, ast.comprehension):
+                _collect_target_names(node.target, local)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                local.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for al in node.names:
+                    local.add(al.asname or al.name.split(".")[0])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local.add(node.name)
+                for na in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    local.add(na.arg)
+                if node.args.vararg:
+                    local.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    local.add(node.args.kwarg.arg)
+            elif isinstance(node, ast.ClassDef):
+                local.add(node.name)
+            elif isinstance(node, ast.Lambda):
+                for la in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    local.add(la.arg)
+                if node.args.vararg:
+                    local.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    local.add(node.args.kwarg.arg)
+
+        for node in ast.walk(fn):
+            if id(node) in ann_ids:
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id not in module_bounds and node.id not in local:
+                    errors.append(f"UndefinedName:{node.id}:L{node.lineno}")
+    return (len(errors) == 0, errors[:10])
+
+
+def _axon_diag_json_prescreen(ax_path: Path, *, axon_bin: Path = Path('/usr/local/bin/axon')) -> dict[str, Any]:
+    """Fix #9: Structured `axon check --diag-json` diagnostic prescreen for `.ax` targets."""
+    if not ax_path.is_file() or not axon_bin.is_file():
+        return {'ok': True, 'available': False, 'diagnostics': []}
+    try:
+        cp = subprocess.run(
+            [str(axon_bin), 'check', '--diag-json', str(ax_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out_raw = (cp.stdout or '').strip()
+        try:
+            parsed = json.loads(out_raw) if out_raw.startswith('{') else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        return {
+            'ok': cp.returncode == 0,
+            'available': True,
+            'rc': cp.returncode,
+            'diag_json': parsed,
+            'stderr_tail': (cp.stderr or '')[-400:],
+        }
+    except Exception as exc:
+        return {'ok': False, 'available': True, 'error': str(exc)[:200]}
+
+
+def _cargo_check_json_prescreen(repo_root: Path, *, package: str | None = None, timeout_s: int = 20) -> dict[str, Any]:
+    """Run `cargo check --message-format=json` and parse structured compiler errors.
+
+    Fail-open: returns `{ok: True, available: False}` when cargo is unavailable or the
+    repo has no `Cargo.toml`. Never raises.
+    """
+    if not (repo_root / "Cargo.toml").is_file():
+        return {'ok': True, 'available': False, 'error_count': 0, 'diagnostics': []}
+    cmd = ["cargo", "check", "--message-format=json"]
+    if package:
+        cmd.extend(["-p", package])
+    try:
+        cp = subprocess.run(
+            cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=timeout_s, check=False,
+        )
+    except Exception:
+        return {'ok': True, 'available': False, 'error_count': 0, 'diagnostics': []}
+    diags: list[dict[str, Any]] = []
+    for line in (cp.stdout or '').splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message") or {}
+        if msg.get("level") != "error":
+            continue
+        for span in msg.get("spans") or []:
+            if not span.get("is_primary"):
+                continue
+            diags.append({
+                "file": span.get("file_name") or "",
+                "line": span.get("line_start"),
+                "col": span.get("col_start"),
+                "code": (msg.get("code") or {}).get("code"),
+                "message": str(msg.get("message") or "")[:240],
+                "suggestion": str((msg.get("suggestion") or {}).get("msg") or "")[:240],
+            })
+            if len(diags) >= 10:
+                break
+        if len(diags) >= 10:
+            break
+    return {'ok': len(diags) == 0, 'available': True, 'error_count': len(diags), 'diagnostics': diags}
+
+
+
 
 
 def _cereworld_prescreen_diff(
@@ -1575,6 +2629,23 @@ def _cereworld_prescreen_diff(
     if graft_pass_prob is not None:
         pass_prob = round(float(graft_pass_prob), 4)
 
+    semantic_ok = True
+    semantic_errors: list[str] = []
+    axon_diag: dict[str, Any] | None = None
+    for rel in (target_files or [])[:8]:
+        fpath = repo / rel
+        if not fpath.is_file():
+            continue
+        if rel.endswith(".py"):
+            s_ok, s_err = _fast_python_semantic_prescreen(fpath.read_text(errors="ignore"))
+            semantic_ok = semantic_ok and s_ok
+            semantic_errors.extend(s_err)
+        elif rel.endswith(".ax"):
+            axon_diag = _axon_diag_json_prescreen(fpath)
+            if not axon_diag.get('ok', True):
+                semantic_ok = False
+                semantic_errors.append(f"AxonCheckFailed:{rel}")
+
     ms = (time.perf_counter() - t0) * 1000.0
     return {
         'ast_ok': ast_ok,
@@ -1586,6 +2657,9 @@ def _cereworld_prescreen_diff(
         'graft_pass_prob': graft_pass_prob,
         'graft_ms': round(graft_ms, 3),
         'graft_zero_collision_drift': round(graft_zero_collision_drift, 6),
+        'semantic_ok': semantic_ok,
+        'semantic_errors': semantic_errors[:5],
+        'axon_diag': axon_diag,
     }
 
 
@@ -2134,6 +3208,7 @@ def _cereworld_rank_candidate_diffs(
         return []
 
     scored = []
+    _dgps = _get_dual_gpu_prm_search()
     for i, diff in enumerate(candidates):
         t_ps = time.perf_counter()
         prescreen = _cereworld_prescreen_diff(
@@ -2141,16 +3216,43 @@ def _cereworld_rank_candidate_diffs(
         )
         ps_ms = round((time.perf_counter() - t_ps) * 1000.0, 3)
         prm_score = _prm_diff_completeness_score(diff)
-        combined = (
-            0.0
-            if prescreen['fast_rejected']
-            else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
-        )
+        cal_prob = float(prescreen['pass_prob'])
+        cal_avail = False
+        mid_pruned = bool(prescreen['fast_rejected'])
+        if _dgps is not None:
+            try:
+                cal = _dgps.score_diff_with_calibrated_prm(
+                    diff,
+                    prescreen_prob=float(prescreen['pass_prob']),
+                    prm_completeness=prm_score,
+                    fast_rejected=bool(prescreen['fast_rejected']),
+                    static_ok=bool(prescreen.get('ast_ok', True)),
+                    verify_ok=False,
+                )
+                combined = float(cal['combined_score'])
+                cal_prob = float(cal['calibrated_prm_prob'])
+                cal_avail = bool(cal['calibrated_prm_available'])
+                mid_pruned = bool(cal['mid_rollout_pruned'])
+            except Exception:
+                combined = (
+                    0.0
+                    if prescreen['fast_rejected']
+                    else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+                )
+        else:
+            combined = (
+                0.0
+                if prescreen['fast_rejected']
+                else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+            )
         scored.append({
             'index': i,
             'diff': diff,
             'prescreen': prescreen,
             'prm_score': prm_score,
+            'calibrated_prm_prob': cal_prob,
+            'calibrated_prm_available': cal_avail,
+            'mid_rollout_pruned': mid_pruned,
             'combined_score': combined,
             'prescreen_ms': ps_ms,
         })
@@ -2337,7 +3439,11 @@ def run_parallel_test_time_search(
         "\n[STRATEGY: ROOT-CAUSE] Fix root invariants cleanly without altering unrelated callers.",
     )
 
-    # Phase 1: Generate K isolated candidates
+    # Phase 1: Generate K isolated candidates (fan-out across healthy Dual-GPU lanes)
+    _dgps = _get_dual_gpu_prm_search()
+    dual_gpu_lanes: list[dict[str, Any]] = (
+        _dgps.resolve_dual_gpu_lanes(k_clamped) if _dgps is not None else []
+    )
     raw_candidates: list[str] = []
     if candidate_gen_fn is not None:
         try:
@@ -2354,18 +3460,25 @@ def run_parallel_test_time_search(
     elif invoker_fn is not None:
         def _gen_one(idx: int) -> str:
             ws, is_wt = _create_isolated_workspace(repo, f"gen{idx}")
+            prev_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+            if idx < len(dual_gpu_lanes):
+                _PARALLEL_LANE_TLS.lane_url = dual_gpu_lanes[idx]["lane_url"]
             try:
                 variant_prompt = prompt + strategy_suffixes[idx % len(strategy_suffixes)]
                 rc, _out, _err = invoker_fn(variant_prompt, ws, max(10, int(timeout_s)))
-                if rc != 0:
-                    return ""
-                return differ(ws, target_files)[:MAX_DIFF_CHARS]
+                # Salvage valid on-disk diffs even on rc!=0 (timeout/stall after partial edits).
+                d = differ(ws, target_files)[:MAX_DIFF_CHARS]
+                return d if d and d.strip() else ""
             except Exception:
                 return ""
             finally:
+                _PARALLEL_LANE_TLS.lane_url = prev_lane
                 _cleanup_isolated_workspace(repo, ws, is_wt)
 
-        with ThreadPoolExecutor(max_workers=min(k_clamped, 4)) as pool:
+        _max_workers = min(k_clamped, 4)
+        if invoker_fn is not None and dual_gpu_lanes:
+            _max_workers = min(k_clamped, max(2, len({l["lane_url"] for l in dual_gpu_lanes})))
+        with ThreadPoolExecutor(max_workers=_max_workers) as pool:
             futs = {pool.submit(_gen_one, i): i for i in range(k_clamped)}
             indexed_out: dict[int, str] = {}
             for fut in as_completed(futs):
@@ -2397,7 +3510,7 @@ def run_parallel_test_time_search(
             "top_m_executed": 0,
             "rank_ms": 0.0,
             "traceback_repairs": 0,
-            "last_error": "parallel search generated 0 candidates",
+            "last_error": "all K candidate generations timed out or failed",
             "prescreen": None,
             "candidates_summary": [],
             "prm_pruned_count": 0,
@@ -2674,6 +3787,88 @@ def _snapshot_file_hashes(repo: Path, rel_paths: set[str]) -> dict[str, str]:
     return out
 
 
+def _check_prompt_contract_gate(
+    prompt: str, verify_cmd: str, verify_out: str, touched_files: list[str] | None, repo: Path
+) -> tuple[bool, list[str]]:
+    """Fail-closed content QA: catch silent green-exit-0 CLI/self-test stubs."""
+    defects: list[str] = []
+    # Check A: silent --self-test stub (empty stdout)
+    if "--self-test" in verify_cmd and not (verify_out or "").strip():
+        defects.append("silent_selftest_empty_stdout")
+    # Check B: prompt-mentioned required CLI flags absent from touched non-test .py files
+    flags = (
+        "--dry-run", "--self-test", "--json", "--run-fixes",
+        "--run-layer-a", "--run-layer-ab", "--run-remediate", "--download",
+    )
+    mentioned = [f for f in flags if f in prompt]
+    non_test_py = [
+        f for f in (touched_files or [])
+        if f.endswith(".py") and not f.startswith("tests/") and not Path(f).name.startswith("test_")
+    ]
+    if mentioned and non_test_py:
+        combined = ""
+        any_on_disk = False
+        for f in non_test_py:
+            fp = repo / f
+            if fp.exists():
+                any_on_disk = True
+                try:
+                    combined += fp.read_text(errors="replace") + "\n"
+                except OSError:
+                    pass
+        if any_on_disk:
+            for flag in mentioned:
+                if flag not in combined:
+                    defects.append(f"missing_cli_flag:{flag}")
+    return (len(defects) == 0, defects)
+
+
+def resolve_mom_bandit_routing_hint(
+    domain: str,
+    *,
+    league_json: Path = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_LEAGUE_LATEST.json"),
+    policy_ax: Path = Path("/var/lib/axon-forge/telemetry/mom_self_routing_policy.ax"),
+) -> dict[str, Any]:
+    """Live MoM bandit-router preflight hint (fail-soft, A/B holdout guard: wrong_acc=0)."""
+    _d = (domain or "").strip().lower()
+    _families: list[tuple[str, tuple[str, ...]]] = [
+        ("coding", ("python", "coding", "code", "swe", "refactor")),
+        ("compiler", ("compiler", "compile", "metal", "simd", "avx", "kernel", "cuda", "lastkv", "polyglot")),
+        ("formal_math", ("formal", "math", "lean", "proof", "gln", "z3", "smt", "theorem", "verif")),
+        ("review", ("review", "critic", "audit", "lint", "safety", "refusal")),
+        ("world_sim", ("world", "clay", "sdf", "3d", "physics", "omniworld", "sim", "vla", "avatar")),
+        ("evolve_infra", ("evolve", "governor", "sentinel", "bench", "pillar", "bus", "strategist", "orchestrator")),
+        ("rust", ("rust", "cargo", "crate", "axon_core", "axon_os")),
+        ("cyber", ("cyber", "security", "exploit", "binary", "decompile")),
+        ("multimodal", ("audio", "vision", "video", "ocr", "speech", "tts", "music", "dit")),
+    ]
+    canon = "general"
+    for _name, _keys in _families:
+        if any(k in _d for k in _keys):
+            canon = _name
+            break
+    arm = f"mom.bandit.{canon}"
+    try:
+        _present = policy_ax.is_file()
+    except Exception:
+        _present = False
+    _base: dict[str, Any] = {"ok": True, "available": False, "canonical_family": canon, "arm": arm, "obs": 0.0, "posterior_mean": None, "tier": "standard", "policy_ax_present": _present, "wrong_acc": 0}
+    try:
+        data = json.loads(league_json.read_text(encoding="utf-8"))
+        entry = ((data.get("online_bandit_sync") or {}).get("all_arms") or {}).get(arm) or {}
+        obs = float(entry.get("obs", 0) or 0)
+        if obs < 3:
+            return _base
+        pm_raw = entry.get("posterior_mean")
+        if pm_raw is None:
+            return _base
+        pm = float(pm_raw)
+        tier = "deep_specialist" if pm < 0.45 else ("fast_1shot" if pm >= 0.55 else "standard")
+        return {**_base, "available": True, "obs": obs, "posterior_mean": pm, "tier": tier}
+    except Exception:
+        return _base
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -2692,7 +3887,7 @@ def run_micode_first(
     review_fn: Callable[[str, str], tuple[bool, str, dict[str, Any]]] | None = None,
     diff_fn: Callable[[Path, list[str] | None], str] | None = None,
     auto_failfast: bool = True,
-    greenfield_timeout_s: int = 90,
+    greenfield_timeout_s: int = 180,
     review_grace_s: int = 45,
     merkle_cone_filter: bool = False,
     tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
@@ -2713,6 +3908,9 @@ def run_micode_first(
     omniworld_live_qa: bool = False,
     omniworld_qa_worlds: list[str] | None = None,
     omniworld_qa_fn: Callable[[str, Path, str, str], tuple[bool, str, dict[str, Any]]] | None = None,
+    hidden_verify_cmds: list[str] | None = None,
+    allowed_prefixes: list[str] | None = None,
+    immutable_tests: bool = False,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -2740,10 +3938,15 @@ def run_micode_first(
         enable_tkg=enable_coding_super_tkg,
         enable_prescreen=enable_cereworld_prescreen,
     )
+    if forge_dir == DEFAULT_FORGE_DIR:
+        mom_bandit_routing = resolve_mom_bandit_routing_hint(domain)
+    else:
+        mom_bandit_routing = {"ok": True, "available": False, "canonical_family": "general", "arm": "mom.bandit.general", "obs": 0.0, "posterior_mean": None, "tier": "standard", "policy_ax_present": False, "wrong_acc": 0}
     causal_ab_receipt = {
         "holdout_rate": causal_ab["holdout_rate"],
         "tkg_arm": causal_ab["tkg_arm"],
         "prescreen_arm": causal_ab["prescreen_arm"],
+        "mom_bandit_routing": mom_bandit_routing,
     }
     eff_enable_tkg = causal_ab["effective_enable_tkg"]
     eff_enable_prescreen = causal_ab["effective_enable_prescreen"]
@@ -2763,10 +3966,27 @@ def run_micode_first(
     # Classify task (needed before invoker for strategy_ab max_verify_retries)
     task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
     task_class = task_info['task_class']
+    multifile_shard = plan_multifile_shard_targets(prompt, files)
+    strat_ir_controller_shadow = recommend_strat_ir_edit_move(
+        attempt_idx=1, task_class=task_class, bandit_tier=str(mom_bandit_routing.get("tier") or "standard"),
+        repeated_error_count=0, multifile_count=len(multifile_shard["targets"]),
+    )
+    causal_ab_receipt["strat_ir_controller_shadow"] = strat_ir_controller_shadow
+    causal_ab_receipt["multifile_shard"] = {
+        "should_shard": multifile_shard["should_shard"],
+        "target_count": len(multifile_shard["targets"]),
+    }
 
     strategy_ab = assign_strategy_ab_arm(
         prompt, domain, repo, task_class, holdout_rate=strategy_ab_rate
     )
+    if (
+        mom_bandit_routing.get("tier") == "deep_specialist"
+        and strategy_ab.get("ab_arm") != "holdout"
+        and not disable_auto_parallel_search
+    ):
+        strategy_ab = dict(strategy_ab)
+        strategy_ab["max_verify_retries"] = max(int(strategy_ab.get("max_verify_retries", 2)), 4)
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
     baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
@@ -2786,7 +4006,19 @@ def run_micode_first(
         )
     )
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
-    reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
+    grant_snap = _git_head_sha(repo) if (allowed_prefixes and review_fn is None) else None
+    reviewer = review_fn or (
+        lambda df, vc: _run_dual_review(
+            df,
+            vc,
+            hidden_verify_cmds=hidden_verify_cmds,
+            allowed_prefixes=allowed_prefixes,
+            immutable_tests=immutable_tests,
+            grant_snapshot=grant_snap,
+            current_snapshot=(_git_head_sha(repo) if grant_snap else None),
+            cwd=repo,
+        )
+    )
     differ = diff_fn or _git_diff_files
 
     if auto_failfast and task_class == 'greenfield_large':
@@ -2799,14 +4031,20 @@ def run_micode_first(
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
 
     review_grace_applied = False
+    verify_repair_grace_applied = False
     review_grace_added_s = 0
     merkle_cone: dict[str, Any] | None = None
     merkle_prefilter_ran = False
     merkle_prefilter_failed = False
 
-    symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
+    context_files = list(files) if files else _infer_target_files_from_prompt(prompt, verify_cmd, repo)
+    symbol_ctx = _build_symbol_context(repo, context_files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
     dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
+    strat_hint = ""
+    strat_meta: dict[str, Any] | None = None
+    if forge_dir == DEFAULT_FORGE_DIR and strategy_ab.get("ab_arm") != "holdout":
+        strat_hint, strat_meta = _consult_stratevolve_shadow_arm_hint(domain)
     # Stage-B: Coding Super-TKG v2 grounding.  Consulted when `coding_tkg_db`
     # is explicitly passed, or when running against the host forge dir.  A
     # custom hermetic `forge_dir` never touches host /var/lib/axon-forge/kg/.
@@ -2830,7 +4068,7 @@ def run_micode_first(
         try:
             from episodic_memory_retriever import query_episodic_fixes
 
-            ep_block, ep_hits, ep_ms, _ = query_episodic_fixes(prompt, domain=domain, top_k=2, min_sim=0.30)
+            ep_block, ep_hits, ep_ms, _ = query_episodic_fixes(prompt, domain=domain, top_k=2, min_sim=0.14)
             episodic_fix_hits = int(ep_hits)
             episodic_fix_ms = round(float(ep_ms), 3)
         except Exception:
@@ -2838,7 +4076,8 @@ def run_micode_first(
             episodic_fix_hits = 0
             episodic_fix_ms = 0.0
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if eff_enable_prescreen else ''
-    impact_hint = _build_ast_impact_cone_hint(repo, files) if eff_enable_prescreen else ''
+    impact_hint = _build_ast_impact_cone_hint(repo, context_files) if eff_enable_prescreen else ''
+    anchor_ctx = _build_target_anchor_context(repo, context_files, prompt)
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
     coding_dreamer_warn = ""
@@ -2856,10 +4095,21 @@ def run_micode_first(
             "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
             "coding_dreamer": _cd_meta,
         }
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
+    ctx_blocks = [b for b in (symbol_ctx, anchor_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn, strat_hint) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
+    attempt_errors: list[str] = []
+    prev_err_sig = ""
+    repeated_error_early_abort = False
+    def _record_attempt_error() -> None:
+        nonlocal prev_err_sig, repeated_error_early_abort
+        if last_error:
+            sig = _error_signature(last_error)
+            if attempts_used >= 2 and sig and sig == prev_err_sig:
+                repeated_error_early_abort = True
+            prev_err_sig = sig
+            attempt_errors.append(f"attempt {attempts_used}: {last_error[:300]}")
     cereworld_prescreen: dict[str, Any] | None = None
     # Compute active graft URL: explicit kwarg wins, otherwise default for host forge_dir
     active_graft_url = cereworld_graft_url if cereworld_graft_url is not None else (DEFAULT_CEREWORLD_GRAFT_URL if forge_dir == DEFAULT_FORGE_DIR else None)
@@ -2869,6 +4119,46 @@ def run_micode_first(
     review_ok = False
     attempts_used = 0
     parallel_search_telemetry: dict[str, Any] | None = None
+    muse_grad = (
+        evaluate_muse_graduation(p["receipts"], domain)
+        if invoke_fn is None
+        else {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": "mock"}
+    )
+    muse_graduated = bool(muse_grad["graduated"])
+    muse_ready = bool(invoke_fn is None and (not muse_graduated) and _is_muse_local_healthy())
+    muse_tier15_used = False
+    process_prm_stall_cut = False
+    edit_plan_preflight_used = False
+    edit_plan_preflight_ms = 0.0
+    saved_edit_blueprint = ""
+    edit_plan_preflight_model = _resolve_edit_plan_preflight_model(muse_graduated)
+    if invoke_fn is None and (muse_graduated or muse_ready) and len(prompt) >= 120:
+        _plan, edit_plan_preflight_ms = _edit_plan_preflight(
+            prompt, domain, repo, context_files, model=edit_plan_preflight_model
+        )
+        if _plan:
+            saved_edit_blueprint = _plan[:900]
+            attempt_prompt = (
+                f"[EDIT BLUEPRINT ({edit_plan_preflight_model}) — execute immediately, do not over-think]:\n"
+                + _plan[:900]
+                + "\n\n"
+                + attempt_prompt
+            )
+            edit_plan_preflight_used = True
+    required_files_contract = _build_required_files_contract(prompt, verify_cmd, repo)
+    if required_files_contract:
+        attempt_prompt = required_files_contract + "\n\n" + attempt_prompt
+    _exec_guard = _build_local_execution_guardrail(context_files, verify_cmd)
+    if _exec_guard and _exec_guard not in attempt_prompt:
+        attempt_prompt = _exec_guard + "\n\n" + attempt_prompt
+
+    _b1_pre = _consult_bucket1_live_oracles(prompt if invoke_fn is None else "")
+    bucket1_oracles_active = bool(_b1_pre["active"])
+    bucket1_tkg_200k_hits = int(_b1_pre["tkg_200k_hits"])
+    bucket1_tkg_200k_ms = float(_b1_pre["tkg_200k_ms"])
+    bucket1_formal_ok = True
+    if _b1_pre["tkg_200k_block"]:
+        attempt_prompt = _b1_pre["tkg_200k_block"] + "\n\n" + attempt_prompt
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
@@ -2878,7 +4168,20 @@ def run_micode_first(
         domain, task_class, _cd_meta, attempt=1, disable_parallel_search=disable_auto_parallel_search
     ) and k_eff < 4:
         k_eff = 4
-    use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
+    explicit_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
+    # Avoid starving auto-parallel workers on tight (<120s) budgets where K=2..4 splits leave <60s/worker
+    if not explicit_parallel and k_eff > 1 and (effective_timeout_s < 120 or (task_class == 'greenfield_large' and effective_timeout_s < 180)):
+        k_eff = 1
+    # Failfast Rust/cargo greenfield: a single 180s+ attempt must not be split
+    # into <=120s parallel workers (cargo build starvation; worker cap is 120s).
+    if (
+        not explicit_parallel
+        and auto_failfast
+        and task_class == 'greenfield_large'
+        and (domain.lower() == 'rust' or 'cargo' in verify_cmd.lower())
+    ):
+        k_eff = 1
+    use_parallel = bool(explicit_parallel or k_eff > 1)
     if use_parallel:
         k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
         p_target_files = list(files) if files is not None else None
@@ -2927,6 +4230,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nParallel search candidate passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -2937,6 +4241,7 @@ def run_micode_first(
         else:
             last_diff = ps_res.get("winning_diff", "")
             last_error = ps_res.get("last_error", "")
+            _record_attempt_error()
             attempt_prompt = _extract_exact_traceback_repair_prompt(
                 prompt, 1, verify_cmd, last_error
             )
@@ -2945,14 +4250,30 @@ def run_micode_first(
         for attempt in range(1, max_attempts + 1):
             attempts_used = attempt
             elapsed = time.monotonic() - t0
-            remaining = max(1, int(effective_timeout_s - elapsed))
+            remaining = max(1, math.ceil(effective_timeout_s - elapsed))
+            if grace_s := should_grant_verify_repair_grace(attempt, elapsed, effective_timeout_s, last_diff, last_error, verify_repair_grace_applied):
+                effective_timeout_s += grace_s
+                remaining = max(1, int(effective_timeout_s - elapsed))
+                verify_repair_grace_applied = True
             if elapsed >= effective_timeout_s and attempt > 1:
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
+                _record_attempt_error()
                 break
 
-            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss
-            if attempt >= 2 and not use_parallel and should_allow_dreamer_parallel_k4(
-                domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+            # Tier-1.5 Local Muse-1.5 Specialist Hand-off on Attempt >= 2 (replaces GPU-0 K=4 stampede, auto-graduates OFF)
+            use_muse_this_attempt = bool(attempt >= 2 and invoke_fn is None and muse_ready)
+            if use_muse_this_attempt:
+                muse_tier15_used = True
+
+            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss (guarded against starved budgets)
+            if (
+                not use_muse_this_attempt
+                and attempt >= 2
+                and not use_parallel
+                and remaining >= PARALLEL_K4_MIN_REMAINING_S
+                and should_allow_dreamer_parallel_k4(
+                    domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+                )
             ):
                 ps_res = run_parallel_test_time_search(
                     prompt=attempt_prompt,
@@ -2997,6 +4318,7 @@ def run_micode_first(
                             or last_review_verdict
                         )[:MAX_ERROR_CHARS]
                         last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nParallel K4 escalation passed tests but failed Dual Code Review "
                             f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3008,13 +4330,46 @@ def run_micode_first(
                 else:
                     last_diff = ps_res.get("winning_diff", "")
                     last_error = ps_res.get("last_error", "parallel K4 escalation failed")[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nAttempt {attempt-1} with parallel K4 escalation failed.\n"
                         f"Error: {last_error}\nFix cleanly and verify."
                     )
                 continue
 
-            rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
+            if use_muse_this_attempt:
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=resolve_valid_micode_cli_model(
+                        DEFAULT_MUSE_CLI_MODEL, micode_bin=micode_bin),
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                )
+            elif invoke_fn is None and attempt == 1 and max_attempts >= 2 and muse_ready:
+                a1_stall_cut = compute_attempt1_stall_cut_s(effective_timeout_s, _gpu0_util_pct())
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=model,
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                    stall_cut_s=a1_stall_cut,
+                    baseline_dirty=baseline_dirty,
+                    baseline_hashes=baseline_hashes,
+                )
+                if rc == 125:
+                    process_prm_stall_cut = True
+            else:
+                rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
             if files is not None:
                 target_files = files
             elif diff_fn is None:
@@ -3043,6 +4398,7 @@ def run_micode_first(
                 safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
                 if not safe:
                     last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     # Skip this attempt and retry without the unsafe changes
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
@@ -3054,6 +4410,7 @@ def run_micode_first(
                 evex_issues = _check_emit_rs_evex_invariants(last_diff)
                 if evex_issues:
                     last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
                         f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
@@ -3066,6 +4423,7 @@ def run_micode_first(
                     cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
                     if cereworld_prescreen['fast_rejected']:
                         last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
                             f"{cereworld_prescreen['syntax_error']}\n"
@@ -3075,12 +4433,14 @@ def run_micode_first(
 
             if rc != 0 and not last_diff.strip():
                 last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 # Failfast: greenfield_large timeout with empty diff -> break immediately
                 if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
                     break
-                attempt_prompt = (
-                    f"{prompt}\n\nPrevious attempt {attempt} exited with rc={rc} and made no diff.\n"
-                    f"Error:\n{last_error}\nFix cleanly and verify."
+                attempt_prompt = _build_stall_cut_recovery_prompt(
+                    prompt, attempt, rc, last_error,
+                    required_contract=required_files_contract,
+                    edit_blueprint=saved_edit_blueprint,
                 )
                 continue
 
@@ -3105,6 +4465,7 @@ def run_micode_first(
                     last_error = (
                         f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
                     )[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, pre_cmd, last_error)
                     continue
 
@@ -3115,16 +4476,47 @@ def run_micode_first(
                 if triage_block:
                     # Prepend triage block to error message
                     last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                 else:
                     last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
 
+                if repeated_error_early_abort:
+                    break
                 attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
+                if ("file or directory not found" in verify_out.lower()
+                        or "no such file or directory" in verify_out.lower()):
+                    missing = [p for p, exists in _extract_required_output_files(prompt, verify_cmd, repo) if not exists]
+                    if missing:
+                        attempt_prompt = (
+                            "[MISSING REQUIRED FILE(S) — CREATE THESE FIRST]: " + ", ".join(missing[:8])
+                            + "\n" + attempt_prompt
+                        )
                 continue
 
             if not last_diff.strip():
                 verify_ok = False
                 last_error = "verify passed but diff was empty"
+                _record_attempt_error()
                 continue
+
+            if invoke_fn is None:
+                c_ok, c_defects = _check_prompt_contract_gate(prompt, verify_cmd, verify_out, target_files, repo)
+                if not c_ok:
+                    verify_ok = False
+                    last_error = f"contract_gate_failed: {'; '.join(c_defects)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
+                    fix_hint = []
+                    for d in c_defects:
+                        if d.startswith("missing_cli_flag:"):
+                            fix_hint.append(f"implement the CLI flag `{d.split(':', 1)[1]}` in the touched source files")
+                        elif d == "silent_selftest_empty_stdout":
+                            fix_hint.append("the --self-test path must print non-empty stdout when it passes")
+                    attempt_prompt = (
+                        f"{prompt}\n\nPrevious attempt {attempt} was rejected by the content QA gate "
+                        f"({'; '.join(c_defects)}): {', '.join(fix_hint) if fix_hint else 'do not exit silently without producing the required output'}."
+                    )
+                    continue
 
             # Airtight OmniWorld / CereWorld Content QA Gate (file completeness + JS syntax + live Chrome PBR/Squint/Head-Fidelity/LoRA-v4)
             qa_checker = omniworld_qa_fn or (
@@ -3136,6 +4528,7 @@ def run_micode_first(
             if not qa_ok:
                 verify_ok = False
                 last_error = f"omniworld_qa_failed: {qa_feedback}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 attempt_prompt = (
                     f"{prompt}\n\nPrevious attempt {attempt} failed CereWorld Airtight Visual/Content QA:\n"
                     f"{qa_feedback}\nFix EVERY visual, PBR, lighting, and missing-file defect completely."
@@ -3152,6 +4545,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3188,6 +4582,8 @@ def run_micode_first(
 
     if local_resolved:
         sft_written = False
+        muse_dpo_harvested = False
+        muse_tier15_resolved = bool(muse_tier15_used and attempts_used >= 2)
         if last_review_verdict == "APPROVE":
             sft_row = {
                 "schema": "axon.micode_coding_sft/1",
@@ -3205,6 +4601,17 @@ def run_micode_first(
                 "wrong_acc": 0,
             }
             sft_written = _append_jsonl_dedup(p["sft"], sft_row, _sha256(prompt.strip(), last_diff.strip()))
+            if muse_tier15_resolved:
+                muse_dpo_harvested = harvest_muse_tier15_win_dpo(
+                    p["dpo"],
+                    prompt=prompt,
+                    chosen_diff=last_diff,
+                    rejected_summary=(attempt_errors[0] if attempt_errors else ""),
+                    domain=domain,
+                    repo=repo,
+                    verify_cmd=verify_cmd,
+                    ts_et=ts_et,
+                )
             _emit_closed_rsi_event("verified_approve", repo, domain, f"local_resolved attempts={attempts_used} latency_ms={latency_ms:.0f}")
         receipt = {
             "schema": "axon.micode_first_receipt/1",
@@ -3240,8 +4647,21 @@ def run_micode_first(
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": muse_tier15_resolved,
+            "muse_dpo_harvested": muse_dpo_harvested,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -3251,6 +4671,14 @@ def run_micode_first(
             "latency_ms": latency_ms,
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
+            "muse_dpo_harvested": muse_dpo_harvested,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": receipt["bucket1_formal_ok"],
             "receipt_path": str(p["receipts"]),
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
@@ -3269,8 +4697,13 @@ def run_micode_first(
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": bool(muse_tier15_used and attempts_used >= 2),
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -3310,6 +4743,9 @@ def run_micode_first(
         "attempts": attempts_used,
         "latency_ms": latency_ms,
         "diff_chars": len(last_diff),
+        "error": last_error[:400],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
         "error_tail": last_error[:500],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
@@ -3329,8 +4765,20 @@ def run_micode_first(
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -3342,6 +4790,15 @@ def run_micode_first(
         "latency_ms": latency_ms,
         "review_verdict": last_review_verdict,
         "error": last_error[:500],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": receipt["bucket1_formal_ok"],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
@@ -3359,8 +4816,14 @@ def run_micode_first(
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
+        "repeated_error_early_abort": repeated_error_early_abort,
     }
 
 
@@ -3466,6 +4929,26 @@ def record_escalation(
     sft_key = _sha256(prompt_clean, chosen_clean)
     sft_written = _append_jsonl_dedup(p["sft"], sft_row, sft_key)
 
+    # Lane 2: best-effort verified tacit-knowledge distillation into the TKG.
+    # verify_ok/approved are guaranteed True above; never break recording.
+    tkg_written = False
+    try:
+        _omni_dir = str(Path(__file__).resolve().parents[1] / "omniworld")
+        if _omni_dir not in sys.path:
+            sys.path.insert(0, _omni_dir)
+        from tkg_lane2_escalation_distiller import (
+            distill_verified_escalation_to_tkg,
+        )
+        _tkg_result = distill_verified_escalation_to_tkg(
+            tkg_db=forge_dir / "kg" / "tkg_coding_super_v2.sqlite",
+            prompt=prompt_clean, chosen_diff=chosen_clean,
+            verify_error=err_clean, domain=domain, repo=repo,
+            verify_cmd=verify_cmd, escalation_id=escalation_id or "",
+            verify_ok=True, approved=True)
+        tkg_written = bool(_tkg_result.get("written"))
+    except Exception:
+        tkg_written = False
+
     receipt = {
         "schema": "axon.micode_first_receipt/1",
         "ts_et": ts_et,
@@ -3479,8 +4962,14 @@ def record_escalation(
         "prompt": prompt_clean[:2000],
         "verify_ok": True,
         "review_verdict": "APPROVE",
+        "task_class": (
+            str((pending_obj or {}).get("task_class") or "").strip()
+            or str(classify_micode_task(prompt_clean, None, Path(repo) if repo else DEFAULT_FORGE_DIR, domain, forge_dir).get("task_class") or "").strip()
+            or "surgical_edit"
+        ),
         "dpo_written": dpo_written,
         "sft_written": sft_written,
+        "tkg_written": tkg_written,
     }
     _append_jsonl(p["receipts"], receipt)
 
@@ -3498,6 +4987,7 @@ def record_escalation(
         "escalation_id": escalation_id,
         "dpo_written": dpo_written,
         "sft_written": sft_written,
+        "tkg_written": tkg_written,
         "dpo_path": str(p["dpo"]),
         "sft_path": str(p["sft"]),
         "receipt_path": str(p["receipts"]),
@@ -3505,7 +4995,7 @@ def record_escalation(
 
 
 HARD_PARALLEL_SEARCH_DOMAINS = frozenset({
-    "cuda_systems", "rust_compiler", "multi_file", "compiler",
+    "cuda_systems", "rust_compiler", "multi_file", "compiler", "rust", "axon-os",
 })
 
 
@@ -3593,6 +5083,12 @@ def classify_micode_task(
     # Check prompt for "create" new script/module or large line counts
     prompt_lower = prompt.lower().strip()
     if prompt_lower.startswith("create ") or re.search(r'\bcreate\b', prompt_lower):
+        is_greenfield = True
+    # "Build a new Rust module from scratch" etc.: greenfield phrasing without
+    # the word "create" (regression: test_rust_greenfield_timeout_floor_180s).
+    if re.search(r'\bfrom scratch\b', prompt_lower) or re.search(
+        r'\b(build|write|implement|generate)\s+(a\s+)?new\b', prompt_lower
+    ):
         is_greenfield = True
     if re.search(r'\b([2-9]\d{2}|\d{4,})\s*lines?\b', prompt):
         is_greenfield = True
@@ -3715,6 +5211,167 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_resolve_mom_bandit_routing_hint(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lj = root / "MOMEVOLVE_LEAGUE_LATEST.json"
+            pax = root / "mom_self_routing_policy.ax"
+            # Missing league file -> fail-soft standard
+            miss = resolve_mom_bandit_routing_hint("review", league_json=lj, policy_ax=pax)
+            self.assertFalse(miss["available"])
+            self.assertEqual(miss["tier"], "standard")
+            self.assertEqual(miss["wrong_acc"], 0)
+            pax.write_text("fn route(domain: str) -> str { return \"mom.bandit.general\"; }\n", encoding="utf-8")
+            lj.write_text(json.dumps({
+                "online_bandit_sync": {
+                    "all_arms": {
+                        "mom.bandit.review": {"obs": 16, "posterior_mean": 0.25},
+                        "mom.bandit.cyber": {"obs": 15, "posterior_mean": 0.65},
+                    }
+                }
+            }), encoding="utf-8")
+            weak = resolve_mom_bandit_routing_hint("review_audit", league_json=lj, policy_ax=pax)
+            self.assertTrue(weak["available"])
+            self.assertTrue(weak["policy_ax_present"])
+            self.assertEqual(weak["tier"], "deep_specialist")
+            strong = resolve_mom_bandit_routing_hint("cyber_sec", league_json=lj, policy_ax=pax)
+            self.assertTrue(strong["available"])
+            self.assertEqual(strong["tier"], "fast_1shot")
+
+    def test_multifile_shard_and_strat_ir_controller_shadow(self) -> None:
+        prompt = (
+            "Edit src/a.py and src/b.rs and keep /var/lib/axon-forge/telemetry/x.json and /tmp/scratch.py out."
+        )
+        shard = plan_multifile_shard_targets(prompt, files=None)
+        self.assertTrue(shard["should_shard"])
+        self.assertIn("src/a.py", shard["targets"])
+        self.assertIn("src/b.rs", shard["targets"])
+        self.assertEqual(shard["targets"], ["src/a.py", "src/b.rs"])
+        self.assertFalse(any(t.startswith("var/lib/") or t.startswith("tmp/") for t in shard["targets"]), shard)
+        single = plan_multifile_shard_targets("refactor src/x.py", files=["src/x.py"])
+        self.assertFalse(single["should_shard"])
+        self.assertEqual(single["hint"], "")
+
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=3, task_class="surgical", repeated_error_count=2)["action"], "early_abort_escalate")
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=1, task_class="greenfield_large", multifile_count=3)["action"], "file_shard")
+        self.assertEqual(recommend_strat_ir_edit_move(attempt_idx=2, task_class="deep", bandit_tier="deep_specialist")["action"], "muse_escalation")
+        base = recommend_strat_ir_edit_move(attempt_idx=1, task_class="surgical")
+        self.assertEqual(base["action"], "surgical_retry")
+        self.assertTrue(base["shadow_only"])
+        self.assertEqual(base["wrong_acc"], 0)
+
+    def test_consult_stratevolve_shadow_arm_hint(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "ledger.jsonl"
+            # Missing file -> fail closed
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger)
+            self.assertEqual(("", None), (hint, meta))
+            # Below min_samples -> no advisory
+            ledger.write_text(json.dumps({
+                "coding_strategy_shadow": {
+                    "sample_count": 10,
+                    "local_win_rate": 0.6,
+                    "recommended_arms_by_domain": {"coding": "minimal_surgical_edit"},
+                }
+            }) + "\n")
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger, min_samples=30)
+            self.assertEqual(("", None), (hint, meta))
+            # At/above min_samples and matching domain -> advisory hint
+            ledger.write_text(json.dumps({
+                "coding_strategy_shadow": {
+                    "sample_count": 40,
+                    "local_win_rate": 0.75,
+                    "recommended_arms_by_domain": {"coding": "minimal_surgical_edit"},
+                }
+            }) + "\n")
+            hint, meta = _consult_stratevolve_shadow_arm_hint("coding", ledger_path=ledger, min_samples=30)
+            self.assertTrue(hint.startswith("[STRATEVOLVE ADVISORY HINT]"))
+            self.assertIsNotNone(meta)
+            self.assertTrue(meta["advisory_only"])
+            self.assertEqual(meta["recommended_arm"], "minimal_surgical_edit")
+            # Domain mismatch -> no advisory
+            hint, meta = _consult_stratevolve_shadow_arm_hint("rust", ledger_path=ledger, min_samples=30)
+            self.assertEqual(("", None), (hint, meta))
+
+    def test_contract_gate_catches_silent_selftest_and_missing_flag(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            f = repo / "tools/cli.py"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("def main():\n    pass\n")
+            rel = str(f.relative_to(repo))
+            # Check A: silent --self-test empty stdout
+            ok, defects = _check_prompt_contract_gate("fix cli", "python -m tools.cli --self-test", "", [rel], repo)
+            self.assertFalse(ok)
+            self.assertIn("silent_selftest_empty_stdout", defects)
+            # Check B: prompt mentions --dry-run but not in file
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag to cli", "python -m tools.cli --self-test", "ok", [rel], repo)
+            self.assertFalse(ok)
+            self.assertTrue(any(d.startswith("missing_cli_flag:") for d in defects))
+            # Both satisfied
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag", "python -m tools.cli --self-test", "PASS", [rel], repo)
+            f.write_text("def main():\n    if '--dry-run':\n        print('ok')\n    print('PASS')\n")
+            ok, defects = _check_prompt_contract_gate("add --dry-run flag", "python -m tools.cli --self-test", "PASS", [rel], repo)
+            self.assertTrue(ok)
+            self.assertEqual(defects, [])
+
+    def test_resolve_edit_plan_preflight_model_graduated_returns_cereworld_35b(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            override = Path(td) / "override.json"
+            old_env = dict(os.environ)
+            try:
+                os.environ.pop("AXON_EDIT_PLAN_MODEL", None)
+                self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld-35b")
+                self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
+                os.environ["AXON_EDIT_PLAN_MODEL"] = "custom-model"
+                self.assertEqual(_resolve_edit_plan_preflight_model(True), "custom-model")
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+    def test_extract_required_output_files_verify_priority_dedup_and_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "a.py").write_text("", encoding="utf-8")
+            files = _extract_required_output_files(
+                "Edit b.rs and a.py in tools/x/.", "pytest tests/test_a.py -q", repo
+            )
+            rels = [p for p, _ in files]
+            self.assertEqual(rels[0], "tests/test_a.py")  # verify_cmd first
+            self.assertIn("a.py", rels)
+            self.assertEqual(len(rels), len(set(rels)))  # dedup
+            self.assertLessEqual(len(rels), 8)
+            self.assertTrue(dict(files)["a.py"])  # a.py exists
+            self.assertFalse(dict(files)["tests/test_a.py"])
+            # unsafe paths excluded
+            bad = _extract_required_output_files("/etc/passwd.py", "../sneak.py /abs/x.py", repo)
+            self.assertTrue(all(not p.startswith("/") and ".." not in p for p, _ in bad))
+
+    def test_build_required_files_contract_empty_and_tags(self) -> None:
+        self.assertEqual(_build_required_files_contract("no files", "", Path("/nonexistent_x")), "")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "exists.py").write_text("x", encoding="utf-8")
+            block = _build_required_files_contract("edit exists.py", "pytest exists.py", repo)
+            self.assertIn("[REQUIRED OUTPUT FILES", block)
+            self.assertIn("[EDIT EXISTING FILE] exists.py", block)
+            self.assertIn("[CREATE NEW FILE] tools/new.rs", _build_required_files_contract("tools/new.rs", "", repo))
+
+    def test_build_stall_cut_recovery_prompt_preserves_contract_and_directive(self) -> None:
+        p = _build_stall_cut_recovery_prompt(
+            "fix the bug", 2, 125, "rc=125", required_contract="[C]", edit_blueprint="[B]"
+        )
+        self.assertIn("Attempt 2 stalled with 0 file edits (rc=125)", p)
+        self.assertIn("[C]", p)
+        self.assertIn("[B]", p)
+        self.assertLessEqual(len(p), 1000 + 2000)
+        # no contract/blueprint -> still valid, <= 900 + prompt
+        p2 = _build_stall_cut_recovery_prompt("task", 1, 0, "")
+        self.assertIn("Attempt 1 stalled", p2)
+
     def test_ignored_diff_paths_excluded_from_diff_and_review(self) -> None:
         """Pre-existing dirty Cargo.lock / .micode artifacts never leak into diff or review."""
         self.assertTrue(_is_ignored_diff_path("Cargo.lock"))
@@ -5257,6 +6914,16 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             should_auto_enable_parallel_search("python_tooling", "surgical_edit", 3), 3,
         )
 
+    def test_cereworld_model_alias_fix(self) -> None:
+        self.assertEqual(DEFAULT_CEREWORLD_MODEL, "claude-fusen-cereworld")
+        self.assertEqual(
+            resolve_valid_micode_cli_model(
+                "cereworld",
+                available_models={"claude-fusen-cereworld", "claude-fusen-muse"},
+            ),
+            "claude-fusen-cereworld",
+        )
+
     def test_build_micode_cereworld_env_defaults_and_blocks_gpu1(self) -> None:
         env = _build_micode_cereworld_env(base_env={"PATH": "/usr/bin"})
         self.assertEqual(env["MICODE_PROVIDER"], "openai")
@@ -5289,6 +6956,66 @@ class TestMiCodeFirstRunner(unittest.TestCase):
         # Backward compat: calling without domain/verify_cmd still returns Python hint
         hint4 = _greenfield_bounded_hint('greenfield_large', 'Build a new module')
         self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint4)
+
+    def test_greenfield_plan_decomposer_and_best_of_2(self) -> None:
+        """PlanDecomposer wiring in _greenfield_bounded_hint and DualLaneBestOf2Selector."""
+        hint = _greenfield_bounded_hint('greenfield_large', 'Update tools/foo.py and tools/bar.py')
+        self.assertIn('CEREWORLD STAGE-B SCAFFOLD-FIRST CONTRACT', hint)
+        self.assertIn('[PLAN]', hint)
+        self.assertIn('tools/foo.py', hint)
+        self.assertIn('tools/bar.py', hint)
+        cand_a = {'id': 'a', 'lane': 'gpu0', 'ast_ok': False, 'verify_ok': False, 'wrong_acc': 1, 'l39_critic_prob': 0.99}
+        cand_b = {'id': 'b', 'lane': 'gpu1', 'ast_ok': True, 'verify_ok': True, 'wrong_acc': 0, 'l39_critic_prob': 0.85}
+        result = decompose_and_select_best_of_2('Edit tools/foo.py and tools/bar.py', None, cand_a, cand_b)
+        self.assertEqual(len(result['plan_steps']), 2)
+        self.assertEqual(result['selection']['winner_id'], 'b')
+        self.assertTrue(result['selection']['hard_gate_passed'])
+
+    def test_detect_stray_untracked_files(self) -> None:
+        flagged = _detect_stray_untracked_files(
+            ['_baseline.json', 'CEREWORLD_V5_ALL6_BANKS_SUMMARY.json', 'tools/asi_pillars/new_mod.py'],
+            allowed_paths=['tools/asi_pillars/new_mod.py'],
+        )
+        self.assertEqual(flagged, ['CEREWORLD_V5_ALL6_BANKS_SUMMARY.json', '_baseline.json'])
+        self.assertNotIn('tools/asi_pillars/new_mod.py', flagged)
+
+    def test_fast_python_semantic_prescreen_catches_undefined_name(self) -> None:
+        ok_bad, errs_bad = _fast_python_semantic_prescreen("def f(x):\n    return x + undefined_helper_xyz\n")
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("undefined_helper_xyz" in e for e in errs_bad))
+
+        # No cross-function scope leakage
+        ok_leak, errs_leak = _fast_python_semantic_prescreen(
+            "def f1():\n    secret_local = 1\n    return secret_local\n"
+            "def f2():\n    return secret_local\n"
+        )
+        self.assertFalse(ok_leak)
+        self.assertTrue(any("secret_local" in e for e in errs_leak))
+
+        # Valid assignments, with blocks, and module-level helper/class calls pass cleanly
+        valid_src = (
+            "import math\n"
+            "class Helper:\n    pass\n"
+            "def helper(v):\n    return v + 1\n"
+            "def f(path, x: int) -> float:\n"
+            "    y = helper(x)\n"
+            "    h = Helper()\n"
+            "    with open(path) as fh:\n"
+            "        _ = (fh, h)\n"
+            "    return math.sqrt(y)\n"
+        )
+        ok_good, errs_good = _fast_python_semantic_prescreen(valid_src)
+        self.assertTrue(ok_good, errs_good)
+        self.assertEqual(errs_good, [])
+
+        # Fix #9: structured axon check --diag-json prescreen on a real .ax file
+        ax_example = Path(__file__).resolve().parents[2] / "examples" / "asi" / "cereworld_canary_gate.ax"
+        if ax_example.is_file() and Path("/usr/local/bin/axon").is_file():
+            diag = _axon_diag_json_prescreen(ax_example)
+            self.assertTrue(diag["ok"], diag)
+            self.assertTrue(diag["available"])
+
+
 
     def test_rust_greenfield_timeout_floor_180s(self) -> None:
         """Rust greenfield_large tasks get effective_timeout_s >= 180s (cargo build starvation fix)."""
@@ -5556,6 +7283,20 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
 
 
+    def test_verify_repair_grace_and_anchor_nudge_and_salvage(self) -> None:
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "Verify Failed", False), 90)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "verify failed", True), 0)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "  ", "verify failed", False), 0)
+        self.assertEqual(should_grant_verify_repair_grace(1, 100.0, 100.0, "diff", "verify failed", False), 0)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"; repo.mkdir()
+            (repo / "mod.py").write_text("def target_fn(x):\n    return x\n", encoding="utf-8")
+            ctx = _build_target_anchor_context(repo, ["mod.py"], "fix target_fn")
+            self.assertIn("within 2 tool turns", ctx)
+            res = run_parallel_test_time_search(prompt="fix", repo=repo, verify_cmd="true", target_files=["mod.py"], task_class="surgical_edit", k_candidates=2, top_m=1, timeout_s=10, invoker_fn=lambda p, ws, to: (124, "", "timeout"), diff_fn=lambda ws, files: "diff --git a/mod.py b/mod.py\n+def target_fn(x):\n+    return x+1\n", verify_fn=lambda vc, ws: (True, "ok"), apply_winner_to_repo=False)
+            self.assertGreaterEqual(res["k_generated"], 1)
+            self.assertNotEqual(res.get("last_error"), "parallel search generated 0 candidates")
+
     def test_strategy_ab_holdout_gating(self) -> None:
         """Deterministic strategy A/B arms gate verify retry budget via _append_micode_rsi_flags."""
         # 1. Deterministic assignment: same inputs -> same output
@@ -5715,6 +7456,203 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             ),
         )
 
+    def test_muse_auto_graduation_hysteresis_and_process_stall_prm(self) -> None:
+        # Process Stall PRM
+        self.assertFalse(detect_process_stall(30.0, 0, 60))
+        self.assertTrue(detect_process_stall(60.0, 0, 60))
+        self.assertFalse(detect_process_stall(90.0, 1, 60))
+        self.assertFalse(detect_process_stall(90.0, 0, None))
+
+        # Muse Auto-Graduation Gate with hysteresis (85% OFF / 75% re-arm)
+        with tempfile.TemporaryDirectory(prefix="muse_grad_test_") as td:
+            rp = Path(td) / "receipts.jsonl"
+            # 18/20 Attempt-1 CereWorld passes (90%) -> graduates OFF
+            rows_hi = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 18, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_hi) + "\n", encoding="utf-8")
+            g1 = evaluate_muse_graduation(rp, "python_arch")
+            self.assertTrue(g1["graduated"])
+            self.assertEqual(g1["scope"], "domain:python_arch")
+            self.assertAlmostEqual(g1["attempt1_pass_rate"], 0.9, places=3)
+
+            # 16/20 (80%): stays graduated automatically via receipt hysteresis if last receipt had muse_graduated=True
+            rows_mid = [
+                {
+                    "event": "micode_run",
+                    "domain": "python_arch",
+                    "local_resolved": i < 16,
+                    "attempts": 1,
+                    "muse_graduated": i == 19,
+                }
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_mid) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=False)["graduated"])
+            self.assertTrue(evaluate_muse_graduation(rp, "python_arch")["graduated"])
+
+            # 14/20 (70%): drops below 75% -> re-arms Muse-1.5
+            rows_lo = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 14, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_lo) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
+
+    def test_attempt1_stall_cut_tightens_on_saturated_gpu0(self) -> None:
+        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 75)
+        self.assertEqual(compute_attempt1_stall_cut_s(120, 99.0), 45)
+
+    def test_infer_target_files_and_anchor_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "mod.py").write_text("def helper():\n    pass\n\nclass Widget:\n    pass\n", encoding="utf-8")
+            (repo / "other.rs").write_text("fn do_thing() {}\n", encoding="utf-8")
+            found = _infer_target_files_from_prompt("Fix helper in mod.py and do_thing in other.rs, missing.py", "pytest mod.py", repo)
+            self.assertEqual(found, ["mod.py", "other.rs"])
+            self.assertEqual(_infer_target_files_from_prompt("see /etc/passwd.py", "", repo), [])
+            anchors = _build_target_anchor_context(repo, found, "Fix helper")
+            self.assertIn("[TARGET_ANCHORS]", anchors)
+            self.assertIn("mod.py:1: def helper():", anchors)
+
+    def test_resolve_valid_micode_cli_model_avoids_invalid_alias(self) -> None:
+        avail = {"claude-fusen-muse", "claude-fusen-cereworld", "claude-fusen"}
+        self.assertEqual(
+            resolve_valid_micode_cli_model("muse-1.5", fallback="claude-fusen-cereworld", available_models=avail),
+            "claude-fusen-cereworld",
+        )
+        self.assertEqual(
+            resolve_valid_micode_cli_model(DEFAULT_MUSE_CLI_MODEL, available_models=avail),
+            "claude-fusen-muse",
+        )
+        self.assertIsNone(
+            resolve_valid_micode_cli_model("missing", fallback="also-missing", available_models=avail)
+        )
+
+    def test_muse_tier15_win_auto_harvests_dpo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dpo_path = Path(td) / "micode_coding_dpo.jsonl"
+            ok1 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:55:00 EST",
+            )
+            self.assertTrue(ok1)
+            muse_path = Path(td) / "muse_glimmer15_editswap_dpo.jsonl"
+            self.assertTrue(dpo_path.is_file() and muse_path.is_file())
+            row = json.loads(muse_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(row["schema"], "cereworld.muse15_editswap_dpo.v1")
+            self.assertTrue(row["verified"])
+            self.assertFalse(row["wrong_accepted"])
+            self.assertIn("stall_cut", row["rejected"])
+            # Idempotent dedup
+            ok2 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:56:00 EST",
+            )
+            self.assertFalse(ok2)
+
+    def test_edit_plan_preflight_failsoft_and_graduation_routing(self) -> None:
+        self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
+        self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld-35b")
+        plan, ms = _edit_plan_preflight(
+            "Fix bug X in module Y", "python_rsi", "/tmp/repo", ["a.py"],
+            url="http://127.0.0.1:1/unreachable", timeout_s=0.3,
+        )
+        self.assertEqual(plan, "")
+        self.assertGreaterEqual(ms, 0.0)
+        b1 = _consult_bucket1_live_oracles("", "theorem t: (assert (> x 0)) sorry")
+        self.assertTrue(b1["active"])
+        self.assertFalse(b1["formal_ok"])
+        self.assertIn("sorry", b1["formal_banned_hits"])
+
+    def test_local_execution_guardrail_single_and_multifile(self) -> None:
+        single = _build_local_execution_guardrail(["a.py"], "pytest -q")
+        self.assertTrue(single.startswith("[LOCAL EXECUTION GUARDRAILS]"))
+        self.assertIn("pytest -q", single)
+        self.assertNotIn("one file at a time", single)
+        multi = _build_local_execution_guardrail(["a.py", "b.py"], "pytest -q")
+        self.assertIn("one file at a time", multi)
+        self.assertIn("pytest -q", multi)
+
+    def test_detect_stray_untracked_files(self) -> None:
+        before = {"a.py", "_baseline.json", "fusen_router.py"}
+        after = {"a.py", "_baseline.json", "fusen_router.py", "new_file.py", "sub/_baseline.json"}
+        detected = detect_stray_untracked_files(before, after)
+        self.assertEqual(detected, ["sub/_baseline.json"])
+        # Declared targets are allowed even when they fall outside the stray set
+        declared = detect_stray_untracked_files(before, after, target_files=["new_file.py"])
+        self.assertEqual(declared, ["sub/_baseline.json"])
+        # Root `fusen_router.py` is flagged only when it appears newly as a stray
+        before2 = {"_baseline.json", "other.py"}
+        after2 = {"_baseline.json", "other.py", "fusen_router.py"}
+        self.assertEqual(detect_stray_untracked_files(before2, after2), ["fusen_router.py"])
+
+    def test_repeated_error_early_abort_and_escalation_task_class(self) -> None:
+        self.assertEqual(
+            _error_signature("AssertionError: line 123"),
+            _error_signature("AssertionError: line 456"),
+        )
+        self.assertNotEqual(
+            _error_signature("AssertionError: line 123"),
+            _error_signature("SyntaxError: bad"),
+        )
+        with tempfile.TemporaryDirectory(prefix="mfd_earlyabort_") as td:
+            repo = Path(td)
+            forge = repo / "forge"
+            calls: list[int] = []
+
+            def always_fail_verify(cmd: str, r: Path) -> tuple[bool, str]:
+                calls.append(1)
+                return (False, "AssertionError: the exact same failing assertion")
+
+            res = run_micode_first(
+                prompt="fix it",
+                repo=repo,
+                verify_cmd="pytest -q",
+                domain="coding",
+                max_attempts=3,
+                forge_dir=forge,
+                invoke_fn=lambda p, r, t: (0, "diff", "ok"),
+                verify_fn=always_fail_verify,
+            )
+            self.assertTrue(calls, "verify_fn should have been invoked")
+            self.assertFalse(bool(res.get("local_resolved")))
+            self.assertTrue(bool(res.get("repeated_error_early_abort")))
+            self.assertEqual(int(res.get("attempts") or 0), 2)
+            self.assertLess(len(calls), 3)
+        with tempfile.TemporaryDirectory(prefix="mfd_escal_") as td:
+            forge = Path(td) / "forge"
+            res = record_escalation(
+                chosen_diff="+++ b/x.py\n+x = 1",
+                verify_ok=True,
+                approved=True,
+                prompt="create a brand-new module tools/thing.py",
+                rejected_diff="+++ b/x.py\n- old = 1",
+                domain="coding",
+                forge_dir=forge,
+            )
+            self.assertTrue(bool(res.get("ok")))
+            receipts = (forge / "telemetry" / "micode_first_receipts.jsonl").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            self.assertIn('"escalated_resolved": true', receipts)
+            self.assertIn('"task_class": "greenfield_large"', receipts)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
@@ -5734,7 +7672,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", default=None)
     p_run.add_argument("--no-auto-failfast", dest="no_auto_failfast", action="store_true",
                        help="Disable automatic failfast for greenfield_large tasks")
-    p_run.add_argument("--greenfield-timeout-s", type=int, default=90,
+    p_run.add_argument("--greenfield-timeout-s", type=int, default=180,
                        help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
     p_run.add_argument("--review-grace-s", type=int, default=45,
                        help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
@@ -5754,6 +7692,12 @@ def main(argv: list[str] | None = None) -> int:
                        help="Run live Chrome CereWorld Visual/PBR/Squint/Head-Fidelity/LoRA-v4 QA Gate before Dual Review")
     p_run.add_argument("--omniworld-qa-worlds", nargs="*", default=None,
                        help="World IDs to audit when --omniworld-live-qa is enabled")
+    p_run.add_argument("--hidden-verify-cmd", action="append", default=[],
+                       help="CX-01: hidden verification command run only in Dual Review (never shown to micode)")
+    p_run.add_argument("--allowed-prefix", action="append", default=[],
+                       help="CX-03 Policy B: allowed write prefix enforced in Dual Review (repeatable)")
+    p_run.add_argument("--immutable-tests", action="store_true",
+                       help="CX-01: refuse diffs modifying test files in Dual Review")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -5773,8 +7717,11 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--target-lines", type=int, default=120)
 
     sub.add_parser("stats", help="Print micode-first win rate and harvested corpus counts")
+    sub.add_parser("test", help="Run hermetic unit tests")
 
     args = ap.parse_args(argv)
+    if (args.cmd == "test" or args.selftest) and args.cmd != "run":
+        args.selftest = True
     if args.selftest:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestMiCodeFirstRunner)
         res = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -5803,6 +7750,9 @@ def main(argv: list[str] | None = None) -> int:
             disable_auto_parallel_search=args.no_auto_parallel_search,
             omniworld_live_qa=args.omniworld_live_qa,
             omniworld_qa_worlds=args.omniworld_qa_worlds,
+            hidden_verify_cmds=args.hidden_verify_cmd if args.hidden_verify_cmd else None,
+            allowed_prefixes=args.allowed_prefix if args.allowed_prefix else None,
+            immutable_tests=bool(args.immutable_tests),
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2

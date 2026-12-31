@@ -1,0 +1,19 @@
+// os/coreutils/axon_head.ax — Zero-glibc verified Axon OS `head -n 10` utility (< 1 KB static ELF64).
+// Streams the first 10 lines from stdin to stdout via zero-glibc Linux syscalls.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut lines = 0
+    let mut b = sys_read_byte()
+    while b >= 0 && lines < 10 {
+        sys_write_byte(b)
+        if b == 10 {
+            lines += 1
+        }
+        if lines < 10 {
+            b = sys_read_byte()
+        }
+    }
+    0
+}

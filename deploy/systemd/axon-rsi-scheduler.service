@@ -1,0 +1,17 @@
+[Unit]
+Description=Axon ROI-Ordered RSI Queue Scheduler Tick (Live ROI Feed, Guarded Active cpu_heavy Dispatch, Shadow Plan for Other Lanes)
+Documentation=file:///home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_scheduler.py
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Slice=axon-rsi-cpu.slice
+WorkingDirectory=/home/cklaus/projects/axon
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/axon_rsi_scheduler.py --tick --active-lanes cpu_heavy --max-active-dispatch 1 --with-hygiene
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=512M
+TimeoutStartSec=60
+StandardOutput=journal
+StandardError=journal

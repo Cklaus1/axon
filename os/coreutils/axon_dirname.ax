@@ -1,0 +1,36 @@
+// os/coreutils/axon_dirname.ax — Zero-glibc verified Axon OS `dirname`.
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-dirname <path>\n")
+        return 1
+    }
+    let mut len = 0
+    while len < 4096 {
+        if sys_argv_byte(argv, 1, len) <= 0 { break }
+        len += 1
+    }
+    let mut end = len
+    while end > 1 && sys_argv_byte(argv, 1, end - 1) == 47 {
+        end -= 1
+    }
+    while end > 0 && sys_argv_byte(argv, 1, end - 1) != 47 {
+        end -= 1
+    }
+    while end > 1 && sys_argv_byte(argv, 1, end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        sys_write_byte(46)
+        sys_write_byte(10)
+        return 0
+    }
+    let mut i = 0
+    while i < end {
+        sys_write_byte(sys_argv_byte(argv, 1, i))
+        i += 1
+    }
+    sys_write_byte(10)
+    0
+}

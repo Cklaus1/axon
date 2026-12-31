@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon OS — Unified Desktop Shell</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #121826;
+    --panel2: #182032;
+    --border: #26324a;
+    --text: #e6edf7;
+    --muted: #8ea0bd;
+    --accent: #38bdf8;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { font-weight: 700; letter-spacing: 0.04em; color: var(--accent); font-size: 14px; }
+  .hud-pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; }
+  .pill {
+    padding: 3px 9px; border-radius: 999px; background: var(--panel2);
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill strong { color: var(--text); }
+  .auth-bar { display: flex; gap: 6px; align-items: center; }
+  input, textarea, select {
+    background: #0d1320; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font-family: inherit; font-size: 13px;
+  }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #0ea5e9; border-color: #0ea5e9; color: #04131c; }
+  button.danger { background: #7f1d1d; border-color: var(--danger); color: #fecaca; }
+  .shell-body { flex: 1; display: flex; min-height: 0; }
+  nav.dock {
+    width: 205px; background: var(--panel); border-right: 1px solid var(--border);
+    padding: 10px 8px; display: flex; flex-direction: column; gap: 6px; overflow-y: auto;
+  }
+  .dock-btn {
+    text-align: left; padding: 8px 10px; border-radius: 8px; display: flex;
+    justify-content: space-between; align-items: center; font-size: 13px;
+  }
+  .dock-btn.active { background: #0c2a44; border-color: var(--accent); color: var(--accent); }
+  .tag { font-size: 10px; color: var(--muted); padding: 1px 5px; border-radius: 4px; background: var(--bg); }
+  main.workspace { flex: 1; padding: 16px; overflow-y: auto; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; margin-bottom: 14px;
+  }
+  .card h2 { margin: 0 0 10px 0; font-size: 16px; color: var(--accent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  pre {
+    background: #070b12; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; overflow-x: auto; font-size: 12px; color: #cbd5e1;
+  }
+  .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  @media (max-width: 720px) {
+    .shell-body { flex-direction: column; }
+    nav.dock { width: 100%; flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">AXON OS // UNIFIED SHELL</div>
+  <div class="hud-pills" id="hud-pills">
+    <span class="pill">Surfaces: <strong id="hud-surfaces">9</strong></span>
+    <span class="pill">Shield Rules: <strong id="hud-rules">-</strong></span>
+    <span class="pill">Mode: <strong id="hud-mode">AutoShield</strong></span>
+    <span class="pill">Status: <strong id="hud-status">Disconnected</strong></span>
+  </div>
+  <div class="auth-bar">
+    <input id="token-input" type="password" placeholder="Bearer token" size="18">
+    <button class="primary" onclick="connectShell()">Connect</button>
+    <a href="/" style="color:var(--muted);font-size:12px;text-decoration:none;">Mission Control</a>
+  </div>
+</header>
+
+<div class="shell-body">
+  <nav class="dock" id="app-dock">
+    <button class="dock-btn active" data-app-id="axon.notes" onclick="selectApp('axon.notes')"><span>Notes</span><span class="tag">WAL</span></button>
+    <button class="dock-btn" data-app-id="axon.files" onclick="selectApp('axon.files')"><span>Files</span><span class="tag">RO</span></button>
+    <button class="dock-btn" data-app-id="axon.edit" onclick="selectApp('axon.edit')"><span>Edit</span><span class="tag">World</span></button>
+    <button class="dock-btn" data-app-id="axon.vault" onclick="selectApp('axon.vault')"><span>Vault</span><span class="tag">0-PT</span></button>
+    <button class="dock-btn" data-app-id="axon.capture" onclick="selectApp('axon.capture')"><span>Capture</span><span class="tag">PCAP</span></button>
+    <button class="dock-btn" data-app-id="axon.preview" onclick="selectApp('axon.preview')"><span>Preview</span><span class="tag">MD</span></button>
+    <button class="dock-btn" data-app-id="axon.pim" onclick="selectApp('axon.pim')"><span>PIM</span><span class="tag">10x</span></button>
+    <button class="dock-btn" data-app-id="axon.browser" onclick="selectApp('axon.browser')"><span>Omni Browser</span><span class="tag">Taint</span></button>
+    <button class="dock-btn" data-app-id="axon.companion" onclick="selectApp('axon.companion')"><span>Shield &amp; Fleet</span><span class="tag">DPI</span></button>
+  </nav>
+  <main class="workspace" id="workspace">
+    <div class="card"><h2>Loading Axon OS Surface...</h2></div>
+  </main>
+</div>
+
+<script>
+let SHELL_TOKEN = "";
+let ACTIVE_APP = "axon.notes";
+
+function loadInitialToken() {
+  const hash = window.location.hash || "";
+  const m = hash.match(/token=([^&]+)/);
+  if (m && m[1]) {
+    SHELL_TOKEN = decodeURIComponent(m[1]);
+    history.replaceState(null, "", window.location.pathname);
+  } else {
+    SHELL_TOKEN = sessionStorage.getItem("axon_mc_token") || "";
+  }
+  document.getElementById("token-input").value = SHELL_TOKEN;
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (SHELL_TOKEN) headers["Authorization"] = "Bearer " + SHELL_TOKEN;
+  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (_) { json = { ok: false, raw: text }; }
+  return { status: res.status, data: json };
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c]));
+}
+
+async function refreshHud() {
+  const r = await api("/api/shield/dpi");
+  if (r.status === 200 && r.data && r.data.ok) {
+    document.getElementById("hud-rules").textContent = String(r.data.builtin_suricata_rules);
+    document.getElementById("hud-status").textContent = "Connected";
+  } else {
+    document.getElementById("hud-status").textContent = "Auth Required (" + r.status + ")";
+  }
+}
+
+async function connectShell() {
+  SHELL_TOKEN = document.getElementById("token-input").value.trim();
+  sessionStorage.setItem("axon_mc_token", SHELL_TOKEN);
+  await refreshHud();
+  await renderActiveSurface();
+}
+
+function selectApp(appId) {
+  ACTIVE_APP = appId;
+  document.querySelectorAll(".dock-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.getAttribute("data-app-id") === appId);
+  });
+  renderActiveSurface();
+}
+
+async function saveNote() {
+  const note_id = document.getElementById("note-id").value.trim() || ("note-" + Date.now());
+  const title = document.getElementById("note-title").value.trim() || "Untitled";
+  const body = document.getElementById("note-body").value;
+  const r = await api("/api/apps/notes", { method: "POST", body: JSON.stringify({ note_id, title, body }) });
+  document.getElementById("note-out").textContent = JSON.stringify(r.data, null, 2);
+  if (r.status === 200) renderActiveSurface();
+}
+
+async function triggerCapture() {
+  const r = await api("/api/apps/capture", { method: "POST", body: JSON.stringify({ kind: "scrubbed_pcap_snapshot" }) });
+  document.getElementById("cap-out").textContent = JSON.stringify(r.data, null, 2);
+}
+
+async function renderActiveSurface() {
+  const ws = document.getElementById("workspace");
+  if (ACTIVE_APP === "axon.notes") {
+    const r = await api("/api/apps/notes");
+    const list = (r.data && r.data.notes) || [];
+    ws.innerHTML = `<div class="card"><h2>axon.notes — Hash-Chained WAL Notes</h2>
+      <div class="row">
+        <input id="note-id" placeholder="note-id (e.g. daily-1)" value="daily-1">
+        <input id="note-title" placeholder="Title" value="Axon OS Daily Log" style="flex:1;">
+        <button class="primary" onclick="saveNote()">Save to WAL</button>
+      </div>
+      <textarea id="note-body" rows="4" style="width:100%;" placeholder="Markdown note content..."></textarea>
+      <pre id="note-out">${esc(JSON.stringify(list, null, 2))}</pre></div>`;
+  } else if (ACTIVE_APP === "axon.files") {
+    const r = await api("/api/apps/files");
+    ws.innerHTML = `<div class="card"><h2>axon.files — Sandboxed Workspace Explorer</h2>
+      <pre>${esc(JSON.stringify(r.data, null, 2))}</pre></div>`;
+  } else if (ACTIVE_APP === "axon.edit") {
+    ws.innerHTML = `<div class="card"><h2>axon.edit — World-Sandboxed Code Editor</h2>
+      <textarea id="edit-buf" rows="10" style="width:100%;font-family:monospace;" oninput="document.getElementById('edit-len').textContent=this.value.length">// Axon OS World Draft\nfn main() -> Int { 0 }</textarea>
+      <div class="row" style="margin-top:8px;"><span class="pill">Chars: <strong id="edit-len">42</strong></span></div></div>`;
+  } else if (ACTIVE_APP === "axon.vault") {
+    const r = await api("/api/apps/vault");
+    ws.innerHTML = `<div class="card"><h2>axon.vault — Zero-Plaintext Keyring Metadata</h2>
+      <pre>${esc(JSON.stringify(r.data, null, 2))}</pre></div>`;
+  } else if (ACTIVE_APP === "axon.capture") {
+    ws.innerHTML = `<div class="card"><h2>axon.capture — Scrubbed Incident &amp; Screen Capture</h2>
+      <button class="primary" onclick="triggerCapture()">Trigger Scrubbed Capture</button>
+      <pre id="cap-out">Ready.</pre></div>`;
+  } else if (ACTIVE_APP === "axon.preview") {
+    ws.innerHTML = `<div class="card"><h2>axon.preview — Live Markdown &amp; Telemetry Preview</h2>
+      <textarea rows="4" style="width:100%;" oninput="document.getElementById('prev-out').textContent=this.value"># Axon OS Preview\nAll 9 surfaces live.</textarea>
+      <pre id="prev-out"># Axon OS Preview\nAll 9 surfaces live.</pre></div>`;
+  } else if (ACTIVE_APP === "axon.pim") {
+    const r = await api("/api/apps/pim");
+    ws.innerHTML = `<div class="card"><h2>axon.pim — 10-Provider Two-Way PIM Sync</h2>
+      <pre>${esc(JSON.stringify(r.data, null, 2))}</pre></div>`;
+  } else if (ACTIVE_APP === "axon.browser") {
+    const r = await api("/api/apps/browser");
+    ws.innerHTML = `<div class="card"><h2>axon.browser — Taint-Isolated Omni Browser</h2>
+      <pre>${esc(JSON.stringify(r.data, null, 2))}</pre></div>`;
+  } else {
+    const dpi = await api("/api/shield/dpi");
+    const snap = await api("/api/snapshot");
+    ws.innerHTML = `<div class="card"><h2>axon.companion — Axon Shield DPI, Mesh &amp; Fleet Control</h2>
+      <div class="grid">
+        <div><h3>Shield DPI &amp; Mesh</h3><pre>${esc(JSON.stringify(dpi.data, null, 2))}</pre></div>
+        <div><h3>Live Snapshot</h3><pre>${esc(JSON.stringify(snap.data, null, 2))}</pre></div>
+      </div></div>`;
+  }
+}
+
+loadInitialToken();
+refreshHud();
+renderActiveSurface();
+</script>
+</body>
+</html>

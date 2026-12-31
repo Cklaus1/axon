@@ -768,6 +768,7 @@ def step_sft_with_kl(
         return 0.0, 0.0
     if denom <= 0.0:
         denom = float(rows.numel())
+    safe_denom = max(float(denom), 1e-6)
 
     # Set active doc_ids for packing-aware layers; restore in finally.
     _saved_active_doc_ids = getattr(alm, "_ACTIVE_DOC_IDS", None)
@@ -821,14 +822,14 @@ def step_sft_with_kl(
         for c0 in range(0, rows.numel(), head_chunk):
             c1 = min(rows.numel(), c0 + head_chunk)
             logits = F.linear(xd[c0:c1], model.lm_head_w).float()
-            ce_part = F.cross_entropy(logits, ys[c0:c1], reduction="sum") / denom
+            ce_part = F.cross_entropy(logits, ys[c0:c1], reduction="sum") / safe_denom
             if x_base_rows is not None:
                 with torch.no_grad():
                     base_logits = F.linear(x_base_rows[c0:c1], model.lm_head_w).float()
                     base_lp = F.log_softmax(base_logits, dim=-1)
                     del base_logits
                 lp = F.log_softmax(logits, dim=-1)
-                kl_part = (lp.exp() * (lp - base_lp)).sum() / denom
+                kl_part = (lp.exp() * (lp - base_lp)).sum() / safe_denom
                 loss_part = ce_part + kl_beta * kl_part
                 kl_total += kl_part.detach()
                 del base_lp, lp, kl_part

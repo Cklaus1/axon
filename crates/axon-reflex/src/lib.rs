@@ -198,11 +198,40 @@ pub trait ReflexBackend {
 pub struct ReflexCore {
     states: HashMap<String, String>, // id -> owning principal
     next: u64,
+    /// Fast-path routing trie for capability-gated decisions.
+    router: trie_router::FlatPrefixTrie,
 }
 
 impl ReflexCore {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            states: HashMap::new(),
+            next: 0,
+            router: trie_router::FlatPrefixTrie::new(),
+        }
+    }
+
+    /// Register a routing rule: when a decision request's `question` starts with
+    /// `prefix` and the caller's granted capabilities satisfy `required`, route to
+    /// `route_id`. Later insertions of the same prefix overwrite earlier ones.
+    pub fn insert_route(
+        &mut self,
+        prefix: &[u8],
+        route_id: u32,
+        required: trie_router::CapabilityMask,
+    ) {
+        self.router.insert(prefix, route_id, required);
+    }
+
+    /// Fast-path routing: check the trie for a capability-gated match on `question`.
+    /// Returns `Some(route_id)` when a satisfiable longest-prefix match exists,
+    /// `None` otherwise (caller falls back to default decision logic).
+    pub fn try_route(
+        &self,
+        question: &str,
+        granted: trie_router::CapabilityMask,
+    ) -> Option<u32> {
+        self.router.longest_prefix_match(question.as_bytes(), granted)
     }
 
     pub fn encode_state(&mut self, _input: &str, scope: &PrincipalScope) -> StateHandle {
@@ -245,6 +274,38 @@ impl ReflexCore {
         // stochastic stub would make the cross-mode comparison meaningless.
         Ok(Decision {
             choice: format!("decided({question})"),
+            principal: scope.principal.clone(),
+        })
+    }
+
+    /// Register a capability-gated trie route for fast-path routing.
+    /// Convenience wrapper over [`insert_route`] accepting a string prefix.
+    pub fn register_trie_route(
+        &mut self,
+        prefix: &str,
+        rule_id: u32,
+        req_caps: trie_router::CapabilityMask,
+    ) {
+        self.insert_route(prefix.as_bytes(), rule_id, req_caps);
+    }
+
+    /// Decide a request using the O(len) allocation-free trie fast path,
+    /// gated by the caller's granted capabilities. Falls back to
+    /// `decided(question)` when no satisfiable prefix matches.
+    pub fn decide_with_caps(
+        &mut self,
+        id: &str,
+        question: &str,
+        scope: &PrincipalScope,
+        granted_caps: trie_router::CapabilityMask,
+    ) -> Result<Decision, Refusal> {
+        self.authorize(id, &scope.principal)?;
+        let choice = match self.try_route(question, granted_caps) {
+            Some(rule_id) => format!("trie_route({rule_id})"),
+            None => format!("decided({question})"),
+        };
+        Ok(Decision {
+            choice,
             principal: scope.principal.clone(),
         })
     }
@@ -799,5 +860,124 @@ impl ReflexBackend for RemoteBackend {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trie_router::CapabilityMask;
+
+    #[test]
+    fn reflex_core_trie_fast_path_routing() {
+        let mut core = ReflexCore::new();
+        // Register routes: "admin" -> 1 (requires bit 0), "user" -> 2 (no caps).
+        core.insert_route(b"admin", 1, CapabilityMask(0b001));
+        core.insert_route(b"user", 2, CapabilityMask(0));
+
+        // Fast-path: "admin/panel" matches "admin" with caps.
+        assert_eq!(core.try_route("admin/panel", CapabilityMask(0b001)), Some(1));
+        // Fast-path: "user/profile" matches "user" with no caps needed.
+        assert_eq!(core.try_route("user/profile", CapabilityMask(0)), Some(2));
+        // Capability gating: "admin" without bit 0 -> no match.
+        assert_eq!(core.try_route("admin/panel", CapabilityMask(0)), None);
+        // No match on unrelated prefix.
+        assert_eq!(core.try_route("other", CapabilityMask(0b111)), None);
+    }
+
+    #[test]
+    fn reflex_core_trie_fallback_equivalence() {
+        let mut core = ReflexCore::new();
+        // Register overlapping prefixes: "a" -> 1, "ab" -> 2.
+        core.insert_route(b"a", 1, CapabilityMask(0));
+        core.insert_route(b"ab", 2, CapabilityMask(0));
+
+        // Longest-prefix match: "abc" should match "ab" (route 2), not "a" (route 1).
+        assert_eq!(core.try_route("abc", CapabilityMask(0)), Some(2));
+        // Exact match: "ab" -> route 2.
+        assert_eq!(core.try_route("ab", CapabilityMask(0)), Some(2));
+        // Shorter match: "a" -> route 1.
+        assert_eq!(core.try_route("a", CapabilityMask(0)), Some(1));
+        // No match: "x" -> None (falls back to default decide logic).
+        assert_eq!(core.try_route("x", CapabilityMask(0)), None);
+    }
+
+    #[test]
+    fn reflex_core_trie_capability_gating_with_fallback() {
+        let mut core = ReflexCore::new();
+        // "secret" requires bit 2, "public" requires nothing.
+        core.insert_route(b"secret", 10, CapabilityMask(0b100));
+        core.insert_route(b"public", 20, CapabilityMask(0));
+
+        // With bit 2: "secret" matches.
+        assert_eq!(core.try_route("secret/data", CapabilityMask(0b100)), Some(10));
+        // Without bit 2: "secret" refused, but "public" still matches.
+        assert_eq!(core.try_route("public/info", CapabilityMask(0)), Some(20));
+        // Without bit 2: "secret" -> None (no fallback to shorter match here).
+        assert_eq!(core.try_route("secret/data", CapabilityMask(0)), None);
+    }
+
+    #[test]
+    fn reflex_core_trie_empty_trie_returns_none() {
+        let core = ReflexCore::new();
+        // Empty trie: all queries return None, falling back to default logic.
+        assert_eq!(core.try_route("anything", CapabilityMask(0)), None);
+        assert_eq!(core.try_route("", CapabilityMask(u64::MAX)), None);
+    }
+
+    #[test]
+    fn reflex_core_trie_last_write_wins() {
+        let mut core = ReflexCore::new();
+        // Insert same prefix twice: second overwrites first.
+        core.insert_route(b"test", 1, CapabilityMask(0));
+        core.insert_route(b"test", 2, CapabilityMask(0));
+        // Should match the second insertion.
+        assert_eq!(core.try_route("test/query", CapabilityMask(0)), Some(2));
+    }
+
+    #[test]
+    fn reflex_core_trie_integration_with_decide() {
+        let mut core = ReflexCore::new();
+        let scope = PrincipalScope::new("alice");
+        let handle = core.encode_state("input", &scope);
+
+        // Register a route for "fast" prefix.
+        core.insert_route(b"fast", 42, CapabilityMask(0));
+
+        // Fast-path routing works.
+        assert_eq!(core.try_route("fast/path", CapabilityMask(0)), Some(42));
+
+        // Default decide still works (no interference).
+        let decision = core.decide(&handle.id, "fast/path", &scope).unwrap();
+        assert_eq!(decision.choice, "decided(fast/path)");
+        assert_eq!(decision.principal, "alice");
+    }
+
+    #[test]
+    fn reflex_core_trie_fast_path_decide() {
+        let mut core = ReflexCore::new();
+        let scope = PrincipalScope::new("alice");
+        let handle = core.encode_state("input", &scope);
+
+        // Register a trie route: "admin" requires bit 0, "public" requires nothing.
+        core.register_trie_route("admin", 1, CapabilityMask(0b001));
+        core.register_trie_route("public", 2, CapabilityMask(0));
+
+        // Fast-path: "admin/dashboard" matches with granted caps.
+        let d = core.decide_with_caps(&handle.id, "admin/dashboard", &scope, CapabilityMask(0b001)).unwrap();
+        assert_eq!(d.choice, "trie_route(1)");
+        assert_eq!(d.principal, "alice");
+
+        // Capability gating: missing bit 0 -> falls back to decided(...).
+        let d = core.decide_with_caps(&handle.id, "admin/dashboard", &scope, CapabilityMask(0)).unwrap();
+        assert_eq!(d.choice, "decided(admin/dashboard)");
+
+        // Public route always matches regardless of caps.
+        let d = core.decide_with_caps(&handle.id, "public/info", &scope, CapabilityMask(0)).unwrap();
+        assert_eq!(d.choice, "trie_route(2)");
+
+        // Fallback equivalence: no trie match -> decided(question).
+        let d = core.decide_with_caps(&handle.id, "unknown/path", &scope, CapabilityMask(0b111)).unwrap();
+        assert_eq!(d.choice, "decided(unknown/path)");
     }
 }

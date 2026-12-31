@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon OS World, Containment & RSI Control Plane Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=AXON_GPU_POLICY=gpu0_or_cpu_only
+ExecStart=/usr/local/bin/axond --socket %t/axon-os/axond.sock --root %h/.local/share/axon-os/worlds
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

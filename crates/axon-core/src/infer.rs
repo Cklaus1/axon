@@ -4555,6 +4555,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
         let program = Program {
@@ -4662,6 +4664,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
 
@@ -4683,6 +4687,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
 
@@ -4734,6 +4740,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
 
@@ -4762,6 +4770,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
 
@@ -4845,6 +4855,8 @@ fn main() -> i64 {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         };
 

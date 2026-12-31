@@ -65,7 +65,7 @@ def route_cortex_wave_cascade(
     Deterministic multi-tier escalation plan replacing MegaBrain's standalone router:
       Tier 0: 0-token Forge Primitive (deterministic WASM / ExactCalculator / ConstraintSolver)
       Tier 1: Inkling-2-Mini on GPU 0 (`127.0.0.1:18485`) with domain-matched EditSwap LoRA
-      Tier 2: Qwen3.8-Flash-Next on GPU 1 / `evo` (read-only inference oracle)
+      Tier 2: cereworld-35b on GPU 1 / `evo` (read-only inference oracle)
       Tier 3: Frontier teacher via Loopgate (`127.0.0.1:3456`) -> auto-distilled offline!
     """
     domain, lora_slice = classify_domain(prompt)
@@ -87,7 +87,7 @@ def route_cortex_wave_cascade(
     elif not allow_frontier or est_toks <= 64_000:
         tier = "tier_2_qwen38_oracle"
         target_endpoint = "http://127.0.0.1:18307"
-        model = "Qwen3.8-Flash-Next"
+        model = "cereworld-35b"
         est_cost_usd = 0.0
         reason = "escalated from Tier 1 failure or large context to local Qwen 3.8 oracle (distill recovery offline)"
     else:

@@ -1,0 +1,7 @@
+# Curated Hagezi / StevenBlack hosts-format DNS blocklist for Axon Shield
+0.0.0.0 malware-c2.example
+0.0.0.0 pegasus-c2.invalid
+0.0.0.0 spyware-beacon.invalid
+0.0.0.0 telemetry.bad-ad.invalid
+0.0.0.0 tracker-drop.invalid
+0.0.0.0 exfil-dns.invalid

@@ -193,6 +193,57 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["prompt"],
         },
     },
+    {
+        "name": "fusen_bucket1_proof_verify",
+        "description": (
+            "Verify an SMT-LIB2 formal claim deterministically through the warm Z3 daemon "
+            "and banned-axiom gate via /v1/bucket1/proof/verify."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "smt2": {"type": "string", "description": "SMT-LIB2 proof script to verify."},
+                "name": {"type": "string", "description": "Optional declaration name.", "default": "live_claim"},
+                "expected_verdict": {"type": "string", "description": "Optional expected verdict (e.g. 'unsat' or 'sat')."},
+            },
+            "required": ["smt2"],
+        },
+    },
+    {
+        "name": "fusen_bucket1_tkg_query",
+        "description": (
+            "Query the 218K-asset Bucket-1 Temporal Knowledge Graph (FTS5) via /v1/bucket1/tkg/query "
+            "for verified coding, CUDA, math, and model facts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query terms."},
+                "limit": {"type": "integer", "description": "Maximum verified hits (1..8, default 3).", "default": 3},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fusen_bucket1_code_check",
+        "description": (
+            "Run deterministic Bucket-1 Python AST syntax, JSON FSM, and formal banned-axiom checks "
+            "via /v1/bucket1/code/check."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Source code or JSON snippet to validate."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "json", "smt2", "text"],
+                    "description": "Language mode (default: python).",
+                    "default": "python",
+                },
+            },
+            "required": ["code"],
+        },
+    },
 ]
 
 
@@ -341,6 +392,41 @@ def _tool_fusen_ask_neon(args: dict[str, Any]) -> dict[str, Any]:
     return obj
 
 
+def _tool_fusen_bucket1_proof_verify(args: dict[str, Any]) -> dict[str, Any]:
+    smt2 = str(args.get("smt2") or "").strip()
+    if not smt2:
+        return {"ok": False, "error": "smt2 is required"}
+    payload: dict[str, Any] = {"smt2": smt2, "name": str(args.get("name") or "live_claim")}
+    if args.get("expected_verdict"):
+        payload["expected_verdict"] = str(args["expected_verdict"])
+    code, obj, _ = _http_json("POST", "/v1/bucket1/proof/verify", payload, timeout_s=30.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
+def _tool_fusen_bucket1_tkg_query(args: dict[str, Any]) -> dict[str, Any]:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"ok": False, "error": "query is required"}
+    payload = {"query": query, "limit": max(1, min(8, int(args.get("limit") or 3)))}
+    code, obj, _ = _http_json("POST", "/v1/bucket1/tkg/query", payload, timeout_s=15.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
+def _tool_fusen_bucket1_code_check(args: dict[str, Any]) -> dict[str, Any]:
+    code_src = str(args.get("code") or "")
+    if not code_src.strip():
+        return {"ok": False, "error": "code is required"}
+    payload = {"code": code_src, "language": str(args.get("language") or "python")}
+    code, obj, _ = _http_json("POST", "/v1/bucket1/code/check", payload, timeout_s=15.0)
+    if code != 200:
+        return {"ok": False, "http": code, "error": obj}
+    return obj
+
+
 def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "fusen_complete":
         return _tool_fusen_complete(arguments)
@@ -356,6 +442,12 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _tool_fusen_trace_waterfall(arguments)
     if name == "fusen_ask_neon":
         return _tool_fusen_ask_neon(arguments)
+    if name == "fusen_bucket1_proof_verify":
+        return _tool_fusen_bucket1_proof_verify(arguments)
+    if name == "fusen_bucket1_tkg_query":
+        return _tool_fusen_bucket1_tkg_query(arguments)
+    if name == "fusen_bucket1_code_check":
+        return _tool_fusen_bucket1_code_check(arguments)
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 

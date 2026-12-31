@@ -3861,3 +3861,14 @@ changes the language: it is only sound if the parser accepts every operator chai
 [INFERENCE] The remaining cost is the number of live parses at a statement start: the line-context (`ex`/`cx`/`ax`)
 and paren-context (`pe`/`pc`/`pa`) copies of the expression ladder are all live there. Removing it needs a grammar
 redesign that may accept fewer `examples/` (completeness) or more texts (soundness), or a faster xgrammar in CERE.
+
+## Wave 10 / ArchEvolve / Graphics Sprint (2026-12-25)
+
+### O-CW-01 - [high] RESOLVED (2026-12-25): `micode_first_runner.py` invokes embedded `dual_code_reviewer.py` with `cwd=repo`
+Fixed by threading `cwd=repo` through `_run_dual_review(...)` into `subprocess.run(...)` so relative verify commands (`pytest -q tests/...`) execute in the target repository root.
+
+### O-CW-02 - [medium] RESOLVED (2026-12-25): Native `cered` QSA `TOP_K_EXPAND` CUDA kernel shipped; `FWHT` on `E2M1 NVFP4` refuted by Blackwell ktest
+Shipped `cere::k6::qsa_expand_topk_indices` (`TOP_K_EXPAND` bitonic sort + linear interval merge) in `ai-cere` (`e68904df7`, Dual Code Review `APPROVE`, **`2.39 us`** on Blackwell `sm_120a`, `5/5` boundary-needle recovery, `wrong_acc=0`). Hardware differential testing also proved that unlike uniform `INT4`, logarithmic `1x16 E2M1 NVFP4` already outperforms `FWHT-4/16/256` by `+17%` to `+101%` on heavy-tailed spikes — so `FWHT` was intentionally excluded from `NVFP4` KV (see `tasks/lessons.md`).
+
+### O-CW-03 - [medium] RESOLVED (2026-12-25): Deduplicated `StreamRender-H3` NVFP4 CerePack plan (`24.896 GiB`) + live `:18509` `taeh3_official.pth` worker & GPU A/B
+Shipped `tools/omniworld/streamrender_h3_cerepack_worker.py` (`046876c64`, Dual Code Review `APPROVE`, `3/3` tests). Real NAS bundle plan (`STREAMRENDER_H3_CEREPACK_PLAN.json`) verifies `backbone` `61.73 GiB -> 17.36 GiB` NVFP4 + `causal_decoder` `6.03 GiB -> 3.01 GiB` FP8 + `tae` `21.7 MB` + `4.5 GiB` activations = **`24.896 GiB`** (`62.14 GiB` saved skipping `qwen_dcp/`, co-resident with `cereworld-35b` at `63.0 / 96 GiB`). Live Blackwell GPU 3-way A/B (`CEREWORLD_LENS_3WAY_GPU_AB.json`, `wrong_acc=0`) confirmed `streamrender_h3` (`11.07 FPS`, `90.3 ms`, `flicker_excess=0.0204`) is **`4.24x` faster** with **`50.1%` less temporal flicker** than `flux2` (`2.61 FPS`, `382.9 ms`, `flicker_excess=0.0409`) at matched SSIM (`0.902` vs `0.915`). Full 50-layer NVFP4 DiT backbone inference (beyond the live `taeh3_official.pth` codec) remains optional future work if full text-to-video synthesis is needed beyond photorealistic relighting.

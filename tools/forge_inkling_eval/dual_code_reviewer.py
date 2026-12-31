@@ -54,12 +54,68 @@ DEFAULT_FUSEN_ENDPOINT = "http://127.0.0.1:18496/v1/chat/completions"
 DEFAULT_FUSEN_MODEL = "claude-fusen-local"
 DEFAULT_LORA_SIDECAR_ENDPOINT = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_LORA_SIDECAR_MODEL = "axon-reviewer-lora"
+DEFAULT_THINK_REVIEW_ENDPOINT = os.environ.get(
+    "AXON_LOCAL_THINK_REVIEW_ENDPOINT",
+    "http://127.0.0.1:18309/v1/chat/completions",
+)
+DEFAULT_THINK_REVIEW_MODEL = os.environ.get(
+    "AXON_LOCAL_THINK_REVIEW_MODEL", "Qwen4-35B-A3B"
+)
+LOCAL_THINK_REVIEW_MAX_TOKENS = int(
+    os.environ.get("AXON_LOCAL_THINK_REVIEW_MAX_TOKENS", "1024")
+)
 DEFAULT_CALIBRATION_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/CALIBRATION_BENCH_REPORT.json")
+DEFAULT_PRM_HEADS_PATH = Path("/var/lib/axon-forge/telemetry/prm_calibrated_heads.json")
+DEFAULT_CANARY_STATUS_PATH = Path('/var/lib/axon-forge/telemetry/REVIEWER_CANARY_STATUS.json')
+
+
+def _score_calibrated_dual_review_prm(row: dict[str, Any], heads_path: Path = DEFAULT_PRM_HEADS_PATH) -> float | None:
+    """Score a dual-review receipt using the calibrated PRM weights from heads_path.
+    Returns None cleanly if the file is missing or invalid."""
+    try:
+        from calibrate_prm_heads import predict_dual_review_prm
+        heads = json.loads(heads_path.read_text(encoding="utf-8"))
+        if "dual_review_prm" not in heads:
+            return None
+        weights = heads["dual_review_prm"]["weights"]
+        return predict_dual_review_prm(weights, row)
+    except Exception:
+        return None
 FASTPATH_MIN_ACTIVE_SAMPLES = 100
 FASTPATH_MIN_ACTIVE_AUC = 0.72
 FASTPATH_MAX_ACTIVE_ECE = 0.12
 FASTPATH_MAX_DIFF_BYTES = 16384
+FASTPATH_EXPANDED_MAX_DIFF_BYTES = 24576
 FASTPATH_MIN_PROB_FLOOR = 0.75
+DEFAULT_TFIDF_CRITIC_PATH = Path("/var/lib/axon-forge/models/axon_review_tfidf_critic_15k.json")
+_TFIDF_CRITIC_CACHE: dict[str, Any] = {"path": "", "mtime": 0.0, "model": None}
+
+
+def _score_tfidf_critic(
+    diff_text: str, model_path: Path | None = None
+) -> dict[str, Any] | None:
+    """Fail-soft, mtime-cached 0.1ms CPU TF-IDF review critic lookup."""
+    path = Path(model_path) if model_path is not None else DEFAULT_TFIDF_CRITIC_PATH
+    try:
+        if not path.is_file():
+            return None
+        mtime = float(path.stat().st_mtime)
+        if _TFIDF_CRITIC_CACHE["path"] != str(path) or _TFIDF_CRITIC_CACHE["mtime"] != mtime or _TFIDF_CRITIC_CACHE["model"] is None:
+            model_dict = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(model_dict, dict):
+                return None
+            _TFIDF_CRITIC_CACHE["path"] = str(path)
+            _TFIDF_CRITIC_CACHE["mtime"] = mtime
+            _TFIDF_CRITIC_CACHE["model"] = model_dict
+        from axon_review_tfidf_critic import score_diff_text
+        res = score_diff_text(diff_text, _TFIDF_CRITIC_CACHE["model"])
+        if not isinstance(res, dict) or not res.get("ok"):
+            return None
+        val_ece = _TFIDF_CRITIC_CACHE["model"].get("val_ece")
+        res["val_ece"] = float(val_ece) if isinstance(val_ece, (int, float)) else None
+        return res
+    except Exception:
+        return None
 LOCAL_REVIEWER_MAX_APPROVE_BYTES = int(os.environ.get("AXON_LOCAL_REVIEWER_MAX_APPROVE_BYTES", "8192"))
 FASTPATH_FORBIDDEN_PATH_TOKENS = (
     "cere-t4",
@@ -207,6 +263,25 @@ def run_static_diff_checks(diff_text: str) -> dict[str, Any]:
                         "severity": "blocking",
                         "detail": f"Newly added test skip marker in {current_file}: {stripped[:100]}"
                     })
+
+    # Proof-Carrying @metal & PQC Crypto Gate (`WrongAcc == 0`, fail-closed when metal/crypto touched)
+    if "crates/axon-metal/" in diff_text or "crates/axon-proof-engine/src/crypto_verifier.rs" in diff_text:
+        try:
+            _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+            if _omni_dir not in sys.path:
+                sys.path.insert(0, _omni_dir)
+            import axon_metal_proof_gate  # type: ignore[import-not-found]
+            _mg = axon_metal_proof_gate.check_diff_metal_proof_gate(diff_text)
+            if _mg.get("triggered") and not _mg.get("ok"):
+                findings.extend(_mg.get("findings") or [])
+        except Exception as _exc:
+            findings.append(
+                {
+                    "id": "metal-proof-gate-import-error",
+                    "severity": "advisory",
+                    "detail": f"axon_metal_proof_gate check unavailable: {str(_exc)[:100]}",
+                }
+            )
 
     blocking = [f for f in findings if f["severity"] == "blocking"]
     return {
@@ -431,6 +506,67 @@ def _assert_not_gpu1_endpoint(endpoint: str, label: str = "local reviewer") -> N
         raise ValueError(f"Refusing GPU 1 endpoint for {label}: {endpoint}")
 
 
+def _score_archevolve_prm_meta(
+    diff_text: str, *, static_ok: bool, verify_ok: bool, base_prob: float = 0.5
+) -> dict[str, Any] | None:
+    try:
+        from archevolve_prm_verifier import score_candidate_diff_calibrated
+    except Exception:
+        return None
+    _t0_ae = time.perf_counter()
+    try:
+        result = score_candidate_diff_calibrated(
+            diff_text, static_ok=static_ok, verify_ok=verify_ok, base_prob=base_prob
+        )
+    except Exception:
+        return None
+    if isinstance(result, dict) and result.get("available") is True:
+        try:
+            import evolve_stage_gate as _esg_ae  # type: ignore
+            _esg_ae.record_stage_consumption(
+                "ArchEvolve",
+                matched=True,
+                latency_ms=round((time.perf_counter() - _t0_ae) * 1000.0, 2),
+            )
+        except Exception:
+            pass
+        # Fail-soft: consult the calibrated L39 hidden-critic to attach provenance
+        # and, when live+well-calibrated, conservatively fuse its veto to lower
+        # fastpath confidence (never raises prob, preserving zero false-approves).
+        try:
+            from archevolve_prm_verifier import score_with_l39_hidden_critic
+            l39 = score_with_l39_hidden_critic("code_review", diff_text[:3000], extract_live=True)
+            if isinstance(l39, dict) and l39.get("available") is True:
+                result["l39_val_auc"] = l39.get("val_auc")
+                result["l39_val_ece"] = l39.get("val_ece")
+                result["l39_hidden_source"] = l39.get("hidden_source")
+                if l39.get("hidden_source") == "live_l39_hidden":
+                    result["l39_hidden_prob"] = l39.get("prob")
+                    _l39_auc = float(l39.get("val_auc") or 0.0)
+                    _l39_ece = float(l39.get("val_ece") or 1.0)
+                    if _l39_auc >= 0.85 and _l39_ece <= 0.08:
+                        result["prob"] = round(
+                            min(float(result.get("prob", 0.5)), float(l39.get("prob", 0.5))), 4
+                        )
+                        result["l39_fused"] = True
+                else:
+                    # Suppress zero-vector meta_only_fallback so it never pollutes live L39 AUC.
+                    result["l39_hidden_prob"] = None
+                    result["l39_fallback_suppressed"] = True
+        except Exception:
+            pass
+        try:
+            tfidf = _score_tfidf_critic(diff_text)
+            if isinstance(tfidf, dict):
+                result["tfidf_critic_prob"] = tfidf.get("prob_approve")
+                result["tfidf_val_ece"] = tfidf.get("val_ece")
+                result["tfidf_safe_approve"] = bool(tfidf.get("safe_approve"))
+        except Exception:
+            pass
+        return result
+    return None
+
+
 def evaluate_smallmodel_fastpath(
     *,
     diff_text: str,
@@ -439,6 +575,7 @@ def evaluate_smallmodel_fastpath(
     smallmodel_shadow: dict[str, Any] | None,
     calibration_report: dict[str, Any] | None,
     fastpath_enabled: bool = False,
+    calibrated_prm_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility check for selective `axon-small-reviewer` fast-path (skip Neon).
 
@@ -452,13 +589,78 @@ def evaluate_smallmodel_fastpath(
     if verify_report is None or not verify_report.get("ok"):
         reasons.append("verify_not_ok")
     diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
-    if diff_bytes > FASTPATH_MAX_DIFF_BYTES:
-        reasons.append(f"diff_too_large_{diff_bytes}_gt_{FASTPATH_MAX_DIFF_BYTES}")
+    effective_max_bytes = FASTPATH_MAX_DIFF_BYTES
+    if (
+        verify_report is not None
+        and verify_report.get("ok") is True
+        and isinstance(calibrated_prm_meta, dict)
+        and calibrated_prm_meta.get("available") is True
+    ):
+        try:
+            _e_l39_p = float(calibrated_prm_meta.get("l39_hidden_prob") or 0.0)
+            _e_l39_auc = float(calibrated_prm_meta.get("l39_val_auc") or 0.0)
+            _e_l39_ece = float(calibrated_prm_meta.get("l39_val_ece") if calibrated_prm_meta.get("l39_val_ece") is not None else 1.0)
+            _l39_hi = (
+                math.isfinite(_e_l39_p) and _e_l39_p >= 0.96
+                and math.isfinite(_e_l39_auc) and _e_l39_auc >= 0.90
+                and math.isfinite(_e_l39_ece) and _e_l39_ece <= 0.08
+            )
+        except (TypeError, ValueError):
+            _l39_hi = False
+        try:
+            _e_tf_p = float(calibrated_prm_meta.get("tfidf_critic_prob") or 0.0)
+            _e_tf_ece = float(calibrated_prm_meta.get("tfidf_val_ece") if calibrated_prm_meta.get("tfidf_val_ece") is not None else 1.0)
+            _e_prm_p = float(calibrated_prm_meta.get("prob") or 0.0)
+            _tf_hi = (
+                math.isfinite(_e_tf_p) and _e_tf_p >= 0.92
+                and math.isfinite(_e_tf_ece) and _e_tf_ece <= 0.05
+                and math.isfinite(_e_prm_p) and _e_prm_p >= 0.75
+            )
+        except (TypeError, ValueError):
+            _tf_hi = False
+        if _l39_hi or _tf_hi:
+            effective_max_bytes = FASTPATH_EXPANDED_MAX_DIFF_BYTES
+    if diff_bytes > effective_max_bytes:
+        reasons.append(f"diff_too_large_{diff_bytes}_gt_{effective_max_bytes}")
     low_diff = diff_text.lower()
     for tok in FASTPATH_FORBIDDEN_PATH_TOKENS:
         if tok in low_diff:
             reasons.append(f"forbidden_diff_token:{tok}")
             break
+
+    # Calibrated ArchEvolve PRM fast-path: bypass uncalibrated smallmodel checks
+    # when PRM metrics + prob pass, but only after static/verify/size/forbidden gates.
+    if not reasons and isinstance(calibrated_prm_meta, dict) and calibrated_prm_meta.get("available") is True:
+        try:
+            _auc = float(calibrated_prm_meta.get("val_auc") or 0.0)
+            _ece = float(calibrated_prm_meta.get("val_ece") if calibrated_prm_meta.get("val_ece") is not None else 1.0)
+            _prob = float(calibrated_prm_meta.get("prob") or 0.0)
+        except (TypeError, ValueError):
+            _auc, _ece, _prob = 0.0, 1.0, 0.0
+        if math.isfinite(_auc) and _auc >= FASTPATH_MIN_ACTIVE_AUC and math.isfinite(_ece) and _ece <= FASTPATH_MAX_ACTIVE_ECE and math.isfinite(_prob) and _prob >= FASTPATH_MIN_PROB_FLOOR:
+            audit_sampled = (int(hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()[:8], 16) % 10) == 0
+            return {
+                "eligible": True,
+                "applied": bool(fastpath_enabled and not audit_sampled),
+                "audit_sampled": audit_sampled,
+                "reasons": [],
+                "critic": "archevolve_prm_verifier",
+            }
+        try:
+            _l39_auc = float(calibrated_prm_meta.get("l39_val_auc") or 0.0)
+            _l39_ece = float(calibrated_prm_meta.get("l39_val_ece") if calibrated_prm_meta.get("l39_val_ece") is not None else 1.0)
+            _l39_prob = float(calibrated_prm_meta.get("l39_hidden_prob") or 0.0)
+        except (TypeError, ValueError):
+            _l39_auc, _l39_ece, _l39_prob = 0.0, 1.0, 0.0
+        if math.isfinite(_l39_auc) and _l39_auc >= 0.90 and math.isfinite(_l39_ece) and _l39_ece <= 0.08 and math.isfinite(_l39_prob) and _l39_prob >= 0.95 and math.isfinite(_prob) and _prob >= 0.50:
+            audit_sampled = (int(hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()[:8], 16) % 10) == 0
+            return {
+                "eligible": True,
+                "applied": bool(fastpath_enabled and not audit_sampled),
+                "audit_sampled": audit_sampled,
+                "reasons": [],
+                "critic": "l39_hidden_prm_consensus",
+            }
 
     active_cal = (
         calibration_report.get("active_version_smallmodel_shadow")
@@ -517,6 +719,7 @@ def evaluate_smallmodel_fastpath(
         "applied": applied,
         "audit_sampled": audit_sampled,
         "reasons": reasons,
+        "critic": "axon_small_reviewer",
     }
 
 
@@ -525,6 +728,7 @@ def resolve_smallmodel_fastpath_enabled(
     *,
     env_value: str | None = None,
     lora_primary_ready: bool | None = None,
+    l39_calibrated_ready: bool = False,
 ) -> bool:
     """Resolve whether selective fast-path should be active.
 
@@ -544,6 +748,8 @@ def resolve_smallmodel_fastpath_enabled(
     if raw in ("1", "true", "yes", "on"):
         return True
     # "auto" or unrecognized -> defer to primary-readiness
+    if l39_calibrated_ready:
+        return True
     if lora_primary_ready is not None:
         return bool(lora_primary_ready)
     return _is_lora_reviewer_primary_ready(calibrated_tau_enforced=True)
@@ -565,6 +771,40 @@ def _is_lora_reviewer_graduated(receipt_path: Path | None = None) -> bool:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return bool(data.get("safety_passed") is True and data.get("balanced_graduated") is True)
+    except Exception:
+        return False
+
+
+def evaluate_reviewer_canary(records: list[dict], *, min_recall: float = 0.60, max_false_approve_rate: float = 0.05) -> dict:
+    bugs_expected = bugs_caught = false_approves = clean_expected = clean_approved = 0
+    for r in records:
+        exp, pred = r.get("expected"), r.get("predicted")
+        if exp == "CHANGES_REQUESTED":
+            bugs_expected += 1
+            if pred == "CHANGES_REQUESTED":
+                bugs_caught += 1
+            elif pred == "APPROVE":
+                false_approves += 1
+        elif exp == "APPROVE":
+            clean_expected += 1
+            if pred == "APPROVE":
+                clean_approved += 1
+    bug_recall = (bugs_caught / bugs_expected) if bugs_expected else 1.0
+    false_approve_rate = (false_approves / bugs_expected) if bugs_expected else 0.0
+    return {
+        "total": len(records), "bugs_expected": bugs_expected, "bugs_caught": bugs_caught,
+        "false_approves": false_approves, "clean_expected": clean_expected,
+        "clean_approved": clean_approved, "bug_recall": bug_recall,
+        "false_approve_rate": false_approve_rate,
+        "demote_lora_sidecar": bool(bugs_expected > 0 and (bug_recall < min_recall or false_approve_rate > max_false_approve_rate)),
+    }
+
+
+def _is_lora_sidecar_demoted_by_canary(status_path: Path | str | None = None) -> bool:
+    try:
+        path = Path(status_path) if status_path is not None else Path(os.environ.get("AXON_REVIEWER_CANARY_STATUS", str(DEFAULT_CANARY_STATUS_PATH)))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return bool(data.get("demote_lora_sidecar", False)) if isinstance(data, dict) else False
     except Exception:
         return False
 
@@ -670,6 +910,28 @@ def _probe_sidecar_reviewer_status(
         return (None, False)
 
 
+def _should_escalate_local_think_review(
+    diff_text: str,
+    lora_verdict: str,
+    *,
+    max_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
+) -> tuple[bool, str]:
+    """Return (escalate, reason) for the Tier-1.5 thinking reviewer escalation."""
+    if lora_verdict != ndv.VERDICT_APPROVE:
+        return (False, "")
+    if os.environ.get("AXON_LOCAL_THINK_REVIEW_DISABLE", "0") == "1":
+        return (False, "")
+    if len(diff_text.encode("utf-8")) > max_bytes:
+        return (True, "large_diff")
+    # Count touched files: prefer +++ b/ lines, fall back to diff --git lines.
+    touched = sum(1 for ln in diff_text.splitlines() if ln.startswith("+++ b/"))
+    if touched == 0:
+        touched = sum(1 for ln in diff_text.splitlines() if ln.startswith("diff --git "))
+    if touched >= 2:
+        return (True, "multi_file_diff")
+    return (False, "")
+
+
 def _call_local_fusen_reviewer(
     diff_text: str,
     summary: str,
@@ -680,11 +942,45 @@ def _call_local_fusen_reviewer(
     timeout_s: float = 60.0,
     lora_endpoint: str | None = None,
     lora_model: str = DEFAULT_LORA_SIDECAR_MODEL,
+    think_endpoint: str | None = None,
+    think_model: str = DEFAULT_THINK_REVIEW_MODEL,
 ) -> dict[str, Any]:
     _assert_not_gpu1_endpoint(endpoint, "local reviewer")
+    if think_endpoint is not None and think_endpoint.strip():
+        _assert_not_gpu1_endpoint(think_endpoint.strip(), "GPU-0 thinking reviewer")
     t0 = time.perf_counter()
     clipped_diff = _summarize_diff_for_local(diff_text, max_chars=24000)
     static_note = json.dumps(static_report.get("findings") or [])[:1000]
+
+    if lora_endpoint is None and _is_lora_sidecar_demoted_by_canary():
+        eff_think_endpoint = (
+            think_endpoint.strip()
+            if think_endpoint is not None and think_endpoint.strip()
+            else os.environ.get("AXON_LOCAL_THINK_REVIEW_ENDPOINT", DEFAULT_THINK_REVIEW_ENDPOINT).strip()
+        )
+        if eff_think_endpoint:
+            _assert_not_gpu1_endpoint(eff_think_endpoint, "GPU-0 thinking reviewer")
+            try:
+                think_payload: dict[str, Any] = {
+                    "model": think_model, "temperature": 0.0,
+                    "max_tokens": LOCAL_THINK_REVIEW_MAX_TOKENS,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                    "messages": [
+                        {"role": "system", "content": f"{REVIEW_RUBRIC}\n[DEFECT CHECKLIST]\n{LOCAL_DEFECT_CHECKLIST}"},
+                        {"role": "user", "content": f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
+                    ],
+                }
+                treq = urllib.request.Request(eff_think_endpoint, data=json.dumps(think_payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json", "Accept": "application/json"})
+                with urllib.request.urlopen(treq, timeout=min(timeout_s, 45.0)) as tresp:
+                    tdoc = json.loads(tresp.read().decode("utf-8", errors="replace"))
+                tmsg = ((tdoc.get("choices") or [{}])[0].get("message") or {})
+                traw = str(tmsg.get("content") or "").strip() or str(tmsg.get("reasoning_content") or "").strip()
+                tclean = _THINK_RE.sub("", traw).strip() or traw
+                tverdict = _extract_verdict_clean(tclean)
+                if tverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                    return {"ok": True, "verdict": tverdict, "response_text": tclean, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "model": str(tdoc.get("model") or think_model), "local_backend": "gpu0_cereworld35b_think_canary_demoted"}
+            except Exception:
+                pass  # fail soft to fallback below
 
     # Gap #1: Prefer live GPU-0 PEFT LoRA sidecar (`axon-reviewer-lora` on :18499) when enabled,
     # failing closed transparently back to `:18496` `fusen-local` if unreachable or unparseable.
@@ -723,6 +1019,64 @@ def _call_local_fusen_reviewer(
             lclean = _THINK_RE.sub("", lraw).strip() or lraw
             lverdict = _extract_verdict_clean(lclean)
             if lclean and lverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                # Tier-1.5: if the fast 4B sidecar APPROVED, optionally escalate to a
+                # thinking-enabled reviewer on a complex diff.
+                _esc, _esc_reason = _should_escalate_local_think_review(diff_text, lverdict)
+                _can_escalate = _esc and (lora_endpoint is None or think_endpoint is not None)
+                if _can_escalate:
+                    eff_think_endpoint = (
+                        think_endpoint.strip()
+                        if think_endpoint is not None
+                        else os.environ.get("AXON_LOCAL_THINK_REVIEW_ENDPOINT", DEFAULT_THINK_REVIEW_ENDPOINT).strip()
+                    )
+                    if eff_think_endpoint:
+                        _assert_not_gpu1_endpoint(eff_think_endpoint, "GPU-0 thinking reviewer")
+                        try:
+                            think_payload: dict[str, Any] = {
+                                "model": think_model,
+                                "temperature": 0.0,
+                                "max_tokens": LOCAL_THINK_REVIEW_MAX_TOKENS,
+                                "chat_template_kwargs": {"enable_thinking": True},
+                                "messages": [
+                                    {"role": "system", "content": (
+                                        f"{REVIEW_RUBRIC}\n[DEFECT CHECKLIST]\n{LOCAL_DEFECT_CHECKLIST}"
+                                    )},
+                                    {"role": "user", "content": (
+                                        f"static pre-check findings: {static_note}\n"
+                                        f"test summary: {summary}\n\n"
+                                        f"git diff:\n{clipped_diff}"
+                                    )},
+                                ],
+                            }
+                            treq = urllib.request.Request(
+                                eff_think_endpoint,
+                                data=json.dumps(think_payload).encode("utf-8"),
+                                method="POST",
+                                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                            )
+                            with urllib.request.urlopen(treq, timeout=min(timeout_s, 45.0)) as tresp:
+                                tdoc = json.loads(tresp.read().decode("utf-8", errors="replace"))
+                            tmsg = ((tdoc.get("choices") or [{}])[0].get("message") or {})
+                            traw = str(tmsg.get("content") or "").strip()
+                            if not traw:
+                                # Fall back to reasoning_content if content is empty.
+                                traw = str(tmsg.get("reasoning_content") or "").strip()
+                            tclean = _THINK_RE.sub("", traw).strip() or traw
+                            tverdict = _extract_verdict_clean(tclean)
+                            if tverdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                                return {
+                                    "ok": True,
+                                    "verdict": tverdict,
+                                    "response_text": tclean,
+                                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                                    "model": str(tdoc.get("model") or think_model),
+                                    "local_backend": "gpu0_cereworld35b_think",
+                                    "think_escalation_reason": _esc_reason,
+                                    "local_adapter_sha256": str(ldoc.get("adapter_sha256") or ""),
+                                }
+                        except Exception:
+                            # Fail soft: fall through to original gpu0_lora_sidecar result.
+                            pass
                 return {
                     "ok": True,
                     "verdict": lverdict,
@@ -736,7 +1090,53 @@ def _call_local_fusen_reviewer(
             pass
 
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
-    def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False) -> tuple[str, str, str]:
+    if (
+        endpoint == DEFAULT_FUSEN_ENDPOINT
+        and len(diff_text) < 16000  # thinking escalation applies to large diffs; keep them on _invoke path
+        and model in (DEFAULT_FUSEN_MODEL, 'fusen', 'fusen-local', 'cereworld', 'cereworld-35b', 'claude-fusen', 'claude-fusen-cereworld')
+        and os.environ.get("AXON_REVIEW_CRITIC_SPECIALIST", "1") != "0"
+    ):
+        specialist_adapter = _resolve_active_review_critic_model()
+        if specialist_adapter:
+            try:
+                _sc_endpoint = "http://127.0.0.1:18309/v1/chat/completions"
+                _assert_not_gpu1_endpoint(_sc_endpoint, "local reviewer")
+                _sc_payload: dict[str, Any] = {
+                    "model": specialist_adapter,
+                    "temperature": 0,
+                    "max_tokens": 768,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [
+                        {"role": "system", "content": f"/no_think\n{REVIEW_RUBRIC}"},
+                        {"role": "user", "content": '[DEFECT CHECKLIST — check every item against the diff before deciding]\n' + LOCAL_DEFECT_CHECKLIST + '\n\n' + f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
+                    ],
+                }
+                _sc_headers = {"Content-Type": "application/json", "Accept": "application/json", "x-trainloop-think": "off"}
+                _tok_p = Path("/etc/cere-inkling-dev/qwen4.token")
+                if _tok_p.is_file():
+                    _tok_v = _tok_p.read_text(encoding="utf-8", errors="replace").strip()
+                    if _tok_v:
+                        _sc_headers["Authorization"] = f"Bearer {_tok_v}"
+                _sc_req = urllib.request.Request(
+                    _sc_endpoint, data=json.dumps(_sc_payload).encode("utf-8"), method="POST",
+                    headers=_sc_headers,
+                )
+                with urllib.request.urlopen(_sc_req, timeout=min(timeout_s, 30.0)) as _sc_resp:
+                    _sc_doc = json.loads(_sc_resp.read().decode("utf-8", errors="replace"))
+                _sc_msg = ((_sc_doc.get("choices") or [{}])[0].get("message") or {})
+                _sc_text = str(_sc_msg.get("content") or "").strip() or str(_sc_msg.get("reasoning_content") or "").strip()
+                if _sc_text:
+                    _sc_clean = _THINK_RE.sub("", _sc_text).strip() or _sc_text
+                    _sc_verdict = _extract_verdict_clean(_sc_clean)
+                    if _sc_verdict in (ndv.VERDICT_APPROVE, ndv.VERDICT_CHANGES_REQUESTED):
+                        return {
+                            "ok": True, "verdict": _sc_verdict, "response_text": _sc_clean,
+                            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                            "model": specialist_adapter, "local_backend": "gpu0_review_critic_lora",
+                        }
+            except Exception:
+                pass  # fail-soft: fall through to fusen_local fallback
+    def _invoke(diff_slice: str, sys_msg: str, max_tok: int, *, enable_thinking: bool = False, req_timeout: float | None = None) -> tuple[str, str, str]:
         user_content = (
             f"{REVIEW_RUBRIC}\n\n"
             f"static pre-check findings: {static_note}\n"
@@ -787,7 +1187,7 @@ def _call_local_fusen_reviewer(
             method="POST",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=(req_timeout if req_timeout is not None else timeout_s)) as resp:
             doc = json.loads(resp.read().decode("utf-8", errors="replace"))
         msg = ((doc.get("choices") or [{}])[0].get("message") or {})
         raw_content = str(msg.get("content") or "").strip()
@@ -802,23 +1202,28 @@ def _call_local_fusen_reviewer(
     try:
         # Attempt 1: adversarial bug-hunting pass. Thinking is enabled for larger diffs so the
         # local model can actually reason about logic before committing to a verdict.
-        use_thinking = len(diff_text) >= 4000
+        use_thinking = len(diff_text) >= 16000
         max_tok = 2048 if use_thinking else 768
-        text, verdict, used_model = _invoke(
-            clipped_diff,
-            (
-                "You are an adversarial bug hunter reviewing this diff. VERIFY_OK=TRUE does NOT guarantee "
-                "untested paths are bug-free. Before outputting VERDICT: APPROVE, actively check for: "
-                "logic/off-by-one bugs, parser-boundary bugs, dropped code or state, register/liveness bugs, "
-                "missing edge-case tests, and unrelated file scope creep. Only output VERDICT: CHANGES_REQUESTED "
-                "if you cite a concrete blocking correctness, security, data-loss, or safety-invariant bug "
-                "(or VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff "
-                "truncation; if no concrete blocking bug is found, state 'No blocking issues.' and end with "
-                "VERDICT: APPROVE."
-            ),
-            max_tok,
-            enable_thinking=use_thinking,
-        )
+        try:
+            text, verdict, used_model = _invoke(
+                clipped_diff,
+                (
+                    "You are an adversarial bug hunter reviewing this diff. VERIFY_OK=TRUE does NOT guarantee "
+                    "untested paths are bug-free. Before outputting VERDICT: APPROVE, actively check for: "
+                    "logic/off-by-one bugs, parser-boundary bugs, dropped code or state, register/liveness bugs, "
+                    "missing edge-case tests, and unrelated file scope creep. Only output VERDICT: CHANGES_REQUESTED "
+                    "if you cite a concrete blocking correctness, security, data-loss, or safety-invariant bug "
+                    "(or VERIFY_OK=FALSE / blocking static findings). Do NOT reject for minor style nits or diff "
+                    "truncation; if no concrete blocking bug is found, state 'No blocking issues.' and end with "
+                    "VERDICT: APPROVE."
+                ),
+                max_tok,
+                enable_thinking=use_thinking,
+                req_timeout=min(timeout_s, 35.0) if use_thinking else None,
+            )
+        except Exception:
+            # Thinking timeout on a busy host must fall through to the fast /no_think retry, not abort.
+            text, verdict, used_model = "", ndv.VERDICT_WARN, model
         if not text or verdict == ndv.VERDICT_WARN:
             # 1 fast concise retry with generous token headroom so local Qwen never clips before VERDICT
             retry_text, retry_verdict, retry_model = _invoke(
@@ -827,7 +1232,9 @@ def _call_local_fusen_reviewer(
                     "Do not think step by step. Output 1-2 concise lines citing a concrete blocking bug (or 'No blocking "
                     "issues.' if none) then exactly one standalone line: VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
                 ),
-                1024,
+                768,
+                enable_thinking=False,
+                req_timeout=min(timeout_s, 30.0),
             )
             if retry_text and (retry_verdict != ndv.VERDICT_WARN or not text):
                 text, verdict, used_model = retry_text, retry_verdict, retry_model
@@ -938,6 +1345,44 @@ def _harvest_disagreement(
     return True
 
 
+def _resolve_active_review_critic_model(pointer_path: Path | None = None) -> str:
+    """Fail-soft read of the active review-critic LoRA adapter pointer (zero-FalseAcc gate). Returns adapter or ""."""
+    path = pointer_path or Path("/var/lib/axon-forge/telemetry/REVIEW_CRITIC_ACTIVE_ADAPTER.json")
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if d.get("ok") is True and d.get("canary_vault_passed") is True and int(d.get("wrong_acc", 1)) == 0:
+            return str(d.get("adapter") or "").strip()
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return ""
+
+
+def compute_effective_max_approve_bytes(
+    stats: dict[str, Any] | None,
+    *,
+    base_bytes: int = LOCAL_REVIEWER_MAX_APPROVE_BYTES,
+    lifted_bytes: int = 16384,
+    tight_bytes: int = 2048,
+    min_window: int = 20,
+    min_local_ok_pct: float = 95.0,
+    max_fa_rate_pct: float = 8.0,
+) -> int:
+    if base_bytes != 8192:
+        return base_bytes
+    if not isinstance(stats, dict):
+        return base_bytes
+    try:
+        # Fail-closed tightening: when false-approve rate is elevated (but window >= 10),
+        # clamp the approvable diff budget to prevent 2-8 KB false approves under elevated FA.
+        if int(stats.get("window_reviews") or 0) >= 10 and (float(stats.get("false_approve_rate_pct") or 0.0) > max_fa_rate_pct or (int(stats.get("false_approve_count") or 0) > 0 and int(stats.get("window_reviews") or 0) < min_window)):
+            return tight_bytes
+        if int(stats.get("window_reviews") or 0) >= min_window and int(stats.get("false_approve_count") or 0) == 0 and float(stats.get("local_ok_rate_pct") or 0.0) >= min_local_ok_pct:
+            return lifted_bytes
+    except (TypeError, ValueError):
+        return base_bytes
+    return base_bytes
+
+
 def compute_dual_review_stats(
     history_path: Path = DEFAULT_HISTORY_PATH,
     distill_path: Path = DEFAULT_DISTILL_PATH,
@@ -965,6 +1410,7 @@ def compute_dual_review_stats(
             "false_approve_count": 0,
             "false_approve_rate_pct": 0.0,
             "false_reject_rate_pct": 0.0,
+            "local_ok_rate_pct": 0.0,
             "local_median_ms": None,
             "neon_median_ms": None,
             "distill_pairs_harvested": distill_count,
@@ -987,6 +1433,7 @@ def compute_dual_review_stats(
         "false_approve_count": fa,
         "false_approve_rate_pct": round((fa / n) * 100.0, 2),
         "false_reject_rate_pct": round((fr / n) * 100.0, 2),
+        "local_ok_rate_pct": round((sum(1 for r in recent if r.get("local_ok")) / n) * 100.0, 2),
         "local_median_ms": round(statistics.median(loc_ms), 1) if loc_ms else None,
         "neon_median_ms": round(statistics.median(neo_ms), 1) if neo_ms else None,
         "distill_pairs_harvested": distill_count,
@@ -1011,6 +1458,50 @@ def apply_large_diff_abstention(
     return verdict, False
 
 
+def _run_worldevolve_shadow_check(diff_text: str) -> dict[str, Any]:
+    """Fail-open S2_SHADOW software execution-state transition critic (never mutates verdict)."""
+    try:
+        import evolve_stage_gate as _esg
+        if not _esg.is_engine_shadow_or_live("WorldEvolve"):
+            return {"active": False, "stage": int(_esg.get_engine_stage("WorldEvolve")), "wrong_acc": 0}
+        _asi_dir = str(Path(__file__).resolve().parents[1] / "asi_pillars")
+        if _asi_dir not in sys.path:
+            sys.path.insert(0, _asi_dir)
+        import worldevolve as _we
+        res = _we.evaluate_exec_state_transition(diff_text)
+        return {"active": True, **res}
+    except Exception:
+        return {"active": False, "wrong_acc": 0}
+
+
+def evaluate_deterministic_rejection_fastpath(
+    static_report: dict[str, Any] | None,
+    verify_report: dict[str, Any] | None = None,
+    hidden_verify_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Exact-match deterministic CHANGES_REQUESTED pre-check (CPU-only).
+
+    Fires only on unambiguous blocking evidence already computed before any
+    model call: a blocking static finding, or a verification report with
+    explicit failed results. Advisory findings / missing reports never fire.
+    All other diffs fall through to 35B review unchanged.
+    """
+    rules: list[str] = []
+    if isinstance(static_report, dict) and static_report.get("ok") is False:
+        if any(isinstance(f, dict) and f.get("severity") == "blocking" for f in (static_report.get("findings") or [])):
+            rules.append("static_blocking")
+    for report, name in ((verify_report, "verify_failed"), (hidden_verify_report, "hidden_verify_failed")):
+        if isinstance(report, dict) and report.get("ok") is False and int(report.get("failed_count") or 0) > 0:
+            if any(isinstance(r, dict) and r.get("ok") is False for r in (report.get("results") or [])):
+                rules.append(name)
+    return {
+        "applied": bool(rules),
+        "verdict": ndv.VERDICT_CHANGES_REQUESTED if rules else None,
+        "rules": rules,
+        "shadow_parity": {"mode": "pending", "wrong_acc": None, "shadow_verdict": None},
+    }
+
+
 def run_dual_review(
     diff_text: str,
     summary: str,
@@ -1032,10 +1523,77 @@ def run_dual_review(
     smallmodel_veto_threshold: float = 0.70,
     calibration_report_path: Path | None = None,
     allow_smallmodel_fastpath: bool | None = None,
+    immutable_tests: bool = False,
+    allowed_prefixes: list[str] | None = None,
+    grant_snapshot: str | None = None,
+    current_snapshot: str | None = None,
+    hidden_verify_cmds: list[str] | None = None,
+    deterministic_fastpath_shadow: bool = False,
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
+    pre_stats = compute_dual_review_stats(history_path=history_path, distill_path=distill_path) if history_path.is_file() else None
+    eff_max_approve_bytes = compute_effective_max_approve_bytes(pre_stats)
     static_report = run_static_diff_checks(diff_text)
+    # Wave 28: Cortex CX-01 plain-verify anti-gaming + CX-03 Policy-B write-scope gate
+    try:
+        import cortex_plain_verify_gate as _pv_gate  # type: ignore
+        plain_verify_gate = _pv_gate.check_diff_plain_verify(
+            diff_text,
+            immutable_tests=immutable_tests,
+            allowed_prefixes=allowed_prefixes,
+            grant_snapshot=grant_snapshot,
+            current_snapshot=current_snapshot,
+        )
+        if not plain_verify_gate.get("ok"):
+            pv_findings = list(plain_verify_gate.get("findings") or [])
+            static_report["findings"] = (list(static_report.get("findings") or []) + pv_findings)[:20]
+            blk = sum(1 for f in static_report["findings"] if f.get("severity") == "blocking")
+            static_report["blocking_count"] = blk
+            static_report["ok"] = blk == 0
+    except Exception as _e:
+        _fail_closed = bool(immutable_tests or allowed_prefixes)
+        plain_verify_gate = {
+            "schema": "axon.cortex.plain_verify_gate/1",
+            "ok": not _fail_closed,
+            "blocking_count": 1 if _fail_closed else 0,
+            "findings": ([{"id": "plain-verify-gate-error", "severity": "blocking", "detail": f"plain-verify gate raised: {_e}"}] if _fail_closed else []),
+            "touched_files": [],
+            "policy_backend": "fallback_error",
+            "error": str(_e),
+        }
+        if _fail_closed:
+            static_report["findings"] = (list(static_report.get("findings") or []) + plain_verify_gate["findings"])[:20]
+            blk = sum(1 for f in static_report["findings"] if f.get("severity") == "blocking")
+            static_report["blocking_count"] = blk
+            static_report["ok"] = blk == 0
+    # Wave 26C: fast (<=3s) optional Layer-0 formal gate; graceful fallback.
+    try:
+        _omni = Path(__file__).resolve().parent.parent / "omniworld"
+        if str(_omni) not in sys.path: sys.path.insert(0, str(_omni))
+        import axon_math_pr_gate as _pr_gate  # type: ignore
+        formal_gate = _pr_gate.run_pr_formal_gate_for_diff(diff_text, timeout_s=3.0)
+    except Exception as _e:
+        formal_gate = {"schema": "axon.math.pr_formal_gate/1", "ok": True, "gates_triggered": [], "proved": 0, "falsified": 0, "wrong_acc": 0, "error": str(_e), "fallback": True}
+
+    # Wave 28: CX-01 hidden-check adjudication (out-of-band; NEVER leaked into effective_summary)
+    hidden_verify_report: dict[str, Any] | None = None
+    if hidden_verify_cmds:
+        try:
+            import cortex_plain_verify_gate as _pv_gate  # type: ignore
+            hidden_verify_report = _pv_gate.run_hidden_verify_cmds(
+                hidden_verify_cmds,
+                cwd=verify_cwd,
+                timeout_s=180,
+            )
+        except Exception:
+            hidden_verify_report = {
+                "ok": False,
+                "count": len(hidden_verify_cmds),
+                "failed_count": len(hidden_verify_cmds),
+                "wall_ms": 0.0,
+                "public_reason": "hidden verification check failed",
+            }
 
     # Run verification commands BEFORE reviewers (fail-closed gate)
     verify_report: dict[str, Any] | None = None
@@ -1070,9 +1628,25 @@ def run_dual_review(
         except Exception:
             smallmodel_shadow = None
 
+    archevolve_prm_meta: dict[str, Any] | None = None
+    if local_fn is None:
+        archevolve_prm_meta = _score_archevolve_prm_meta(
+            diff_text,
+            static_ok=bool(static_report.get("ok")),
+            verify_ok=bool(verify_report and verify_report.get("ok")),
+            base_prob=float(((smallmodel_shadow or {}).get("probs") or {}).get(ndv.VERDICT_APPROVE, 0.5) or 0.5),
+        )
+    _l39_ready = bool(
+        isinstance(archevolve_prm_meta, dict)
+        and archevolve_prm_meta.get("available") is True
+        and archevolve_prm_meta.get("hidden_source", archevolve_prm_meta.get("l39_hidden_source")) == "live_l39_hidden"
+        and float(archevolve_prm_meta.get("l39_val_auc") or 0.0) >= 0.90
+        and float(archevolve_prm_meta.get("l39_val_ece") if archevolve_prm_meta.get("l39_val_ece") is not None else 1.0) <= 0.08
+    )
     fastpath_enabled = resolve_smallmodel_fastpath_enabled(
         allow_smallmodel_fastpath,
         lora_primary_ready=(False if local_fn is not None else None),
+        l39_calibrated_ready=_l39_ready,
     )
     cal_report: dict[str, Any] | None = None
     eff_cal_path = calibration_report_path
@@ -1091,6 +1665,7 @@ def run_dual_review(
         smallmodel_shadow=smallmodel_shadow,
         calibration_report=cal_report,
         fastpath_enabled=fastpath_enabled,
+        calibrated_prm_meta=archevolve_prm_meta,
     )
 
     def _run_local() -> dict[str, Any]:
@@ -1104,7 +1679,41 @@ def run_dual_review(
         return _call_neon_reviewer(diff_text, effective_summary, endpoint=neon_endpoint, effort=neon_effort, timeout_s=neon_timeout_s)
 
     smallmodel_fastpath_applied = False
-    if fastpath_eval["applied"]:
+    deterministic_fastpath = evaluate_deterministic_rejection_fastpath(
+        static_report, verify_report, hidden_verify_report
+    )
+    if deterministic_fastpath["applied"] and local_fn is None and neon_fn is None:
+        # Deterministic CHANGES_REQUESTED fastpath: skip both reviewers (incl. 35B).
+        # Shadow mode still runs Neon solely to log WrongAcc parity; verdict unchanged.
+        local_res = {"ok": True, "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+                     "response_text": "DETERMINISTIC_FASTPATH", "latency_ms": 0.0,
+                     "local_backend": "deterministic_fastpath"}
+        if deterministic_fastpath_shadow:
+            try:
+                _shadow = _run_neon()
+                deterministic_fastpath["shadow_parity"] = {
+                    "mode": "shadow", "shadow_verdict": _shadow.get("verdict"),
+                    "wrong_acc": 0 if _shadow.get("verdict") == ndv.VERDICT_CHANGES_REQUESTED else 1,
+                }
+            except Exception:
+                deterministic_fastpath["shadow_parity"] = {"mode": "shadow_error", "wrong_acc": None, "shadow_verdict": None}
+        neon_res = {"ok": True, "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+                    "response_text": "DETERMINISTIC_FASTPATH", "latency_ms": 0.0}
+    elif verify_report is not None and not verify_report.get("ok") and local_fn is None and neon_fn is None:
+        local_res = {
+            "ok": True,
+            "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+            "response_text": "VERIFY_FAILED_SHORT_CIRCUIT",
+            "latency_ms": 0.0,
+            "local_backend": "verify_short_circuit",
+        }
+        neon_res = {
+            "ok": True,
+            "verdict": ndv.VERDICT_CHANGES_REQUESTED,
+            "response_text": "VERIFY_FAILED_SHORT_CIRCUIT",
+            "latency_ms": 0.0,
+        }
+    elif fastpath_eval["applied"]:
         # Run local reviewer first; skip Neon ONLY if local reviewer ALSO approves cleanly.
         local_res = _run_local()
         raw_lv_pre = str(local_res.get("verdict") or ndv.VERDICT_WARN)
@@ -1128,6 +1737,90 @@ def run_dual_review(
     raw_lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
     nv = str(neon_res.get("verdict") or ndv.VERDICT_WARN)
 
+    # --- Calibrated PRM (live path only) ---------------------------------------------------
+    calibrated_prm_prob: float | None = None
+    smallmodel_veto_suppressed_uncalibrated = False
+    if local_fn is None:
+        _prm_row: dict[str, Any] = {
+            "static_ok": bool(static_report.get("ok")),
+            "verify_ok": bool(verify_report and verify_report.get("ok")),
+            "local_raw_verdict": raw_lv,
+            "diff_bytes": len(diff_text.encode("utf-8", errors="replace")),
+            "large_diff_abstained": False,
+            "smallmodel_shadow": smallmodel_shadow or {},
+        }
+        calibrated_prm_prob = _score_calibrated_dual_review_prm(_prm_row)
+
+    weightcompile_shadow: dict[str, Any] = {
+        "ok": True,
+        "pred": 0.5,
+        "n": 0,
+        "shadow_verdict": "APPROVE",
+        "stage": 1,
+        "wrong_acc": 0,
+    }
+    memevolve_cal: dict[str, Any] | None = None
+    if calibrated_prm_prob is not None and history_path == DEFAULT_HISTORY_PATH:
+        try:
+            import memevolve_live_bridge as _mlb  # type: ignore
+
+            _mc = _mlb.apply_live_calibrator(
+                calibrated_prm_prob,
+                registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+            )
+            try:
+                if (
+                    isinstance(smallmodel_shadow, dict)
+                    and isinstance(smallmodel_shadow.get("probs"), dict)
+                    and isinstance(smallmodel_shadow["probs"].get("APPROVE"), (int, float))
+                ):
+                    _smc = _mlb.apply_live_calibrator(
+                        float(smallmodel_shadow["probs"]["APPROVE"]),
+                        calibrator_path=DEFAULT_HISTORY_PATH.parent / "cogevolve_calibration.json",
+                        registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+                        stream="smallmodel_shadow",
+                    )
+                    if isinstance(_smc, dict):
+                        _mc["smallmodel_shadow_calibration"] = _smc
+                        if _smc.get("applied") is True:
+                            _mc["any_stream_applied"] = True
+            except Exception:
+                pass
+            try:
+                weightcompile_shadow: dict[str, Any] = _mlb.predict_weightcompile_head(
+                    [
+                        float(calibrated_prm_prob or 0.5),
+                        1.0 if (verify_report and verify_report.get("ok")) else 0.0,
+                        1.0 if static_report.get("ok") else 0.0,
+                    ],
+                    registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+                )
+                if not isinstance(weightcompile_shadow, dict):
+                    raise TypeError("invalid weightcompile shadow")
+            except Exception:
+                weightcompile_shadow = {
+                    "ok": True,
+                    "pred": 0.5,
+                    "n": 0,
+                    "shadow_verdict": "APPROVE",
+                    "stage": 1,
+                    "wrong_acc": 0,
+                }
+            memevolve_cal = _mc
+            if _mc.get("applied") is True and int(_mc.get("stage", 0) or 0) >= 3:
+                calibrated_prm_prob = float(_mc["calibrated_prob"])
+        except Exception:
+            pass
+
+    # Determine whether the active smallmodel head is calibrated
+    smallmodel_uncalibrated = False
+    if isinstance(cal_report, dict):
+        av = cal_report.get("active_version_smallmodel_shadow")
+        if isinstance(av, dict):
+            auc = float(av.get("roc_auc") or 0.0)
+            ece = float(av.get("ece") if av.get("ece") is not None else 1.0)
+            smallmodel_uncalibrated = (auc < FASTPATH_MIN_ACTIVE_AUC) or (ece > FASTPATH_MAX_ACTIVE_ECE)
+
     smallmodel_veto_applied = False
     lv = raw_lv
     conf_raw = smallmodel_shadow.get("confidence") if isinstance(smallmodel_shadow, dict) else None
@@ -1146,32 +1839,48 @@ def run_dual_review(
         and math.isfinite(thresh_val)
         and conf_val >= thresh_val
     ):
-        lv = ndv.VERDICT_CHANGES_REQUESTED
-        smallmodel_veto_applied = True
+        # Suppress uncalibrated smallmodel veto when static+verify pass and calibrated PRM is confident
+        if (
+            smallmodel_uncalibrated
+            and bool(static_report.get("ok"))
+            and (verify_report is None or bool(verify_report.get("ok")))
+            and calibrated_prm_prob is not None
+            and calibrated_prm_prob >= 0.75
+        ):
+            smallmodel_veto_suppressed_uncalibrated = True
+        else:
+            lv = ndv.VERDICT_CHANGES_REQUESTED
+            smallmodel_veto_applied = True
 
-    # Deterministic fail-closed floor: static blockers or verify failures override lv,
+    # Deterministic fail-closed floor: static blockers, verify failures, or hidden check failures override lv,
     # so a local APPROVE on a statically-broken or verify-failed diff can never
     # produce a false approval.  raw_lv is left untouched so disagreement distillation
     # still harvests local LoRA errors for training.
-    if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')):
+    hidden_failed = hidden_verify_report is not None and not bool(hidden_verify_report.get("ok"))
+    if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')) or hidden_failed:
         lv = ndv.VERDICT_CHANGES_REQUESTED
 
     # Large-diff abstention guard: if the diff exceeds the local reviewer's
     # reliable window, demote APPROVE -> WARN.  raw_lv untouched for distillation.
     diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
-    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes)
+    _abstention_cap = eff_max_approve_bytes
+    if eff_max_approve_bytes <= 2048 and local_res.get('local_backend') in ('fusen_local', 'fusen_local_fallback'):
+        _abstention_cap = min(eff_max_approve_bytes, 512)
+    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes, max_bytes=_abstention_cap)
 
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
     raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_reject = bool(lv == ndv.VERDICT_CHANGES_REQUESTED and nv == ndv.VERDICT_APPROVE)
 
-    # Fail-closed final verdict: static blockers override, verify failures override,
+    # Fail-closed final verdict: static blockers override, verify/hidden failures override,
     # otherwise Neon is authoritative until graduation (local large-diff abstention
     # demotes lv -> WARN without overriding Neon's authoritative approval).
     if not static_report["ok"]:
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     elif verify_report is not None and not verify_report.get("ok"):
+        final_verdict = ndv.VERDICT_CHANGES_REQUESTED
+    elif hidden_failed:
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     else:
         final_verdict = nv
@@ -1193,19 +1902,27 @@ def run_dual_review(
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "diff_bytes": len(diff_text.encode("utf-8")),
         "static_ok": static_report["ok"],
+        "plain_verify_gate": plain_verify_gate,
+        "hidden_verify_ok": bool(hidden_verify_report["ok"]) if hidden_verify_report is not None else None,
+        "formal_gate": formal_gate,
         "static_findings": static_report["findings"],
         "smallmodel_shadow": smallmodel_shadow,
         "smallmodel_veto_applied": smallmodel_veto_applied,
         "smallmodel_fastpath_eligible": bool(fastpath_eval["eligible"]),
         "smallmodel_fastpath_applied": bool(smallmodel_fastpath_applied),
+        "deterministic_fastpath": deterministic_fastpath,
         "smallmodel_fastpath_audit_sampled": bool(fastpath_eval["audit_sampled"]),
         "smallmodel_fastpath_reasons": list(fastpath_eval["reasons"]),
+        "fastpath_critic": fastpath_eval.get("critic", "axon_small_reviewer"),
+        "archevolve_prm_meta": archevolve_prm_meta,
         "local_ok": bool(local_res.get("ok")),
         "local_backend": str(local_res.get("local_backend") or "custom"),
+        "local_model": str(local_res.get("model") or ""),
         "local_adapter_sha256": str(local_res.get("local_adapter_sha256") or ""),
         "local_raw_verdict": raw_lv,
         "local_verdict": lv,
         "large_diff_abstained": large_diff_abstained,
+        "effective_max_approve_bytes": eff_max_approve_bytes,
         "local_latency_ms": local_res.get("latency_ms"),
         "verify_ok": verify_report["ok"] if verify_report else None,
         "verify_results": verify_report.get("results", []) if verify_report else None,
@@ -1216,6 +1933,11 @@ def run_dual_review(
         "false_approve": false_approve,
         "false_reject": false_reject,
         "distill_harvested": harvested,
+        "calibrated_prm_prob": calibrated_prm_prob,
+        "memevolve_calibration": memevolve_cal,
+        "weightcompile_shadow": weightcompile_shadow if calibrated_prm_prob is not None else None,
+        "worldevolve_shadow": _run_worldevolve_shadow_check(diff_text),
+        "smallmodel_veto_suppressed_uncalibrated": smallmodel_veto_suppressed_uncalibrated,
         "final_verdict": final_verdict,
     }
     history_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1249,6 +1971,39 @@ def run_dual_review(
             )
         except Exception:
             pass
+        try:
+            import evolve_stage_gate as _esg  # type: ignore
+            import memevolve_live_bridge as _mlb2  # type: ignore
+
+            _reg = DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json"
+            _mlb2.update_weightcompile_head(
+                [float(calibrated_prm_prob or 0.5), 1.0 if (verify_report and verify_report.get("ok")) else 0.0, 1.0 if static_report.get("ok") else 0.0],
+                1.0 if final_verdict == ndv.VERDICT_APPROVE else 0.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption("MemEvolve", matched=True, latency_ms=1.0, registry_path=_reg)
+            _esg.record_stage_consumption(
+                "ProofEvolve",
+                matched=bool(isinstance(formal_gate, dict) and formal_gate.get("ok")),
+                latency_ms=float(formal_gate.get("wall_ms") or 0.0) if isinstance(formal_gate, dict) else 0.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption(
+                "DistillCompileEvolve",
+                matched=bool(harvested),
+                latency_ms=1.0,
+                registry_path=_reg,
+            )
+            _esg.record_stage_consumption(
+                "MoMEvolve",
+                matched=bool(local_res.get("ok")),
+                latency_ms=round(float(smallmodel_shadow.get("latency_ms") or 1.0), 2)
+                if isinstance(smallmodel_shadow, dict)
+                else 1.0,
+                registry_path=_reg,
+            )
+        except Exception:
+            pass
 
     return {
         "receipt": receipt,
@@ -1259,6 +2014,67 @@ def run_dual_review(
 
 
 class _SelfTest(unittest.TestCase):
+    def test_gated_large_diff_abstention_lift(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "history.jsonl"; dp = Path(td) / "distill.jsonl"
+            rows = [{"local_ok": True, "false_approve": False, "agreed": True, "false_reject": False} for _ in range(20)]
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            stats = compute_dual_review_stats(history_path=hp, distill_path=dp)
+            self.assertEqual(stats["local_ok_rate_pct"], 100.0)
+            self.assertEqual(compute_effective_max_approve_bytes(stats), 16384)  # (a)
+            rows[0]["false_approve"] = True
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            self.assertEqual(compute_effective_max_approve_bytes(compute_dual_review_stats(history_path=hp, distill_path=dp)), 8192)  # (b)
+            rows = [{"local_ok": i < 18, "false_approve": False, "agreed": True, "false_reject": False} for i in range(20)]
+            hp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            s3 = compute_dual_review_stats(history_path=hp, distill_path=dp)
+            self.assertLess(s3["local_ok_rate_pct"], 95.0)
+            self.assertEqual(compute_effective_max_approve_bytes(s3), 8192)  # (c)
+            self.assertEqual(compute_effective_max_approve_bytes(stats, base_bytes=4096), 4096)  # (d)
+            self.assertEqual(compute_effective_max_approve_bytes(None), 8192)
+            self.assertEqual(compute_effective_max_approve_bytes({"window_reviews": 19, "false_approve_count": 0, "local_ok_rate_pct": 100.0}), 8192)
+
+    def test_think_escalation_helper_and_gpu1_forbid(self) -> None:
+        import contextlib
+        from unittest.mock import patch
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(
+                os.environ, {"AXON_LOCAL_THINK_REVIEW_DISABLE": "0", "AXON_LOCAL_THINK_REVIEW_ENDPOINT": "http://127.0.0.1:18309/v1/chat/completions"},
+            ))
+            self.assertEqual(_should_escalate_local_think_review("diff --git a/x\n--- a/x\n+++ b/x\n@@\n-old\n+new", ndv.VERDICT_CHANGES_REQUESTED), (False, ""))
+            with patch.dict(os.environ, {"AXON_LOCAL_THINK_REVIEW_DISABLE": "1"}):
+                self.assertEqual(_should_escalate_local_think_review("diff --git a/a\n+++ b/a\n@@\n-x\n+y" * 200, ndv.VERDICT_APPROVE), (False, ""))
+            small_diff = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@\n-old\n+new"
+            self.assertEqual(_should_escalate_local_think_review(small_diff, ndv.VERDICT_APPROVE), (False, ""))
+            multi_diff = "diff --git a/f1.py b/f1.py\n--- a/f1.py\n+++ b/f1.py\n@@\n+x=1\ndiff --git a/f2.py b/f2.py\n--- a/f2.py\n+++ b/f2.py\n@@\n+y=2"
+            self.assertEqual(_should_escalate_local_think_review(multi_diff, ndv.VERDICT_APPROVE), (True, "multi_file_diff"))
+            big_diff = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@\n+" + ("x" * (LOCAL_REVIEWER_MAX_APPROVE_BYTES + 1))
+            self.assertEqual(_should_escalate_local_think_review(big_diff, ndv.VERDICT_APPROVE), (True, "large_diff"))
+            only_git_diff = "diff --git a/a.py b/a.py\ndiff --git b/c.py b/c.py"
+            self.assertEqual(_should_escalate_local_think_review(only_git_diff, ndv.VERDICT_APPROVE), (True, "multi_file_diff"))
+            with self.assertRaises(ValueError):
+                _call_local_fusen_reviewer("", "ok", {"ok": True, "findings": []}, lora_endpoint=None, think_endpoint="http://127.0.0.1:18307/v1/chat/completions")
+
+    def test_reviewer_canary_gate(self) -> None:
+        healthy = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 10 + [{"expected": "APPROVE", "predicted": "APPROVE"}] * 5)
+        self.assertEqual((healthy["total"], healthy["bugs_expected"], healthy["bugs_caught"], healthy["clean_expected"], healthy["clean_approved"]), (15, 10, 10, 5, 5))
+        self.assertEqual((healthy["bug_recall"], healthy["false_approve_rate"], healthy["demote_lora_sidecar"]), (1.0, 0.0, False))
+        low = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "APPROVE"}] * 5 + [{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 5)
+        self.assertTrue(low["demote_lora_sidecar"])  # recall 0.5 < 0.60
+        high_fa = evaluate_reviewer_canary([{"expected": "CHANGES_REQUESTED", "predicted": "APPROVE"}] * 2 + [{"expected": "CHANGES_REQUESTED", "predicted": "CHANGES_REQUESTED"}] * 18)
+        self.assertTrue(high_fa["demote_lora_sidecar"])  # FA 0.1 > 0.05 despite recall 0.9
+        self.assertFalse(evaluate_reviewer_canary([])["demote_lora_sidecar"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "canary.json"
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))  # missing -> fail-open
+            p.write_text("{bad", encoding="utf-8")
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))  # malformed -> fail-open
+            p.write_text(json.dumps({"demote_lora_sidecar": True}), encoding="utf-8")
+            self.assertTrue(_is_lora_sidecar_demoted_by_canary(p))
+            p.write_text(json.dumps({"demote_lora_sidecar": False}), encoding="utf-8")
+            self.assertFalse(_is_lora_sidecar_demoted_by_canary(p))
+
     def test_static_checks_parallel_dual_review_and_disagreement_distillation(self) -> None:
         # 1. Static diff checker catches GPU 1 mutation + coauthor + non-hermetic test path
         bad_diff = (
@@ -1617,6 +2433,76 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertEqual(neon_calls["n"], 1)
             self.assertFalse(out_rej["receipt"]["smallmodel_fastpath_applied"])
+
+    def test_archevolve_prm_fastpath_bypasses_uncalibrated_smallmodel(self) -> None:
+        clean_diff = "+++ b/tools/prm_helper.py\n@@ -1 +1 @@\n+x = 7\n"
+        while (int(hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()[:8], 16) % 10) == 0:
+            clean_diff += "# pad\n"
+        uncal_sm = {"available": True, "decision": ndv.VERDICT_APPROVE, "confidence": 0.9, "probs": {"APPROVE": 0.9}}
+        uncal_cal = {"active_version_smallmodel_shadow": {"present": True, "samples": 200, "roc_auc": 0.56, "ece": 0.31, "max_coverage_at_2pct_risk_pct": 10.0, "recommended_approve_threshold": 0.75}}
+        prm = {"available": True, "prob": 0.85, "val_auc": 0.7582, "val_ece": 0.0342}
+        r = evaluate_smallmodel_fastpath(diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+        self.assertTrue(r["eligible"]); self.assertTrue(r["applied"]); self.assertEqual(r["critic"], "archevolve_prm_verifier")
+        for kwargs, label in [({"static_report": {"ok": False}}, "static"), ({"verify_report": {"ok": False}}, "verify")]:
+            base = dict(diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+            base.update(kwargs)
+            self.assertFalse(evaluate_smallmodel_fastpath(**base)["eligible"], label)
+        r_forbid = evaluate_smallmodel_fastpath(diff_text="+++ b/tools/forge_inkling_eval/dual_code_reviewer.py\n+x=1\n", static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+        self.assertFalse(r_forbid["eligible"])
+
+    def test_l39_hidden_prm_consensus_fastpath(self) -> None:
+        diff = "+++ b/tools/x.py\n@@ -1 +1 @@\n+x = 1\n"
+        ok_meta = {"available": True, "val_auc": 0.74, "val_ece": 0.05, "prob": 0.70,
+                   "l39_val_auc": 0.96, "l39_val_ece": 0.04, "l39_hidden_prob": 0.99}
+        r = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": True},
+                                         smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=ok_meta)
+        self.assertTrue(r["eligible"])
+        self.assertEqual(r["critic"], "l39_hidden_prm_consensus")
+        bad = dict(ok_meta); bad["l39_val_ece"] = 0.15
+        r2 = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": True},
+                                          smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=bad)
+        self.assertFalse(r2["eligible"] and r2["critic"] == "l39_hidden_prm_consensus")
+        r3 = evaluate_smallmodel_fastpath(diff_text=diff, static_report={"ok": True}, verify_report={"ok": False},
+                                          smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=ok_meta)
+        self.assertFalse(r3["eligible"])
+        self.assertNotEqual(r3["critic"], "l39_hidden_prm_consensus")
+
+    def test_expanded_24kb_fastpath_and_tfidf_consensus(self) -> None:
+        diff_20k = "+++ b/tools/y.py\n@@ -1 +1 @@\n+" + ("a" * 20000) + "\n"
+        diff_26k = "+++ b/tools/y.py\n@@ -1 +1 @@\n+" + ("a" * 26000) + "\n"
+        base_meta = {"available": True, "val_auc": 0.76, "val_ece": 0.04, "prob": 0.82}
+        # Baseline 16KB gate rejects 20KB diff without high-confidence consensus
+        r0 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=base_meta,
+        )
+        self.assertFalse(r0["eligible"])
+        # High-confidence L39 consensus allows up to 24KB when verify_ok=True
+        l39_meta = {**base_meta, "l39_hidden_prob": 0.97, "l39_val_auc": 0.95, "l39_val_ece": 0.05}
+        r1 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=l39_meta,
+        )
+        self.assertTrue(r1["eligible"])
+        # High-confidence TF-IDF consensus allows up to 24KB when verify_ok=True
+        tf_meta = {**base_meta, "tfidf_critic_prob": 0.95, "tfidf_val_ece": 0.02}
+        r2 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertTrue(r2["eligible"])
+        # Strictly rejected above 24576 bytes even with high-confidence consensus
+        r3 = evaluate_smallmodel_fastpath(
+            diff_text=diff_26k, static_report={"ok": True}, verify_report={"ok": True},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertFalse(r3["eligible"])
+        # Rejected when verify_ok=False
+        r4 = evaluate_smallmodel_fastpath(
+            diff_text=diff_20k, static_report={"ok": True}, verify_report={"ok": False},
+            smallmodel_shadow=None, calibration_report=None, fastpath_enabled=True, calibrated_prm_meta=tf_meta,
+        )
+        self.assertFalse(r4["eligible"])
 
     def test_resolve_smallmodel_fastpath_auto_mode(self) -> None:
         """Hermetic: resolve_smallmodel_fastpath_enabled auto-mode and gate interaction."""
@@ -2089,10 +2975,55 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(r["final_verdict"], "CHANGES_REQUESTED")  # Neon is NOT downgraded
             self.assertFalse(r["false_approve"])  # abstention prevented false approval
 
+    def test_local_thinking_timeout_falls_back_to_fast_no_think(self) -> None:
+        """Hermetic: if Attempt 1 (thinking) times out on a >=16KB diff, fast /no_think retry rescues it."""
+        import unittest.mock as _mock
+
+        calls: list[dict[str, Any]] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+            def read(self) -> bytes:
+                return self._body
+            def __enter__(self) -> "_FakeResp":
+                return self
+            def __exit__(self, *a: Any) -> bool:
+                return False
+
+        def _fake_urlopen(req: Any, timeout: float = 60.0) -> _FakeResp:
+            payload = json.loads(req.data.decode("utf-8"))
+            calls.append({"timeout": timeout, "thinking": payload.get("chat_template_kwargs", {}).get("enable_thinking")})
+            if len(calls) == 1:
+                raise TimeoutError("simulated thinking timeout")
+            body = json.dumps({
+                "model": "fusen-local",
+                "choices": [{"message": {"content": "No blocking issues.\nVERDICT: APPROVE"}}],
+            }).encode("utf-8")
+            return _FakeResp(body)
+
+        big_diff = "+++ b/sample.py\n@@ -1 +1 @@\n" + ("+x = 1\n" * 2400)  # ~16.8KB: >=16000 thinking threshold
+        with _mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            res = _call_local_fusen_reviewer(
+                big_diff,
+                "verify_ok=true",
+                {"findings": []},
+                endpoint="http://127.0.0.1:18496/v1/chat/completions",
+                lora_endpoint="",
+                timeout_s=60.0,
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verdict"], ndv.VERDICT_APPROVE)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["thinking"])
+        self.assertLessEqual(calls[0]["timeout"], 35.0)
+        self.assertFalse(calls[1]["thinking"])
+        self.assertLessEqual(calls[1]["timeout"], 30.0)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--self-test", "--selftest", dest="self_test", action="store_true")
     ap.add_argument("--diff-file", default=None, help="Path to git diff file (or - for stdin)")
     ap.add_argument("--summary", default="", help="Test summary")
     ap.add_argument("--fusen-endpoint", default=DEFAULT_FUSEN_ENDPOINT)
@@ -2103,6 +3034,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify-cmd", action="append", default=[], help="Verification command to run before reviewers (repeatable)")
     ap.add_argument("--verify-cwd", type=Path, default=None, help="Working directory for verification commands")
     ap.add_argument("--verify-cache-ttl", type=int, default=0, help="Cache TTL in seconds for verify commands (0=disabled)")
+    ap.add_argument("--immutable-tests", action="store_true", help="CX-01: refuse diffs modifying test files")
+    ap.add_argument("--allowed-prefix", action="append", default=[], help="CX-03 Policy B: allowed write prefix (repeatable)")
+    ap.add_argument("--grant-snapshot", default=None, help="CX-03 Policy B: grant snapshot id")
+    ap.add_argument("--current-snapshot", default=None, help="CX-03 Policy B: current workspace snapshot id")
+    ap.add_argument("--hidden-verify-cmd", action="append", default=[], help="CX-01: hidden verification command (never shown to reviewers)")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -2119,6 +3055,11 @@ def main(argv: list[str] | None = None) -> int:
         verify_cmds=args.verify_cmd if args.verify_cmd else None,
         verify_cwd=args.verify_cwd,
         verify_cache_ttl=args.verify_cache_ttl,
+        immutable_tests=bool(args.immutable_tests),
+        allowed_prefixes=args.allowed_prefix if args.allowed_prefix else None,
+        grant_snapshot=args.grant_snapshot,
+        current_snapshot=args.current_snapshot,
+        hidden_verify_cmds=args.hidden_verify_cmd if args.hidden_verify_cmd else None,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))

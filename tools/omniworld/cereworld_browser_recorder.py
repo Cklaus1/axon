@@ -26,7 +26,7 @@ FLIGHT_RECORDER_JS = (
     'var sid=crypto.randomUUID?crypto.randomUUID():Math.random().toString(36).slice(2);'
     'var q=[];function log(k,d){q.push({kind:k,ts:Date.now(),session_id:sid,data:d||{}});if(q.length>=50||k.indexOf("error")>=0||k==="dom_snapshot")flush()}'
     'function flush(){if(!q.length)return;var batch=q;q=[];var b=JSON.stringify({session_id:sid,events:batch});'
-    "try{fetch('/v1/debug/session/event',{method:'POST',headers:{'Content-Type':'application/json'},body:b,keepalive:true})}catch(e){}}"
+    "try{fetch('/v1/debug/session/event',{method:'POST',headers:{'Content-Type':'application/json'},body:b,keepalive:true}).catch(function(){})}catch(e){}}"
     'log("page_load",{url:location.href,protocol:location.protocol,isSecureContext:!!window.isSecureContext,'
     'hasMediaDevices:!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia),vw:innerWidth,vh:innerHeight,ua:navigator.userAgent.slice(0,160)});'
     "window.addEventListener('error',function(e){log('js_error',{msg:e.message,src:e.filename,line:e.lineno})});"
@@ -37,7 +37,7 @@ FLIGHT_RECORDER_JS = (
     'var of=window.fetch;window.fetch=function(u,o){if(String(u).indexOf("/v1/debug/session/")>=0)return of.apply(this,arguments);'
     'var t0=performance.now();return of.apply(this,arguments).then(function(r){'
     'log(r.ok?"fetch":"fetch_error",{url:String(u).slice(0,200),method:(o&&o.method)||"GET",status:r.status,ok:r.ok,ms:Math.round(performance.now()-t0)});return r},'
-    'function(e){log("fetch_error",{url:String(u).slice(0,200),err:String(e),ok:false});throw e})};'
+    'function(e){if(!(e&&e.name==="AbortError"))log("fetch_error",{url:String(u).slice(0,200),err:String(e),ok:false});throw e})};'
     'document.addEventListener("error",function(e){var t=e.target;if(t&&(t.tagName==="VIDEO"||t.tagName==="AUDIO"))log("media_error",{tag:t.tagName,src:t.currentSrc||t.src||""})},true);'
     'document.addEventListener("stalled",function(e){var t=e.target;if(t&&(t.tagName==="VIDEO"||t.tagName==="AUDIO"))log("media_stall",{tag:t.tagName})},true);'
     'var curMouse={x:0,y:0,norm_x:0,norm_y:0},curHover={tag:"",id:"",cls:"",txt:"",rect:null},trail=[],lastM=0;'

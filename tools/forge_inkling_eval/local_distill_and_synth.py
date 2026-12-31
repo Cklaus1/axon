@@ -4,7 +4,7 @@ Local-to-local `$0` distillation + synthetic compiler-error -> fix generator (#4
   --mode synth    Deterministic single-fault mutations of real standalone `.ax` / `.py` files.
                   The REAL checker (`axon check` / `python3 -m py_compile`) must pass the original
                   (returncode 0) and fail the mutant; its exact stderr is the `diagnostic`.
-  --mode distill  GPU 1 teacher (Qwen3.8-Flash-Next :18307) vs GPU 0 student (Inkling-2-Mini :18485)
+  --mode distill  GPU 1 teacher (cereworld-35b :18307) vs GPU 0 student (Inkling-2-Mini :18485)
                   on the same broken programs. A local verifier grades both; a DPO pair is emitted when
                   the teacher's fix verifies and the student's does not. Hard 07:00Z-10:00Z blackout.
   --mode all      synth, then distill (distill is skipped inside the blackout).
@@ -34,7 +34,7 @@ DEFAULT_OUT = Path("/var/lib/axon-forge/trainloop-intake/local_distill_dpo.jsonl
 DEFAULT_GPU0_TOKEN_FILE = Path("/etc/cere-inkling-dev/client.token")
 DEFAULT_INKLING_STATUS_PATH = Path("/run/cere-inkling-dev/status.json")
 REPO_ROOT = Path(__file__).resolve().parents[2]
-TEACHER = {"url": "http://127.0.0.1:18307/v1/chat/completions", "model": "Qwen3.8-Flash-Next"}
+TEACHER = {"url": "http://127.0.0.1:18307/v1/chat/completions", "model": "cereworld-35b"}
 STUDENT = {"url": "http://127.0.0.1:18485/v1/chat/completions", "model": "Inkling-2-Mini"}
 
 BLACKOUT_START = (7, 0)

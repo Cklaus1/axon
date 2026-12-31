@@ -50,6 +50,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from datetime import datetime, timezone
@@ -85,8 +86,72 @@ ENGRAM_NUM_BUCKETS = 4096
 ENGRAM_MAX_IDS_PER_BUCKET = 32
 
 
+# ---------------------------------------------------------------------------
+# Thread-local read-only SQLite connection pool + cached Zstd decompressors
+# ---------------------------------------------------------------------------
+_RO_POOL: threading.local = threading.local()
+
+
+def _zstd_local_cache() -> dict[tuple[str, int, int], tuple[bytes | None, Any]]:
+    cache = getattr(_RO_POOL, "zstd", None)
+    if cache is None:
+        cache = {}
+        _RO_POOL.zstd = cache
+    return cache
+
+
+def _db_version_key(db_path: Path) -> tuple[str, int, int]:
+    st = Path(db_path).stat()
+    return (str(db_path), st.st_mtime_ns, st.st_size)
+
+
+def _get_pooled_ro_conn(db_path: Path) -> sqlite3.Connection:
+    """Return a cached read-only connection, reopening if the file changed."""
+    store = getattr(_RO_POOL, "conns", None)
+    if store is None:
+        store = {}
+        _RO_POOL.conns = store
+    key = str(db_path)
+    ver = _db_version_key(db_path)
+    prev = store.get(key)
+    if prev is not None and prev[0] == ver:
+        return prev[1]
+    old = store.pop(key, None)
+    if old is not None:
+        try:
+            old[1].close()
+        except Exception:
+            pass
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA mmap_size=4294967296")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-32768")
+    except Exception:
+        pass
+    store[key] = (ver, conn)
+    return conn
+
+
+def clear_ro_pool() -> None:
+    """Close and invalidate every pooled read-only connection (used before file removal)."""
+    store = getattr(_RO_POOL, "conns", None)
+    if store:
+        for _, conn in store.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+        store.clear()
+    zcache = getattr(_RO_POOL, "zstd", None)
+    if zcache:
+        zcache.clear()
+
+
 def _remove_sqlite_files(db_path: Path) -> None:
     """Ensure idempotent writes by removing any existing DB and WAL/SHM sidecars."""
+    clear_ro_pool()
     for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         if p.exists():
             p.unlink()
@@ -135,6 +200,34 @@ def row_is_sealed(blob: str) -> bool:
 
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+PROVENANCE_RANK = {
+    "primary_source": 3,
+    "sandbox_verified": 2,
+    "teacher_unverified": 1,
+}
+
+_PRIMARY_SOURCES = {
+    "certified_smt_proof", "primary_source", "wiki", "wikipedia", "official_doc",
+    "rfc", "arxiv", "openstax", "stanford", "hf_model_card", "hf_dataset",
+}
+_SANDBOX_VERIFIED = {"factory:", "sandbox_verified", "verified_rlvr", "verified_escalation", "micode_verified"}
+
+
+def classify_provenance_tier(source_kind: str, source_name: str = "") -> str:
+    kind = str(source_kind or "").strip().lower()
+    name = str(source_name or "").strip().lower()
+    if (
+        kind in _PRIMARY_SOURCES
+        or name in _PRIMARY_SOURCES
+        or kind.startswith("hf_dataset:")
+        or name.startswith("hf_dataset:")
+    ):
+        return "primary_source"
+    if kind in _SANDBOX_VERIFIED or kind.startswith("factory:") or name.startswith("factory:") or name in _SANDBOX_VERIFIED:
+        return "sandbox_verified"
+    return "teacher_unverified"
 
 
 def _now_iso() -> str:
@@ -209,6 +302,46 @@ def _merge_metadata_sources(meta_json: str, sources: list[str], citation_count: 
     return json.dumps(meta, sort_keys=True)
 
 
+def _extract_numeric_claims(text: str) -> set[str]:
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", text))
+    versions = set(re.findall(r"\bv?\d+\.\d+(?:\.\d+)?\b", text))
+    percents = set(re.findall(r"\b\d+(?:\.\d+)?%\b", text))
+    return years | versions | percents
+
+
+def detect_fact_conflict(winner: dict, rival: dict) -> dict | None:
+    w_body = str(winner.get("body", ""))
+    r_body = str(rival.get("body", ""))
+    w_tokens = {t for t in re.findall(r"[a-z0-9]+", w_body.lower()) if len(t) >= 3}
+    r_tokens = {t for t in re.findall(r"[a-z0-9]+", r_body.lower()) if len(t) >= 3}
+    if not w_tokens and not r_tokens:
+        return None
+    union = w_tokens | r_tokens
+    inter = w_tokens & r_tokens
+    jaccard = (len(inter) / len(union)) if union else 1.0
+
+    w_claims = _extract_numeric_claims(w_body)
+    r_claims = _extract_numeric_claims(r_body)
+    symdiff = (w_claims - r_claims) | (r_claims - w_claims)
+
+    if jaccard >= 0.35 and (not symdiff or jaccard >= 0.70):
+        return None
+
+    return {
+        "jaccard": round(jaccard, 4),
+        "conflicting_tokens": sorted(symdiff or (w_tokens - r_tokens) | (r_tokens - w_tokens))[:32],
+        "winner_fact_sha": str(winner.get("fact_sha", "")),
+        "rival_fact_sha": str(rival.get("fact_sha", "")),
+        "norm_title": str(winner.get("norm_title", "")),
+        "winner_provenance": str(winner.get("provenance_tier", "")),
+        "rival_provenance": str(rival.get("provenance_tier", "")),
+        "winner_source": str(winner.get("source_name", "")),
+        "rival_source": str(rival.get("source_name", "")),
+        "rival_body": r_body[:512],
+        "detected_utc": _now_iso(),
+    }
+
+
 def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") -> dict[str, Any]:
     """Pass 1: Global normalized-title + 4x16-bit LSH SimHash dedup & authority merging."""
     assert_device_safe(device)
@@ -242,9 +375,18 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
         f["norm_title"] = normalize_title(str(f["title"] or ""))
         f["simhash"] = token_shingle_simhash(f"{f['title']} {f['body']}")
         f["citation_count"] = 1
+        f["provenance_tier"] = classify_provenance_tier(f["source_kind"], f["source_name"])
 
-    # Sort globally by authority descending, then richer body, then deterministic id
-    facts.sort(key=lambda f: (f["authority"], len(str(f["body"] or "")), -int(f["id"])), reverse=True)
+    # Sort globally by provenance rank, then authority, then richer body, then deterministic id
+    facts.sort(
+        key=lambda f: (
+            PROVENANCE_RANK.get(str(f["provenance_tier"]), 0),
+            f["authority"],
+            len(str(f["body"] or "")),
+            -int(f["id"]),
+        ),
+        reverse=True,
+    )
 
     # Stage 1A: Exact global normalized-title merge (catches identical titles across different bodies/buckets)
     title_clusters: dict[str, list[dict[str, Any]]] = {}
@@ -256,11 +398,17 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
         else:
             unkeyed_facts.append(f)
 
+    conflicts: list[dict[str, Any]] = []
     stage1_reps: list[dict[str, Any]] = []
     for cluster in title_clusters.values():
         rep = dict(cluster[0])
         rep["citation_count"] = sum(int(x["citation_count"]) for x in cluster)
         rep["merged_sources"] = sorted({str(x["source_name"]) for x in cluster})
+        if len(cluster) > 1:
+            for rival in cluster[1:]:
+                conflict = detect_fact_conflict(rep, rival)
+                if conflict is not None:
+                    conflicts.append(conflict)
         stage1_reps.append(rep)
     for f in unkeyed_facts:
         rep = dict(f)
@@ -331,7 +479,25 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
             " body TEXT,"
             " metadata_json TEXT,"
             " authority REAL,"
-            " citation_count INTEGER)"
+            " citation_count INTEGER,"
+            " provenance_tier TEXT,"
+            " verified_utc TEXT,"
+            " confidence REAL)"
+        )
+        conn_out.execute(
+            "CREATE TABLE IF NOT EXISTS conflicts ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " norm_title TEXT,"
+            " winner_fact_sha TEXT,"
+            " rival_fact_sha TEXT,"
+            " jaccard REAL,"
+            " conflicting_tokens TEXT,"
+            " winner_provenance TEXT,"
+            " rival_provenance TEXT,"
+            " winner_source TEXT,"
+            " rival_source TEXT,"
+            " rival_body TEXT,"
+            " detected_utc TEXT)"
         )
         conn_out.execute(
             "CREATE VIRTUAL TABLE facts_fts USING fts5("
@@ -360,15 +526,29 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
                 _merge_metadata_sources(mf["metadata_json"], mf["merged_sources"], mf["citation_count"]),
                 float(mf["authority"]),
                 int(mf["citation_count"]),
+                str(mf.get("provenance_tier", "")),
+                _now_iso(),
+                0.9 if mf.get("provenance_tier") == "primary_source" else 0.6 if mf.get("provenance_tier") == "sandbox_verified" else 0.3,
             )
             for mf in merged
         ]
         conn_out.executemany(
             "INSERT INTO facts(fact_sha, domain, source_kind, source_name, "
-            " title, body, metadata_json, authority, citation_count) "
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            " title, body, metadata_json, authority, citation_count, provenance_tier, verified_utc, confidence) "
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             rows_to_insert,
         )
+        for c in conflicts:
+            conn_out.execute(
+                "INSERT INTO conflicts(norm_title, winner_fact_sha, rival_fact_sha, jaccard, "
+                " conflicting_tokens, winner_provenance, rival_provenance, winner_source, rival_source, "
+                " rival_body, detected_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    c["norm_title"], c["winner_fact_sha"], c["rival_fact_sha"], c["jaccard"],
+                    json.dumps(c["conflicting_tokens"]), c["winner_provenance"], c["rival_provenance"],
+                    c["winner_source"], c["rival_source"], c["rival_body"], c["detected_utc"],
+                ),
+            )
         conn_out.commit()
         conn_out.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn_out.execute("PRAGMA journal_mode=DELETE")
@@ -378,10 +558,324 @@ def dedup_and_merge_tkg(input_db: Path, output_db: Path, device: str = "cpu") ->
     return {
         "input_facts": len(facts),
         "merged_facts": len(merged),
+        "conflicts_detected": len(conflicts),
         "compression_ratio": round(len(facts) / max(1, len(merged)), 4),
         "sealed_skipped": sealed_skipped,
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Lossless compaction: contentless FTS5 + Zstd dictionary body_zstd
+# ---------------------------------------------------------------------------
+import zlib as _zlib
+
+
+def _load_zstd():
+    try:
+        import zstandard as _zs
+        return _zs
+    except Exception:
+        try:
+            import compression.zstd as _cz
+            return _cz
+        except Exception:
+            return None
+
+
+def _make_zstd_compressor(level: int, dict_bytes: bytes | None):
+    zs = _load_zstd()
+    if zs is not None and hasattr(zs, "ZstdCompressor"):
+        if dict_bytes:
+            d_obj = zs.ZstdCompressionDict(dict_bytes)
+            return ("zstandard", zs.ZstdCompressor(level=level, dict_data=d_obj))
+        return ("zstandard", zs.ZstdCompressor(level=level))
+    if zs is not None and hasattr(zs, "compress"):
+        return ("stdlib_zstd", (zs, level))
+    return ("zlib", None)
+
+
+def _make_zstd_decompressor(dict_bytes: bytes | None):
+    zs = _load_zstd()
+    if zs is not None and hasattr(zs, "ZstdDecompressor"):
+        if dict_bytes:
+            d_obj = zs.ZstdCompressionDict(dict_bytes)
+            return ("zstandard", zs.ZstdDecompressor(dict_data=d_obj))
+        return ("zstandard", zs.ZstdDecompressor())
+    if zs is not None and hasattr(zs, "decompress"):
+        return ("stdlib_zstd", zs)
+    return ("zlib", None)
+
+
+def _zstd_compress(data: bytes, level: int, dict_bytes: bytes | None, comp_pair=None) -> bytes:
+    mode, obj = comp_pair if comp_pair is not None else _make_zstd_compressor(level, dict_bytes)
+    if mode == "zstandard":
+        return b"\x00" + obj.compress(data)
+    if mode == "stdlib_zstd":
+        zs, lv = obj
+        return b"\x00" + zs.compress(data, level=lv)
+    return b"\x01" + _zlib.compress(data, level=9)
+
+
+def _zstd_decompress(blob: bytes, dict_bytes: bytes | None, decomp_pair=None) -> bytes:
+    if not blob:
+        return b""
+    tag, payload = blob[:1], blob[1:]
+    if tag == b"\x01":
+        return _zlib.decompress(payload)
+    mode, obj = decomp_pair if decomp_pair is not None else _make_zstd_decompressor(dict_bytes)
+    if mode == "zstandard":
+        return obj.decompress(payload)
+    if mode == "stdlib_zstd":
+        return obj.decompress(payload)
+    raise ValueError("zstd unavailable for decompression")
+
+
+
+def train_zstd_dictionary(samples: list[bytes], *, dict_size: int = 65536) -> bytes | None:
+    """Train a Zstd dictionary from raw samples; None if ineligible/unavailable."""
+    zs = _load_zstd()
+    if zs is None or not hasattr(zs, "train_dictionary"):
+        return None
+    if len(samples) < 32 or sum(len(s) for s in samples) < 32768:
+        return None
+    try:
+        obj = zs.train_dictionary(dict_size, list(samples))
+        return obj.as_bytes() if obj is not None else None
+    except Exception:
+        return None
+
+def _get_dict_bytes_cached(conn: sqlite3.Connection, db_path: Path) -> bytes | None:
+    key = _db_version_key(db_path)
+    zcache = _zstd_local_cache()
+    cached = zcache.get(key)
+    if cached is not None:
+        return cached[0]
+    dict_bytes = _get_dict_bytes(conn)
+    zcache[key] = (dict_bytes, _make_zstd_decompressor(dict_bytes))
+    return dict_bytes
+
+
+def _get_decomp_pair_cached(db_path: Path, dict_bytes: bytes | None) -> Any:
+    key = _db_version_key(db_path)
+    zcache = _zstd_local_cache()
+    cached = zcache.get(key)
+    if cached is not None and cached[0] == dict_bytes:
+        return cached[1]
+    pair = _make_zstd_decompressor(dict_bytes)
+    zcache[key] = (dict_bytes, pair)
+    return pair
+
+
+def _get_dict_bytes(conn: sqlite3.Connection) -> bytes | None:
+    try:
+        r = conn.execute("SELECT value FROM zstd_meta WHERE key='zstd_dict'").fetchone()
+        return bytes(r[0]) if r and r[0] else None
+    except Exception:
+        return None
+
+
+def read_compact_fact_body(
+    conn: sqlite3.Connection,
+    body_zstd: bytes,
+    *,
+    _dict_bytes: bytes | None = None,
+    _decomp_pair=None,
+) -> str:
+    db = _dict_bytes if _dict_bytes is not None else _get_dict_bytes(conn)
+    return _zstd_decompress(bytes(body_zstd or b""), db, decomp_pair=_decomp_pair).decode("utf-8", errors="replace")
+
+
+def compact_tkg_lossless(
+    input_db: Path,
+    output_db: Path,
+    *,
+    level: int = 9,
+    use_dict: bool = True,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    assert_device_safe(device)
+    input_db = Path(input_db)
+    output_db = Path(output_db)
+    if not input_db.exists():
+        raise FileNotFoundError(str(input_db))
+    input_bytes = input_db.stat().st_size
+    conn_in = sqlite3.connect(str(input_db))
+    conn_in.row_factory = sqlite3.Row
+    try:
+        cols = [r[1] for r in conn_in.execute("PRAGMA table_info(facts)").fetchall()]
+        wanted = [
+            "id", "fact_sha", "domain", "source_kind", "source_name", "title", "body",
+            "metadata_json", "authority", "citation_count", "provenance_tier",
+            "verified_utc", "confidence",
+        ]
+        sel = ", ".join(c for c in wanted if c in cols)
+        rows = [dict(r) for r in conn_in.execute(f"SELECT {sel} FROM facts ORDER BY id").fetchall()]
+        has_conf = False
+        conf_cols: list[str] = []
+        conf_rows: list[tuple[Any, ...]] = []
+        try:
+            conf_cols = [r[1] for r in conn_in.execute("PRAGMA table_info(conflicts)").fetchall()]
+            if conf_cols:
+                has_conf = True
+                conf_rows = [
+                    tuple(r) for r in conn_in.execute(f"SELECT {', '.join(conf_cols)} FROM conflicts").fetchall()
+                ]
+        except Exception:
+            pass
+    finally:
+        conn_in.close()
+
+    bodies = [str(r.get("body") or "") for r in rows]
+    sample_bytes = [b.encode("utf-8") for b in bodies if b]
+    total_bytes = sum(len(b) for b in sample_bytes)
+    dict_bytes: bytes | None = None
+    zs = _load_zstd()
+    if use_dict and zs is not None and len(sample_bytes) >= 32 and total_bytes >= 32768 and hasattr(zs, "train_dictionary"):
+        try:
+            dict_size = min(65536, max(4096, total_bytes // 8))
+            # Cap dictionary training sample slice to keep RAM/CPU bounded on large TKGs
+            train_samples = sample_bytes if len(sample_bytes) <= 4096 else sample_bytes[:: max(1, len(sample_bytes) // 4096)]
+            dict_obj = zs.train_dictionary(dict_size, train_samples)
+            dict_bytes = dict_obj.as_bytes() if dict_obj is not None else None
+        except Exception:
+            dict_bytes = None
+
+    comp_pair = _make_zstd_compressor(level, dict_bytes)
+
+    if output_db.exists():
+        _remove_sqlite_files(output_db)
+    output_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(output_db))
+    try:
+        conn.execute("PRAGMA page_size=8192")
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            "CREATE TABLE facts ("
+            " id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT, source_kind TEXT,"
+            " source_name TEXT, title TEXT, metadata_json TEXT, authority REAL,"
+            " citation_count INTEGER, provenance_tier TEXT, verified_utc TEXT,"
+            " confidence REAL, body_zstd BLOB, body_sha256 TEXT)"
+        )
+        conn.execute("CREATE TABLE zstd_meta(key TEXT PRIMARY KEY, value BLOB)")
+        if dict_bytes:
+            conn.execute("INSERT INTO zstd_meta(key, value) VALUES (?, ?)", ("zstd_dict", dict_bytes))
+        conn.execute(
+            "CREATE VIRTUAL TABLE facts_fts USING fts5("
+            "title, body, domain, source_name, content='', tokenize='porter unicode61')"
+        )
+        now_utc = _now_iso()
+        fact_batch = []
+        fts_batch = []
+        for r in rows:
+            body = str(r.get("body") or "")
+            raw = body.encode("utf-8")
+            comp = _zstd_compress(raw, level, dict_bytes, comp_pair=comp_pair)
+            tier = str(r.get("provenance_tier") or "") or classify_provenance_tier(
+                str(r.get("source_kind") or ""), str(r.get("source_name") or "")
+            )
+            conf = float(r["confidence"]) if r.get("confidence") is not None else (
+                0.9 if tier == "primary_source" else 0.6 if tier == "sandbox_verified" else 0.3
+            )
+            fact_batch.append((
+                r.get("id"), r.get("fact_sha", ""), r.get("domain", ""), r.get("source_kind", ""),
+                r.get("source_name", ""), r.get("title", ""), r.get("metadata_json", "{}"),
+                float(r.get("authority") or compute_authority(str(r.get("source_kind") or ""))),
+                int(r.get("citation_count") or 1),
+                tier,
+                str(r.get("verified_utc") or now_utc),
+                conf,
+                comp,
+                _sha256_hex(raw),
+            ))
+            fts_batch.append((r.get("id"), r.get("title", ""), body, r.get("domain", ""), r.get("source_name", "")))
+        conn.executemany("INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", fact_batch)
+        conn.executemany(
+            "INSERT INTO facts_fts(rowid, title, body, domain, source_name) VALUES (?,?,?,?,?)",
+            fts_batch,
+        )
+        if has_conf:
+            defs = ", ".join(f"{c} TEXT" for c in conf_cols)
+            conn.execute(f"CREATE TABLE conflicts ({defs})")
+            if conf_rows:
+                conn.executemany(f"INSERT INTO conflicts VALUES ({','.join('?' * len(conf_cols))})", conf_rows)
+        conn.commit()
+        conn.execute("VACUUM")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Verify byte-for-byte lossless roundtrip with single dictionary/decompressor load
+    conn = sqlite3.connect(str(output_db))
+    wrong = 0
+    verified = 0
+    try:
+        stored_dict = _get_dict_bytes(conn)
+        decomp_pair = _make_zstd_decompressor(stored_dict)
+        for _fid, blob, sha in conn.execute("SELECT id, body_zstd, body_sha256 FROM facts"):
+            try:
+                dec = _zstd_decompress(bytes(blob), stored_dict, decomp_pair=decomp_pair)
+                verified += 1
+                if _sha256_hex(dec) != sha:
+                    wrong += 1
+            except Exception:
+                wrong += 1
+    finally:
+        conn.close()
+
+    output_bytes = output_db.stat().st_size if output_db.exists() else 0
+    return {
+        "input_bytes": input_bytes,
+        "output_bytes": output_bytes,
+        "reduction_ratio": round(output_bytes / max(1, input_bytes), 4),
+        "saved_pct": round(100.0 * (1.0 - output_bytes / max(1, input_bytes)), 2),
+        "rows_verified": verified,
+        "dict_bytes": len(dict_bytes) if dict_bytes else 0,
+        "conflicts_preserved": len(conf_rows) if has_conf else 0,
+        "wrong_acc": wrong,
+    }
+
+
+def query_compact_tkg(
+    db_path: Path,
+    query: str,
+    *,
+    limit: int = 5,
+    allowed_tiers: tuple[str, ...] = ("primary_source", "sandbox_verified"),
+) -> list[dict[str, Any]]:
+    if not allowed_tiers:
+        return []
+    conn = _get_pooled_ro_conn(db_path)
+    stored_dict = _get_dict_bytes_cached(conn, db_path)
+    decomp_pair = _get_decomp_pair_cached(db_path, stored_dict)
+    ph = ",".join("?" * len(allowed_tiers))
+    lim = int(limit)
+    inner_limit = max(lim * 4, 24)
+    params: list[Any] = [query, int(inner_limit), *allowed_tiers, lim]
+    rows = conn.execute(
+        f"WITH top_fts AS (SELECT rowid, bm25(facts_fts) AS rank FROM facts_fts "
+        f"WHERE facts_fts MATCH ? ORDER BY rank LIMIT ?) "
+        f"SELECT f.* FROM top_fts JOIN facts f ON f.id = top_fts.rowid "
+        f"WHERE f.provenance_tier IN ({ph}) ORDER BY top_fts.rank LIMIT ?",
+        params,
+    ).fetchall()
+    if len(rows) < lim:
+        # Fallback if disallowed tiers occupied the top inner_limit BM25 ranks
+        rows = conn.execute(
+            f"SELECT f.* FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid "
+            f"WHERE facts_fts MATCH ? AND f.provenance_tier IN ({ph}) "
+            f"ORDER BY bm25(facts_fts) LIMIT ?",
+            [query, *allowed_tiers, lim],
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["body"] = read_compact_fact_body(
+            conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored_dict, _decomp_pair=decomp_pair
+        )
+        out.append(d)
+    return out
 
 # ---------------------------------------------------------------------------
 # Pass 2: Validation-Guided Representation Program Evolution (CereAutoIndex)
@@ -1037,6 +1531,7 @@ def _select_probe_tokens(title: str) -> list[str]:
 
 def benchmark_tkg_pass(db_path: Path, sample_k: int = 16) -> dict[str, Any]:
     """Benchmark Recall@1, MRR, and p99 latency on a TKG DB (safe quoted AND-first FTS5)."""
+    db_path = db_path.resolve()
     if not db_path.exists():
         return {"queries": 0, "recall_at_1": 0.0, "mrr": 0.0, "p99_ms": 0.0}
 
@@ -1665,6 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--write", action="store_true", help="Write output artifacts")
     ap.add_argument("--json", action="store_true", help="Output JSON report to stdout")
     ap.add_argument("--device", default="cpu", help="Declared device (CPU-only; GPU-1 refused)")
+    ap.add_argument("--compact-lossless", action="store_true", help="Compact --optimize-db losslessly to --out-dir/compact_lossless.sqlite")
 
     args = ap.parse_args(argv)
 
@@ -1676,6 +2172,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         result = run_self_test()
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("wrong_acc") == 0 else 1
+
+    if args.compact_lossless and args.optimize_db and args.out_dir:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        result = compact_tkg_lossless(args.optimize_db, args.out_dir / "compact_lossless.sqlite", device=args.device)
         print(json.dumps(result, indent=2))
         return 0 if result.get("wrong_acc") == 0 else 1
 

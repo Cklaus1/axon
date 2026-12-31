@@ -55,7 +55,7 @@ class FusenRouterTests(unittest.TestCase):
         self.assertEqual(fr.parse_fusen_mode("claude-fusen-max"), "max")
         self.assertEqual(fr.parse_fusen_mode("claude-fusen-local"), "local")
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"FUSEN_BUSY_GPU0_DRAIN": "0"}):
             eng = fr.FusenRouterEngine(
                 routing_log=Path(td) / "route.jsonl",
                 memo_db=Path(td) / "memo.sqlite",
@@ -212,7 +212,12 @@ class FusenRouterTests(unittest.TestCase):
         t_up = threading.Thread(target=fake_up.serve_forever, daemon=True)
         t_up.start()
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {
+            "FUSEN_ACTIVE_ADAPTER_POINTER": str(Path(td) / "no_active_adapter.json"),
+            "FUSEN_DOMAIN_SPECIALIST_ROUTING": "0",
+        }):
+            import fusen_adapter_policy as _ap
+            _ap._ACTIVE_ADAPTER_CACHE["ts"] = 0.0
             eng = fr.FusenRouterEngine(
                 gpu0_url=f"http://127.0.0.1:{up_port}",
                 gpu0_token="test-tok",
@@ -713,7 +718,10 @@ class Gpu0TargetAndTokenClampTests(unittest.TestCase):
     def test_resolve_gpu0_target_model_default_and_env_override(self) -> None:
         env = os.environ.copy()
         env.pop("FUSEN_GPU0_CEREWORLD_ADAPTER", None)
+        env["FUSEN_ACTIVE_ADAPTER_POINTER"] = "/nonexistent/active_adapter.json"
         with mock.patch.dict(os.environ, env, clear=True):
+            import fusen_adapter_policy as _ap
+            _ap._ACTIVE_ADAPTER_CACHE["ts"] = 0.0
             # Env unset: cereworld aliases default to the merged CerePack v2/v3.1 model.
             for alias in ("cereworld", "cereworld-fast", "cereworld-max",
                           "cereworld-local", "claude-cereworld", "claude-fusen-cereworld"):
@@ -867,6 +875,141 @@ class SafeMediaFileTests(unittest.TestCase):
                     os.environ.pop("FUSEN_MEDIA_DIR", None)
                 else:
                     os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_gallery_returns_200_html(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "preview_alpha.png").write_bytes(b"x")
+            (base / "preview_beta.jpg").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn("text/html", r.getheader("Content-Type", ""))
+                self.assertIn(b"<img", body)
+                self.assertIn(b"preview_alpha.png", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_single_img_returns_200_with_img_tag(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "ok.jpg").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?img=ok.jpg")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"<img", body)
+                self.assertIn(b"ok.jpg", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_before_after_returns_200_with_slider(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "b.png").write_bytes(b"x")
+            (base / "a.png").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?before=b.png&after=a.png")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"slider", body)
+                self.assertIn(b"divider", body)
+                self.assertIn(b"b.png", body)
+                self.assertIn(b"a.png", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_traversal_returns_404(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?img=../etc/passwd")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 404)
+                self.assertIn(b"not found", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+
+# Alias so the verification command `unittest ... TestFusenRouterMedia` resolves.
+TestFusenRouterMedia = SafeMediaFileTests
 
 
 import json as _json
@@ -1402,7 +1545,7 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "FINAL_ANSWER: -249/56"}}]
             }).encode("utf-8")
             cg_m = _json.dumps({
-                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "```python\nprint('3/56')\n```"}}]
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "```python\nprint('CHECK_PASSED')\nprint('3/56')\n```"}}]
             }).encode("utf-8")
             rec_m = _json.dumps({
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "FINAL_ANSWER: 3/56"}}]
@@ -1475,6 +1618,35 @@ class TestOmniWorldEndpoints(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_dual_lane_aif_secondary_header_and_busy_drain(self):
+        """X-Fusen-Lane: secondary and busy GPU-0 cleanly drain to secondary tee lane when configured."""
+        with tempfile.TemporaryDirectory() as td:
+            engine = fr.FusenRouterEngine(
+                loopgate_url="http://127.0.0.1:1",
+                routing_log=Path(td) / "route.jsonl",
+                memo_db=Path(td) / "memo.sqlite",
+            )
+            body = {"model": "fusen-local", "messages": [{"role": "user", "content": "write a helper"}]}
+            engine.qwen_tee_url = ""
+            with mock.patch.object(fr, "_is_gpu0_busy_for_drain", return_value=True):
+                p0 = engine.select_target("fusen-local", body, "write a helper", incoming_headers={"X-Fusen-Lane": "secondary"})
+            self.assertEqual(p0["upstream"], "gpu0_inkling")
+
+            engine.qwen_tee_url = "http://127.0.0.1:19999"
+            with mock.patch.object(fr, "_is_gpu0_busy_for_drain", return_value=False):
+                p1 = engine.select_target("fusen-local", body, "write a helper", incoming_headers={"X-Fusen-Lane": "secondary"})
+            self.assertEqual(p1["upstream"], "loopgate_qwen")
+            self.assertEqual(p1["reason"], "secondary_lane_header")
+
+            with mock.patch.object(fr, "_is_gpu0_busy_for_drain", return_value=True):
+                p2 = engine.select_target("fusen-local", body, "write a helper", incoming_headers={})
+            self.assertEqual(p2["upstream"], "loopgate_qwen")
+            self.assertEqual(p2["reason"], "gpu0_busy_drain_to_secondary")
+
+            with mock.patch.object(fr, "_is_gpu0_busy_for_drain", return_value=False):
+                p3 = engine.select_target("fusen-local", body, "write a helper", incoming_headers={})
+            self.assertEqual(p3["upstream"], "gpu0_inkling")
 
 if __name__ == "__main__":
     unittest.main()

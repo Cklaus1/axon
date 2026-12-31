@@ -103,6 +103,10 @@ enum Command {
             help = "Print per-phase timings to stderr (`time: <phase> <ms>`)"
         )]
         time_passes: bool,
+
+        /// Emit the `axon.diag/1` static contract-discharge & FixHint JSON report.
+        #[arg(long, help = "Emit the `axon.diag/1` contract-discharge JSON report")]
+        diag_json: bool,
     },
 
     /// Write `axon.lock` pinning each `use`d module to its content hash (R6).
@@ -249,6 +253,14 @@ enum Command {
         /// Bypass LLVM, clang, lld, and glibc completely via Axon's zero-legacy x86_64+ELF64 compiler.
         #[arg(long, help = "Zero-legacy build (0 LLVM, 0 clang, 0 lld, 0 glibc)")]
         zero_legacy: bool,
+
+        /// Wave C1 (Option A): Compile `.ax` directly to a zero-LLVM standalone ELF64 binary via `axon-metal build-bin`.
+        #[arg(long, help = "Compile .ax directly to zero-LLVM standalone ELF64 binary")]
+        native: bool,
+
+        /// Print the i64 return value of the entry function to stdout (with `--native`).
+        #[arg(long, help = "Print i64 return value of entry fn in --native builds")]
+        print_i64: bool,
     },
 
     /// Zero-Legacy AI Compiler: compile .py / .ts / .c / .json directly to a static x86_64 ELF64
@@ -846,6 +858,30 @@ enum Command {
         #[arg(long, help = "Machine-readable JSON output")]
         json: bool,
     },
+
+    /// Compile a pure, bounded `.ax` function (with refinement `where` or `requires`
+    /// bounds) directly into exact fixed-weight ReLU neural weights (`weights.safetensors`
+    /// + canonical `manifest.json`).
+    NeuralCompile {
+        #[arg(help = "Path to .ax source file")]
+        file: PathBuf,
+
+        /// Function name to compile (defaults to the first non-main function).
+        #[arg(long = "fn", value_name = "NAME")]
+        fn_name: Option<String>,
+
+        /// Output directory for `weights.safetensors` and `manifest.json`.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+
+        /// Bounded integer overflow policy: `clamp` (default) or `reject`.
+        #[arg(long, default_value = "clamp")]
+        overflow: String,
+
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 // ── Phase-10 subcommand action enums ─────────────────────────────────────────
@@ -1405,12 +1441,13 @@ fn dispatch(command: Command) {
             effects_strict,
             require_contained,
             time_passes,
+            diag_json,
         } => {
             axon_core::capabilities::set_require_contained(require_contained);
             if time_passes {
                 axon_core::time_passes::enable();
             }
-            cmd_check(file, json, locked, effects_strict)
+            cmd_check(file, json, locked, effects_strict, diag_json)
         }
         Command::Lock { file } => cmd_lock(file),
         Command::VerifyLock { file } => cmd_verify_lock(file),
@@ -1434,7 +1471,45 @@ fn dispatch(command: Command) {
             include_dirs,
             link_libs,
             zero_legacy,
+            native,
+            print_i64,
         } => {
+            if native {
+                let first = files.first().unwrap_or_else(|| {
+                    eprintln!("error: `axon build --native` requires at least one `.ax` file");
+                    process::exit(1);
+                });
+                let out_path = out.unwrap_or_else(|| {
+                    first
+                        .file_stem()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("a.out"))
+                });
+                let metal_bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("axon-metal")))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("axon-metal"));
+                let mut cmd = std::process::Command::new(&metal_bin);
+                cmd.arg("build-bin")
+                    .arg(first)
+                    .arg("-o")
+                    .arg(&out_path)
+                    .arg("--json");
+                if print_i64 {
+                    cmd.arg("--print-i64");
+                }
+                match cmd.status() {
+                    Ok(st) => process::exit(st.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!(
+                            "error: failed to invoke `{}` for `axon build --native`: {e}",
+                            metal_bin.display()
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
             if zero_legacy {
                 let mut zargs: Vec<String> = vec!["zero-build".into()];
                 for f in &files {
@@ -1667,6 +1742,13 @@ fn dispatch(command: Command) {
             allow_missing_gates,
         ),
         Command::Redteam { file, json } => cmd_redteam(file, json),
+        Command::NeuralCompile {
+            file,
+            fn_name,
+            out,
+            overflow,
+            json,
+        } => cmd_neural_compile(file, fn_name, out, overflow, json),
     }
 }
 
@@ -1947,7 +2029,47 @@ fn is_capability_code(code: &str) -> bool {
 
 // ── check ─────────────────────────────────────────────────────────────────────
 
-fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool) {
+#[cfg(feature = "smt")]
+fn compute_discharged_for_check(
+    program: &axon_core::ast::Program,
+    emit_summary: bool,
+) -> axon_core::verify::Discharged {
+    let mut refinements: std::collections::HashMap<String, axon_core::ast::Expr> =
+        std::collections::HashMap::new();
+    for item in &program.items {
+        if let axon_core::ast::Item::RefineDef(r) = item {
+            refinements.insert(r.name.clone(), (*r.predicate).clone());
+        }
+    }
+    if let Err((code, msg)) = axon_core::smt::check_mint_tcb_obligation() {
+        let line = format!("{code}: {msg}");
+        eprintln!("{line}");
+        outcome::exit_with_outcome(outcome::Kind::Compile, "tcb", 2, &line);
+    }
+    if let Err((code, msg)) = axon_core::smt::check_tcb_attestation() {
+        let line = format!("{code}: {msg}");
+        eprintln!("{line}");
+        outcome::exit_with_outcome(outcome::Kind::Compile, "tcb", 2, &line);
+    }
+    let d = axon_core::smt::discharge(program, &refinements);
+    if emit_summary && d.total() > 0 {
+        eprintln!(
+            "axon: SMT discharged {} runtime obligation(s) statically (checks elided)",
+            d.total()
+        );
+    }
+    d
+}
+
+#[cfg(not(feature = "smt"))]
+fn compute_discharged_for_check(
+    _program: &axon_core::ast::Program,
+    _emit_summary: bool,
+) -> axon_core::verify::Discharged {
+    axon_core::verify::Discharged::default()
+}
+
+fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool, diag_json: bool) {
     use axon_core::time_passes;
     // AX-36: `--time-passes` reports after the diagnostics, on every exit path.
     // JSON only on an explicit `--json` — the pipe auto-detection below is for
@@ -2076,7 +2198,14 @@ fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool)
     }
 
     if located.is_empty() && string_errors.is_empty() {
-        // Print nothing on success (Unix convention).
+        // Wave C1 (Option A): when `--diag-json` is set, discharge every
+        // `requires`/`ensures` contract statically and print the `axon.diag/1`
+        // report to stdout. Otherwise print nothing on success (Unix convention).
+        let _discharged = compute_discharged_for_check(&program, diag_json);
+        if diag_json {
+            let report = axon_core::verify::discharge_requires_ensures(&program);
+            println!("{}", report.to_diag_json());
+        }
         exit(0);
     }
 
@@ -11303,6 +11432,99 @@ fn run_quorum_gate(
 }
 
 /// `axon redteam` — execute the `redteam_check` function (if present).
+fn cmd_neural_compile(
+    file: PathBuf,
+    fn_name: Option<String>,
+    out: Option<PathBuf>,
+    overflow: String,
+    json_flag: bool,
+) {
+    validate_ax_extension(&file);
+    let src = read_source(&file);
+    let program = match parse_source_located_cli(&src, &file) {
+        Ok(p) => p,
+        Err(diag) => {
+            emit_pipeline_diag(&diag);
+            process::exit(2);
+        }
+    };
+    let artifact =
+        match axon_core::neural_compile::compile_program_fn(&program, fn_name.as_deref(), &overflow)
+        {
+            Ok(a) => a,
+            Err(e) => {
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": e.message,
+                        })
+                    );
+                } else {
+                    eprintln!("error: {e}");
+                }
+                process::exit(1);
+            }
+        };
+
+    let write_summary = if let Some(ref out_dir) = out {
+        match axon_core::neural_compile::write_artifact(&artifact, out_dir) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": e.message,
+                        })
+                    );
+                } else {
+                    eprintln!("error: {e}");
+                }
+                process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    if json_flag {
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "fn_name": artifact.fn_name,
+            "backend": axon_core::neural_compile::BACKEND_RELU_TENSOR,
+            "domain_bounds": {"min_val": artifact.min_val, "max_val": artifact.max_val},
+            "overflow_policy": artifact.overflow_policy,
+            "n_slots": artifact.n_slots,
+            "n_layers": artifact.layers.len(),
+            "param_count": artifact.param_count(),
+        });
+        if let Some(ws) = write_summary {
+            payload["out_dir"] = serde_json::json!(ws.out_dir);
+            payload["weights_path"] = serde_json::json!(ws.weights_path);
+            payload["manifest_path"] = serde_json::json!(ws.manifest_path);
+            payload["source_sha256"] = serde_json::json!(ws.source_sha256);
+            payload["weights_sha256"] = serde_json::json!(ws.weights_sha256);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!(
+            "axon neural-compile: compiled `{}` -> {} ReLU layers ({} f64 params, bounds=[{}, {}])",
+            artifact.fn_name,
+            artifact.layers.len(),
+            artifact.param_count(),
+            artifact.min_val,
+            artifact.max_val
+        );
+        if let Some(ws) = write_summary {
+            println!("  weights:  {} (sha256={})", ws.weights_path, ws.weights_sha256);
+            println!("  manifest: {}", ws.manifest_path);
+        }
+    }
+}
+
 fn cmd_redteam(file: PathBuf, json_flag: bool) {
     validate_ax_extension(&file);
     let src = read_source(&file);

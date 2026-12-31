@@ -55,6 +55,8 @@ ALL_WORLDS = (
     "zen_sanctuary",
     "sunset_speedway",
     "sunken_catacombs",
+    "chat_sandbox",
+    "founders_campus",
     "taste_arena",
 )
 
@@ -118,7 +120,7 @@ def _audit_combat_and_handling_config(wid: str, cfg: dict[str, Any]) -> dict[str
     }
 
 
-def _drive_live_browser_gameplay(worlds: tuple[str, ...], base_url: str = "http://127.0.0.1:18496") -> dict[str, Any]:
+def _drive_live_browser_gameplay(worlds: tuple[str, ...], base_url: str = "http://127.0.0.1:18496", engine: str = "axongfx") -> dict[str, Any]:
     """Actively play each world in headless Chrome (WASD, Jump, Skill 1/2/3, Kinesthetics, Anti-Stuck)."""
     assert_safe_target(base_url)
     per_world: dict[str, Any] = {}
@@ -131,6 +133,8 @@ def _drive_live_browser_gameplay(worlds: tuple[str, ...], base_url: str = "http:
     try:
         for wid in worlds:
             url = f"{base_url.rstrip('/')}/v1/media/omni-viewer?world={wid}&autostart=1"
+            if engine:
+                url += "&engine=" + engine
             cdp.call("Page.navigate", {"url": url})
             ready = False
             for _ in range(35):
@@ -210,12 +214,13 @@ def bench_active_gameplay_core_loop(
     *,
     base_url: str = "http://127.0.0.1:18496",
     run_browser: bool = True,
+    engine: str = "axongfx",
 ) -> dict[str, Any]:
     """WorldBench v3 Gate 10: Active Gameplay, Combat/Handling Feel & Core Loop Completion."""
     t0 = time.perf_counter()
     assert_safe_target(base_url)
     store = wsc.WorldStudioConfigStore()
-    live = _drive_live_browser_gameplay(worlds, base_url=base_url) if run_browser else {"ok": False, "skipped": True, "per_world": {}}
+    live = _drive_live_browser_gameplay(worlds, base_url=base_url, engine=engine) if run_browser else {"ok": False, "skipped": True, "per_world": {}}
 
     per_world: dict[str, Any] = {}
     for wid in worlds:
@@ -540,6 +545,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld WorldBench v3 Gates 10 & 11 — Active Gameplay + L1->10 & Days 1-3")
     ap.add_argument("--worlds", default=",".join(ALL_WORLDS))
     ap.add_argument("--skip-browser", action="store_true")
+    ap.add_argument("--engine", default="axongfx", help="Omni-viewer engine for live browser gameplay (default: axongfx)")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -550,7 +556,7 @@ def main() -> int:
         return 0 if res.get("ok") else 1
 
     worlds = tuple(w.strip() for w in args.worlds.split(",") if w.strip())
-    g10 = bench_active_gameplay_core_loop(worlds=worlds, run_browser=not args.skip_browser)
+    g10 = bench_active_gameplay_core_loop(worlds=worlds, run_browser=not args.skip_browser, engine=args.engine)
     g11 = bench_level_1_to_10_days_1_3(worlds=worlds)
     out = {"ok": True, "schema": SCHEMA, "ts_utc": _utc_now(), "gate_10": g10, "gate_11": g11}
     if args.out_json:

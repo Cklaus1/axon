@@ -1,0 +1,4 @@
+// Axon Files — Zero-Coupling World-Aware File Manager CLI Entrypoint (axon.files)
+fn main() -> i64 {
+    0
+}

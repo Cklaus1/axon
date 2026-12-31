@@ -547,6 +547,23 @@ def _mutate_genome(base: Dict[str, Any], rng: random.Random) -> Dict[str, Any]:
     return g
 
 
+def _is_surrogate_prefilter_active(
+    manifest_path: Path = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json"),
+) -> bool:
+    """Lane-1 manifest gate for `compress_art_surrogate_pareto` (defaults True when manifest absent)."""
+    try:
+        mp = Path(manifest_path)
+        if not mp.is_file():
+            return True
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        slot_rec = (doc.get("slots") or {}).get("compress_art_surrogate_pareto")
+        if slot_rec is None:
+            return True
+        return bool(slot_rec.get("active"))
+    except Exception:
+        return True
+
+
 class SurrogateParetoPrefilter:
     """Promoted ArchUpgradeBench degree-2 Ridge surrogate pre-filtering codec mutations (<1 ms)."""
 
@@ -651,6 +668,7 @@ def evolve_art_compression_pareto(
         eval_cache: Dict[str, Dict[str, Any]] = {}
         history: List[Dict[str, Any]] = []
         all_evals: List[Dict[str, Any]] = []
+        surrogate_enabled = bool(use_surrogate) and _is_surrogate_prefilter_active()
         surrogate = SurrogateParetoPrefilter()
         surrogate_screened = 0
 
@@ -677,7 +695,7 @@ def evolve_art_compression_pareto(
             # Elitism + surrogate-guided mutation pre-screening for next generation
             elites = [r["genome"] for r in gen_results[:max(2, pop_size // 3)]]
             need = max(0, pop_size - len(elites))
-            if use_surrogate and len(all_evals) >= 8 and surrogate.fit(all_evals):
+            if surrogate_enabled and len(all_evals) >= 8 and surrogate.fit(all_evals):
                 pool_cands = [_mutate_genome(rng.choice(elites), rng) for _ in range(max(need, need * 3))]
                 surrogate_screened += len(pool_cands)
                 chosen = surrogate.rank_candidates(pool_cands, top_k=need)
@@ -718,6 +736,7 @@ def evolve_art_compression_pareto(
         "generated_utc": _utc_now(),
         "generations": generations,
         "candidates_evaluated": len(all_evals),
+        "surrogate_prefilter_active": surrogate_enabled,
         "surrogate_screened": surrogate_screened,
         "feasible_candidates": len(feasible_evals),
         "quality_floors": QUALITY_FLOORS,

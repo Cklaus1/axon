@@ -517,6 +517,7 @@ impl<'a> FnEmitter<'a> {
 
     fn infer_expr_type(&self, expr: &Expr) -> PolyType {
         match expr {
+            Expr::StrLit { .. } => PolyType::I64,
             Expr::IntLit { .. } => PolyType::I64,
             Expr::FloatLit { .. } => PolyType::F64,
             Expr::BoolLit { .. } => PolyType::Bool,
@@ -1426,6 +1427,7 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_expr(&mut self, expr: &Expr) -> Result<(String, PolyType)> {
         match expr {
+            Expr::StrLit { .. } => Ok(("0".to_string(), PolyType::I64)),
             Expr::IntLit { value } => Ok((value.to_string(), PolyType::I64)),
             Expr::FloatLit { value } => Ok((format_llvm_f64(*value), PolyType::F64)),
             Expr::BoolLit { value } => Ok((

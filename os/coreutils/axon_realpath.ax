@@ -1,0 +1,83 @@
+// os/coreutils/axon_realpath.ax — Zero-glibc verified Axon OS `realpath`.
+// Resolves symlinks (via `SYS_readlinkat`) and relative paths (via `SYS_getcwd`) cleanly.
+@[verified]
+@[never_panics]
+fn cstr_len(p: i64) -> i64 {
+    let mut n = 0
+    while n < 4095 && sys_mem_get_u8(p, n) != 0 {
+        n += 1
+    }
+    n
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-realpath <path>\n")
+        return 1
+    }
+    let buf = sys_mmap_anon(16384)
+    if buf <= 0 { return 1 }
+    let cur = buf
+    let tmp = buf + 4096
+    let cwd = buf + 8192
+
+    let mut k = 0
+    while k < 4095 {
+        let ch = sys_argv_byte(argv, 1, k)
+        if ch <= 0 { break }
+        sys_mem_set_u8(cur, k, ch)
+        k += 1
+    }
+    sys_mem_set_u8(cur, k, 0)
+
+    // Follow up to 16 symlink hops.
+    let mut hops = 0
+    while hops < 16 {
+        let n = sys_readlink_cstr(cur, tmp, 4095)
+        if n <= 0 { break }
+        let mut i = 0
+        while i < n {
+            sys_mem_set_u8(cur, i, sys_mem_get_u8(tmp, i))
+            i += 1
+        }
+        sys_mem_set_u8(cur, n, 0)
+        hops += 1
+    }
+
+    // If relative, prepend cwd + '/'.
+    if sys_mem_get_u8(cur, 0) != 47 {
+        if sys_getcwd(cwd, 4095) > 0 {
+            let clen = cstr_len(cwd)
+            let plen = cstr_len(cur)
+            let mut o = 0
+            let mut i = 0
+            while i < clen && o < 4090 {
+                sys_mem_set_u8(tmp, o, sys_mem_get_u8(cwd, i))
+                o += 1
+                i += 1
+            }
+            sys_mem_set_u8(tmp, o, 47)
+            o += 1
+            let mut j = 0
+            while j < plen && o < 4094 {
+                sys_mem_set_u8(tmp, o, sys_mem_get_u8(cur, j))
+                o += 1
+                j += 1
+            }
+            sys_mem_set_u8(tmp, o, 0)
+            let mut c = 0
+            while c <= o {
+                sys_mem_set_u8(cur, c, sys_mem_get_u8(tmp, c))
+                c += 1
+            }
+        }
+    }
+
+    let out_len = cstr_len(cur)
+    if out_len > 0 { sys_write_buf(1, cur, out_len) }
+    sys_write_byte(10)
+    sys_munmap(buf, 16384)
+    0
+}

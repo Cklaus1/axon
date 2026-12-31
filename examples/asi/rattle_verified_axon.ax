@@ -1,0 +1,46 @@
+// Wave R3B — Rattle-Inspired Surface Verification Showcase in Axon (.ax)
+//
+// Demonstrates all 3 Pass-2 surface language upgrades:
+//   #5 Gradual Dialect: `@[checked]` (runtime-safe) alongside `@[verified]`
+//   #6 Zero-cost erased `ghost` struct invariants + named `requires`/`ensures` + `old(x)`
+//   #7 3-level ambient-IO & totality hierarchy: `@[total]`, `@[never_panics]`, `@[unconfined]`
+
+type Even = {
+    n: i64,
+    ghost is_even: _.n % 2 == 0,
+    ghost non_neg: _.n >= 0,
+}
+
+@[verified]
+@[total]
+fn double_safe(x: i64) -> i64
+    requires non_neg { x >= 0 }
+    ensures doubled { result == old(x) * 2 }
+    ensures even_out { result % 2 == 0 }
+{
+    x + x
+}
+
+@[verified]
+@[never_panics]
+fn make_even(k: i64) -> Even
+    requires non_neg { k >= 0 }
+    ensures matches { result.n == old(k) * 2 }
+{
+    Even { n: double_safe(k) }
+}
+
+@[checked]
+fn checked_helper(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@[verified]
+@[unconfined]
+fn main() {
+    let e = make_even(21)
+    let sum = checked_helper(e.n, double_safe(4))
+    println("even_n={to_str(e.n)}")
+    println("sum={to_str(sum)}")
+    println("RATTLE_VERIFIED_AXON_OK")
+}

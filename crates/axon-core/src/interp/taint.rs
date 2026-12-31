@@ -207,6 +207,7 @@ pub(crate) const WORLD_BUILTINS: &[&str] = &[
     "file_copy",
     "file_rename",
     "exec",
+    "os_axond_rpc",
     "sql_query",
     "http_get",
     "http_post",
@@ -520,6 +521,7 @@ pub(crate) const PURE_BUILTINS: &[&str] = &[
     "rsi_route_uncertain",
     "metal_verify_source",
     "metal_smt_equiv",
+    "tensor_dot_f64",
 ];
 
 /// Builtins that WRITE into a dict they are given (argument 0). Every other

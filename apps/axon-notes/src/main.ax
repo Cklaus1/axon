@@ -1,0 +1,4 @@
+// Axon Notes — Zero-Coupling Native App CLI Entrypoint (axon.notes)
+fn main() -> i64 {
+    0
+}

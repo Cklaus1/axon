@@ -1632,7 +1632,11 @@ class CereLegendsEngine:
         if ctx["held_or_created_artifacts"]:
             art_strs = []
             for a in ctx["held_or_created_artifacts"][:3]:
-                chain = " -> ".join(f"Yr {st['year']} {st['action']}({st['actor']})" for st in a.get("provenance", []))
+                chain = " -> ".join(
+                    f"Yr {st.get('year', '?')} {st.get('action') or st.get('note') or 'held'}"
+                    f"({st.get('actor') or st.get('holder') or 'unknown'})"
+                    for st in a.get("provenance", [])
+                )
                 art_strs.append(f"{a['name']} [{a['material']}, {chain}; mark: {a['lore_secret']}]")
             lines.append("Artifacts & Exact Provenance: " + " | ".join(art_strs))
         if player_visible_artifacts:

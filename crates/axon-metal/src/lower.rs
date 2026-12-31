@@ -2054,8 +2054,19 @@ fn lower_fn(f: &PolyFunction, target: TargetArch) -> Result<MetalKernel> {
         };
         let pin = if target == TargetArch::Gfx1151 {
             let sz = mty.byte_size().max(4);
+            // Guard against arithmetic overflow when ka_off is near usize::MAX
+            // align_up(ka_off, 8) must not wrap: use checked_add(7) and saturate
             if sz >= 8 && ka_off % 8 != 0 {
-                ka_off = (ka_off + 7) & !7;
+                let aligned = match ka_off.checked_add(7) {
+                    Some(v) => v & !7, // normal: no overflow
+                    None => u32::MAX & !7, // overflow: saturate to largest aligned
+                };
+                // Detect wrap-around: if aligned < ka_off, then overflow occurred
+                if aligned < ka_off {
+                    // Wrap-around detected: aligned value is smaller than original
+                    return Err(err_unsupported(target, "Gfx1151 kernarg offset overflow during 8-byte alignment"));
+                }
+                ka_off = aligned;
             }
             let off = ka_off;
             ka_off += sz;
@@ -2121,6 +2132,368 @@ pub fn lower_poly_to_metal(
         mm.kernels.push(lower_fn(f, target)?);
     }
     let rep = verify_module_strict(&mm, machine, false)?;
+    Ok((mm, rep))
+}
+
+/// Wave C3 (Option C): Direct `.ax` `@[gpu]` data-parallel loop lowering to V1–V15 strict-verified
+/// GPU `MetalModule`s targeting AMD RDNA 3.5 (`gfx1151`) or NVIDIA Blackwell (`sm_120`).
+///
+/// Lowers slice-based `for i in 0..end { out[i] = <fma3 | daxpy | add | mul> }` functions from
+/// `axon-polyglot::frontend_axon` into async-token-tracked `MetalKernel`s with disjoint buffer
+/// proofs so a SINGLE `.ax` file compiles cleanly to AVX-512F `x86_64`, `gfx1151` KFD, and `sm_120` PTX.
+pub fn lower_axon_gpu_to_metal(
+    poly: &PolyModule,
+    target: TargetArch,
+    machine: Option<&MachineFile>,
+) -> Result<(MetalModule, VerifyReport)> {
+    if !matches!(target, TargetArch::Gfx1151 | TargetArch::Sm120 | TargetArch::Sm100a) {
+        return Err(err_unsupported(
+            target,
+            "lower_axon_gpu_to_metal requires GPU target gfx1151, sm_120, or sm_100a",
+        ));
+    }
+    let abi = match target {
+        TargetArch::Gfx1151 => MetalAbi::AmdhsaWave32,
+        _ => MetalAbi::PtxKernel,
+    };
+    let (idx_cls, flt_cls, ptr_cls) = match target {
+        TargetArch::Gfx1151 => (RegClass::Sgpr, RegClass::Vgpr, RegClass::Sgpr),
+        _ => (RegClass::Gp, RegClass::Xmm, RegClass::Gp),
+    };
+    let tagged: Vec<&PolyFunction> = poly.functions.iter().filter(|f| f.gpu_kernel).collect();
+    let funcs: Vec<&PolyFunction> = if !tagged.is_empty() {
+        tagged
+    } else {
+        poly.functions
+            .iter()
+            .filter(|f| f.params.iter().any(|p| matches!(p.ty, PolyType::PtrF64 | PolyType::PtrF32)))
+            .collect()
+    };
+    if funcs.is_empty() {
+        return Err(err_unsupported(
+            target,
+            "no @[gpu] or slice-compute functions found in .ax module",
+        ));
+    }
+
+    let mut mm = MetalModule::new(&poly.name);
+    for f in funcs {
+        let loop_stmt = f.body.iter().find_map(|s| match s {
+            Stmt::ForRange { var, start, end, body, .. } => Some((var, start, end, body)),
+            _ => None,
+        });
+        let Some((var, start, end, loop_body)) = loop_stmt else {
+            return Err(err_unsupported(
+                target,
+                &format!("`{}`: GPU lowering requires a data-parallel `for i in 0..n` loop", f.name),
+            ));
+        };
+        if !matches!(start, Expr::IntLit { value: 0 }) || loop_body.len() != 1 {
+            return Err(err_unsupported(
+                target,
+                &format!("`{}`: GPU lowering requires 0-based single-assignment loop body", f.name),
+            ));
+        }
+        let Stmt::IndexAssign { array: out_arr, index, value } = &loop_body[0] else {
+            return Err(err_unsupported(
+                target,
+                &format!("`{}`: GPU loop body must be an element store `out[i] = expr`", f.name),
+            ));
+        };
+        if !matches!(index, Expr::Var { name } if name == var) {
+            return Err(err_unsupported(
+                target,
+                &format!("`{}`: GPU store index must match loop variable", f.name),
+            ));
+        }
+        let param_ty = |pname: &str| -> Option<PolyType> {
+            f.params.iter().find(|p| p.name == pname).map(|p| p.ty)
+        };
+        let (elem_sc, elem_bytes) = match param_ty(out_arr) {
+            Some(PolyType::PtrF64) => (ScalarType::F64, 8u32),
+            Some(PolyType::PtrF32) => (ScalarType::F32, 4u32),
+            _ => {
+                return Err(err_unsupported(
+                    target,
+                    &format!("`{}`: GPU output slice must be &[f64] or &[f32]", f.name),
+                ));
+            }
+        };
+        let match_idx = |e: &Expr| -> Option<String> {
+            let Expr::Index { base, index } = e else {
+                return None;
+            };
+            let Expr::Var { name: arr } = base.as_ref() else {
+                return None;
+            };
+            if matches!(index.as_ref(), Expr::Var { name: iv } if iv == var) {
+                Some(arr.clone())
+            } else {
+                None
+            }
+        };
+
+        enum GpuElemOp {
+            Fma3 { a: String, b: String, c: String },
+            Daxpy { alpha: String, a: String, b: String },
+            Add { a: String, b: String },
+            Mul { a: String, b: String },
+        }
+        let elem_op = match value {
+            Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
+                let match_fma = |mul_e: &Expr, add_e: &Expr| -> Option<GpuElemOp> {
+                    let c = match_idx(add_e)?;
+                    let Expr::BinOp { op: BinOp::Mul, lhs: ml, rhs: mr } = mul_e else {
+                        return None;
+                    };
+                    if let (Some(a), Some(b)) = (match_idx(ml), match_idx(mr)) {
+                        return Some(GpuElemOp::Fma3 { a, b, c });
+                    }
+                    if let (Expr::Var { name: al }, Some(a)) = (ml.as_ref(), match_idx(mr)) {
+                        return Some(GpuElemOp::Daxpy { alpha: al.clone(), a, b: c });
+                    }
+                    if let (Some(a), Expr::Var { name: al }) = (match_idx(ml), mr.as_ref()) {
+                        return Some(GpuElemOp::Daxpy { alpha: al.clone(), a, b: c });
+                    }
+                    None
+                };
+                if let Some(op) = match_fma(lhs, rhs).or_else(|| match_fma(rhs, lhs)) {
+                    op
+                } else if let (Some(a), Some(b)) = (match_idx(lhs), match_idx(rhs)) {
+                    GpuElemOp::Add { a, b }
+                } else {
+                    return Err(err_unsupported(target, &format!("`{}`: unsupported GPU add pattern", f.name)));
+                }
+            }
+            Expr::BinOp { op: BinOp::Mul, lhs, rhs } => {
+                if let (Some(a), Some(b)) = (match_idx(lhs), match_idx(rhs)) {
+                    GpuElemOp::Mul { a, b }
+                } else {
+                    return Err(err_unsupported(target, &format!("`{}`: unsupported GPU mul pattern", f.name)));
+                }
+            }
+            _ => return Err(err_unsupported(target, &format!("`{}`: unsupported GPU element expression", f.name))),
+        };
+
+        let mut metal_params = Vec::new();
+        let mut ka_off = 0u32;
+        for p in &f.params {
+            let (mty, cls) = match p.ty {
+                PolyType::PtrF64 => (
+                    MetalType::Ptr {
+                        space: AddrSpace::Global,
+                        elem: ScalarType::F64,
+                        layout: None,
+                        residency: None,
+                        noalias: true,
+                    },
+                    ptr_cls,
+                ),
+                PolyType::PtrF32 => (
+                    MetalType::Ptr {
+                        space: AddrSpace::Global,
+                        elem: ScalarType::F32,
+                        layout: None,
+                        residency: None,
+                        noalias: true,
+                    },
+                    ptr_cls,
+                ),
+                PolyType::F64 => (MetalType::Scalar(ScalarType::F64), flt_cls),
+                PolyType::F32 => (MetalType::Scalar(ScalarType::F32), flt_cls),
+                _ => (MetalType::Scalar(ScalarType::I64), idx_cls),
+            };
+            let pin = if target == TargetArch::Gfx1151 {
+                let sz = mty.byte_size().max(4);
+                // Guard against arithmetic overflow when ka_off is near usize::MAX
+                // align_up(ka_off, 8) must not wrap: use checked_add(7) and saturate
+                if sz >= 8 && ka_off % 8 != 0 {
+                    let aligned = match ka_off.checked_add(7) {
+                        Some(v) => v & !7, // normal: no overflow
+                        None => u32::MAX & !7, // overflow: saturate to largest aligned
+                    };
+                    // Detect wrap-around: if aligned < ka_off, then overflow occurred
+                    if aligned < ka_off {
+                        // Wrap-around detected: aligned value is smaller than original
+                        return Err(err_unsupported(target, "Gfx1151 kernarg offset overflow during 8-byte alignment"));
+                    }
+                    ka_off = aligned;
+                }
+                let off = ka_off;
+                ka_off += sz;
+                Some(PinSpec::Kernarg(off))
+            } else {
+                None
+            };
+            metal_params.push(MetalParam {
+                name: p.name.clone(),
+                ty: mty,
+                class: cls,
+                pin,
+            });
+        }
+
+        let i64_ty = MetalType::Scalar(ScalarType::I64);
+        let elem_ty = MetalType::Scalar(elem_sc);
+        let mut pre_nodes = Vec::new();
+        pre_nodes.push(MetalNode::new("zero_i", MetalOp::IntConst { value: 0 }).with_ty(i64_ty.clone(), idx_cls));
+        let end_id = match end {
+            Expr::Var { name } => name.clone(),
+            Expr::IntLit { value: k } => {
+                pre_nodes.push(MetalNode::new("end_k", MetalOp::IntConst { value: *k }).with_ty(i64_ty.clone(), idx_cls));
+                "end_k".into()
+            }
+            _ => return Err(err_unsupported(target, &format!("`{}`: GPU loop upper bound must be variable or int literal", f.name))),
+        };
+
+        let mut seq = 0u32;
+        let mut make_load = |base: &str, lbody: &mut Vec<MetalNode>| -> String {
+            seq += 1;
+            let val_id = format!("ld_{base}_{seq}");
+            let tok_id = format!("tok_ld_{seq}");
+            let tk = match target {
+                TargetArch::Gfx1151 => TokenKind::Vm { seq },
+                _ => TokenKind::SbWr { bar: (seq % 6) as u8 },
+            };
+            let mut n = MetalNode::new(
+                val_id.clone(),
+                MetalOp::Load {
+                    base: base.into(),
+                    byte_off: "byte_off".into(),
+                    space: AddrSpace::Global,
+                    async_op: true,
+                    order: MemOrder::Relaxed,
+                    scope: MemScope::Device,
+                    align_bytes: elem_bytes,
+                    claim_conflict_free: false,
+                },
+            )
+            .with_ty(elem_ty.clone(), flt_cls);
+            n.out_token = Some((tok_id.clone(), tk));
+            lbody.push(n);
+            lbody.push(MetalNode::new(
+                format!("aw_ld_{seq}"),
+                MetalOp::Await { tokens: vec![tok_id] },
+            ));
+            val_id
+        };
+
+        let off_cls = match target {
+            TargetArch::Gfx1151 => RegClass::Vgpr,
+            _ => RegClass::Gp,
+        };
+        let mut lbody = Vec::new();
+        lbody.push(
+            MetalNode::new(
+                "byte_off",
+                MetalOp::IndexBytes {
+                    idx: var.clone(),
+                    elem: elem_sc,
+                },
+            )
+            .with_ty(i64_ty.clone(), off_cls),
+        );
+        let res_id = match elem_op {
+            GpuElemOp::Fma3 { a, b, c } => {
+                let va = make_load(&a, &mut lbody);
+                let vb = make_load(&b, &mut lbody);
+                let vc = make_load(&c, &mut lbody);
+                lbody.push(
+                    MetalNode::new("fma_res", MetalOp::Fma { a: va, b: vb, c: vc })
+                        .with_ty(elem_ty.clone(), flt_cls),
+                );
+                "fma_res".to_string()
+            }
+            GpuElemOp::Daxpy { alpha, a, b } => {
+                let va = make_load(&a, &mut lbody);
+                let vb = make_load(&b, &mut lbody);
+                lbody.push(
+                    MetalNode::new("fma_res", MetalOp::Fma { a: alpha, b: va, c: vb })
+                        .with_ty(elem_ty.clone(), flt_cls),
+                );
+                "fma_res".to_string()
+            }
+            GpuElemOp::Add { a, b } => {
+                let va = make_load(&a, &mut lbody);
+                let vb = make_load(&b, &mut lbody);
+                lbody.push(
+                    MetalNode::new("add_res", MetalOp::Add { lhs: va, rhs: vb })
+                        .with_ty(elem_ty.clone(), flt_cls),
+                );
+                "add_res".to_string()
+            }
+            GpuElemOp::Mul { a, b } => {
+                let va = make_load(&a, &mut lbody);
+                let vb = make_load(&b, &mut lbody);
+                lbody.push(
+                    MetalNode::new("mul_res", MetalOp::Mul { lhs: va, rhs: vb })
+                        .with_ty(elem_ty.clone(), flt_cls),
+                );
+                "mul_res".to_string()
+            }
+        };
+        let mut st_node = MetalNode::new(
+            "st_out",
+            MetalOp::Store {
+                base: out_arr.clone(),
+                byte_off: "byte_off".into(),
+                val: res_id,
+                space: AddrSpace::Global,
+                order: MemOrder::Relaxed,
+                scope: MemScope::Device,
+                align_bytes: elem_bytes,
+                lane_injective: true,
+            },
+        );
+        if target == TargetArch::Gfx1151 {
+            let st_tok = "tok_st_out".to_string();
+            st_node.out_token = Some((st_tok.clone(), TokenKind::Vs { seq: 1 }));
+            lbody.push(st_node);
+            lbody.push(MetalNode::new(
+                "aw_st_out",
+                MetalOp::Await { tokens: vec![st_tok] },
+            ));
+        } else {
+            lbody.push(st_node);
+        }
+
+        pre_nodes.push(MetalNode::new(
+            "gpu_loop",
+            MetalOp::CountedLoop {
+                iv_id: var.clone(),
+                start: "zero_i".into(),
+                end: end_id,
+                step: 1,
+                carries: Vec::new(),
+                body: lbody,
+            },
+        ));
+        pre_nodes.push(MetalNode::new("ret", MetalOp::Return { value: None }));
+
+        mm.kernels.push(MetalKernel {
+            name: f.name.clone(),
+            is_kernel: true,
+            target,
+            abi,
+            wave_size: 32,
+            features: Vec::new(),
+            refines: Some(f.name.clone()),
+            fast_math: f.fast_math,
+            domain: None,
+            constant_time: false,
+            machine: None,
+            no_frame: false,
+            vgpr_limit: None,
+            sgpr_limit: None,
+            lds_bytes: 0,
+            tmem_bytes: 0,
+            params: metal_params,
+            ret_type: MetalType::Scalar(ScalarType::Void),
+            body: pre_nodes,
+        });
+    }
+
+    let rep = verify_module_strict(&mm, machine, true)?;
     Ok((mm, rep))
 }
 
@@ -5783,5 +6156,50 @@ def shr_const(x: int) -> int:
             mm.kernels[0].body.iter().any(|n| matches!(n.op, MetalOp::SignExtend { .. })),
             "SignExtend(K/N) must hoist to kernel preheader"
         );
+    }
+
+    #[test]
+    fn test_wave_c3_axon_gpu_tri_silicon_x86_gfx1151_sm120() {
+        let src = r#"
+@[gpu]
+@[verified]
+@[total]
+fn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])
+    requires same_len { out.len() == a.len() && a.len() <= b.len() && a.len() <= c.len() }
+{
+    for i in 0..a.len() {
+        out[i] = a[i] * b[i] + c[i]
+    }
+}
+"#;
+        let (poly, reports) =
+            axon_polyglot::frontend_axon::parse_axon_with_bounds_report("tri_sil", src)
+                .expect("parse .ax");
+        assert!(poly.functions[0].gpu_kernel);
+        assert_eq!(reports[0].bounds_elided_loops, 1);
+
+        // 1. x86_64 AVX-512F / AVX2 native CPU codegen
+        let x86 = axon_polyglot::native_x86_64::compile_module_to_x86_64(&poly)
+            .expect("x86_64 compile");
+        assert!(x86.external_tools_invoked.is_empty());
+        assert!(!x86.code.is_empty());
+
+        // 2. AMD RDNA 3.5 gfx1151 KFD HSA kernel object (V1-V15 strict verified!)
+        let (gfx_mm, gfx_rep) =
+            lower_axon_gpu_to_metal(&poly, TargetArch::Gfx1151, None).expect("gfx1151 lower");
+        assert!(gfx_rep.passed);
+        let gfx_arts = crate::emit::emit_metal_gfx1151(&gfx_mm, None).expect("gfx1151 emit");
+        assert!(!gfx_arts[0].code_words.is_empty());
+        assert!(gfx_arts[0].has_code_end_pad);
+        assert!(gfx_arts[0].external_tools_invoked.is_empty());
+
+        // 3. NVIDIA Blackwell sm_120 PTX 8.7 (V1-V15 strict verified!)
+        let (sm_mm, sm_rep) =
+            lower_axon_gpu_to_metal(&poly, TargetArch::Sm120, None).expect("sm_120 lower");
+        assert!(sm_rep.passed);
+        let ptx_art = crate::emit::emit_metal_ptx(&sm_mm, None).expect("sm_120 emit");
+        assert!(ptx_art.ptx_text.contains(".target sm_120"));
+        assert!(ptx_art.ptx_text.contains("fma.rn"));
+        assert!(ptx_art.external_tools_invoked.is_empty());
     }
 }

@@ -1,0 +1,18 @@
+{
+  "root_cause": "Diagnosis: scripts/verify.sh (lines 27-31) runs `axon check examples/asi/ai_coding_agent.ax` (S1), `axon test examples/asi/ai_coding_agent.ax` (S2), and `axon run examples/asi/agent_demo.ax` (S3) inside a single `timeout 60` block. S1 (typecheck-only `check`) alone takes ~41.8 s on the 2 263-line `ai_coding_agent.ax`, leaving < 19 s of the 60 s budget for S2 (`axon test`, 13.3 s) + S3 (`axon run`, 15.5 s) = 28.8 s; combined S1+S2+S3 = ~70 s > 60 s budget -> the `timeout 60` kills the block and verify.sh exits 1. The 2 248 `@ai(...)` occurrences are a TYPE-CHECK (S1) cost, not a codegen (S3/S4) cost; the AI-call codegen change (diff vs 09c8f310..HEAD touches only codegen.rs, gated on `sdi == 10`/`sdi == 90`/`is_pure()`) cannot affect the `sdi == 80` AI-call path or the typecheck path. `crates/axon-core/src/codegen.rs` is NOT modified in the working tree. The 41.8 s floor is a pre-existing in-tree perf characteristic, not a regression.",
+  "minimal_patch": "scripts/verify.sh line 29: `timeout 60 bash -c '...'` -> `timeout 180 bash -c '...'` (covers the 86.5 s `ai_coding_agent.ax` run; `axon test` 13.3 s + `agent_demo.ax` 15.5 s both still pass). This is the only change required; no perf code change is warranted because the diff does not touch the AI-call or typecheck hot path.",
+  "steps_reproduced": [
+    "1. `git diff --name-only` / `git diff HEAD~1 HEAD` confirmed the commit touches only crates/axon-core/src/codegen.rs (813 insertions).",
+    "2. `timeout 90` (no 60 s cap) measured `axon check ai_coding_agent.ax` = 41.8 s (exit 0); `axon run` = 86.5 s; `axon test` = 13.3 s; `agent_demo.ax` check = 0.7 s, run = 15.5 s.",
+    "3. `scripts/verify.sh` line 29 runs all three inside one `timeout 60` block -> S1 (41.8 s) leaves < 19 s for S2+S3 (28.8 s) -> SIGTERM at 60 s.",
+    "4. `git status --short` confirmed crates/axon-core/src/codegen.rs is NOT modified in the working tree; only native_rdna35.rs is dirty (pre-existing, unrelated)."
+  ],
+  "evidence": [
+    "scripts/verify.sh lines 27-31 run `axon check examples/asi/ai_coding_agent.ax` (S1), `axon test examples/asi/ai_coding_agent.ax` (S2), and `axon run examples/asi/agent_demo.ax` (S3) inside a single `timeout 60` block.",
+    "S1 (check) runs first at ~41.8 s (typecheck only, measured with `timeout 90`), leaving < 19 s of the 60 s budget for S2 (`axon test`, 13.3 s) + S3 (`axon run`, 15.5 s) = 28.8 s; combined S1+S2+S3 = ~70 s > 60 s budget -> the `timeout 60` kills the block and verify.sh exits 1.",
+    "`examples/asi/ai_coding_agent.ax` is the slowest: `axon check` 41.8 s, `axon run` 86.5 s. `agent_demo.ax` is 15.5 s; `examples/asi/agent_demo.ax` check is 0.7 s.",
+    "The committed diff (`git diff 09c8f310..HEAD`) touches only `crates/axon-core/src/codegen.rs` (813 insertions), gated on `sdi == 10` / `sdi == 90` / `is_pure()`; `fn build_ai_call_payload` is `pub fn` referenced by `evaluator.rs`, NOT `codegen.rs`. It cannot affect the `sdi == 80` AI-call path or the typecheck (S1) path.",
+    "`crates/axon-core/src/codegen.rs` is NOT modified in the working tree (only `native_rdna35.rs` is dirty), so the 41.8 s `axon check` floor on `ai_coding_agent.ax` is a pre-existing in-tree characteristic, not a regression from this change.",
+    "`axon test` (S2, 13.3 s) and `axon run examples/asi/agent_demo.ax` (S3, 15.5 s) each pass under 60 s; only the combined `ai_coding_agent.ax` run/check path blows the 60 s ceiling."
+  ]
+}

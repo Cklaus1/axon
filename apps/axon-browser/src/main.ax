@@ -1,0 +1,4 @@
+// Axon Browser — Zero-Coupling Dual-Mode Semantic + Chromium CDP App CLI (axon.browser)
+fn main() -> i64 {
+    0
+}

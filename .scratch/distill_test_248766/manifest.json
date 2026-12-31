@@ -1,0 +1,86 @@
+{
+  "combined_dataset_sha256": "965f51d093519f0151c3be78163da21dfb3f10797d48e136287af8bafd8a74b1",
+  "cuda_allocated_bytes": 0,
+  "gpu0_guard": {
+    "free_vram_mb": 11044,
+    "gpu_index": 0,
+    "idle": false,
+    "max_util_pct": 15,
+    "min_free_vram_mb": 22000,
+    "ok": true,
+    "used_vram_mb": 86203,
+    "util_pct": 94
+  },
+  "ok": true,
+  "recommended_train_cmd": "CUDA_VISIBLE_DEVICES=0 python3 /home/cklaus/projects/axon/tools/forge_inkling_eval/gpu0_lora_sidecar.py --help",
+  "schema": "axon.ring1_distill_intake/1",
+  "sources": {
+    "cerestrat_llm_dpo": {
+      "content_sha256": "f2ad415daddc89dd",
+      "dedup_path": ".scratch/distill_test_248766/cerestrat_llm_dpo.dedup.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/cerestrat_llm_dpo.jsonl",
+      "present": true,
+      "raw": 15,
+      "unique": 15
+    },
+    "curated_dpo": {
+      "content_sha256": "4ad32454f54e21ec",
+      "dedup_path": "/var/lib/axon-forge/trainloop-intake/curated_v1/dpo_pairs.curated.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/curated_v1/dpo_pairs.curated.jsonl",
+      "present": true,
+      "raw": 25000,
+      "unique": 25000
+    },
+    "curated_rlvr": {
+      "content_sha256": "fffce8e6ec9d4c17",
+      "dedup_path": "/var/lib/axon-forge/trainloop-intake/curated_v1/rlvr_verified.curated.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/curated_v1/rlvr_verified.curated.jsonl",
+      "present": true,
+      "raw": 25000,
+      "unique": 25000
+    },
+    "curated_sft": {
+      "content_sha256": "55ee1a92c1db4c85",
+      "dedup_path": "/var/lib/axon-forge/trainloop-intake/curated_v1/sft_pairs.curated.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/curated_v1/sft_pairs.curated.jsonl",
+      "present": true,
+      "raw": 25000,
+      "unique": 25000
+    },
+    "micode_coding_dpo": {
+      "content_sha256": "fe9035a6a2f481f6",
+      "dedup_path": ".scratch/distill_test_248766/micode_coding_dpo.dedup.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.jsonl",
+      "present": true,
+      "raw": 2474,
+      "unique": 2474
+    },
+    "micode_coding_sft": {
+      "content_sha256": "0159fc72fc9904d2",
+      "dedup_path": ".scratch/distill_test_248766/micode_coding_sft.dedup.jsonl",
+      "duplicates": 0,
+      "invalid": 0,
+      "path": "/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl",
+      "present": true,
+      "raw": 3446,
+      "unique": 3446
+    }
+  },
+  "status": "DRY_RUN_PACKAGED",
+  "total_duplicates_removed": 0,
+  "total_invalid_skipped": 0,
+  "total_raw_records": 80935,
+  "total_unique_records": 80935,
+  "ts_utc": "2026-12-28T09:08:06.848448+00:00",
+  "wrong_acc": 0
+}

@@ -1,0 +1,25 @@
+{
+  "engines": {
+    "ArchEvolve": {
+      "ceiling_status": "STALLED_BELOW_CEILING",
+      "mode": "FRONTIER_MUTATE"
+    },
+    "CogEvolve": {
+      "ceiling_status": "STALLED_BELOW_CEILING",
+      "mode": "FRONTIER_MUTATE"
+    },
+    "EvalEvolve": {
+      "benchmark_hardening_recommended": true,
+      "ceiling_status": "SATURATED_AT_CEILING",
+      "mode": "SATURATED_HOLD"
+    }
+  },
+  "proactive_sentinels": {
+    "module": "tools/forge_inkling_eval/evolve_proactive_sentinels.py",
+    "report": "EVOLVE_PROACTIVE_SENTINELS_REPORT.json",
+    "schema": "axon.forge.evolve_proactive_sentinels/1",
+    "updated_ts": 1798623985.6958866
+  },
+  "schema": "axon.evolve_governor/1",
+  "strategic_architect_last_compare": "STRATEGIC_ARCHITECT_LAST_COMPARE.json"
+}

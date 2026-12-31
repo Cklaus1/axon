@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::io::Write;
 use std::time::Instant;
 
-use axon_lean::{lower_lean_decls_json, translate_lean_to_rust};
+use axon_lean::{lower_lean_decls_json, replay_lean4_export_in_kernel, translate_lean_to_rust};
 
 /// Append-only telemetry log for axon-lean operations (JSONL).
 const TELEMETRY_PATH: &str = "/tmp/axon_lean_telemetry.jsonl";
@@ -40,7 +40,7 @@ fn now_iso() -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: axon-lean <translate|lower|emit-ll|compile> ...");
+        eprintln!("usage: axon-lean <translate|lower|emit-ll|compile|replay-kernel|telemetry> ...");
         std::process::exit(2);
     }
     let cmd = args[0].as_str();
@@ -194,6 +194,26 @@ fn main() {
                 println!("receipt: {}", receipt.output_path.display());
             }
             println!("OK compiled Lean -> native: {} (shared lib: {})", rest[1], so_path.display());
+        }
+        "replay-kernel" => {
+            // replay-kernel <lean4export.txt> [step_budget]
+            if rest.is_empty() {
+                eprintln!("usage: axon-lean replay-kernel <lean4export.txt> [step_budget]");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&rest[0]).expect("read lean4export file");
+            let budget: u64 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+            let rep = replay_lean4_export_in_kernel(&text, budget);
+            telemetry(serde_json::json!({
+                "ts": now_iso(), "op": "replay-kernel",
+                "status": if rep.wrong_acc == 0 { "ok" } else { "rejected" },
+                "wall_ms": rep.wall_ms, "proved_decls": rep.proved_decls,
+                "rejected_axioms": rep.rejected_axioms, "failed_decls": rep.failed_decls,
+            }));
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if rep.wrong_acc > 0 {
+                std::process::exit(1);
+            }
         }
         "telemetry" => {
             // telemetry [path] — aggregate /tmp/axon_lean_telemetry.jsonl

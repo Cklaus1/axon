@@ -1,0 +1,46 @@
+// os/coreutils/axon_expr.ax — Zero-glibc verified Axon OS `expr` (`+`, `-`, `*`, `/`, `%`).
+@[verified]
+@[never_panics]
+fn parse_i64(argv: i64, idx: i64) -> i64 {
+    let mut off = 0
+    let mut neg = 0
+    if sys_argv_byte(argv, idx, 0) == 45 { neg = 1; off = 1 }
+    let mut v = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        off += 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 4 {
+        sys_write_str(2, "usage: axon-expr <int> <op> <int>\n")
+        return 2
+    }
+    let a = parse_i64(argv, 1)
+    let op = sys_argv_byte(argv, 2, 0)
+    let b = parse_i64(argv, 3)
+    let mut res = 0
+    if op == 43 {
+        res = a + b
+    } else if op == 45 {
+        res = a - b
+    } else if op == 42 {
+        res = a * b
+    } else if op == 47 {
+        if b == 0 { return 2 }
+        res = a / b
+    } else if op == 37 {
+        if b == 0 { return 2 }
+        res = a % b
+    } else {
+        return 2
+    }
+    sys_write_i64(res)
+    if res == 0 { 1 } else { 0 }
+}

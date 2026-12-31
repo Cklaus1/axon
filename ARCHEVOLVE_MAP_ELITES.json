@@ -1,0 +1,14 @@
+{
+  "map_elites": {
+    "domains": {
+      "example_domain": {"cells": [], "score": 0.0, "stage3": false}
+    }
+  },
+  "operator_bandit": {"arms": {}},
+  "mutants_evaluated": 0,
+  "domains": {},
+  "domain_scores": {},
+  "elites": [],
+  "bandit_arms": [],
+  "arms": []
+}

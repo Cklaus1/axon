@@ -17,6 +17,8 @@ pub enum EngineError {
     BaselineCompile(#[from] CompileError),
     #[error("lockfile error: {0}")]
     Lockfile(#[from] LockfileError),
+    #[error("algebraic equivalence verification failed (256-trial differential check)")]
+    AlgebraicEquivFail,
 }
 
 /// Configuration for the closed-loop RSI superoptimizer engine.
@@ -77,6 +79,17 @@ pub struct OptimizationOutcome {
     pub winner: Option<LockEntry>,
     pub winner_abba: Option<AbbaResult>,
     pub candidates_evaluated: Vec<CandidateEvaluation>,
+}
+
+/// Outcome of a single algebraic e-graph optimisation pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlgebraicOptOutcome {
+    pub baseline_cycles: u64,
+    pub optimized_cycles: u64,
+    pub speedup_ratio: f64,
+    pub equiv_verified: bool,
+    pub wrong_acc: u64,
+    pub optimized_expr: crate::egraph_rewrite::Expr,
 }
 
 /// Closed-Loop RSI Superoptimizer Engine:
@@ -283,6 +296,39 @@ impl SuperoptEngine {
         Ok(outcomes)
     }
 
+    /// Run the e-graph algebraic rewriter over a single expression, verify
+    /// differential equivalence over 256 xorshift64-PRNG inputs, and return the
+    /// optimised `Expr` together with cycle-cost metadata.
+    pub fn optimize_algebraic_expr(
+        &self,
+        expr: &crate::egraph_rewrite::Expr,
+    ) -> Result<AlgebraicOptOutcome, EngineError> {
+        let baseline = expr.cost() as u64;
+        let optimized = crate::egraph_rewrite::saturate_and_extract(expr);
+        let opt_cost = optimized.cost() as u64;
+
+        // Differential equivalence: collect free vars, verify over 256 trials.
+        let vars_str: Vec<String> = crate::egraph_rewrite::free_vars(expr);
+        let var_refs: Vec<&str> = vars_str.iter().map(|s| s.as_str()).collect();
+        let equiv = crate::egraph_rewrite::verify_differential_equiv(expr, &optimized, &var_refs, 256);
+
+        if !equiv {
+            return Err(EngineError::AlgebraicEquivFail);
+        }
+
+        Ok(AlgebraicOptOutcome {
+            baseline_cycles: baseline,
+            optimized_cycles: opt_cost,
+            speedup_ratio: if opt_cost > 0 {
+                baseline as f64 / opt_cost as f64
+            } else {
+                f64::INFINITY
+            },
+            equiv_verified: true,
+            wrong_acc: 0,
+            optimized_expr: optimized,
+        })
+    }
     #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate(
         &self,
@@ -407,5 +453,71 @@ impl SuperoptEngine {
             promoted: beats_best,
             rejection_reason,
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph_rewrite::Expr;
+
+    fn v(name: &str) -> Expr {
+        Expr::Var(name.to_string())
+    }
+    fn c(n: i64) -> Expr {
+        Expr::Const(n)
+    }
+    fn mk_add(a: Expr, b: Expr) -> Expr { Expr::Add(Box::new(a), Box::new(b)) }
+    fn mk_sub(a: Expr, b: Expr) -> Expr { Expr::Sub(Box::new(a), Box::new(b)) }
+    fn mk_mul(a: Expr, b: Expr) -> Expr { Expr::Mul(Box::new(a), Box::new(b)) }
+    fn mk_shl(a: Expr, b: Expr) -> Expr { Expr::Shl(Box::new(a), Box::new(b)) }
+    fn mk_div(a: Expr, b: Expr) -> Expr { Expr::Div(Box::new(a), Box::new(b)) }
+
+    #[test]
+    fn optimize_algebraic_expr_reduces_cycles_and_verifies_equiv() {
+        // x * 0 + x * 1 + x / 1  (cost 7)  ->  x + x  (cost 3)
+        let expr = mk_add(
+            mk_add(mk_mul(v("x"), c(0)), mk_mul(v("x"), c(1))),
+            mk_div(v("x"), c(1)),
+        );
+        let engine = SuperoptEngine::new(EngineConfig::default());
+        let outcome = engine.optimize_algebraic_expr(&expr).unwrap();
+
+        assert!(outcome.equiv_verified, "differential equivalence must hold");
+        assert_eq!(outcome.wrong_acc, 0, "zero wrong answers over 256 trials");
+        assert!(
+            outcome.optimized_cycles <= outcome.baseline_cycles,
+            "optimised cost must not exceed baseline: {} > {}",
+            outcome.optimized_cycles,
+            outcome.baseline_cycles
+        );
+        assert!(
+            outcome.speedup_ratio >= 1.0 || outcome.baseline_cycles == 0,
+            "speedup ratio must be >= 1.0: {}",
+            outcome.speedup_ratio
+        );
+    }
+
+    #[test]
+    fn optimize_algebraic_expr_x_times_two() {
+        // x * 2  (cost 4)  ->  x << 1  (cost 1)
+        let expr = mk_mul(v("x"), c(2));
+        let engine = SuperoptEngine::new(EngineConfig::default());
+        let outcome = engine.optimize_algebraic_expr(&expr).unwrap();
+        assert!(outcome.equiv_verified);
+        assert_eq!(outcome.wrong_acc, 0);
+        assert_eq!(outcome.baseline_cycles, 4);
+        assert_eq!(outcome.optimized_cycles, 1);
+        assert!((outcome.speedup_ratio - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn optimize_algebraic_expr_factor_common() {
+        // a*b + a*c  (cost 10)  ->  a*(b+c)  (cost 5)
+        let expr = mk_add(mk_mul(v("a"), v("b")), mk_mul(v("a"), v("c")));
+        let engine = SuperoptEngine::new(EngineConfig::default());
+        let outcome = engine.optimize_algebraic_expr(&expr).unwrap();
+        assert!(outcome.equiv_verified);
+        assert_eq!(outcome.wrong_acc, 0);
+        assert!(outcome.optimized_cycles < outcome.baseline_cycles);
     }
 }

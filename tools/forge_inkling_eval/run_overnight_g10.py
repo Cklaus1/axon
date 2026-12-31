@@ -448,7 +448,7 @@ def _try_tier2_escalation(
     failure_dossier: list[Any],
 ) -> tuple[bool, str, int]:
     """
-    Improvement #3: Tier-2 Teacher Escalation (e.g. `evo` Vulkan `Qwen3.8-Flash-Next`).
+    Improvement #3: Tier-2 Teacher Escalation (e.g. `evo` Vulkan `cereworld-35b`).
     If Tier-1 Inkling-2-Mini fails a hard task, escalate with the verified failure dossier,
     mechanically verify the Tier-2 response against hidden tests (`WrongAcc == 0`), and return
     `(passed_hidden, verified_code, tokens_used)` so verified fixes enter WeightLab distillation.
@@ -502,7 +502,7 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=4, help="Concurrent GPU 0 tasks in flight (matches cered max_backend_inflight=4)")
     ap.add_argument("--tier2-escalate", action="store_true", help="Escalate failed Tier-1 tasks to Tier-2 Qwen3.8 teacher + distill verified fixes")
     ap.add_argument("--tier2-url", default="http://127.0.0.1:18351", help="Tier-2 teacher base URL (default: evo Vulkan tunnel :18351)")
-    ap.add_argument("--tier2-model", default="Qwen3.8-Flash-Next")
+    ap.add_argument("--tier2-model", default="cereworld-35b")
     ap.add_argument("--tier2-token-file", type=Path, default=None)
     ap.add_argument("--prm-early-abort-budget", type=int, default=3200, help="Cap runaway Tier-1 Wave reasoning tokens when PRM predicts low solve probability")
     ap.add_argument("--no-wave0-early-abort", action="store_true", help="Disable Wave-0 zero-progress early abort (burn Wave 1/2 even on reasoning-aborted Wave 0)")

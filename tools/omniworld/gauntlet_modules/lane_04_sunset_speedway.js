@@ -17,8 +17,7 @@
     renderer.outputColorSpace = THREE.SRGBColorSpace;
   }
 
-  scene.fog = new THREE.FogExp2(0x141a26, 0.006);   // Cool twilight haze
-  scene.background = new THREE.Color(0x0c1220);
+  scene.fog = new THREE.FogExp2(0x3a2622, 0.0028);   // Warm golden-hour coastal haze (preserve equirectangular sunset skybox!)
 
   if (sunLight) {
     sunLight.color.setHex(0xeeddcc);   // Near-white warm — source of R/B wash neutralized
@@ -385,9 +384,20 @@
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const dustCv = document.createElement('canvas');
+    dustCv.width = 32; dustCv.height = 32;
+    const dustCtx = dustCv.getContext('2d');
+    const dustGrad = dustCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+    dustGrad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    dustGrad.addColorStop(0.5, 'rgba(255,255,255,0.45)');
+    dustGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    dustCtx.fillStyle = dustGrad;
+    dustCtx.fillRect(0, 0, 32, 32);
+    const dustTex = new THREE.CanvasTexture(dustCv);
     const mat = new THREE.PointsMaterial({
       color: 0x999aa0,
-      size: 0.05, transparent: true, opacity: 0.12,
+      map: dustTex, alphaTest: 0.01,
+      size: 0.07, transparent: true, opacity: 0.14,
       depthWrite: false, sizeAttenuation: true,
       name: 'gauntlet_vfx_dust_motes'
     });

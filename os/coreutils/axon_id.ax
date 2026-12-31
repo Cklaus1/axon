@@ -1,0 +1,14 @@
+// os/coreutils/axon_id.ax — Zero-glibc verified Axon OS `id`.
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    sys_write_str(1, "uid=")
+    sys_write_i64(sys_getuid())
+    sys_write_str(1, "gid=")
+    sys_write_i64(sys_getgid())
+    sys_write_str(1, "euid=")
+    sys_write_i64(sys_geteuid())
+    sys_write_str(1, "egid=")
+    sys_write_i64(sys_getegid())
+    0
+}

@@ -40,14 +40,25 @@ from zoneinfo import ZoneInfo
 
 ET_TZ = ZoneInfo("America/New_York")
 
+def _resolve_persistent_dir(env_key: str, persistent: str, legacy_tmp: str) -> str:
+    val = os.environ.get(env_key)
+    if val:
+        return val
+    if Path(persistent).exists():
+        return persistent
+    if Path(legacy_tmp).exists():
+        return legacy_tmp
+    return persistent
+
+
 SCHEMA = "axon.cere.tactic_policy/1"
-LEAN_BIN_DIR = "/tmp/elan-root/bin"
+ELAN_HOME = _resolve_persistent_dir("AXON_ELAN_HOME", "/var/lib/axon-math/lean4-mirror/elan", "/tmp/elan-root")
+LEAN_BIN_DIR = f"{ELAN_HOME}/bin"
 BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
 DEFAULT_CORPUS = "/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactics_sft.jsonl"
-# Mathlib-aware verification: 75.3% of the Lean-Workbook SFT corpus uses Mathlib
-# (ℝ, Set, Finset, nlinarith, Real.sqrt). We run `lake env lean` inside the built
-# Mathlib4 project so those goals resolve; falls back to core Lean if absent.
-MATHLIB_DIR = "/tmp/mathlib4"
+# Mathlib-aware verification: persistent under /var/lib/axon-math/lean4-mirror
+# (never defaults to RAM-backed /tmp tmpfs; P-I7).
+MATHLIB_DIR = _resolve_persistent_dir("AXON_MATHLIB_DIR", "/var/lib/axon-math/lean4-mirror/mathlib4", "/tmp/mathlib4")
 # Cache databases — use /tmp to avoid NAS locking issues
 PROOF_CACHE_DB = "/tmp/cere_proof_cache.sqlite"
 FAILURE_ANALYTICS_DB = "/tmp/cere_tactic_failures.sqlite"
@@ -315,7 +326,7 @@ def lean_kernel_check(name: str, src: str, timeout_s: float = 20.0,
         f = Path(td) / "candidate.lean"
         f.write_text(work)
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
-               "ELAN_HOME": "/tmp/elan-root"}
+               "ELAN_HOME": ELAN_HOME}
         t0 = time.perf_counter()
         try:
             if use_mathlib:
@@ -384,7 +395,7 @@ class LeanBatchChecker:
         if not items:
             return []
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
-               "ELAN_HOME": "/tmp/elan-root"}
+               "ELAN_HOME": ELAN_HOME}
         results: list[dict[str, Any]] = []
         # Stable batch directory: keeps lean's olean/filesystem caches warm
         # across invocations (a fresh tmpdir per call forces re-elaboration of
@@ -539,7 +550,7 @@ class LeanServer:
         # Per-server lock: guards exclusive use of this server's stdin/stdout.
         self.lock = _threading.Lock()
         env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
-               "ELAN_HOME": "/tmp/elan-root"}
+               "ELAN_HOME": ELAN_HOME}
         cmd = ["lake", "env", "lean", "--server"] if mathlib else ["lean", "--server"]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, env=env,

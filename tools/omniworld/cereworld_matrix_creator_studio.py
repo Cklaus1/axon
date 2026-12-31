@@ -1433,6 +1433,52 @@ function speak(text){
   speechSynthesis.speak(u);
 }
 
+// ── Wave D Studio UX Bridge (Split-Screen God Mode, 1-Click Playtest & PRM, Sequencer, Version/Fork/Export) ──
+window.__cereStudioUX = {
+  async applyGodModePatch(worldId, patch, label='split_screen_god_mode'){
+    const r = await fetch('/v1/cereworld/studio/god_mode_patch', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, owner_id:'__OWNER_ID__', patch, label})
+    });
+    return await r.json();
+  },
+  async runPlaytestPRM(worldId, applyRecipeId=''){
+    const r = await fetch('/v1/cereworld/studio/playtest_prm', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, owner_id:'__OWNER_ID__', apply_recipe_id:applyRecipeId})
+    });
+    return await r.json();
+  },
+  async saveSequencer(worldId, timelineId, tracks){
+    const r = await fetch('/v1/cereworld/studio/sequencer', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, timeline_id:timelineId, tracks})
+    });
+    return await r.json();
+  },
+  async snapshotVersion(worldId, label='studio_snapshot'){
+    const r = await fetch('/v1/cereworld/studio/version', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, owner_id:'__OWNER_ID__', action:'snapshot', label})
+    });
+    return await r.json();
+  },
+  async forkWorld(worldId, forkName=''){
+    const r = await fetch('/v1/cereworld/studio/fork', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, owner_id:'__OWNER_ID__', fork_name:forkName})
+    });
+    return await r.json();
+  },
+  async exportBundle(worldId, target='axongfx'){
+    const r = await fetch('/v1/cereworld/studio/export', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({world_id:worldId, target})
+    });
+    return await r.json();
+  }
+};
+
 // Auto-start session on load
 (async()=>{
   try{
@@ -1552,6 +1598,8 @@ def run_self_test() -> Dict[str, Any]:
     assert "three.module.js" in html_out
     assert "SpeechRecognition" in html_out or "webkitSpeechRecognition" in html_out
     assert "Build This World" in html_out
+    assert "__cereStudioUX" in html_out
+    assert "/v1/cereworld/studio/playtest_prm" in html_out
 
     # 10. assert_safe_target safety check (should not raise on temp paths)
     safe_result = assert_safe_target(Path(tempfile.gettempdir()) / "safe_test_file", "self_test")

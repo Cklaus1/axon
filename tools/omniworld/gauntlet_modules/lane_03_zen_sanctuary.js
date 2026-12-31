@@ -217,7 +217,7 @@ if (G.worldId === 'zen_sanctuary') {
     }
     pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
     const pMat = new THREE.PointsMaterial({
-      map: petalTex, color: 0xa88898, size: 0.36, transparent: true, opacity: 0.55,
+      map: petalTex, color: 0xa88898, size: 0.36, alphaTest: 0.01, transparent: true, opacity: 0.55,
       depthWrite: false, blending: THREE.NormalBlending,
     });
     const petals = new THREE.Points(pGeo, pMat);
@@ -234,7 +234,19 @@ if (G.worldId === 'zen_sanctuary') {
       mPos[i * 3 + 2] = (Math.random() - 0.5) * 70;
     }
     mGeo.setAttribute('position', new THREE.BufferAttribute(mPos, 3));
+    const moteCv = document.createElement('canvas');
+    moteCv.width = 32; moteCv.height = 32;
+    const moteCtx = moteCv.getContext('2d');
+    const moteGrad = moteCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+    moteGrad.addColorStop(0, 'rgba(255,255,255,0.9)');
+    moteGrad.addColorStop(0.6, 'rgba(255,255,255,0.35)');
+    moteGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    moteCtx.fillStyle = moteGrad;
+    moteCtx.fillRect(0, 0, 32, 32);
+    const moteTex = new THREE.CanvasTexture(moteCv);
+    moteTex.colorSpace = THREE.SRGBColorSpace;
     const mMat = new THREE.PointsMaterial({
+      map: moteTex, alphaTest: 0.01,
       color: 0xa89070, size: 0.09, transparent: true, opacity: 0.22,
       depthWrite: false, blending: THREE.NormalBlending,
     });

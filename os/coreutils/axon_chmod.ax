@@ -1,0 +1,39 @@
+// os/coreutils/axon_chmod.ax — Zero-glibc verified Axon OS `chmod` (octal mode, SYS_fchmodat).
+// Usage: axon-chmod <octal_mode> <file1> [file2...]
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-chmod <octal> <file>...\n")
+        return 2
+    }
+    let mut mode = 0
+    let mut off = 0
+    let mut valid = 0
+    while off < 8 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch == 0 {
+            break
+        }
+        if ch < 48 || ch > 55 {
+            sys_write_str(2, "chmod: invalid octal mode\n")
+            return 2
+        }
+        mode = (mode * 8) + (ch - 48)
+        valid = 1
+        off += 1
+    }
+    if valid == 0 {
+        return 2
+    }
+    let mut rc = 0
+    let mut i = 2
+    while i < argc {
+        if sys_chmod_argv(argv, i, mode) < 0 {
+            rc = 1
+        }
+        i += 1
+    }
+    rc
+}

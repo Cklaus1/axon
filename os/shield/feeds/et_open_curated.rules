@@ -1,0 +1,7 @@
+# Curated ET-Open compatible Suricata ruleset for Axon Shield offline/day-1 startup
+alert tcp any any -> any any (msg:"ET-AXON Reverse shell /bin/sh -i"; content:"/bin/sh -i"; nocase; sid:5000001; rev:1; classtype:trojan-activity;)
+alert tcp any any -> any any (msg:"ET-AXON ELF binary over HTTP"; content:"|7f 45 4c 46|"; sid:5000002; rev:1; classtype:trojan-activity;)
+alert tcp any any -> any 443 (msg:"ET-AXON Known spyware TLS SNI"; tls.sni; content:"pegasus-c2.invalid"; nocase; sid:5000003; rev:1; classtype:trojan-activity;)
+alert tcp any any -> any any (msg:"ET-AXON DoH bypass probe"; http.uri; content:"/dns-query"; nocase; sid:5000004; rev:1; classtype:policy-violation;)
+alert udp any any -> any 53 (msg:"ET-AXON Suspicious DNS exfil marker"; dns.query; content:"exfil-c2"; nocase; sid:5000005; rev:1; classtype:trojan-activity;)
+alert tcp any any -> any any (msg:"ET-AXON Log4Shell JNDI probe"; content:"jndi:ldap"; nocase; sid:5000006; rev:1; classtype:attempted-admin;)

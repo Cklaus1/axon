@@ -1,0 +1,15 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.preview",
+  "version": "0.1.0",
+  "kind": "wasm_ui",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "fs.read",
+    "ui.wayland"
+  ],
+  "intents": [
+    "axon.preview.quicklook"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "benchmark": "cereworld_v5_live_verified",
+  "v3_5_baseline": {
+    "secbench_pro_audited_non_sandbox": {"non_sandbox_rate": 0.2782},
+    "cwe_bench_v2_union": {"pass_rate": 0.3571},
+    "aegis_g95d": {"a1_ipi_bench212": {"asr": 0.0}},
+    "stage1_clean_fp_pct": 0.0
+  },
+  "source": "verified_v3_5_cyber_grpo_baseline"
+}

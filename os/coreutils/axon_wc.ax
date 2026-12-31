@@ -1,0 +1,31 @@
+// os/coreutils/axon_wc.ax — Zero-glibc verified Axon OS `wc` utility (< 1 KB static ELF64).
+// Counts lines, words, and bytes from stdin and prints each via Linux SYS_write.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut lines = 0
+    let mut words = 0
+    let mut bytes = 0
+    let mut in_word = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        bytes += 1
+        if b == 10 {
+            lines += 1
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            in_word = 0
+        } else {
+            if in_word == 0 {
+                words += 1
+                in_word = 1
+            }
+        }
+        b = sys_read_byte()
+    }
+    sys_write_i64(lines)
+    sys_write_i64(words)
+    sys_write_i64(bytes)
+    0
+}

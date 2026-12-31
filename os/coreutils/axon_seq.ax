@@ -1,0 +1,55 @@
+// os/coreutils/axon_seq.ax — Zero-glibc verified Axon OS `seq` (`seq [first [step]] last`).
+@[verified]
+@[never_panics]
+fn parse_i64(argv: i64, idx: i64) -> i64 {
+    let mut off = 0
+    let mut neg = 0
+    if sys_argv_byte(argv, idx, 0) == 45 {
+        neg = 1
+        off = 1
+    }
+    let mut v = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        off += 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-seq [first [step]] last\n")
+        return 1
+    }
+    let mut first = 1
+    let mut step = 1
+    let mut last = 1
+    if argc == 2 {
+        last = parse_i64(argv, 1)
+    } else if argc == 3 {
+        first = parse_i64(argv, 1)
+        last = parse_i64(argv, 2)
+    } else {
+        first = parse_i64(argv, 1)
+        step = parse_i64(argv, 2)
+        last = parse_i64(argv, 3)
+    }
+    if step == 0 { return 1 }
+    let mut cur = first
+    if step > 0 {
+        while cur <= last {
+            sys_write_i64(cur)
+            cur += step
+        }
+    } else {
+        while cur >= last {
+            sys_write_i64(cur)
+            cur += step
+        }
+    }
+    0
+}

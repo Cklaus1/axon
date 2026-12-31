@@ -355,6 +355,8 @@ fn write_jsonl_event(
         eprintln!("[axon-loopgate-tee] tap write error: {}", e);
         stats.tap_write_errors.fetch_add(1, Ordering::Relaxed);
     } else {
+        let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(line_buf);
+        stats.record_merkle_receipt(trimmed);
         stats.tap_emitted_total.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -392,6 +394,7 @@ fn run_unix_dgram_worker(
         }
         match sock.send_to(&payload_buf, target) {
             Ok(_) => {
+                stats.record_merkle_receipt(&payload_buf);
                 stats.tap_emitted_total.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

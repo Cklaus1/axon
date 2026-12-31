@@ -1,0 +1,18 @@
+// os/coreutils/axon_cksum.ax — Zero-glibc verified Axon OS 64-bit FNV-1a checksum (< 1 KB ELF64).
+// Computes streaming 63-bit positive FNV-1a hash + byte count from stdin.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut hash: i64 = 1469598103934665603
+    let mut bytes: i64 = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        hash = (hash ^ b) * 1099511628211
+        bytes += 1
+        b = sys_read_byte()
+    }
+    sys_write_i64(hash & 0x7fffffffffffffff)
+    sys_write_i64(bytes)
+    0
+}

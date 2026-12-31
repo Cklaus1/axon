@@ -1,0 +1,30 @@
+{
+  "device": {
+    "cuda_used": true,
+    "device": "cuda:0",
+    "device_name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+    "free_vram_gb": 33.292,
+    "total_vram_gb": 94.967
+  },
+  "live": true,
+  "match": {
+    "draws": 1,
+    "games": 1,
+    "losses": 0,
+    "sprt": {
+      "decision": "CONTINUE",
+      "draws": 1,
+      "llr": -1.0349553411318202,
+      "losses": 0,
+      "lower_bound": -2.9444389791664403,
+      "n": 1,
+      "score": 0.5,
+      "upper_bound": 2.9444389791664403,
+      "wins": 0,
+      "wrong_acc": 0
+    },
+    "wins": 0,
+    "wrong_acc": 0
+  },
+  "wrong_acc": 0
+}

@@ -12,6 +12,7 @@ pub enum SourceLang {
     C,
     Rust,
     PolyIr,
+    Axon,
 }
 
 impl SourceLang {
@@ -22,6 +23,7 @@ impl SourceLang {
             SourceLang::C => "c",
             SourceLang::Rust => "rust",
             SourceLang::PolyIr => "poly_ir",
+            SourceLang::Axon => "axon",
         }
     }
 }
@@ -391,6 +393,10 @@ pub enum UnaryOp {
 pub enum Expr {
     IntLit {
         value: i64,
+    },
+    /// A UTF-8 string literal, legal only inside `sys_write_str(fd, <lit>)`.
+    StrLit {
+        value: String,
     },
     FloatLit {
         value: f64,
@@ -934,9 +940,11 @@ fn classify_stmts_tier(stmts: &[Stmt]) -> CapabilityTier {
 
 fn classify_expr_tier(expr: &Expr) -> CapabilityTier {
     match expr {
-        Expr::IntLit { .. } | Expr::FloatLit { .. } | Expr::BoolLit { .. } | Expr::Var { .. } => {
-            CapabilityTier::Tier0RawKernels
-        }
+        Expr::StrLit { .. }
+        | Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::Var { .. } => CapabilityTier::Tier0RawKernels,
         Expr::BinOp { lhs, rhs, .. } => classify_expr_tier(lhs).max(classify_expr_tier(rhs)),
         Expr::UnaryOp { expr, .. } => classify_expr_tier(expr),
         Expr::Call { args, .. } => args
@@ -1115,7 +1123,8 @@ fn remap_stmts_structs(stmts: &mut [Stmt], remap: &HashMap<u32, u32>) {
 
 fn remap_expr_structs(expr: &mut Expr, remap: &HashMap<u32, u32>) {
     match expr {
-        Expr::IntLit { .. }
+        Expr::StrLit { .. }
+        | Expr::IntLit { .. }
         | Expr::FloatLit { .. }
         | Expr::BoolLit { .. }
         | Expr::Var { .. }

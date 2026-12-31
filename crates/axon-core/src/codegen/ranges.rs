@@ -520,6 +520,26 @@ enum LenKey<'a> {
     Const(i64),
 }
 
+/// True iff `value` is `var + 1` (either side). Restricting the step to `+ 1`
+/// ensures that whenever `var < len <= i64::MAX`, `var + 1` cannot overflow `i64`.
+fn is_unit_step_assign(var: &str, value: &ast::Expr) -> bool {
+    if let ast::Expr::BinOp {
+        op: ast::BinOp::Add,
+        left,
+        right,
+    } = value
+    {
+        matches!(
+            (&**left, &**right),
+            (ast::Expr::Ident(a), ast::Expr::Literal(ast::Literal::Int(1)))
+            | (ast::Expr::Literal(ast::Literal::Int(1)), ast::Expr::Ident(a))
+                if a == var
+        )
+    } else {
+        false
+    }
+}
+
 fn parse_len_key<'a>(
     e: &'a ast::Expr,
     once: &impl Fn(&str) -> bool,
@@ -609,6 +629,9 @@ struct BoundsCtx<'a, 'b> {
     arr_lens: &'b HashMap<&'a str, Vec<LenKey<'a>>>,
     arr_sq_len: &'b HashMap<&'a str, &'a str>,
     active_bounds: Vec<(&'a str, LenKey<'a>)>,
+    /// Names initialised to a non-negative literal that are never mutated outside
+    /// a terminal positive step; usable as a monotonic `while var < len` counter.
+    nonneg_monotonic: &'b HashSet<&'a str>,
     /// Active single-bound `let row = i * n` bindings inside an enclosing `for i in 0..n`.
     row_muls: Vec<(&'a str, &'a str, &'a str)>,
     out: HashSet<*const ast::Expr>,
@@ -631,6 +654,13 @@ impl<'a, 'b> BoundsCtx<'a, 'b> {
         if key == LenKey::ArrayLen(arr) {
             return true;
         }
+        if let LenKey::Var(n) = key {
+            if let Some(keys) = self.arr_lens.get(arr) {
+                if keys.iter().any(|k| matches!(k, LenKey::VarPlusConst(n2, c) if *n2 == n && *c >= 0)) {
+                    return true;
+                }
+            }
+        }
         self.arr_lens
             .get(arr)
             .is_some_and(|keys| keys.contains(&key))
@@ -651,6 +681,28 @@ impl<'a, 'b> BoundsCtx<'a, 'b> {
                     self.out.insert(idx_node as *const ast::Expr);
                     return;
                 }
+            }
+        }
+        // 1D stencil proof: `arr[v + off]` / `arr[off + v]` with `0 <= v < n` and `arr.len() == n + c`, `0 <= off <= c`.
+        if let E::BinOp { op: ast::BinOp::Add, left, right } = index {
+            let pair: Option<(&String, &i64)> = match (&**left, &**right) {
+                (E::Ident(v), E::Literal(ast::Literal::Int(off))) => Some((v, off)),
+                (E::Literal(ast::Literal::Int(off)), E::Ident(v)) => Some((v, off)),
+                _ => None,
+            };
+            if let Some((v, off)) = pair {
+            if *off >= 0 {
+                if let Some((_, bound_key)) = self.active_bounds.iter().rev().find(|(bv, _)| *bv == v.as_str()) {
+                    if let LenKey::Var(n) = bound_key {
+                        if let Some(keys) = self.arr_lens.get(arr.as_str()) {
+                            if keys.iter().any(|k| matches!(k, LenKey::VarPlusConst(n2, c) if *n2 == *n && *off <= *c)) {
+                                self.out.insert(idx_node as *const ast::Expr);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             }
         }
         // 2D flattened proof: `arr[i * n + j]` or `arr[row + j]` (with `let row = i * n`)
@@ -784,8 +836,63 @@ impl<'a, 'b> BoundsCtx<'a, 'b> {
                 }
             }
             E::While { cond, body } => {
-                self.visit_expr(cond);
-                self.visit_stmts(body);
+                // Monotonic `while var < len` with a terminal positive `var = var + c` step:
+                // treat `var` as bounded `[0, len)` so `arr[var]` is proven safe.
+                let mut elide = false;
+                if let E::BinOp {
+                    op: ast::BinOp::Lt,
+                    left,
+                    right,
+                } = &**cond
+                {
+                    if let E::Ident(var) = &**left {
+                        if self.nonneg_monotonic.contains(var.as_str()) {
+                            if let Some(key) =
+                                parse_len_key(right, &self.once, self.mutated)
+                            {
+                                if body.len() >= 2 {
+                                    let last = &body[body.len() - 1].expr;
+                                    let ok_last = matches!(last, E::Assign { name, value } if name == var && is_unit_step_assign(var, value));
+                                    let no_earlier = !body[..body.len() - 1]
+                                        .iter()
+                                        .any(|s| {
+                                            let mut hit = false;
+                                            ast::walk_expr(&s.expr, &mut |e| {
+                                                if let E::Assign { name, .. } = e {
+                                                    if name == var {
+                                                        hit = true;
+                                                    }
+                                                }
+                                            });
+                                            hit
+                                        });
+                                    let mut inner = Vec::new();
+                                    for s in body {
+                                        binders_in(&s.expr, &mut inner);
+                                    }
+                                    let end_var = match key {
+                                        LenKey::ArrayLen(a) | LenKey::Var(a) | LenKey::VarPlusConst(a, _) => Some(a),
+                                        LenKey::Const(_) => None,
+                                    };
+                                    let shadows =
+                                        inner.iter().any(|n| *n == var.as_str() || Some(*n) == end_var);
+                                    if ok_last && no_earlier && !shadows {
+                                        self.visit_expr(cond);
+                                        self.active_bounds.push((var, key));
+                                        self.visit_stmts(&body[..body.len() - 1]);
+                                        self.active_bounds.pop();
+                                        self.visit_expr(last);
+                                        elide = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !elide {
+                    self.visit_expr(cond);
+                    self.visit_stmts(body);
+                }
             }
             E::WhileLet { expr, body, .. } => {
                 self.visit_expr(expr);
@@ -870,6 +977,9 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
     }
     // Names whose value or length may change behind the analysis' back.
     let mut mutated: HashSet<&str> = HashSet::new();
+    let mut non_inc_mutated: HashSet<&str> = HashSet::new();
+    let mut assign_count: HashMap<&str, u32> = HashMap::new();
+    let mut nonneg_inits: HashSet<&str> = HashSet::new();
     let mut opaque = false;
     let mut raw_len_lets: Vec<(&'a str, &'a str)> = Vec::new();
     let mut raw_ctor_lets: Vec<(&'a str, &'a E)> = Vec::new();
@@ -899,9 +1009,18 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
             ) {
                 raw_sq_lets.push((name, value));
             }
+            if let E::Literal(ast::Literal::Int(k)) = &**value {
+                if *k >= 0 && *k < i64::MAX {
+                    nonneg_inits.insert(name);
+                }
+            }
         }
-        E::Assign { name, .. } => {
+        E::Assign { name, value } => {
             mutated.insert(name);
+            *assign_count.entry(name).or_default() += 1;
+            if !is_unit_step_assign(name, value) {
+                non_inc_mutated.insert(name);
+            }
         }
         E::UnaryOp {
             op: ast::UnaryOp::RefMut,
@@ -910,6 +1029,7 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
             ast::walk_expr(operand, &mut |x| {
                 if let E::Ident(n) = x {
                     mutated.insert(n);
+                    non_inc_mutated.insert(n);
                 }
             });
         }
@@ -919,6 +1039,7 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
             ast::walk_expr(receiver, &mut |x| {
                 if let E::Ident(n) = x {
                     mutated.insert(n);
+                    non_inc_mutated.insert(n);
                 }
             });
         }
@@ -931,6 +1052,7 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
                 for a in args {
                     if let E::Ident(n) = strip_ref(a) {
                         mutated.insert(n);
+                        non_inc_mutated.insert(n);
                     }
                 }
             }
@@ -941,6 +1063,17 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
         return HashSet::new();
     }
     let once = |n: &str| bind_count.get(n).copied() == Some(1);
+    // `var` is monotonic iff it has a non-negative literal init `< i64::MAX`,
+    // is bound once, is never mutated by address/call, and has at most one
+    // assignment in the whole function (which must be `var = var + 1`).
+    let nonneg_monotonic: HashSet<&'a str> = nonneg_inits
+        .into_iter()
+        .filter(|n| {
+            once(n)
+                && !non_inc_mutated.contains(n)
+                && assign_count.get(n).copied().unwrap_or(0) == 1
+        })
+        .collect();
 
     let mut sq_vars: HashMap<&'a str, &'a str> = HashMap::new();
     for (nn, val) in raw_sq_lets {
@@ -979,6 +1112,7 @@ pub(super) fn bounds_safe_indices_with_params<'a>(
         mutated: &mutated,
         arr_lens: &arr_lens,
         arr_sq_len: &arr_sq_len,
+        nonneg_monotonic: &nonneg_monotonic,
         active_bounds: Vec::new(),
         row_muls: Vec::new(),
         out: HashSet::new(),
@@ -1122,6 +1256,32 @@ mod tests {
     }
 
     #[test]
+    fn while_monotonic_elides_bounds() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    let mut i = 0\n    while i < a.len() {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (1, 1));
+    }
+
+    #[test]
+    fn while_increment_before_index_is_not_elided() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    let mut i = 0\n    while i < a.len() {\n        i = i + 1\n        s = s + a[i]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
+    }
+
+    #[test]
+    fn while_negative_init_is_not_elided() {
+        let src = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    let mut i = -1\n    while i < a.len() {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
+    }
+
+    #[test]
+    fn while_large_step_or_extra_assign_is_not_elided() {
+        let large_step = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    let mut i = 1\n    while i < a.len() {\n        s = s + a[i]\n        i = i + 9223372036854775807\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(large_step), (0, 1));
+        let pre_inc = "fn f(a: &[i64]) -> i64 {\n    let s = 0\n    let mut i = 0\n    i = i + 1\n    while i < a.len() {\n        s = s + a[i]\n        i = i + 1\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(pre_inc), (0, 1));
+    }
+
+    #[test]
     fn resizing_reassigning_or_shadowing_defeats_the_proof() {
         let cases = [
             // array resized in the loop
@@ -1163,6 +1323,18 @@ mod tests {
         // sieve tail pattern: `arr_repeat(true, limit + 1)` with `for k in 0..limit + 1`
         let sieve = "fn f(limit: i64) -> i64 {\n    let flags = arr_repeat(true, limit + 1)\n    let count = 0\n    for k in 0..limit + 1 {\n        if flags[k] { count = count + 1 }\n    }\n    count\n}\n";
         assert_eq!(safe_indices(sieve), (1, 1));
+    }
+
+    #[test]
+    fn stencil_plus_one_elides_bounds() {
+        let src = "fn f(n: i64) -> i64 {\n    let a = arr_repeat(0, n + 1)\n    let s = 0\n    for i in 0..n {\n        s = s + a[i] + a[i + 1]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (2, 2));
+    }
+
+    #[test]
+    fn stencil_offset_exceeding_slack_is_not_elided() {
+        let src = "fn f(n: i64) -> i64 {\n    let a = arr_repeat(0, n + 1)\n    let s = 0\n    for i in 0..n {\n        s = s + a[i + 2]\n    }\n    s\n}\n";
+        assert_eq!(safe_indices(src), (0, 1));
     }
 
     #[test]

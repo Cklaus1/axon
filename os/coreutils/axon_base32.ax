@@ -1,0 +1,87 @@
+// os/coreutils/axon_base32.ax — Zero-glibc verified Axon OS RFC 4648 `base32` (encode & `-d` decode).
+@[verified]
+@[never_panics]
+fn b32_enc_char(v: i64) -> i64 {
+    if v < 26 { return 65 + v }
+    50 + (v - 26)
+}
+
+@[verified]
+@[never_panics]
+fn b32_dec_val(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 { return ch - 65 }
+    if ch >= 50 && ch <= 55 { return ch - 50 + 26 }
+    -1
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut decode = 0
+    if argc >= 2 && sys_argv_byte(argv, 1, 0) == 45 && sys_argv_byte(argv, 1, 1) == 100 && sys_argv_byte(argv, 1, 2) <= 0 {
+        decode = 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let mut total = 0
+    while total < arena_sz {
+        let mut w = 65536
+        if arena_sz - total < w { w = arena_sz - total }
+        let n = sys_read_buf(0, arena + total, w)
+        if n <= 0 { break }
+        total += n
+    }
+
+    if decode == 0 {
+        let mut i = 0
+        while i < total {
+            let rem = total - i
+            let cnt = if rem >= 5 { 5 } else { rem }
+            let mut acc = 0
+            let mut k = 0
+            while k < 5 {
+                let b = if k < cnt { sys_mem_get_u8(arena, i + k) } else { 0 }
+                acc = (acc << 8) | b
+                k += 1
+            }
+            let mut out_chars = 8
+            if cnt == 1 { out_chars = 2 }
+            if cnt == 2 { out_chars = 4 }
+            if cnt == 3 { out_chars = 5 }
+            if cnt == 4 { out_chars = 7 }
+            let mut c = 0
+            while c < 8 {
+                if c < out_chars {
+                    let sh = 35 - c * 5
+                    sys_write_byte(b32_enc_char((acc >> sh) & 31))
+                } else {
+                    sys_write_byte(61)
+                }
+                c += 1
+            }
+            i += 5
+        }
+        if total > 0 { sys_write_byte(10) }
+    } else {
+        let mut acc = 0
+        let mut bits = 0
+        let mut i = 0
+        while i < total {
+            let ch = sys_mem_get_u8(arena, i)
+            if ch == 61 { break }
+            let v = b32_dec_val(ch)
+            if v >= 0 {
+                acc = (acc << 5) | v
+                bits += 5
+                if bits >= 8 {
+                    bits -= 8
+                    sys_write_byte((acc >> bits) & 255)
+                }
+            }
+            i += 1
+        }
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

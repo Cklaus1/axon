@@ -1,0 +1,85 @@
+// os/coreutils/axon_xargs.ax — Zero-glibc verified Axon OS `xargs` (`xargs <abs_cmd> [init_args...]`).
+@[verified]
+@[never_panics]
+fn is_ws(b: i64) -> i64 {
+    if b == 32 || b == 9 || b == 10 || b == 13 { 1 } else { 0 }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-xargs <abs_cmd> [args...]\n")
+        return 1
+    }
+    let arena_sz = 1048576
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let cmd_cstr = arena
+    let argv_vec = arena + 4096
+    let init_pool = arena + 36864
+    let in_buf = arena + 69632
+    let max_in = 900000
+
+    // Copy argv[1..argc] into init_pool and populate argv_vec.
+    let mut vec_n = 0
+    let mut pool_off = 0
+    let mut ai = 1
+    while ai < argc && vec_n < 4000 {
+        let dst = init_pool + pool_off
+        let mut k = 0
+        while k < 4095 && pool_off + k < 32700 {
+            let ch = sys_argv_byte(argv, ai, k)
+            if ch <= 0 { break }
+            sys_mem_set_u8(dst, k, ch)
+            if ai == 1 { sys_mem_set_u8(cmd_cstr, k, ch) }
+            k += 1
+        }
+        sys_mem_set_u8(dst, k, 0)
+        if ai == 1 { sys_mem_set_u8(cmd_cstr, k, 0) }
+        sys_mem_set_i64(argv_vec, vec_n, dst)
+        vec_n += 1
+        pool_off += k + 1
+        ai += 1
+    }
+
+    // Read stdin tokens and NUL-terminate each in place.
+    let mut total = 0
+    while total < max_in {
+        let mut w = 65536
+        if max_in - total < w { w = max_in - total }
+        let n = sys_read_buf(0, in_buf + total, w)
+        if n <= 0 { break }
+        total += n
+    }
+    sys_mem_set_u8(in_buf, total, 0)
+
+    let mut pos = 0
+    while pos < total && vec_n < 4090 {
+        while pos < total && is_ws(sys_mem_get_u8(in_buf, pos)) == 1 {
+            pos += 1
+        }
+        if pos >= total { break }
+        sys_mem_set_i64(argv_vec, vec_n, in_buf + pos)
+        vec_n += 1
+        while pos < total && is_ws(sys_mem_get_u8(in_buf, pos)) == 0 {
+            pos += 1
+        }
+        sys_mem_set_u8(in_buf, pos, 0)
+        pos += 1
+    }
+    sys_mem_set_i64(argv_vec, vec_n, 0)
+
+    let pid = sys_fork()
+    if pid < 0 {
+        sys_munmap(arena, arena_sz)
+        return 1
+    }
+    if pid == 0 {
+        sys_execve_vec(cmd_cstr, argv_vec, argv)
+        sys_exit(127)
+    }
+    let st = sys_wait4_status(pid, 0)
+    sys_munmap(arena, arena_sz)
+    if st > 0 { st - 1 } else { 1 }
+}

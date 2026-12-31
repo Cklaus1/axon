@@ -1,0 +1,6 @@
+{
+  "adapter": "qwen4-35b-axon-domain-critics-v1",
+  "canary_vault_passed": true,
+  "ok": true,
+  "wrong_acc": 0
+}

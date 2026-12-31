@@ -1,0 +1,29 @@
+// os/coreutils/axon_truncate.ax — Zero-glibc verified Axon OS `truncate` (`truncate -s <size> <file>`).
+@[verified]
+@[never_panics]
+fn parse_u64(argv: i64, idx: i64) -> i64 {
+    let mut v = 0
+    let mut k = 0
+    while k < 20 {
+        let ch = sys_argv_byte(argv, idx, k)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        k += 1
+    }
+    v
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 4 {
+        sys_write_str(2, "usage: axon-truncate -s <bytes> <file>\n")
+        return 1
+    }
+    let sz = parse_u64(argv, 2)
+    if sys_truncate_argv(argv, 3, sz) < 0 {
+        sys_write_str(2, "axon-truncate: failed\n")
+        return 1
+    }
+    0
+}

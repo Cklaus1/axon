@@ -287,6 +287,83 @@ class MetalRsiAccel:
         denom = np.where((qn == 0.0) | (cn == 0.0), 1.0, qn * cn)
         return np.where((qn == 0.0) | (cn == 0.0), 0.0, (c @ q) / denom).astype(np.float32)
 
+    def engram_ngram_gather_f32_numpy(
+        self, ids: Any, seq_len: int, table2: Any, table3: Any,
+        head_offsets: Any, primes: Any, n_heads: int, d_head: int,
+    ) -> Any:
+        """Native `f32` engram n-gram (order-3) hashed embedding gather. Returns contiguous `float32` ndarray or `None`."""
+        import numpy as np  # noqa: PLC0415
+
+        if self._lib is None or not hasattr(self._lib, "axon_metal_engram_ngram_gather_f32"):
+            return None
+        fn = self._lib.axon_metal_engram_ngram_gather_f32
+        if not getattr(fn, "_axon_bound", False):
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+            ]
+            fn.restype = ctypes.c_int32
+            fn._axon_bound = True
+        ids_np = ids.detach().cpu().numpy() if hasattr(ids, "detach") else ids
+        t2_np = table2.detach().cpu().numpy() if hasattr(table2, "detach") else table2
+        t3_np = table3.detach().cpu().numpy() if hasattr(table3, "detach") else table3
+        batch = int(ids_np.shape[0])
+        ids_arr = np.ascontiguousarray(ids_np, dtype=np.int64).ravel()
+        t2 = np.ascontiguousarray(t2_np, dtype=np.float32).ravel()
+        t3 = np.ascontiguousarray(t3_np, dtype=np.float32).ravel()
+        ho = np.ascontiguousarray(head_offsets, dtype=np.uintp).ravel()
+        pr = np.ascontiguousarray(primes, dtype=np.int64).ravel()
+        out = np.empty((batch, int(seq_len), int(n_heads), int(d_head)), dtype=np.float32)
+        rc = int(fn(
+            ids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            batch, int(seq_len),
+            t2.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            t3.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ho.ctypes.data_as(ctypes.POINTER(ctypes.c_size_t)),
+            pr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            int(n_heads), int(d_head),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ))
+        return out if rc == 0 else None
+
+    def compressed_block_pool_f32_numpy(
+        self, tok_k: Any, tok_g: Any, intra_ape: Any, block_size: int
+    ) -> Any:
+        """Native `f32` 4x gated block-compression pooling. Returns contiguous `float32` ndarray or `None`."""
+        import numpy as np  # noqa: PLC0415
+
+        if self._lib is None or not hasattr(self._lib, "axon_metal_compressed_block_pool_f32"):
+            return None
+        fn = self._lib.axon_metal_compressed_block_pool_f32
+        if not getattr(fn, "_axon_bound", False):
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_size_t,
+                ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_float),
+            ]
+            fn.restype = ctypes.c_int32
+            fn._axon_bound = True
+        tk_np = tok_k.detach().cpu().numpy() if hasattr(tok_k, "detach") else tok_k
+        tg_np = tok_g.detach().cpu().numpy() if hasattr(tok_g, "detach") else tok_g
+        ape_np = intra_ape.detach().cpu().numpy() if hasattr(intra_ape, "detach") else intra_ape
+        batch, seq_len, d_idx = int(tk_np.shape[0]), int(tk_np.shape[1]), int(tk_np.shape[2])
+        bs = int(block_size)
+        nb = (seq_len + bs - 1) // bs
+        tk = np.ascontiguousarray(tk_np, dtype=np.float32).ravel()
+        tg = np.ascontiguousarray(tg_np, dtype=np.float32).ravel()
+        ape = np.ascontiguousarray(ape_np, dtype=np.float32).ravel()
+        out = np.empty((batch, nb, d_idx), dtype=np.float32)
+        rc = int(fn(
+            tk.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            tg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ape.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            batch, seq_len, d_idx, bs,
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ))
+        return out if rc == 0 else None
+
     def topk_sae_encode_f32_numpy(
         self,
         x_np: Any,

@@ -633,7 +633,7 @@ fn every_goal_name_lookup_applies_the_call_edge() {
     }
     assert_eq!(
         (edged, known, listed),
-        (4, 2, 2),
+        (5, 2, 2),
         "DRIFT: goal.rs's goal-name lookups changed; classify the new one"
     );
 }

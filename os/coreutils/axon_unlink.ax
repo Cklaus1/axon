@@ -1,0 +1,14 @@
+// os/coreutils/axon_unlink.ax — Zero-glibc verified Axon OS `unlink` (`unlink <file>`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-unlink <file>\n")
+        return 1
+    }
+    if sys_unlink_argv(argv, 1) < 0 {
+        sys_write_str(2, "axon-unlink: failed\n")
+        return 1
+    }
+    0
+}

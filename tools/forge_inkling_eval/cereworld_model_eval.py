@@ -32,6 +32,7 @@ import tempfile
 import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -227,10 +228,17 @@ def call_chat_endpoint(
         "temperature": float(temperature),
         "stream": False,
     }).encode("utf-8")
+    headers: dict[str, str] = {"Content-Type": "application/json", "X-Fusen-Eval": "1"}
+    # Local CereWorld gateway (127.0.0.1/localhost:18309) requires a bearer token when one isn't already set.
+    _host = urllib.parse.urlparse(url).hostname or ""
+    _is_local_gw = _host in ("127.0.0.1", "localhost") and ":18309" in url
+    if _is_local_gw and not any(k.lower() == "authorization" for k in headers):
+        _tok = os.environ.get("CERE_TOKEN_NATIVE_A") or "dev-a-token"
+        headers["Authorization"] = f"Bearer {_tok}"
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json", "X-Fusen-Eval": "1"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -2246,7 +2254,7 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
-    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "frontier-v3", "swebench-agentic", "decision-v1"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), frontier-v3 (2025-2026 AGI Frontier), swebench-agentic (Live Repo Tools), or decision-v1 (12-benchmark decision model eval)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "frontier-v3", "frontier-v4", "swebench-agentic", "decision-v1"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), frontier-v3 (2025-2026 AGI Frontier), frontier-v4 (GraphWalks/AutomationBench/TB2/HLE-Diamond), swebench-agentic (Live Repo Tools), or decision-v1 (12-benchmark decision model eval)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
@@ -2303,7 +2311,7 @@ def main() -> int:
             args.model,
             dataset_dir=Path(args.dataset_dir),
             max_per_bench=args.max_per_bench,
-            timeout_s=args.timeout_s,
+            timeout_s=max(args.timeout_s, 240.0),
             aime_max_tokens=args.aime_max_tokens,
         )
         written = None
@@ -2387,6 +2395,40 @@ def main() -> int:
                     "benchmarks_evaluated": r.get("benchmarks_evaluated", 0),
                 }
                 for m, r in result.get("results", {}).items()
+            },
+            "written_files": written,
+        }, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.suite == "frontier-v4":
+        from frontier_v4_eval import run_frontier_v4_suite, write_frontier_v4_report
+
+        _v4_dir = Path(args.dataset_dir) / "frontier_v4"
+        result = run_frontier_v4_suite(
+            args.url,
+            args.model,
+            dataset_dir=_v4_dir if _v4_dir.is_dir() else Path("/var/lib/axon-forge/eval_datasets/frontier_v4"),
+            max_per_bench=args.max_per_bench,
+            timeout_s=args.timeout_s,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_frontier_v4_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        print(json.dumps({
+            "ok": True,
+            "suite": "frontier-v4",
+            "model": result.get("model", args.model),
+            "overall_mean_pct": result.get("overall_mean_pct", 0),
+            "wrong_acc": result.get("wrong_acc", 0),
+            "benchmarks": {
+                name: {
+                    "passed": b.get("passed", 0),
+                    "total": b.get("total", 0),
+                    "score_pct": b.get("score_pct", 0),
+                    "skipped": bool(b.get("skipped", False)),
+                }
+                for name, b in result.get("benchmarks", {}).items()
             },
             "written_files": written,
         }, indent=2))

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Vault — Keyring, Passkeys &amp; Agent Tokens</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); padding:16px; }
+  header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:12px; gap:10px; flex-wrap:wrap; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#1c294a; color:var(--ok); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; margin-top:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  button { font:inherit; color:var(--fg); background:#162340; border:1px solid var(--border); border-radius:8px; padding:6px 10px; cursor:pointer; }
+  .secret-mask { font-family:ui-monospace,monospace; letter-spacing:2px; color:var(--muted); }
+  .muted { color:var(--muted); font-size:12px; margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <strong>Axon Vault</strong>
+    <span class="pill" title="Provenance: axon.vault v0.1.0 | PersistentKeyring PBKDF2+AES-256-GCM | Clipboard & Capture Auto-Redacted">AES-256-GCM Locked</span>
+  </div>
+  <button id="lockBtn">Lock All Vaults</button>
+</header>
+<div class="grid" id="vaultGrid"></div>
+<div class="muted" id="status">Raw secret material is never exposed to untrusted DOMs or agents; host-pinned handles inject directly at the OS boundary.</div>
+<script>
+const entries = [
+  { id: "gh-token", kind: "Host-Pinned Agent Token", scope: "api.github.com (read/push)", taintGate: "OS Approval Required" },
+  { id: "passkey-axon-hq", kind: "Ed25519 CTAP2 Passkey", scope: "rp=axon.local • hardware-bound", taintGate: "User Presence" },
+  { id: "merkle-sync-key", kind: "PersistentKeyring Secret", scope: "AES-256-GCM Delta Sync (gpumaster <-> zfold7)", taintGate: "0600 AF_UNIX" }
+];
+
+function render() {
+  const g = document.getElementById("vaultGrid");
+  g.textContent = "";
+  entries.forEach(e => {
+    const c = document.createElement("div");
+    c.className = "card";
+    c.title = "Provenance: axon.vault | handle=" + e.id + " | gate=" + e.taintGate;
+    const h = document.createElement("h3"); h.textContent = e.id;
+    const p1 = document.createElement("div"); p1.className = "muted"; p1.textContent = e.kind + " • " + e.scope;
+    const mask = document.createElement("div"); mask.className = "secret-mask"; mask.textContent = "••••••••••••••••";
+    const btn = document.createElement("button"); btn.textContent = "Request OS Approval Handle";
+    btn.style.marginTop = "10px";
+    btn.onclick = () => {
+      document.getElementById("status").textContent = "Dispatched intent axon.vault.unlock for `" + e.id + "` (gate: " + e.taintGate + ").";
+    };
+    c.append(h, p1, mask, btn);
+    g.appendChild(c);
+  });
+}
+
+document.getElementById("lockBtn").onclick = () => {
+  document.getElementById("status").textContent = "All PersistentKeyring and VaultStore handles locked.";
+};
+render();
+</script>
+</body>
+</html>

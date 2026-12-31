@@ -1,0 +1,214 @@
+// os/coreutils/axon_box.ax — Unified Zero-Glibc Verified Multicall Binary (`axon-box`).
+// Supports BOTH BusyBox-style symlink dispatch (`basename(argv[0])`) AND `axon-box <applet> [args...]`.
+// Applets: cat, echo, wc, head, true, false, cp (FICLONE+fallback), mv, rm, mkdir, cksum.
+
+@[verified]
+@[never_panics]
+fn hash_argv_basename(argv: i64, idx: i64) -> i64 {
+    let mut h: i64 = 1469598103934665603
+    let mut off = 0
+    while off < 256 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch == 0 {
+            break
+        }
+        if ch == 47 {
+            h = 1469598103934665603
+        } else {
+            h = (h ^ ch) * 1099511628211
+        }
+        off += 1
+    }
+    h & 0x7fffffffffffffff
+}
+
+@[verified]
+@[never_panics]
+fn is_known_applet(h: i64) -> i64 {
+    if h == 5712163365358954341 || h == 8150055007589086874 || h == 2011275051370784333 {
+        return 1
+    }
+    if h == 3714903456940925017 || h == 5433214065315354671 || h == 5458314518047357394 {
+        return 1
+    }
+    if h == 1992087473950658672 || h == 2005340987114464916 || h == 2008414122114746986 {
+        return 1
+    }
+    if h == 6570049390710857650 || h == 3202646030360418988 {
+        return 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn run_cat(argc: i64, argv: i64, start: i64) -> i64 {
+    if argc <= start {
+        return if sys_copy_fd(0, 1) < 0 { 1 } else { 0 }
+    }
+    let mut rc = 0
+    let mut i = start
+    while i < argc {
+        let fd = sys_open_argv_ro(argv, i)
+        if fd < 0 {
+            rc = 1
+        } else {
+            if sys_copy_fd(fd, 1) < 0 {
+                rc = 1
+            }
+            sys_close(fd)
+        }
+        i += 1
+    }
+    rc
+}
+
+@[verified]
+@[never_panics]
+fn run_echo(argc: i64, argv: i64, start: i64) -> i64 {
+    let mut i = start
+    while i < argc {
+        if i > start {
+            sys_write_byte(32)
+        }
+        sys_write_argv(1, argv, i)
+        i += 1
+    }
+    sys_write_byte(10)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn run_wc() -> i64 {
+    let mut lines = 0
+    let mut words = 0
+    let mut bytes = 0
+    let mut in_word = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        bytes += 1
+        if b == 10 {
+            lines += 1
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            in_word = 0
+        } else {
+            if in_word == 0 {
+                words += 1
+                in_word = 1
+            }
+        }
+        b = sys_read_byte()
+    }
+    sys_write_i64(lines)
+    sys_write_i64(words)
+    sys_write_i64(bytes)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn run_head() -> i64 {
+    let mut lines = 0
+    let mut b = sys_read_byte()
+    while b >= 0 && lines < 10 {
+        sys_write_byte(b)
+        if b == 10 {
+            lines += 1
+        }
+        b = sys_read_byte()
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn run_cksum() -> i64 {
+    let mut hash: i64 = 1469598103934665603
+    let mut bytes: i64 = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        hash = (hash ^ b) * 1099511628211
+        bytes += 1
+        b = sys_read_byte()
+    }
+    sys_write_i64(hash & 0x7fffffffffffffff)
+    sys_write_i64(bytes)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn run_cp(argc: i64, argv: i64, start: i64) -> i64 {
+    if argc < start + 2 {
+        return 2
+    }
+    let rfd = sys_open_argv_ro(argv, start)
+    if rfd < 0 {
+        return 1
+    }
+    let wfd = sys_open_argv_create(argv, start + 1, 420)
+    if wfd < 0 {
+        sys_close(rfd)
+        return 1
+    }
+    let mut rc = 0
+    if sys_ioctl_ficlone(wfd, rfd) < 0 {
+        if sys_copy_fd(rfd, wfd) < 0 {
+            rc = 1
+        }
+    }
+    sys_close(rfd)
+    sys_close(wfd)
+    rc
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut h = hash_argv_basename(argv, 0)
+    let mut start = 1
+    if is_known_applet(h) == 0 {
+        if argc < 2 {
+            sys_write_str(2, "usage: axon-box <cat|echo|wc|head|true|false|cp|mv|rm|mkdir|cksum> [args...]\n")
+            return 2
+        }
+        h = hash_argv_basename(argv, 1)
+        start = 2
+    }
+    if h == 5712163365358954341 { return run_cat(argc, argv, start) }
+    if h == 8150055007589086874 { return run_echo(argc, argv, start) }
+    if h == 2011275051370784333 { return run_wc() }
+    if h == 3714903456940925017 { return run_head() }
+    if h == 5433214065315354671 { return 0 }
+    if h == 5458314518047357394 { return 1 }
+    if h == 1992087473950658672 { return run_cp(argc, argv, start) }
+    if h == 2005340987114464916 {
+        if argc < start + 2 { return 2 }
+        return if sys_rename_argv(argv, start, start + 1) < 0 { 1 } else { 0 }
+    }
+    if h == 2008414122114746986 {
+        if argc <= start { return 2 }
+        let mut rc = 0
+        let mut i = start
+        while i < argc {
+            if sys_unlink_argv(argv, i) < 0 { rc = 1 }
+            i += 1
+        }
+        return rc
+    }
+    if h == 6570049390710857650 {
+        if argc <= start { return 2 }
+        let mut rc = 0
+        let mut i = start
+        while i < argc {
+            if sys_mkdir_argv(argv, i, 493) < 0 { rc = 1 }
+            i += 1
+        }
+        return rc
+    }
+    if h == 3202646030360418988 { return run_cksum() }
+    sys_write_str(2, "axon-box: unknown applet\n")
+    2
+}
