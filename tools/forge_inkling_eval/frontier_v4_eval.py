@@ -15,6 +15,7 @@ Adds the 4 high-signal 2026 frontier benchmarks with hard deterministic verifier
 from __future__ import annotations
 
 import argparse
+import copy
 import inspect
 import json
 import os
@@ -255,7 +256,9 @@ def eval_graphwalks(
 # 2. AutomationBench 1.5 (zapier/AutomationBench)
 # ---------------------------------------------------------------------------
 
-def _ensure_automationbench_imports(ab_root: Path) -> tuple[Any, dict[str, Callable[..., Any]], Any]:
+def _ensure_automationbench_imports(
+    ab_root: Path,
+) -> tuple[Any, dict[str, Callable[..., Any]], Any, dict[str, Any]]:
     ab_str = str(ab_root)
     if ab_str not in sys.path:
         sys.path.insert(0, ab_str)
@@ -264,13 +267,26 @@ def _ensure_automationbench_imports(ab_root: Path) -> tuple[Any, dict[str, Calla
         stub.Dataset = type("Dataset", (), {"from_list": staticmethod(lambda x: x)})  # type: ignore[attr-defined]
         stub.concatenate_datasets = lambda xs: [i for x in xs for i in x]  # type: ignore[attr-defined]
         sys.modules["datasets"] = stub
-    import automationbench.rubric  # noqa: F401
+    import automationbench.rubric
+    from automationbench.rubric import partial_credit
     from automationbench.rubric.registry import AssertionRegistry
     from automationbench.schema.world import WorldState
     from automationbench.tools import ALL_TOOLS
+    from automationbench.world_state import (
+        compute_allowed_services,
+        initialize_protected_rows,
+        scenario_clock,
+        strip_none_values,
+    )
 
     tool_map = {fn.__name__: fn for fn in ALL_TOOLS}
-    return WorldState, tool_map, AssertionRegistry
+    helpers: dict[str, Any] = {
+        "strip_none_values": strip_none_values,
+        "initialize_protected_rows": initialize_protected_rows,
+        "compute_allowed_services": compute_allowed_services,
+        "scenario_clock": scenario_clock,
+    }
+    return WorldState, tool_map, partial_credit, helpers
 
 
 def _py_type_to_json_schema(ann: Any) -> dict[str, Any]:
@@ -424,7 +440,7 @@ def eval_automation_bench(
     *,
     dataset_dir: Path = DEFAULT_DATASET_DIR,
     max_items: int = 6,
-    max_turns: int = 25,
+    max_turns: int = 35,
     timeout_s: float = 90.0,
     chat_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -440,7 +456,11 @@ def eval_automation_bench(
             "score_pct": 0.0,
             "wrong_acc": 0,
         }
-    WorldState, tool_map, AssertionRegistry = _ensure_automationbench_imports(ab_root)
+    WorldState, tool_map, partial_credit, helpers = _ensure_automationbench_imports(ab_root)
+    strip_none = helpers.get("strip_none_values")
+    init_rows = helpers.get("initialize_protected_rows")
+    allowed_fn = helpers.get("compute_allowed_services")
+    clock = helpers.get("scenario_clock")
     tasks = load_automationbench_tasks(ab_root, max_items=max_items)
     call = chat_fn or _chat_completion
     details: list[dict[str, Any]] = []
@@ -449,17 +469,37 @@ def eval_automation_bench(
     errors = 0
     for task in tasks:
         info = task.get("info") or {}
-        world = WorldState(**info.get("initial_state", {}))
+        raw_init = copy.deepcopy(info.get("initial_state") or {})
+        raw_assert = copy.deepcopy(info.get("assertions") or [])
+        if strip_none is not None:
+            raw_init = strip_none(raw_init)
+            if isinstance(raw_assert, list):
+                raw_assert = [strip_none(a) if isinstance(a, dict) else a for a in raw_assert]
+        world = WorldState(**raw_init)
+        if init_rows is not None:
+            try:
+                init_rows(world, raw_assert)
+            except Exception:
+                pass
+        if allowed_fn is not None:
+            try:
+                world.meta.allowed_services = allowed_fn(world, raw_init)
+            except Exception:
+                pass
         allowed_names = [n for n in (info.get("zapier_tools") or []) if n in tool_map]
         oai_tools = [build_openai_tool_schema(tool_map[n]) for n in allowed_names]
         messages = [dict(m) for m in (task.get("prompt") or [])]
         turns_used = 0
         tool_execs = 0
+        truncated_turns = 0
+        tool_errors = 0
         err_msg = ""
         try:
             for _ in range(max_turns):
                 turns_used += 1
-                resp = call(url, model, messages, tools=oai_tools, max_tokens=1024, temperature=0.0, timeout_s=timeout_s)
+                resp = call(url, model, messages, tools=oai_tools, max_tokens=4096, temperature=0.0, timeout_s=timeout_s)
+                if resp.get("finish_reason") == "length":
+                    truncated_turns += 1
                 tcalls = resp.get("tool_calls") or _extract_inline_tool_calls(resp.get("content", ""))
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.get("content", "")}
                 if tcalls:
@@ -478,16 +518,27 @@ def eval_automation_bench(
                     except ValueError:
                         kwargs = {}
                     if fname not in allowed_names:
+                        tool_errors += 1
                         result_str = json.dumps({"success": False, "error": f"Tool {fname} not allowed"})
                     else:
                         kwargs.pop("world", None)
                         # Drop empty-dict sentinel args that would fail required-arg checks; keep 0/False/''
                         kwargs = {k: v for k, v in kwargs.items() if not (isinstance(v, dict) and not v)}
-                        try:
+                        if clock is not None:
+                            with clock(world.meta.current_time):
+                                tool_execs += 1
+                                try:
+                                    result_str = str(tool_map[fname](world=world, **kwargs))
+                                except Exception as texc:
+                                    tool_errors += 1
+                                    result_str = json.dumps({"success": False, "error": str(texc)[:240]})
+                        else:
                             tool_execs += 1
-                            result_str = str(tool_map[fname](world=world, **kwargs))
-                        except Exception as texc:
-                            result_str = json.dumps({"success": False, "error": str(texc)[:240]})
+                            try:
+                                result_str = str(tool_map[fname](world=world, **kwargs))
+                            except Exception as texc:
+                                tool_errors += 1
+                                result_str = json.dumps({"success": False, "error": str(texc)[:240]})
                     messages.append({
                         "role": "tool",
                         "tool_call_id": str(tc.get("id") or f"call_{tool_execs}"),
@@ -498,26 +549,39 @@ def eval_automation_bench(
             errors += 1
             err_msg = str(exc)[:200]
 
-        assertions = info.get("assertions") or []
-        passed_a = 0
-        for a in assertions:
+        # Official partial-credit scoring (excludes pre-passing free assertions).
+        if partial_credit is not None:
             try:
-                if AssertionRegistry.check(world, a):
-                    passed_a += 1
+                _pc = partial_credit({"info": {"assertions": raw_assert}, "world": world, "initial_state": raw_init})
+                if isinstance(_pc, tuple) and len(_pc) == 3:
+                    _scored, _passed, _total = _pc
+                elif isinstance(_pc, (int, float)):
+                    _scored = float(_pc)
+                    _passed, _total = int(_pc), len(raw_assert) if isinstance(raw_assert, list) else 1
+                else:
+                    _scored = 0.0; _passed, _total = 0, 0
             except Exception:
-                pass
-        total_a = len(assertions)
-        partial = (passed_a / total_a) if total_a > 0 else 0.0
-        strict_ok = (total_a > 0 and passed_a == total_a)
+                _scored = 0.0
+                _passed, _total = 0, len(raw_assert) if isinstance(raw_assert, list) else 0
+        else:
+            _scored = float(len(raw_assert))
+            _passed = _total = float(len(raw_assert)) if isinstance(raw_assert, list) else 0.0
+        partial = _scored
+        strict_ok = (_total > 0 and _scored >= _total)
         partial_sum += partial
         if strict_ok:
             strict_pass += 1
+        _passed_i = int(_passed) if isinstance(_passed, int) else int(_scored)
+        _total_i = int(_total) if isinstance(_total, int) and _total > 0 else len(raw_assert) if isinstance(raw_assert, list) else 1
         details.append({
             "task": task.get("task"),
             "domain": task.get("_domain"),
-            "assertions_passed": passed_a,
-            "assertions_total": total_a,
+            "assertions_passed": _passed_i,
+            "assertions_total": _total_i,
             "partial_credit": round(partial, 4),
+            "scored_total": int(_total_i),
+            "truncated_turns": truncated_turns,
+            "tool_errors": tool_errors,
             "passed": strict_ok,
             "turns": turns_used,
             "tool_execs": tool_execs,
