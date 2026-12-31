@@ -155,6 +155,8 @@ def _pearson(xs: list[float], ys: list[float]) -> float:
 
 def _lsq(xs: list[float], ys: list[float],
          feats: Callable[[float], list[float]]) -> Callable[[float], float]:
+    if not xs or len(xs) != len(ys):
+        return lambda _x: 0.0
     dim = len(feats(xs[0]))
     A = [[0.0] * (dim + 1) for _ in range(dim)]
     for x, y in zip(xs, ys):
@@ -163,9 +165,11 @@ def _lsq(xs: list[float], ys: list[float],
             A[i][dim] += f[i] * y
             for j in range(dim):
                 A[i][j] += f[i] * f[j]
-    for i in range(dim):  # Gaussian elimination
+    for i in range(dim):  # Gaussian elimination with singular-pivot fallback
         p = max(range(i, dim), key=lambda r: abs(A[r][i]))
         A[i], A[p] = A[p], A[i]
+        if A[i][i] == 0.0:
+            return lambda _x: 0.0
         for r in range(i + 1, dim):
             fac = A[r][i] / A[i][i]
             for c in range(i, dim + 1):
