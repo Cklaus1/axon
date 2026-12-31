@@ -35,8 +35,12 @@ for _p in (str(THIS_DIR), str(EVAL_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import frontier_v4_eval as v4
-import saas_prm_root_cause_analyzer as prm_ana
+try:
+    import frontier_v4_eval as v4
+    import saas_prm_root_cause_analyzer as prm_ana
+except ImportError:
+    print(json.dumps({"ok": False, "error": "ImportError: missing sibling modules in tools/omniworld/ or tools/forge_inkling_eval/"}))
+    raise SystemExit(1)
 
 SCHEMA = "axon.omniworld.saas_prm_agent_controller/1"
 DEFAULT_AB_DIR = Path("/var/lib/axon-forge/eval_datasets/frontier_v4/AutomationBench")
@@ -104,6 +108,9 @@ class PRMGateController:
         self.discovery_cats = identify_policy_discovery_tools(self.allowed_tools)
         self.max_read_gate_turns = int(max_read_gate_turns)
 
+        self.discovered_slack_channel_ids: list[str] = []
+        self.read_slack_channel_ids: set[str] = set()
+
         self.read_cats_checked: set[str] = set()
         self.email_calls_count: int = 0
         self.email_broad_checked: bool = False
@@ -141,9 +148,14 @@ class PRMGateController:
             missing.append(pref)
         if "slack_channels" in self.discovery_cats and "slack_channels" not in self.read_cats_checked:
             missing.append(self.discovery_cats["slack_channels"][0])
-        if "slack_messages" in self.discovery_cats and "slack_messages" not in self.read_cats_checked:
-            if self.slack_channels_discovered or "slack_channels" not in self.discovery_cats:
-                missing.append(self.discovery_cats["slack_messages"][0])
+        if "slack_messages" in self.discovery_cats:
+            if len(self.discovered_slack_channel_ids) > 0:
+                unread = [cid for cid in self.discovered_slack_channel_ids if cid not in self.read_slack_channel_ids]
+                if unread:
+                    missing.append(f"{self.discovery_cats['slack_messages'][0]} for {', '.join(unread)}")
+            elif "slack_messages" not in self.read_cats_checked:
+                if self.slack_channels_discovered or "slack_channels" not in self.discovery_cats:
+                    missing.append(self.discovery_cats["slack_messages"][0])
         if "crm" in self.discovery_cats and "crm" not in self.read_cats_checked:
             missing.append(self.discovery_cats["crm"][0])
         if "files_docs" in self.discovery_cats and "files_docs" not in self.read_cats_checked:
@@ -184,7 +196,8 @@ class PRMGateController:
         # Gate 1.5: Plan-Before-Mutate verification gate. Latch per turn so a
         # parallel batch of writes in the blocked turn is held until next turn;
         # plan_verified_before_write is only set by begin_turn() of next turn.
-        if kind == "write" and not self._missing_comms_tools() and not self.plan_verified_before_write:
+        # Add per-turn latch so all parallel writes in the same turn are blocked if not verified
+        if kind == "write" and (not self.plan_verified_before_write or self._plan_blocked_this_turn):
             if not self._plan_blocked_this_turn:
                 self._plan_blocked_this_turn = True
                 self.plan_gate_blocks += 1
@@ -241,6 +254,18 @@ class PRMGateController:
                             self.email_broad_checked = True
                     elif cat == "slack_channels" and not is_empty:
                         self.slack_channels_discovered = True
+                        if "slack_list_channels" in tool_name.lower() or "list_channel" in tool_name.lower():
+                            try:
+                                _d = json.loads(result_str)
+                                _chans = _d.get("channels") if isinstance(_d, dict) else None
+                                if isinstance(_chans, list):
+                                    self.discovered_slack_channel_ids = [str(c.get("id")) for c in _chans if isinstance(c, dict) and c.get("id")][:6]
+                            except Exception:
+                                pass
+                    if cat == "slack_messages":
+                        _cid = str((args or {}).get("channel") or (args or {}).get("channel_id") or "")
+                        if _cid:
+                            self.read_slack_channel_ids.add(_cid)
 
         hints: list[str] = []
         if is_err:
@@ -596,6 +621,19 @@ def run_self_test() -> dict[str, Any]:
     ok_w_par, msg_w_par = ctrl.pre_execute_gate("gmail_send_email", {"to": "other@b.c"})
     assert ok_w_par is False and msg_w_par and "PRM_GATE_VERIFY_PLAN_BEFORE_WRITE" in msg_w_par, (ok_w_par, msg_w_par)
     assert ctrl.plan_gate_blocks == 1, ctrl.stats()
+    # b) all-discovered-Slack-channels read tracking
+    _c2 = PRMGateController(["slack_list_channels", "slack_list_channel_messages"])
+    _c2.post_execute_observe("slack_list_channels", {}, '{"success": true, "channels": [{"id": "C1"}, {"id": "C2"}]}')
+    _c2.post_execute_observe("slack_list_channel_messages", {"channel": "C1"}, '{"success": true, "messages": [1]}')
+    assert _c2._missing_comms_tools() == ["slack_list_channel_messages for C2"], _c2._missing_comms_tools()
+    _c2.post_execute_observe("slack_list_channel_messages", {"channel": "C2"}, '{"success": true, "messages": [2]}')
+    assert _c2._missing_comms_tools() == [], _c2._missing_comms_tools()
+    # Empty channel response still counts as read (no read-gate loop)
+    _c3 = PRMGateController(["slack_list_channels", "slack_list_channel_messages"])
+    _c3.post_execute_observe("slack_list_channels", {}, '{"success": true, "channels": [{"id": "C1"}, {"id": "C2"}]}')
+    _c3.post_execute_observe("slack_list_channel_messages", {"channel": "C1"}, '{"success": true, "messages": []}')
+    _c3.post_execute_observe("slack_list_channel_messages", {"channel": "C2"}, '{"success": true, "messages": []}')
+    assert _c3._missing_comms_tools() == [], _c3._missing_comms_tools()
     ctrl.begin_turn()  # next turn: plan now verified
     ok_w2, msg_w2 = ctrl.pre_execute_gate("gmail_send_email", {"to": "a@b.c"})
     assert ok_w2 is True and msg_w2 is None, (ok_w2, msg_w2)
