@@ -33,6 +33,8 @@ DEFAULT_REGISTRY_PATH = DEFAULT_TELEMETRY_DIR / "EVOLVE_STAGE_REGISTRY.json"
 DEFAULT_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "EVOLVE_STAGE_TRANSITIONS.jsonl"
 STAGE_NAMES = {0: "S0_OFF", 1: "S1_SIGNAL", 2: "S2_SHADOW", 3: "S3_AB_CANARY", 4: "S4_LIVE"}
 STAGE_WEIGHTS = {0: 0.0, 1: 0.25, 2: 0.50, 3: 0.75, 4: 1.0}
+_THROUGHPUT_ONLY_METRICS = frozenset({'live_tok_per_s', 'p50_tok_per_s', 'median_tok_per_s', 'cered_tok_per_s'})
+_THROUGHPUT_ENGINES = frozenset({'CompileEvolve', 'DistillCompileEvolve', 'ArchEvolve'})
 DEFAULT_BASELINE_STAGES: Dict[str, int] = {
     "ArchEvolve": 4, "MoMEvolve": 4, "StratEvolve": 4, "CogEvolve": 4,
     "ActEvolve": 3, "SciEvolve": 3, "EvalEvolve": 3,
@@ -483,6 +485,28 @@ def auto_demote_recent_promotions(
         if isinstance(r, dict)
     )[:120]
     candidates = explicit_engines if explicit_engines else sorted(engines_map.keys())
+    # Causal throughput attribution: transient tok/s regressions must never demote
+    # unrelated engines (e.g. MemEvolve/WorldEvolve) and must skip entirely when GPU load
+    # was flagged busy during the probe.
+    _metric_names = {
+        str(r.get("metric") or "")
+        for r in regressions
+        if isinstance(r, dict) and str(r.get("metric") or "")
+    }
+    _throughput_only = bool(_metric_names) and _metric_names <= _THROUGHPUT_ONLY_METRICS
+    if not explicit_engines and _throughput_only:
+        if any(
+            isinstance(r, dict) and (r.get("gpu_busy") is True or r.get("probe_deferred_gpu_busy") is True)
+            for r in regressions
+        ):
+            return {
+                "ok": True,
+                "demoted": [],
+                "regressions": regressions,
+                "skipped_reason": "throughput_regression_under_gpu_load",
+                "wrong_acc": 0,
+            }
+        candidates = [e for e in candidates if e in _THROUGHPUT_ENGINES]
     seen: set[str] = set()
     for engine in candidates:
         if engine in seen:
@@ -583,6 +607,30 @@ def _self_test() -> None:
         assert r["ok"] and "StratEvolve" in demoted_names and "MoMEvolve" not in demoted_names, r
         assert get_engine_stage("StratEvolve", registry_path=reg) == 2
         assert get_engine_stage("MoMEvolve", registry_path=reg) == 4
+        # 9b. Throughput-only regression spares non-throughput engines and skips when gpu_busy=True
+        _ = rollback_engine("MoMEvolve", target_stage=2, reason="prep", now_ts=1000.0, registry_path=reg, ledger_path=led)
+        _ = promote_engine("MoMEvolve", 4, reason="recent_mom", ate=0.04, now_ts=10500.0, registry_path=reg, ledger_path=led)
+        _ = rollback_engine("ArchEvolve", target_stage=2, reason="prep", now_ts=1000.0, registry_path=reg, ledger_path=led)
+        _ = promote_engine("ArchEvolve", 4, reason="recent_arch", ate=0.04, now_ts=10500.0, registry_path=reg, ledger_path=led)
+        r_busy = auto_demote_recent_promotions(
+            [{"metric": "live_tok_per_s", "delta": -40.0, "gpu_busy": True}],
+            window_h=1.0,
+            now_ts=10600.0,
+            registry_path=reg,
+            ledger_path=led,
+        )
+        assert r_busy["ok"] and r_busy["demoted"] == [] and r_busy.get("skipped_reason") == "throughput_regression_under_gpu_load", r_busy
+        r_tps = auto_demote_recent_promotions(
+            [{"metric": "live_tok_per_s", "delta": -40.0}],
+            window_h=1.0,
+            now_ts=10600.0,
+            registry_path=reg,
+            ledger_path=led,
+        )
+        tps_demoted = [d["engine"] for d in r_tps["demoted"]]
+        assert "MoMEvolve" not in tps_demoted and "ArchEvolve" in tps_demoted, r_tps
+        assert get_engine_stage("MoMEvolve", registry_path=reg) == 4
+        _ = promote_engine("ArchEvolve", 4, reason="restore_for_test12", ate=0.04, now_ts=10700.0, registry_path=reg, ledger_path=led)
         # 10. Stale S4 receipt -> effective stage 2
         record_stage_consumption("CogEvolve", matched=True, now_ts=1000.0, registry_path=reg)
         result = compute_stage_weighted_wiring(

@@ -1148,9 +1148,19 @@ def score_counterfactual_outcomes(
         for k, v in (current_metrics or {}).items():
             if isinstance(v, (int, float)) and isinstance(base.get(k), (int, float)):
                 delta[k] = round(float(v) - float(base[k]), 4)
-        regressed = bool(delta) and (min(delta.values()) < regression_threshold or sum(delta.values()) < regression_threshold)
+        norm_delta: dict[str, float] = {}
+        for k, v in delta.items():
+            try:
+                if k.endswith("_pct") or max(abs(float(v)), abs(float(base[k]))) > 1.5:
+                    norm_delta[k] = v / 100.0
+                else:
+                    norm_delta[k] = v
+            except Exception:
+                norm_delta[k] = v
+        regressed = bool(norm_delta) and (sum(norm_delta.values()) < regression_threshold or min(norm_delta.values()) < (2.0 * regression_threshold))
         r["scored"] = True
         r["outcome_delta"] = delta
+        r["outcome_norm_delta"] = {k: round(v, 5) for k, v in norm_delta.items()}
         r["outcome_regressed"] = regressed
         r["scored_ts"] = now
         if regressed:
@@ -1767,8 +1777,16 @@ def _self_test() -> int:
         wo, prop = tel / "wo.jsonl", tel / "prop.jsonl"
         assert enqueue_auto_safe_work_orders(bad, engine="MemEvolve", groundedness=1.0, hallucination_count=1, work_orders_path=wo, proposals_path=prop)["queued"] == 0
         assert enqueue_auto_safe_work_orders(diag, engine="MemEvolve", groundedness=1.0, hallucination_count=0, work_orders_path=wo, proposals_path=prop, max_per_run=1, baseline_metrics={"evolvebench_pct": 80.0})["queued"] == 1
-        # 24h counterfactual outcome: positive gain AND negative regression auto-rollback S4 -> S2 + DPO
+        # Net-positive pp jitter (+4.03pp / -0.48pp) must NOT regress/rollback
         now = time.time()
+        prop_np = tel / "prop_np.jsonl"
+        _append_jsonl(prop_np, {"engine": "MemEvolve", "ts": now - 25 * 3600, "source": "local", "option": {"title": "net_positive"}, "baseline_metrics": {"evolvebench_pct": 80.0, "active_frontier_pct": 66.0}, "scored": False})
+        out_np = score_counterfactual_outcomes(prop_np, {"evolvebench_pct": 84.03, "active_frontier_pct": 65.52}, apply_rollback=True, telemetry_dir=tel, dpo_path=tel / "dpo_np.jsonl", now_ts=now)
+        assert out_np["regressed_count"] == 0 and out_np["rollbacks"] == [], out_np
+        _np_row = _load_jsonl(prop_np)[0]
+        assert _np_row["outcome_delta"] == {"evolvebench_pct": 4.03, "active_frontier_pct": -0.48}, _np_row
+        assert _np_row["outcome_norm_delta"] == {"evolvebench_pct": 0.0403, "active_frontier_pct": -0.0048}, _np_row
+        # 24h counterfactual outcome: positive gain AND negative regression auto-rollback S4 -> S2 + DPO
         _append_jsonl(prop, {"engine": "MemEvolve", "ts": now - 25 * 3600, "source": "local", "option": {"title": "bad_change"}, "baseline_metrics": {"evolvebench_pct": 80.0}, "scored": False})
         out_rb = score_counterfactual_outcomes(prop, {"evolvebench_pct": 75.0}, apply_rollback=True, telemetry_dir=tel, dpo_path=dpo, now_ts=now)
         assert out_rb["regressed_count"] >= 1 and out_rb["reengage_neon"] is True and len(out_rb["rollbacks"]) == 1, out_rb
