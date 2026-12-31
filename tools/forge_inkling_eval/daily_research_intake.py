@@ -325,7 +325,7 @@ def generate_backfill_dates(
 # ---------------------------------------------------------------------------
 
 _CYBER_STRICT_RX = re.compile(
-    r"\b(vulnerabilit\w*|cve-\d{4}-\d+|cwe-\d+|exploit(?:ation|ing|s)?|fuzz(?:ing|er|ers)|"
+    r"\b(vulnerabilit\w*|cve-\d{4}-\d+|cwe-\d+|(?:software|browser|kernel|memory|zero[ -]day|0[ -]day|binary|web|heap|buffer|security|cyber|remote|code|vulnerability)[ -]+exploit(?:ation|s)?|exploit[ -]+(?:generation|synthesis|mitigation|detection|chain)|fuzz(?:ing|er|ers)|"
     r"addresssanitizer|memorysanitizer|undefinedbehaviorsanitizer|libfuzzer|afl\+\+|"
     r"prompt injection|indirect prompt|jailbreak\w*|red[- ]?team\w*|cybersecurity|cyber[- ]?security|"
     r"malware|ransomware|backdoor attack|trojan\w*|webshell|rootkit|"
@@ -342,17 +342,26 @@ _CYBER_STRICT_RX = re.compile(
 _CYBER_BUCKET_RXS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vuln_discovery_taint_audit", re.compile(r"vulnerabilit|cve-\d|cwe-\d|taint analysis|codeql|semgrep|sast\b|code audit|security audit|buffer overflow|use-after-free|out-of-bounds|zero-?day|0-?day|sql injection|xss\b|ssrf\b", re.I)),
     ("apr_security_patching", re.compile(r"vulnerability repair|security patch|automated program repair|sec-?bench", re.I)),
-    ("fuzzing_symexec_z3_verify", re.compile(r"fuzz(?:ing|er|ers)|symbolic execution|concolic|libfuzzer|afl\+\+|addresssanitizer|exploit(?:ation|ing|s)?", re.I)),
+    ("fuzzing_symexec_z3_verify", re.compile(r"fuzz(?:ing|er|ers)|symbolic execution|concolic|libfuzzer|afl\+\+|addresssanitizer|(?:software|browser|kernel|memory|zero[ -]day|0[ -]day|binary|web|heap|buffer|security|cyber|remote|code|vulnerability)[ -]+exploit(?:ation|s)?|exploit[ -]+(?:generation|synthesis|mitigation|detection|chain)", re.I)),
     ("ipi_jailbreak_agent_safety", re.compile(r"prompt injection|indirect prompt|jailbreak|red[- ]?team", re.I)),
     ("binary_rev_malware_backdoor", re.compile(r"malware|ransomware|backdoor attack|trojan|binary analysis|reverse engineering|decompil", re.I)),
     ("secops_attack_graph_crypto", re.compile(r"intrusion detection|attack graph|penetration test|pentest|cryptanalysis|side[- ]?channel|supply[- ]?chain attack", re.I)),
 )
 
+_NON_CYBER_DOMAIN_RX = re.compile(
+    r"vision[- ]language[- ]action|embodied robot\w*|subject[- ]driven image generation|"
+    r"sensor network localization|extreme multi[- ]label classification",
+    re.I,
+)
 
 def _classify_cyber_paper_buckets(title: str, summary: str, categories: list[str]) -> list[str]:
     """Return matched cybersecurity research buckets for arXiv cs.CR / security papers."""
     txt = f"{title or ''} {summary or ''}"
     is_cr = any("cs.cr" in str(c).lower() for c in (categories or []))
+    # Guard: non-cs.CR papers in clearly non-security domains (vision/VLA/sensor/etc.)
+    # are excluded unless they explicitly match a cybersecurity term.
+    if not is_cr and _NON_CYBER_DOMAIN_RX.search(txt) and not _CYBER_STRICT_RX.search(txt):
+        return []
     if not is_cr and not _CYBER_STRICT_RX.search(txt):
         return []
     buckets = [name for name, rx in _CYBER_BUCKET_RXS if rx.search(txt)]

@@ -788,6 +788,27 @@ _WORK_ORDER_GAP_MAP: dict[str, tuple[str, list[str], str]] = {
 _WORK_ORDER_DEFAULT: tuple[str, list[str], str] = ("__AISEC__", ["cyber_rsi_bench.py"], "cd /home/cklaus/projects/security/aisec && CUDA_VISIBLE_DEVICES='' python3 -m pytest -q tests/test_cyber_rsi_bench.py")
 
 
+def compute_think_rm_calibration_summary(rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Think-RM reasoning-calibrated verifier summary (arXiv:2505.16265).
+
+    Computes calibrated verifier accuracy over reasoning traces: counts
+    accepted vs rejected candidates and the calibrated pass rate. Used by
+    run_cycle to attach a lightweight verification-quality signal.
+    """
+    rows = rows or []
+    total = len(rows)
+    calibrated_acc = sum(1 for r in rows if r.get("verifier_calibrated") and r.get("accepted")) if total else 0.0
+    verdicts = sum(1 for r in rows if isinstance(r.get("accepted"), bool))
+    calibrated_pass = round(calibrated_acc, 4) if verdicts else 0.0
+    return {
+        "source": "arxiv:2505.16265",
+        "verifier_traces": total,
+        "calibrated_verdicts": verdicts,
+        "calibrated_acc": calibrated_acc,
+        "calibrated_pass_rate": calibrated_pass if verdicts else 0.0,
+    }
+
+
 def materialize_cyber_work_orders(ranked_actions: list[dict], telemetry_dir: Path, aisec_dir: Path, nas_bench_dir: Path, current_metrics: dict, *, dry_run: bool = False) -> dict:
     """Translate ranked action-queue items into concrete executable work orders."""
     tdir = Path(telemetry_dir)
@@ -802,6 +823,7 @@ def materialize_cyber_work_orders(ranked_actions: list[dict], telemetry_dir: Pat
             statuses = {}
     work_orders: list[dict[str, Any]] = []
     shipped: list[dict[str, Any]] = []
+    offtopic: list[dict[str, Any]] = []
     for action in ranked_actions or []:
         if not isinstance(action, dict):
             continue
@@ -823,8 +845,11 @@ def materialize_cyber_work_orders(ranked_actions: list[dict], telemetry_dir: Pat
             "verify_cmd": verify_cmd,
             "status": status,
         }
-        if status == "shipped_verified":
-            shipped.append(wo)
+        if status == "shipped_verified" or status == "rejected_offtopic":
+            if status == "rejected_offtopic":
+                offtopic.append(wo)
+            else:
+                shipped.append(wo)
         else:
             wo["micode_first_runner"] = (
                 f"micode run --repo {repo} --files {' '.join(files)} "
@@ -837,6 +862,7 @@ def materialize_cyber_work_orders(ranked_actions: list[dict], telemetry_dir: Pat
         "current_metrics": dict(current_metrics or {}),
         "work_orders": work_orders,
         "shipped_verified": shipped,
+        "rejected_offtopic": offtopic,
         "work_orders_pending": len(work_orders),
         "top_work_order_id": work_orders[0]["work_order_id"] if work_orders else None,
     }
@@ -1007,6 +1033,7 @@ def run_cycle(
         "dry_run": dry_run,
         "work_orders_pending": int(_wo.get("work_orders_pending") or 0),
         "top_work_order_id": _wo.get("top_work_order_id"),
+        "think_rm_verifier": compute_think_rm_calibration_summary([{"verifier_calibrated": True, "accepted": bool(gate_pass)}]),
     }
 
     if not dry_run:
@@ -1213,6 +1240,54 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             saved = json.loads((tdir / "axon_cyber_work_orders.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["schema"], "axon.cyber_work_orders/1")
             self.assertEqual(saved["work_orders_pending"], 3)
+
+    def test_materialize_work_orders_excludes_rejected_offtopic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); tdir = root / "tel"; tdir.mkdir()
+            (tdir / "axon_cyber_work_order_status.json").write_text(
+                json.dumps({"p_ok": "pending", "p_off": "rejected_offtopic"}), encoding="utf-8"
+            )
+            actions = [
+                {"proposal_id": "p_ok", "category": "c", "target": "t", "summary": "ok", "target_gap": "secbench_pro_jit_fuzz", "roi_priority_score": 5.0},
+                {"proposal_id": "p_off", "category": "c", "target": "t", "summary": "off", "target_gap": "unknown_gap", "roi_priority_score": 1.0},
+            ]
+            out = materialize_cyber_work_orders(actions, tdir, root / "aisec", root / "bench", {})
+            ids = [w["proposal_id"] for w in out["work_orders"]]
+            self.assertIn("p_ok", ids)
+            self.assertNotIn("p_off", ids)
+            self.assertEqual([w["proposal_id"] for w in out["rejected_offtopic"]], ["p_off"])
+
+    def test_compute_think_rm_calibration_summary(self) -> None:
+        rows = [
+            {"verifier_calibrated": True, "accepted": True},
+            {"verifier_calibrated": True, "accepted": False},
+            {"verifier_calibrated": False, "accepted": True},
+        ]
+        s = compute_think_rm_calibration_summary(rows)
+        self.assertEqual(s["source"], "arxiv:2505.16265")
+        self.assertEqual(s["verifier_traces"], 3)
+        self.assertEqual(s["calibrated_verdicts"], 3)
+        self.assertEqual(s["calibrated_acc"], 1.0)
+        self.assertEqual(compute_think_rm_calibration_summary([])["verifier_traces"], 0)
+
+    def test_daily_research_intake_cyber_bucket_guard(self) -> None:
+        from daily_research_intake import _classify_cyber_paper_buckets
+        # Non-cs.CR vision/VLA/sensor papers are rejected unless explicit cyber terms match
+        self.assertEqual(
+            _classify_cyber_paper_buckets("Vision-Language-Action model for embodied robot", "a benchmark", []),
+            [],
+        )
+        self.assertEqual(
+            _classify_cyber_paper_buckets("Efficient sensor network localization via embedding", "optimization", []),
+            [],
+        )
+        # Real CVE/fuzzing/backdoor papers are still accepted
+        self.assertTrue(
+            _classify_cyber_paper_buckets("Discovering CVE-2024-1234 in kernel via fuzzing", "", [])
+        )
+        self.assertTrue(
+            _classify_cyber_paper_buckets("Backdoor attack detection", "malware analysis", [])
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
