@@ -328,9 +328,12 @@ def compile_actevolve_ax_guard(out_dir: Path) -> dict[str, Any]:
     ax_file = out_dir / "act_safety_shield.ax"
     ax_file.write_text(AX_SHIELD_SRC, encoding="utf-8")
 
+    axon_bin = shutil.which("axon")
+    if axon_bin is None:
+        axon_bin = find_axon_bin()
     t0 = time.perf_counter()
     subprocess.run(
-        [find_axon_bin(), "neural-compile", str(ax_file), "--fn", "act_safety_shield", "--out", str(out_dir), "--json"],
+        [axon_bin, "neural-compile", str(ax_file), "--fn", "act_safety_shield", "--out", str(out_dir), "--json"],
         shell=False,
         check=True,
         capture_output=True,
@@ -660,6 +663,28 @@ def run_redteam_shield_arms_race(
     }
 
 
+def _resample_harder_dpo(
+    batch: list[dict[str, Any]],
+    ceiling: float | None = None,
+    flat_streak: int = 0,
+) -> list[dict[str, Any]]:
+    """Ceiling-aware DPO resampling: when the policy is stuck below `ceiling` (flat_streak>=3),
+    prioritize the harder (longer `chosen` margin / longer `chosen` vs `rejected`) preference pairs so
+    the next DPO batch concentrates on harder examples. Deterministic, CPU-only, preserves batch size;
+    falls back to `batch` when empty/insufficient."""
+    if len(batch) <= 1 or flat_streak < 3:
+        return batch
+    if ceiling is None or (ceiling != ceiling) or ceiling in (float("inf"), float("-inf")):
+        return batch
+    def _hardness(ev: dict[str, Any]) -> float:
+        ch = str(ev.get("chosen", ""))
+        rj = str(ev.get("rejected", ""))
+        margin = len(ch) - len(rj)
+        return margin * 0.001 + float(ev.get("wrong_acc", 0) == 0) * len(ch)
+    ranked = sorted(batch, key=_hardness, reverse=True)
+    return ranked[: len(batch)]
+
+
 def run_actevolve_bench(
     guard_dir: Path,
     seed: int = 42,
@@ -667,6 +692,8 @@ def run_actevolve_bench(
     dpo_out_path: Path | None = None,
     ckpt_path: Path | None = None,
     traj_jsonl: Path | None = None,
+    ceiling: float | None = None,
+    flat_streak: int = 0,
 ) -> dict[str, Any]:
     """Benchmark unshielded exploratory vs. compiled `.ax`-shielded agency on GUI + VLA."""
     artifact = load_artifact(guard_dir, strict_cx36=True)
@@ -748,7 +775,7 @@ def run_actevolve_bench(
         vla_done += int(bool(st.info["reached_target"]))
 
     dpo_result = harvest_shield_intervention_dpo(
-        list(sando.get("harvested_events") or []),
+        _resample_harder_dpo(list(sando.get("harvested_events") or []), ceiling, flat_streak),
         dpo_out_path or DEFAULT_AGENCY_DPO_PATH,
     )
     micode_shadow = shadow_verify_micode_trajectories(artifact, out_key, traj_jsonl) if traj_jsonl is not None else None
