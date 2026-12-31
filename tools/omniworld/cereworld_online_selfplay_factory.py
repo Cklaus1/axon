@@ -743,6 +743,10 @@ def compute_headroom_weighted_quotas(
         "online_selfplay_factory_dpo.jsonl": ("review_fastpath_and_l39_health", "prm_review_discrimination"),
         "rust_compiler_chimera_dpo.jsonl": ("fixed50_blind_eval", "deterministic_compiler_coverage"),
         "gln_formathlib_verified_tactics_sft.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
+        "deep_reasoning_compact_sft.jsonl": ("fixed50_blind_eval", "local_self_sufficiency"),
+        "axon_math_unified_rlvr_pack.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
+        "verifier_backed_super_teacher_dpo.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
+        "dual_review_distill_rlvr.jsonl": ("review_fastpath_and_l39_health", "prm_review_discrimination"),
     }
     weights: dict[str, float] = {}
     for fn in source_files:
@@ -845,6 +849,10 @@ def pack_compiler_lean_micro_batch(
         "micode_coding_dpo.jsonl",
         "repair_trajectories_sft.jsonl",
         "multifile_swe_decomp_sft.jsonl",
+        "deep_reasoning_compact_sft.jsonl",
+        "axon_math_unified_rlvr_pack.jsonl",
+        "verifier_backed_super_teacher_dpo.jsonl",
+        "dual_review_distill_rlvr.jsonl",
     )
     quotas, headroom_weighted = compute_headroom_weighted_quotas(
         evolvebench_report, src_files, max_rows=max_rows, anchor_floor_pct=anchor_floor_pct
@@ -852,19 +860,12 @@ def pack_compiler_lean_micro_batch(
     seen: set[str] = set()
     kept: list[dict[str, Any]] = []
     source_counts: dict[str, int] = {}
+    low_fn = {fn: (intake_dir / fn).name.lower() for fn in src_files if (intake_dir / fn).is_file()}
 
-    for fn in src_files:
-        fpath = intake_dir / fn
-        if not fpath.is_file():
-            continue
-        low = fpath.name.lower()
-        if "holdout" in low or "canary" in low:
-            continue
-        per_source_cap = int(quotas.get(fn, 1))
-        added_this = 0
-        # Read tail-first (most recent verified rows first) bounded safely
-        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in reversed(lines):
+    def _parse_dual_review() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        lines = (intake_dir / "dual_review_distill_rlvr.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines:  # read in file order to keep false_approve==True prioritized
             s = line.strip()
             if not s:
                 continue
@@ -874,9 +875,62 @@ def pack_compiler_lean_micro_batch(
                 continue
             if not isinstance(row, dict):
                 continue
+            p = str(row.get("prompt") or "").strip(); c = str(row.get("chosen") or "").strip(); r = str(row.get("rejected") or "").strip()
+            if not p or not c or not r or r == c:
+                continue
+            out.append((0 if row.get("false_approve") is True else 1, p, c, r))
+        return [{"prompt": p, "chosen": c, "rejected": r} for _, p, c, r in sorted(out, key=lambda x: x[0])]
+
+    def _is_valid_row(fn: str, row: dict[str, Any]) -> bool:
+        if fn == "deep_reasoning_compact_sft.jsonl":
+            return row.get("verified") is not False
+        if fn == "axon_math_unified_rlvr_pack.jsonl":
+            try:
+                return (not bool(row.get("taint"))) and float(row.get("reward") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    for fn in src_files:
+        fpath = intake_dir / fn
+        if not fpath.is_file():
+            continue
+        if "holdout" in low_fn[fn] or "canary" in low_fn[fn]:
+            continue
+        per_source_cap = int(quotas.get(fn, 1))
+        added_this = 0
+        if fn == "dual_review_distill_rlvr.jsonl":
+            for _r in _parse_dual_review():
+                norm = {"prompt": _r["prompt"], "chosen": _r["chosen"], "completion": _r["chosen"], "source": fn, "split": "val" if len(kept) % 8 == 0 else "train", "rejected": _r["rejected"]}
+                dig = _row_sha256(norm, ("prompt", "chosen"))
+                if dig in seen: continue
+                seen.add(dig); kept.append(norm); added_this += 1
+                if added_this >= per_source_cap or len(kept) >= int(max_rows): break
+            if added_this > 0: source_counts[fn] = added_this
+            if len(kept) >= int(max_rows): break
+            continue
+        # Read tail-first (most recent verified rows first) bounded safely
+        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            s = line.strip()
+            if not s: continue
+            try:
+                row = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or not _is_valid_row(fn, row): continue
             prompt = str(row.get("prompt") or "").strip()
             chosen = str(row.get("chosen") or row.get("completion") or "").strip()
             rejected = str(row.get("rejected") or "").strip()
+            if fn == "deep_reasoning_compact_sft.jsonl":
+                prompt = str(row.get("prompt") or "").strip(); chosen = str(row.get("response") or "").strip()
+                if not chosen: continue
+                if not rejected: rejected = "I will guess the answer without step-by-step verification."
+            if fn == "axon_math_unified_rlvr_pack.jsonl":
+                stmt = str(row.get("statement") or "").strip(); chosen = str(row.get("witness") or "").strip()
+                if not stmt or not chosen: continue
+                prompt = f"Solve and verify this {row.get('domain') or 'math'} problem:\n{stmt}"
+                rejected = "Skipping proof verification; assume the claim holds."
             if not prompt and not chosen and row.get("broken_code") and row.get("fixed_code") and str(row.get("fixed_code")) != str(row.get("broken_code")):
                 bf = str(row.get("bug_family") or "unknown")
                 prompt = f"Repair the following Python code (bug family: {bf}) so all assertions pass:\n```python\n{row.get('broken_code')}\n```"
@@ -972,7 +1026,7 @@ def run_guarded_micro_lora_and_nullspace_graft(
     is_ok, guard_reason = check_factory_guards(min_free_vram_gb=min_free_vram_gb, **_kw)
     if not is_ok:
         return {"ok": True, "skipped": True, "reason": guard_reason, "rows_packed": 0, "wrong_acc": 0}
-    pack = pack_compiler_lean_micro_batch(intake_dir, out_batch, max_rows=256)
+    pack = pack_compiler_lean_micro_batch(intake_dir, out_batch, max_rows=384)
     rows_packed = int(pack.get("rows_packed", 0))
     if not pack.get("ok") or rows_packed < 16:
         return {"ok": True, "skipped": True, "reason": "insufficient_verified_rows_lt_16", "rows_packed": rows_packed, "wrong_acc": 0}
@@ -986,15 +1040,15 @@ def run_guarded_micro_lora_and_nullspace_graft(
             cmd = [
                 sys.executable, str(trainer_path),
                 "--dataset", str(out_batch),
-                "--lora-rank", "8",
-                "--sft-steps", "20",
-                "--dpo-steps", "40",
-                "--max-len", "1024",
+                "--lora-rank", "16",
+                "--sft-steps", "30",
+                "--dpo-steps", "60",
+                "--max-len", "2048",
                 "--min-free-vram-gb", str(float(min_free_vram_gb)),
                 "--adapter-dir", "/var/lib/axon-forge/adapters/qwen4-35b-micro-lora-canary",
                 "--mirror-dir", "/root/cere/lora/qwen4-35b-micro-lora-canary",
                 "--receipt", "/var/lib/axon-forge/telemetry/CEREWORLD_MICRO_LORA_RECEIPT.json",
-                "--grpo-steps", "0",
+                "--grpo-steps", "12",
                 "--toolcall-steps", "0",
                 "--grad-checkpoint",
                 "--live-behavioral-gate",
@@ -1382,6 +1436,17 @@ def run_self_test() -> dict[str, Any]:
         ojl2 = root / "batch2.jsonl"
         b_res2 = pack_compiler_lean_micro_batch(idir, ojl2, max_rows=20)
         assert b_res2["ok"] and b_res2["rows_packed"] >= 2 and b_res2["wrong_acc"] == 0 and "multifile_swe_decomp_sft.jsonl" in b_res2["source_counts"], b_res2
+
+        # Hermetic CW1: Axis-2/5 corpus packers
+        dr = idir / "deep_reasoning_compact_sft.jsonl"
+        dr.write_text(json.dumps({"prompt": "q1", "response": "a1", "verified": True}) + "\n" + json.dumps({"prompt": "q2", "response": "a2", "verified": False}) + "\n", encoding="utf-8")
+        b3 = pack_compiler_lean_micro_batch(idir, root / "b3.jsonl", max_rows=20)
+        assert b3["ok"] and b3["source_counts"].get("deep_reasoning_compact_sft.jsonl") == 1, b3
+        am = idir / "axon_math_unified_rlvr_pack.jsonl"
+        am.write_text(json.dumps({"statement": "s1", "witness": "w1", "reward": 1.0, "taint": False, "domain": "algebra"}) + "\n" + json.dumps({"statement": "s2", "witness": "w2", "reward": 1.0, "taint": True}) + "\n" + json.dumps({"statement": "s3", "witness": "w3", "reward": 0.0}) + "\n", encoding="utf-8")
+        b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=20)
+        assert b4["ok"] and b4["source_counts"].get("axon_math_unified_rlvr_pack.jsonl") == 1, b4
+
 
         # Option D: post-graft fixed-50 hook with mock runner
         pg = run_post_graft_fixed50_check(runner_fn=lambda **_: {"ok": True, "overall_accuracy": 0.98})
