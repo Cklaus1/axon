@@ -151,6 +151,23 @@ def _rewrite_finset_sums(expr: str) -> str:
     # Handle parenthesized `(∑/∏ x ∈ Finset.range/Icc ..., body)` and bare sums/products
     out = expr
 
+    # Pre-parse unparenthesized `∑ <v> ∈ Finset.range N, <v> (+|-) <rest>` where `rest` does not mention `<v>`:
+    # parenthesize the bound term as `(sum_range(<v>, 0, N-1, <v>)) op rest` so Lean's `a - b` semantics are faithful.
+    def _paren_bound_term(m: re.Match[str]) -> str:
+        var, n_s, body, op, rest = m.group(2), m.group(3), m.group(4), m.group(5), m.group(6).strip()
+        if int(n_s) == 0 or var != body or not rest:
+            return m.group(0)
+        if re.search(rf"\b{re.escape(var)}\b", rest):
+            return m.group(0)
+        fn = "prod_range" if m.group(1) == "∏" else "sum_range"
+        return f"({fn}({var}, 0, {int(n_s) - 1}, {var})) {op} {rest}"
+
+    out = re.sub(
+        r"(∑|∏)\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*([+\-])\s*([^=<>≤≥≠]+)$",
+        _paren_bound_term,
+        out,
+    )
+
     def _repl_paren_range(m: re.Match[str]) -> str:
         fn = "prod_range" if m.group(1) == "∏" else "sum_range"
         var, n_str, body = m.group(2), m.group(3), m.group(4)
@@ -402,9 +419,14 @@ def _normalize_pred(raw: str) -> str | None:
     s = raw.strip()
     if not s:
         return None
+    # Lower bare `gcd a b` / `lcm a b` function applications to `gcd(a, b)` / `lcm(a, b)` early
+    s = re.sub(r"\b(gcd|lcm)\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\b", r"\1(\2, \3)", s)
+    # Rewrite concrete `∑`/`∏` bounds (incl. `Finset.range` precedence) BEFORE `_split_top_and` and `∣`/`≡`
+    s = _rewrite_finset_sums(s)
     # Rewrite concrete filtered Finsets (`{x ∈ Finset... | P}.card`, `∑ k ∈ Finset... with P, body`)
     # BEFORE `_split_top_and` and `∣`/`≡` so `with P ∧ Q` stays inside `filter_sum(...)`!
     s = _rewrite_filtered_finsets(s)
+    s = re.sub(r"\b(gcd|lcm)\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\b", r"\1(\2, \3)", s)
     # Recursively normalize top-level conjunctions (`f = -10 ∧ z = 7`, `Even (d 2021) ∧ Odd (d 2022)`)
     top_parts = _split_top_and(s)
     if len(top_parts) > 1:
@@ -1245,6 +1267,163 @@ def _lower_skolem_forall_exists(goal_raw: str) -> str | None:
     return " && ".join(conj_terms)
 
 
+def _eval_small_zmod_int(expr: str, *, allow_any: bool = False) -> int | None:
+    """Safely evaluate concrete integer ZMod expressions like `31`, `7`, `(11 ^ 2)`, `2 + 3`."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        inner = s[1:-1].strip()
+        if inner.count("(") == inner.count(")"):
+            s = inner
+        else:
+            break
+    s_py = s.replace("^", "**")
+    try:
+        node = ast.parse(s_py, mode="eval").body
+    except SyntaxError:
+        return None
+
+    def _ev(n: ast.AST) -> int | None:
+        if isinstance(n, ast.Constant) and isinstance(n.value, int) and not isinstance(n.value, bool):
+            return int(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            v = _ev(n.operand)
+            return -v if v is not None else None
+        if isinstance(n, ast.BinOp):
+            a = _ev(n.left)
+            b = _ev(n.right)
+            if a is None or b is None:
+                return None
+            if isinstance(n.op, ast.Add):
+                return a + b
+            if isinstance(n.op, ast.Sub):
+                return a - b
+            if isinstance(n.op, ast.Mult):
+                return a * b
+            if isinstance(n.op, ast.Pow) and 0 <= b <= 16 and abs(a) <= 1000:
+                return a**b
+        return None
+
+    val = _ev(node)
+    if val is None:
+        return None
+    if allow_any:
+        return val
+    return val if (2 <= val <= 100_000) else None
+
+
+def _is_small_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _lower_zmod_eq(
+    pred_str: str,
+    mod_n: int,
+    vars_out: list[list[str]],
+    hyps_out: list[str],
+    inv_counter: list[int],
+    *,
+    is_goal: bool = False,
+) -> str | None:
+    """Faithfully lower a `ZMod N` equality (with `⁻¹` modular inverses) into exact signed `Int` mod arithmetic.
+
+    Soundness (`WrongAcc == 0`):
+      - Concrete `a⁻¹` is lowered ONLY when `gcd(a, N) == 1`; non-units abstain (`return None`) so we never
+        inject an unsatisfiable `0 == 1` hypothesis!
+      - Symbolic `(expr)⁻¹` is lowered ONLY when `N` is prime (`ZMod p` field), using Mathlib's exact
+        total inverse semantics: `((expr % p == 0) && (lhs == 0)) || (((lhs * expr) % p) == 1)`.
+      - General ring equalities use `((lhs) % N) == ((rhs) % N)` over signed `Int` (no `Nat` underflow).
+    """
+    if "=" not in pred_str or any(op in pred_str for op in ("<", ">", "≤", "≥", "≠", "∣")):
+        return None
+    lhs_raw, rhs_raw = (p.strip() for p in pred_str.split("=", 1))
+    is_prime_mod = _is_small_prime(mod_n)
+
+    # Direct inverse equality: `x = a⁻¹` or `x = (expr)⁻¹`
+    m_rhs_inv = re.fullmatch(r"(?:\(\s*([^()]+)\s*\)|([A-Za-z0-9_]+))\s*⁻¹", rhs_raw)
+    if m_rhs_inv and "⁻¹" not in lhs_raw:
+        inner = (m_rhs_inv.group(1) or m_rhs_inv.group(2) or "").strip()
+        lhs_n = _normalize_expr(lhs_raw)
+        inner_n = _normalize_expr(inner)
+        if not lhs_n or not inner_n:
+            return None
+        const_v = _eval_small_zmod_int(inner, allow_any=True)
+        if const_v is not None:
+            if math.gcd(const_v, mod_n) != 1:
+                return None  # Non-unit in ZMod N (`v⁻¹ = 0` in Mathlib); fail closed!
+            return f"(({lhs_n}) * ({inner_n})) % {mod_n} == 1"
+        if is_prime_mod:
+            return (
+                f"(((({inner_n}) % {mod_n}) == 0) && (({lhs_n}) % {mod_n} == 0)) || "
+                f"(((({lhs_n}) * ({inner_n})) % {mod_n}) == 1)"
+            )
+        return None
+
+    inv_failed = False
+    new_vars: list[list[str]] = []
+    new_hyps: list[str] = []
+
+    def _lower_inv(s: str) -> str:
+        def _repl_inv(m: re.Match[str]) -> str:
+            nonlocal inv_failed
+            inner = (m.group(1) or m.group(2) or "").strip()
+            inner_n = _normalize_expr(inner)
+            if not inner_n:
+                inv_failed = True
+                return m.group(0)
+            const_v = _eval_small_zmod_int(inner, allow_any=True)
+            if const_v is not None:
+                if math.gcd(const_v, mod_n) != 1:
+                    inv_failed = True
+                    return m.group(0)
+                inv_counter[0] += 1
+                zvar = f"__zinv_{inv_counter[0]}"
+                new_vars.append([zvar, "int"])
+                new_hyps.append(f"0 <= {zvar}")
+                new_hyps.append(f"{zvar} < {mod_n}")
+                new_hyps.append(f"(({zvar}) * ({inner_n})) % {mod_n} == 1")
+                return zvar
+            if is_prime_mod:
+                inv_counter[0] += 1
+                zvar = f"__zinv_{inv_counter[0]}"
+                new_vars.append([zvar, "int"])
+                new_hyps.append(f"0 <= {zvar}")
+                new_hyps.append(f"{zvar} < {mod_n}")
+                new_hyps.append(
+                    f"(((({inner_n}) % {mod_n}) == 0) && ({zvar} == 0)) || "
+                    f"(((({zvar}) * ({inner_n})) % {mod_n}) == 1)"
+                )
+                return zvar
+            inv_failed = True
+            return m.group(0)
+
+        return re.sub(r"\(\s*([^()]+)\s*\)\s*⁻¹|([A-Za-z0-9_]+)\s*⁻¹", _repl_inv, s)
+
+    lhs_sub = _lower_inv(lhs_raw) if not is_goal else lhs_raw
+    rhs_sub = _lower_inv(rhs_raw) if not is_goal else rhs_raw
+    if inv_failed or "⁻¹" in lhs_sub or "⁻¹" in rhs_sub:
+        return None
+    lhs_n = _normalize_expr(lhs_sub)
+    rhs_n = _normalize_expr(rhs_sub)
+    if not lhs_n or not rhs_n:
+        return None
+    vars_out.extend(new_vars)
+    hyps_out.extend(new_hyps)
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lhs_n) and re.fullmatch(r"\d+", rhs_n):
+        c = int(rhs_n)
+        if 0 <= c < mod_n:
+            return f"{lhs_n} == {c}"
+    return f"(({lhs_n}) % {mod_n}) == (({rhs_n}) % {mod_n})"
+
+
 def _peel_goal_quantifiers_and_specials(
     goal_raw: str,
     vars_out: list[list[str]],
@@ -1738,6 +1917,11 @@ def parse_goal_state_to_batch_item(
     merged_lines, goal_unfolded = _apply_divisor_finset_unfolding(merged_lines, goal_unfolded)
     merged_lines, goal_unfolded = _apply_sequence_lowering(merged_lines, goal_unfolded)
 
+    zmod_modulus: dict[str, int] = {}
+    inv_counter = [0]
+    raw_hyp_strs: list[str] = []
+    has_non_zmod_var = False
+
     for ln in merged_lines:
         if ":" not in ln:
             continue
@@ -1745,32 +1929,64 @@ def parse_goal_state_to_batch_item(
         lhs = lhs.strip()
         rhs = rhs.strip()
         if rhs in ("ℝ", "Real", "ℚ", "Rat"):
+            has_non_zmod_var = True
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "real"])
         elif rhs in ("ℤ", "Int"):
+            has_non_zmod_var = True
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "int"])
         elif rhs in ("ℕ", "Nat"):
+            has_non_zmod_var = True
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "nat"])
         elif rhs in ("NNReal", "ℝ≥0"):
+            has_non_zmod_var = True
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "nonneg"])
         elif rhs in ("ℂ", "Complex"):
+            has_non_zmod_var = True
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "complex"])
+        elif rhs.startswith("ZMod "):
+            mod_val = _eval_small_zmod_int(rhs[len("ZMod ") :].strip())
+            if mod_val is not None:
+                for v in lhs.split():
+                    if v.isidentifier():
+                        vars_out.append([v, "int"])
+                        hyps_out.append(f"0 <= {v}")
+                        hyps_out.append(f"{v} < {mod_val}")
+                        zmod_modulus[v] = mod_val
         elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡", "Nat.Prime", "Even ", "Odd ", "IsSquare")):
             for sub_h in _split_top_and(rhs):
-                nh = _normalize_pred(sub_h)
-                if nh is not None:
-                    hyps_out.append(nh)
+                raw_hyp_strs.append(sub_h)
 
-    goal_norm = _peel_goal_quantifiers_and_specials(goal_unfolded, vars_out, hyps_out)
+    unique_zmod_n: int | None = None
+    if zmod_modulus and not has_non_zmod_var:
+        n_mods = sorted(set(zmod_modulus.values()))
+        if len(n_mods) == 1:
+            unique_zmod_n = n_mods[0]
+
+    for sub_h in raw_hyp_strs:
+        if unique_zmod_n is not None:
+            zh = _lower_zmod_eq(sub_h, unique_zmod_n, vars_out, hyps_out, inv_counter, is_goal=False)
+            if zh is None:
+                return None  # Fail-closed on unsupported ZMod hypothesis (e.g., non-unit inverse)!
+            hyps_out.append(zh)
+            continue
+        nh = _normalize_pred(sub_h)
+        if nh is not None:
+            hyps_out.append(nh)
+
+    if unique_zmod_n is not None:
+        goal_norm = _lower_zmod_eq(goal_unfolded, unique_zmod_n, vars_out, hyps_out, inv_counter, is_goal=True)
+    else:
+        goal_norm = _peel_goal_quantifiers_and_specials(goal_unfolded, vars_out, hyps_out)
     if not goal_norm:
         return None
 
@@ -2112,6 +2328,17 @@ def self_test() -> int:
     # Soundness negative checks (`WrongAcc == 0` — false statements must reject or fail-close!)
     assert parse_goal_state_to_batch_item("bad_abs_strictness", "⊢ {a | 1 / 5 * |9 + 2 * a| < 1} = Set.Icc (-7) (-2)", "minif2f_self_test") is None
     assert parse_goal_state_to_batch_item("bad_is_least_559", "⊢ IsLeast {x | 0 < x ∧ x % 3 = 2 ∧ ∃ y, y % 5 = 4 ∧ x % 10 = y % 10} 44", "minif2f_self_test") is None
+    # Faithful `Finset.range` sum precedence: `∑ k ∈ Finset.range 101, k - x` -> `(sum_range(k, 0, 100, k)) - x`
+    _fs_preced = parse_goal_state_to_batch_item("fs_precedence_22480", "x : ℕ\nh₀ : 1 ≤ x ∧ x ≤ 100\nh₁ : 77 ∣ ∑ k ∈ Finset.range 101, k - x\n⊢ x = 45", "minif2f_self_test")
+    assert _fs_preced is not None and "(sum_range(k, 0, 100, k)) - x" in " ".join(_fs_preced["hypotheses"]) + " " + _fs_preced["goal"], _fs_preced
+    # Bare `gcd x 8 = 1` inside `Finset.filter` lowers cleanly to `gcd(x, 8) = 1`
+    _fs_gcd = parse_goal_state_to_batch_item("fs_gcd_norm_22480", "n : ℕ\nh₀ : n = {x ∈ Finset.Icc 1 7 | gcd x 8 = 1}.card\n⊢ 3 ^ n % 8 = 1", "minif2f_self_test")
+    assert _fs_gcd is not None and "gcd(x, 8)" in " ".join(_fs_gcd["hypotheses"]), _fs_gcd
+    # `ZMod (11 ^ 2)` ring equality lowers faithfully to signed modular `(b * 24) % 121 == 1`,
+    # while non-unit `11⁻¹` in `ZMod 121` MUST abstain (`None`, WrongAcc == 0)!
+    _zmod_eq = parse_goal_state_to_batch_item("zmod_eq_24666", "b : ZMod (11 ^ 2)\nh₀ : b = 24⁻¹\n⊢ b = 116", "minif2f_self_test")
+    assert _zmod_eq is not None and _zmod_eq["vars"] == [["b", "int"]] and "0 <= b" in _zmod_eq["hypotheses"] and "b < 121" in _zmod_eq["hypotheses"] and "((b) * (24)) % 121 == 1" in _zmod_eq["hypotheses"], _zmod_eq
+    assert parse_goal_state_to_batch_item("zmod_nonunit_reject", "b : ZMod (11 ^ 2)\nh₀ : b = 11⁻¹\n⊢ b = 5", "minif2f_self_test") is None
     bad_leg = parse_goal_state_to_batch_item("bad_legendre_43", "⊢ IsGreatest {n | 15 ^ n ∣ 942!} 234", "minif2f_self_test")
     assert bad_leg is not None and bad_leg["goal"] == "(233) == (234)", bad_leg
     # Soundness: `quantifier_exists_forall` finite `∀∃` lowers exactly; unbounded `∀ x : ℝ, ∃ y` abstains (no guessed witness)
