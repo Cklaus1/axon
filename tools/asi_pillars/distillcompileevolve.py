@@ -13,6 +13,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 import time
@@ -108,6 +109,18 @@ def _shadow_decision(c: dict[str, Any]) -> str:
     return "HOLD_NEURAL"
 
 
+def prm_fused_auc_regression_guard(candidate_auc: Any, baseline_auc: Any, tol: float = 0.0) -> bool:
+    """Fail-closed monotonic guard: promotion blocked on None/NaN/non-finite or regressed PRM fused AUC."""
+    try:
+        cand = float(candidate_auc)
+        base = float(baseline_auc)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(cand) and math.isfinite(base)):
+        return False
+    return cand >= base - tol
+
+
 def evaluate_shadow_canary_promotion(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     """Fail-closed shadow-canary promotion + mandatory injected regression auto-deopt stress gate."""
     promotions: list[str] = []
@@ -117,6 +130,10 @@ def evaluate_shadow_canary_promotion(candidates: list[dict[str, Any]]) -> dict[s
         dec = _shadow_decision(c)
         src = str(c.get("source") or "unknown")
         if dec == "PROMOTE_RING0":
+            if c.get("prm_fused_auc") is not None:
+                if not prm_fused_auc_regression_guard(c.get("prm_fused_auc"), c.get("baseline_prm_fused_auc", c.get("prm_fused_auc"))):
+                    held.append(src)
+                    continue
             promotions.append(src)
         elif dec == "AUTO_DEOPT_NEURAL":
             deopts.append(src)
