@@ -327,15 +327,47 @@ def build_openai_tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
         props[pname] = _py_type_to_json_schema(param.annotation)
         if param.default is inspect._empty:
             required.append(pname)
-    doc = (inspect.getdoc(fn) or fn.__name__).splitlines()[0][:240]
+    doc_full = (inspect.getdoc(fn) or fn.__name__)
+    lines = doc_full.splitlines()
+    summary = lines[0][:500]
+    # Parse Google-style "Args:" block for parameter descriptions
+    arg_desc: dict[str, str] = {}
+    in_args = False
+    cur_pname: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^(Args|Arguments)\s*:\s*$", stripped):
+            in_args = True
+            continue
+        if in_args:
+            # End of Args block: new section header (non-indented, ends with :)
+            if line and not line[0].isspace() and re.match(r"^[A-Z][A-Za-z\s]+\s*:\s*$", line.strip()):
+                in_args = False
+                continue
+            # New param: "name: description" or "name (type): description"
+            m = re.match(r"^\s{1,}([a-zA-Z_][a-zA-Z0-9_]*)\s*(\([^)]*\))?\s*:\s*(.*)", line)
+            if m:
+                cur_pname = m.group(1)
+                arg_desc[cur_pname] = m.group(3).strip()
+            elif cur_pname and line.startswith("    ") or (line.strip() and line[0].isspace()):
+                # Continuation of previous param description
+                if cur_pname:
+                    arg_desc[cur_pname] = (arg_desc[cur_pname] + " " + line.strip()).strip()
+    desc = summary
+    props_out: dict[str, Any] = {}
+    for pname, schema in props.items():
+        if pname in arg_desc and arg_desc[pname]:
+            schema = dict(schema)
+            schema["description"] = arg_desc[pname][:400]
+        props_out[pname] = schema
     return {
         "type": "function",
         "function": {
             "name": fn.__name__,
-            "description": doc,
+            "description": desc,
             "parameters": {
                 "type": "object",
-                "properties": props,
+                "properties": props_out,
                 "required": required,
             },
         },
@@ -449,6 +481,8 @@ def eval_automation_bench(
                         result_str = json.dumps({"success": False, "error": f"Tool {fname} not allowed"})
                     else:
                         kwargs.pop("world", None)
+                        # Drop empty-dict sentinel args that would fail required-arg checks; keep 0/False/''
+                        kwargs = {k: v for k, v in kwargs.items() if not (isinstance(v, dict) and not v)}
                         try:
                             tool_execs += 1
                             result_str = str(tool_map[fname](world=world, **kwargs))
@@ -458,7 +492,7 @@ def eval_automation_bench(
                         "role": "tool",
                         "tool_call_id": str(tc.get("id") or f"call_{tool_execs}"),
                         "name": fname,
-                        "content": result_str[:4000],
+                        "content": result_str[:12000],
                     })
         except Exception as exc:
             errors += 1
