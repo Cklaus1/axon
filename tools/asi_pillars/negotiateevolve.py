@@ -385,7 +385,10 @@ class NegotiateEvolve:
         bench = run_tom_negotiation_bench(
             seed=epoch,
             bluff_episodes=scaled["bluff_episodes"],
-            deception_depth=scaled["deception_depth"],
+            # Harden against deeper adversarial bluffing: step the deception
+            # depth up by one (capped at the env's max of 5) so ToM belief
+            # inference cannot be exploited by multi-step strategic bluffs.
+            deception_depth=min(5, int(scaled["deception_depth"]) + 1),
         )
         audit = run_vcg_mechanism_audit(
             seed=epoch, num_agents=scaled["vcg_agents"], num_markets=scaled["vcg_markets"] * 10
