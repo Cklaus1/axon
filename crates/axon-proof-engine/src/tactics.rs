@@ -7,7 +7,8 @@ use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
 use crate::oracle_number::{
-    clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, prove_bounded_nat_decide,
+    clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, normalize_large_common_base_powers,
+    prove_bounded_nat_decide,
     prove_diophantine_mod_obstruction, prove_divisor_enum, prove_factored_poly_roots,
     prove_field_simp_or_linear_elim, prove_log_algebraic, prove_mod_congruence_ring,
     prove_mod_order_divisibility, prove_monotone_floor_sum, prove_periodic_mod_induction,
@@ -710,7 +711,8 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
             }
         }
         TacticKind::Ring => {
-            let var_idx = build_var_map(conj);
+            let conj = normalize_large_common_base_powers(conj);
+            let var_idx = build_var_map(&conj);
             if let MathPred::Eq(a, b) = &conj.goal {
                 if let (Some(pa), Some(pb)) = (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
                     let diff = pa.sub(&pb);

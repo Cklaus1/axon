@@ -525,6 +525,24 @@ def _format_pred_for_lean4(pred_str: str) -> str:
     return s
 
 
+_LEAN_CUT_RESERVED = frozenset({
+    "sqrt", "ln", "exp", "sin", "cos", "tan", "abs", "Real", "Nat", "Int", "Rat",
+    "True", "False", "mod", "div", "gcd", "lcm", "by", "and", "or", "not",
+    "forall", "exists", "fun", "let", "in", "if", "then", "else", "floor", "ceil",
+    "is_prime", "div_sum", "div_count", "prime_div_sum", "choose", "log",
+})
+
+
+def _annotate_zero_var_real_goal(lean_goal: str) -> str:
+    if "%" in lean_goal or (("/" not in lean_goal) and ("-" not in lean_goal)):
+        return lean_goal
+    for op in ("=", "≤", "≥", "<", ">", "≠"):
+        if f" {op} " in lean_goal:
+            lhs, rhs = lean_goal.split(f" {op} ", 1)
+            return f"(({lhs.strip()}) : Real) {op} (({rhs.strip()}) : Real)"
+    return lean_goal
+
+
 def _try_lean4_warm_verify_goal(
     item: dict[str, Any], hypotheses: list[str], goal_str: str
 ) -> tuple[bool, str]:
@@ -545,11 +563,13 @@ def _try_lean4_warm_verify_goal(
     lean_goal = _format_pred_for_lean4(goal_str)
     # Build typed binders from `item.get("vars")` (preserving domain constraints faithfully!)
     binders: list[str] = []
+    declared_vars: set[str] = set()
     raw_vars = item.get("vars", [])
     if isinstance(raw_vars, list):
         for entry in raw_vars:
             if isinstance(entry, (list, tuple)) and len(entry) >= 2:
                 vname, vdom = str(entry[0]), str(entry[1])
+                declared_vars.add(vname)
                 ty = {"Nat": "Nat", "Int": "Int"}.get(vdom, "Real")
                 binders.append(f"({vname} : {ty})")
                 if vdom == "NonNegReal":
@@ -559,6 +579,14 @@ def _try_lean4_warm_verify_goal(
                 elif vdom == "UnitInterval":
                     binders.append(f"(h_{vname}_lo : (0 : Real) ≤ {vname})")
                     binders.append(f"(h_{vname}_hi : {vname} ≤ 1)")
+    # Auto-bind any undeclared free identifiers appearing in hypotheses/goal (e.g. `acc + x*y - (acc + x*y) == 0`)
+    scan_text = " ".join(hypotheses) + " " + goal_str
+    for ident in sorted(set(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", scan_text))):
+        if ident not in declared_vars and ident not in _LEAN_CUT_RESERVED:
+            declared_vars.add(ident)
+            binders.append(f"({ident} : Real)")
+    if not declared_vars:
+        lean_goal = _annotate_zero_var_real_goal(lean_goal)
     for h_idx, h in enumerate(hypotheses):
         hs = h.strip()
         if hs:
@@ -575,7 +603,7 @@ def _try_lean4_warm_verify_goal(
         res = pool.verify_source(src, req_id=f"cut_{thm_id}", timeout_s=8.0)
     except Exception:
         return False, ""
-    if bool(res.get("ok")) and not res.get("errors") and int(res.get("wrong_acc", 0)) == 0:
+    if bool(res.get("ok")) and not res.get("errors") and int(res.get("wrong_acc") or 0) == 0:
         digest = hashlib.sha256(src.encode()).hexdigest()[:24]
         return True, f"lean4_warm:{digest}"
     return False, ""

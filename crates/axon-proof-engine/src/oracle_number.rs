@@ -350,7 +350,7 @@ pub fn prove_bounded_nat_decide(conj: &Conjecture) -> NumberProofResult {
 /// `c * (a + b) == expr` when one variable is free) and substitutes them into remaining
 /// hypotheses and the goal until fixed point (max 8 passes).
 pub fn try_equality_subst_and_simplify(conj: &Conjecture) -> (Conjecture, Vec<String>) {
-    let mut cur = conj.clone();
+    let mut cur = normalize_large_common_base_powers(conj);
     // Flatten `And` hypotheses first so `(a = 1 ∧ b = 2)` exposes both equalities!
     let mut flat = Vec::new();
     fn flatten_hyps(p: &MathPred, out: &mut Vec<MathPred>) {
@@ -1889,6 +1889,136 @@ fn derive_gcd_lcm_eq_polys(
 /// Rewrite constant/symbolic non-negative `Sqrt(inner)` subexpressions into fresh `NonNegReal` variables
 /// `s_k` accompanied by `s_k^2 == inner`, `s_k >= 0`, and (for `sqrt(a * b)` with `a, b >= 0`) AM-GM
 /// `a + b >= 2 * s_k` plus monotonic bounds `b <= s_k <= a` when `b <= a` is given!
+/// Normalize large common-base integer powers `b^e` (b>=2, e>=16) into a fresh
+/// positive variable `__pow_{b}_{base_e}` times a small residual power.
+/// Only rewrites `e >= base_e` with `e - base_e <= 64`; other exponents are
+/// left untouched. This keeps `to_poly` (which loops per exponent) tractable
+/// for e.g. `2^2023` vs `2^2022` while preserving exact semantics.
+pub fn normalize_large_common_base_powers(conj: &Conjecture) -> Conjecture {
+    use std::collections::BTreeMap as Map;
+    fn collect_expr(e: &MathExpr, m: &mut Map<i64, Vec<u32>>) {
+        match e {
+            MathExpr::Pow(b, exp) => {
+                if let MathExpr::IntLit(bv) = &**b {
+                    if *bv >= 2 && *exp >= 16 { m.entry(*bv).or_default().push(*exp); }
+                }
+                collect_expr(b, m);
+            }
+            MathExpr::PowExpr(b, ex) => {
+                if let (MathExpr::IntLit(bv), MathExpr::IntLit(ev)) = (&**b, &**ex) {
+                    if *bv >= 2 && *ev >= 16 && *ev <= u32::MAX as i64 { m.entry(*bv).or_default().push(*ev as u32); }
+                }
+                collect_expr(b, m); collect_expr(ex, m);
+            }
+            MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Exp(a) | MathExpr::Ln(a) | MathExpr::Sin(a) | MathExpr::Cos(a) | MathExpr::Fact(a) | MathExpr::Floor(a) | MathExpr::Ceil(a) | MathExpr::NormSq(a) | MathExpr::IsPrime(a) | MathExpr::DivisorSum(a) | MathExpr::DivisorCount(a) | MathExpr::PrimeDivisorSum(a) | MathExpr::RatNum(a) | MathExpr::RatDen(a) => collect_expr(a, m),
+            MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) | MathExpr::Mod(a, b) | MathExpr::Gcd(a, b) | MathExpr::Lcm(a, b) | MathExpr::Choose(a, b) | MathExpr::DigitSum(a, b) => { collect_expr(a, m); collect_expr(b, m); }
+            MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } | MathExpr::FilterSum { body, .. } | MathExpr::FilterProd { body, .. } => collect_expr(body, m),
+            _ => {}
+        }
+    }
+    fn collect_pred(p: &MathPred, m: &mut Map<i64, Vec<u32>>) {
+        match p {
+            MathPred::Eq(a, b) | MathPred::Ne(a, b) | MathPred::Le(a, b) | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => { collect_expr(a, m); collect_expr(b, m); }
+            MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => { collect_pred(a, m); collect_pred(b, m); }
+            MathPred::Not(a) => collect_pred(a, m),
+            _ => {}
+        }
+    }
+    let mut groups: Map<i64, Vec<u32>> = Map::new();
+    for h in &conj.hypotheses { collect_pred(h, &mut groups); }
+    collect_pred(&conj.goal, &mut groups);
+    // base -> base_e
+    let mut bases: Map<i64, u32> = Map::new();
+    for (b, es) in &groups {
+        let large: Vec<u32> = es.iter().copied().filter(|&e| e > 64).collect();
+        if large.is_empty() { continue; }
+        let min_e = *large.iter().min().unwrap();
+        let max_e = *large.iter().max().unwrap();
+        let base_e = if max_e - min_e <= 64 { min_e } else { max_e - 64 };
+        bases.insert(*b, base_e);
+    }
+    if bases.is_empty() { return conj.clone(); }
+    fn rewrite_expr(e: &MathExpr, bases: &Map<i64, u32>) -> MathExpr {
+        let rw_pow = |b: &MathExpr, exp: u32| -> Option<MathExpr> {
+            if let MathExpr::IntLit(bv) = b {
+                if *bv >= 2 {
+                    if let Some(&base_e) = bases.get(bv) {
+                        if exp >= base_e && exp - base_e <= 64 {
+                            let v = MathExpr::Var(format!("__pow_{bv}_{base_e}"));
+                            return Some(if exp == base_e { v } else { MathExpr::Mul(Box::new(MathExpr::Pow(Box::new(MathExpr::IntLit(*bv)), exp - base_e)), Box::new(v)) });
+                        }
+                    }
+                    if exp <= 64 {
+                        return Some(MathExpr::Pow(Box::new(MathExpr::IntLit(*bv)), exp));
+                    }
+                }
+            }
+            None
+        };
+        match e {
+            MathExpr::Pow(b, exp) => rw_pow(b, *exp).unwrap_or_else(|| MathExpr::Pow(Box::new(rewrite_expr(b, bases)), *exp)),
+            MathExpr::PowExpr(b, ex) => {
+                if let MathExpr::IntLit(ev) = &**ex {
+                    if *ev >= 0 && *ev <= u32::MAX as i64 {
+                        if let Some(r) = rw_pow(b, *ev as u32) { return r; }
+                    }
+                }
+                MathExpr::PowExpr(Box::new(rewrite_expr(b, bases)), Box::new(rewrite_expr(ex, bases)))
+            }
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Add(a, b) => MathExpr::Add(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Div(a, b) => MathExpr::Div(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Mod(a, b) => MathExpr::Mod(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Sqrt(a) => MathExpr::Sqrt(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Exp(a) => MathExpr::Exp(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Ln(a) => MathExpr::Ln(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Sin(a) => MathExpr::Sin(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Cos(a) => MathExpr::Cos(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Fact(a) => MathExpr::Fact(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Floor(a) => MathExpr::Floor(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Ceil(a) => MathExpr::Ceil(Box::new(rewrite_expr(a, bases))),
+            MathExpr::NormSq(a) => MathExpr::NormSq(Box::new(rewrite_expr(a, bases))),
+            MathExpr::IsPrime(a) => MathExpr::IsPrime(Box::new(rewrite_expr(a, bases))),
+            MathExpr::DigitSum(a, b) => MathExpr::DigitSum(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::RatNum(a) => MathExpr::RatNum(Box::new(rewrite_expr(a, bases))),
+            MathExpr::RatDen(a) => MathExpr::RatDen(Box::new(rewrite_expr(a, bases))),
+            MathExpr::Gcd(a, b) => MathExpr::Gcd(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Lcm(a, b) => MathExpr::Lcm(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::Choose(a, b) => MathExpr::Choose(Box::new(rewrite_expr(a, bases)), Box::new(rewrite_expr(b, bases))),
+            MathExpr::DivisorSum(a) => MathExpr::DivisorSum(Box::new(rewrite_expr(a, bases))),
+            MathExpr::DivisorCount(a) => MathExpr::DivisorCount(Box::new(rewrite_expr(a, bases))),
+            MathExpr::PrimeDivisorSum(a) => MathExpr::PrimeDivisorSum(Box::new(rewrite_expr(a, bases))),
+            other => other.clone(),
+        }
+    }
+    fn rewrite_pred(p: &MathPred, bases: &Map<i64, u32>) -> MathPred {
+        match p {
+            MathPred::Eq(a, b) => MathPred::Eq(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::Ne(a, b) => MathPred::Ne(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::Le(a, b) => MathPred::Le(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::Lt(a, b) => MathPred::Lt(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::Ge(a, b) => MathPred::Ge(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::Gt(a, b) => MathPred::Gt(rewrite_expr(a, bases), rewrite_expr(b, bases)),
+            MathPred::And(a, b) => MathPred::And(Box::new(rewrite_pred(a, bases)), Box::new(rewrite_pred(b, bases))),
+            MathPred::Or(a, b) => MathPred::Or(Box::new(rewrite_pred(a, bases)), Box::new(rewrite_pred(b, bases))),
+            MathPred::Implies(a, b) => MathPred::Implies(Box::new(rewrite_pred(a, bases)), Box::new(rewrite_pred(b, bases))),
+            MathPred::Not(a) => MathPred::Not(Box::new(rewrite_pred(a, bases))),
+            other => other.clone(),
+        }
+    }
+    let mut out = conj.clone();
+    out.hypotheses = out.hypotheses.iter().map(|h| rewrite_pred(h, &bases)).collect();
+    out.goal = rewrite_pred(&out.goal, &bases);
+    for (b, base_e) in &bases {
+        let name = format!("__pow_{b}_{base_e}");
+        if !out.vars.iter().any(|(v, _)| v == &name) { out.vars.push((name, VarDomain::PosReal)); }
+    }
+    out
+}
+
 pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
     fn odd_half_exp(b: &MathExpr, empty: &BTreeMap<String, BigRat>) -> Option<u32> {
         let ex = b.eval_exact(empty)?;
@@ -4331,6 +4461,31 @@ mod o6i_log_tests {
                 goal: parse_pred(goal_s).unwrap(),
                 description: goal_s.into(),
             };
+            let rep = sess.prove_conjecture(&c, &fb);
+            assert_ne!(rep.verdict, SearchVerdict::Proved, "WrongAcc violation for {name}: {:?}", rep);
+        }
+    }
+
+    #[test]
+    fn test_large_common_base_powers() {
+        use crate::ast_math::parse_pred;
+        use crate::oracle_falsify::FalsifyBudget;
+        use crate::search::{ProofSession, SearchVerdict};
+        let mut sess = ProofSession::new_stateless();
+        let fb = FalsifyBudget::default();
+        for (name, goal_s) in [
+            ("pow2", "(-(2 ^ 2023) + (2 ^ 2022)) == (-(2 ^ 2022))"),
+            ("pow3", "((3 ^ 1959) * ((3 ^ 64) + 1) / 2) == (((3 ^ 2023) + (3 ^ 1959)) / 2)"),
+        ] {
+            let c = Conjecture { name: name.into(), domain: "algebra".into(), vars: vec![], hypotheses: vec![], goal: parse_pred(goal_s).unwrap(), description: goal_s.into() };
+            let rep = sess.prove_conjecture(&c, &fb);
+            assert_eq!(rep.verdict, SearchVerdict::Proved, "expected Proved for {name}: {:?}", rep);
+        }
+        for (name, goal_s) in [
+            ("pow2_false", "(-(2 ^ 2023) + (2 ^ 2022)) == (2 ^ 2022)"),
+            ("pow3_false", "((3 ^ 1959) * ((3 ^ 64) + 1)) == (3 ^ 2023)"),
+        ] {
+            let c = Conjecture { name: name.into(), domain: "algebra".into(), vars: vec![], hypotheses: vec![], goal: parse_pred(goal_s).unwrap(), description: goal_s.into() };
             let rep = sess.prove_conjecture(&c, &fb);
             assert_ne!(rep.verdict, SearchVerdict::Proved, "WrongAcc violation for {name}: {:?}", rep);
         }
