@@ -261,6 +261,33 @@ def run_pr_formal_gate(
     proved = 0
     falsified = 0
     ok = True
+    # Shared SHA cache loaded once when any gate may run
+    _cache_path = DEFAULT_PR_GATE_CACHE if repo_root == REPO_ROOT else (repo_root / ".pr_gate_sha_cache.json")
+    sha_cache: dict[str, dict[str, Any]] = _load_sha_cache(_cache_path)
+    _cache_dirty = False
+    try:
+        _bst = AXON_PROOF_BIN.stat()
+        _bin_mtime_ns, _bin_size = _bst.st_mtime_ns, _bst.st_size
+    except OSError:
+        _bin_mtime_ns, _bin_size = -1, -1
+
+    def _clean(r: dict[str, Any]) -> bool:
+        return bool(r.get("ok")) and int(r.get("falsified", 1)) == 0 and int(r.get("wrong_acc", 1)) == 0
+
+    def _hit(key: str) -> dict[str, Any] | None:
+        ce = sha_cache.get(key)
+        if isinstance(ce, dict) and _clean(ce):
+            out = dict(ce)
+            out["cache_hit"] = True
+            out["wall_ms"] = 0.0
+            return out
+        return None
+
+    def _store(key: str, r: dict[str, Any]) -> None:
+        nonlocal _cache_dirty
+        if _clean(r):
+            sha_cache[key] = {**r, "ts": time.time()}
+            _cache_dirty = True
 
     # 1. Code AST BV/FP/Tensor/Higham gate on touched files ONLY (content-addressed SHA-256 cache)
     if cls["code"]:
@@ -369,7 +396,10 @@ def run_pr_formal_gate(
     # 2. Axon-TLA O3c gate on protocol/OS/proxy/sandbox/trainer/tla.json paths
     if cls["tla"] and AXON_PROOF_BIN.is_file():
         triggered.append("axon_tla_o3c")
-        r_suite = _run_axon_proof(["tla", "--suite"], max(0.2, deadline - time.perf_counter()))
+        _k = f"tla_suite:{_bin_mtime_ns}:{_bin_size}"
+        r_suite = _hit(_k) or _run_axon_proof(["tla", "--suite"], max(0.2, deadline - time.perf_counter()))
+        if "cache_hit" not in r_suite:
+            _store(_k, r_suite)
         proved += r_suite["proved"]
         falsified += r_suite["falsified"]
         if not r_suite["ok"]:
@@ -379,7 +409,13 @@ def run_pr_formal_gate(
             if p.endswith(".tla.json"):
                 fp = Path(p) if Path(p).is_absolute() else (repo_root / p)
                 if fp.is_file():
-                    r_spec = _run_axon_proof(["tla", str(fp)], max(0.2, deadline - time.perf_counter()))
+                    try:
+                        _k2 = f"tla_spec:{_bin_mtime_ns}:{_bin_size}:{_sha256_file_bytes(fp)}"
+                    except OSError:
+                        _k2 = None
+                    r_spec = (_hit(_k2) if _k2 else None) or _run_axon_proof(["tla", str(fp)], max(0.2, deadline - time.perf_counter()))
+                    if _k2 and "cache_hit" not in r_spec:
+                        _store(_k2, r_spec)
                     proved += r_spec["proved"]
                     falsified += r_spec["falsified"]
                     if not r_spec["ok"]:
@@ -389,18 +425,25 @@ def run_pr_formal_gate(
     # 3. Alive2 O3d bitvector translation validation gate on compiler/metal/polyglot/superopt paths
     if cls["alive2_o3d"] and AXON_PROOF_BIN.is_file():
         triggered.append("alive2_o3d")
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-            json.dump(_alive2_core_batch(), tf)
-            tmp_j = Path(tf.name)
-        try:
-            r_o3d = _run_axon_proof(["verify-bv-fp", str(tmp_j)], max(0.2, deadline - time.perf_counter()))
-        finally:
-            tmp_j.unlink(missing_ok=True)
+        _batch = _alive2_core_batch()
+        _k3 = f"alive2_o3d:{_bin_mtime_ns}:{_bin_size}:{hashlib.sha256(json.dumps(_batch, sort_keys=True).encode()).hexdigest()}"
+        r_o3d = _hit(_k3)
+        if r_o3d is None:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+                json.dump(_batch, tf)
+                tmp_j = Path(tf.name)
+            try:
+                r_o3d = _run_axon_proof(["verify-bv-fp", str(tmp_j)], max(0.2, deadline - time.perf_counter()))
+            finally:
+                tmp_j.unlink(missing_ok=True)
+            _store(_k3, r_o3d)
         proved += r_o3d["proved"]
         falsified += r_o3d["falsified"]
         if not r_o3d["ok"]:
             ok = False
         details["alive2_o3d"] = r_o3d
+    if _cache_dirty:
+        _save_sha_cache(_cache_path, sha_cache)
 
     # 4. Stage-4 promoted-invariant drift reporting (fail-soft; never blocks unless falsified)
     # Reporting-only: keep in details, but do not count as a triggered gate when
@@ -479,6 +522,9 @@ def self_test() -> int:
     assert r_warm["ok"] is True and r_warm["proved"] == r_all["proved"], (r_warm, r_all)
     assert r_warm["details"]["code_ast_bv_fp"]["cache_hits"] == 2, r_warm
     assert r_warm["details"]["code_ast_bv_fp"]["wall_ms"] < 10.0, r_warm
+    assert r_warm["wall_ms"] < 15.0, r_warm
+    assert r_warm["details"]["axon_tla_suite"].get("cache_hit") is True, r_warm
+    assert r_warm["details"]["alive2_o3d"].get("cache_hit") is True, r_warm
 
     # 3. Buggy temp file MUST block (`ok == False`, `falsified >= 1`)
     with tempfile.TemporaryDirectory() as td:
