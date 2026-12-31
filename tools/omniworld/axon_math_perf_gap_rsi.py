@@ -64,6 +64,7 @@ DEFAULT_EXTENDED_EVALS = Path("/var/lib/axon-forge/telemetry/AXON_MATH_EXTENDED_
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_HIGH_IMPACT = Path("/var/lib/axon-math/discoveries/HIGH_IMPACT_LEDGER.jsonl")
 DEFAULT_DREAMED = Path("/var/lib/axon-math/discoveries/dreamed_theorems.jsonl")
+DEFAULT_FORMATHLIB_DAG_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_FULL_767_FORMATHLIB_DAG_RECEIPT.json")
 DEFAULT_MINIF2F_DIR = Path("/mnt/nas/Models/hf-datasets/ChristianZ97--minif2f-satp-alphaproof/data")
 DEFAULT_MATH_LORA_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
 DEFAULT_MATH_LORA_MIRROR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-axon-math-lora-v1")
@@ -375,6 +376,7 @@ def collect_axon_math_audit(
     lora_receipt_path: Path = DEFAULT_LORA_RECEIPT,
     extended_evals_path: Path = DEFAULT_EXTENDED_EVALS,
     neural_trace_path: Path = DEFAULT_NEURAL_TRACE,
+    formathlib_dag_receipt: Path = DEFAULT_FORMATHLIB_DAG_RECEIPT,
     high_impact_path: Path = DEFAULT_HIGH_IMPACT,
     multi_eval_path: Path = DEFAULT_MULTI_EVAL,
     multi_eval_history_path: Path = DEFAULT_MULTI_EVAL_HISTORY,
@@ -440,6 +442,28 @@ def collect_axon_math_audit(
             "soundness",
             f"SOUNDNESS VIOLATION: non-zero wrong_acc detected: {wrong_accs}",
             wrong_accs,
+        )
+
+    # 1b. HIGH: Lean 4.34.1 formalization export parity ratchet
+    lc = rsi.get("lean4_crosscheck") if isinstance(rsi.get("lean4_crosscheck"), dict) else {}
+    if lc and (int(lc.get("failed_count", 0) or 0) > 0 or int(lc.get("wrong_acc", 0) or 0) != 0):
+        add_finding(
+            "lean4_export_parity_regression",
+            "HIGH",
+            "soundness",
+            f"Lean 4.34.1 formalization export parity regression: failed={lc.get('failed_count', 0)}, wrong_acc={lc.get('wrong_acc', 0)}",
+            {"failed_count": int(lc.get("failed_count", 0) or 0), "wrong_acc": int(lc.get("wrong_acc", 0) or 0)},
+        )
+
+    # 1c. HIGH: ForMathlib /dev/shm DAG parity ratchet
+    dag = _load_json_safe(formathlib_dag_receipt) or {}
+    if dag and (not bool(dag.get("ok", True)) or int(dag.get("failed", 0) or 0) > 0 or int(dag.get("wrong_acc", 0) or 0) != 0):
+        add_finding(
+            "formathlib_dag_parity_regression",
+            "HIGH",
+            "soundness",
+            f"ForMathlib /dev/shm DAG parity regression: ok={dag.get('ok', True)}, failed={dag.get('failed', 0)}, wrong_acc={dag.get('wrong_acc', 0)}",
+            {"ok": bool(dag.get("ok", True)), "failed": int(dag.get("failed", 0) or 0), "wrong_acc": int(dag.get("wrong_acc", 0) or 0)},
         )
 
     # 2. CRITICAL: neural_symbolic_pass runtime exception
@@ -565,14 +589,24 @@ def collect_axon_math_audit(
                 bench,
             )
         cps = float(bench.get("checks_per_sec", 0.0) or 0.0)
-        if 0.0 < cps < 25000.0:
+        if 0.0 < cps < 100000.0:
             add_finding(
                 "perf_checks_per_sec_regression",
                 "MEDIUM",
                 "performance",
-                f"Prover throughput dropped to {cps:.0f} checks/s (< 25,000 target)",
+                f"Prover throughput dropped to {cps:.0f} checks/s (< 100,000 target)",
                 {"checks_per_sec": cps, "batch_1000_wall_ms": bench.get("batch_1000_wall_ms")},
             )
+        if "parallel_checks_per_sec" in bench:
+            par_cps = float(bench.get("parallel_checks_per_sec", 0.0) or 0.0)
+            if 0.0 < par_cps < 500000.0:
+                add_finding(
+                    "perf_parallel_checks_per_sec_regression",
+                    "MEDIUM",
+                    "performance",
+                    f"Parallel prover throughput dropped to {par_cps:.0f} checks/s (< 500,000 target)",
+                    {"parallel_checks_per_sec": par_cps},
+                )
         cold_ms = float(bench.get("cold_amdb_load_ms", 0.0) or 0.0)
         if cold_ms > 40.0:
             add_finding(
@@ -854,6 +888,13 @@ def collect_axon_math_audit(
             "minif2f_clusters": minif2f_gaps,
             "neural_trace_oracle_gaps": trace_gaps,
             "native_theory_wireup": wireup,
+        },
+        "speedup_parity_ratchets": {
+            "checks_per_sec": float(bench.get("checks_per_sec", 0.0) or 0.0) if isinstance(bench, dict) else None,
+            "parallel_checks_per_sec": float(bench.get("parallel_checks_per_sec", 0.0) or 0.0) if isinstance(bench, dict) else None,
+            "lean4_exports_failed": int(lc.get("failed_count", 0) or 0) if lc else None,
+            "formathlib_dag_verified": int(dag.get("verified", 0) or 0) if dag else None,
+            "formathlib_dag_failed": int(dag.get("failed", 0) or 0) if dag else None,
         },
         "findings": findings,
     }
@@ -1362,7 +1403,7 @@ def self_test() -> int:
                 "math_lora_dir": lora_dir,
                 "math_lora_mirror": root / "no_mirror",
                 "lora_served_probe": lambda: False,
-                "bench_probe": lambda: {"wrong_acc": 0, "checks_per_sec": 65000.0, "cold_amdb_load_ms": 9.0},
+                "bench_probe": lambda: {"wrong_acc": 0, "checks_per_sec": 120000.0, "cold_amdb_load_ms": 9.0},
                 "timers_probe": lambda: {t: "active" for t in CORE_MATH_TIMERS},
             },
             tier1_kwargs={
@@ -1390,6 +1431,68 @@ def self_test() -> int:
         # Empty diff MUST be rejected by Tier 2 gate!
         assert any(x["status"] == "reverted_empty_diff" for x in rep["tier2_fixes"]), rep["tier2_fixes"]
         assert (root / "out.json").is_file() and (root / "out.md").is_file() and (root / "out_hist.jsonl").is_file()
+
+        fids = {f["id"] for f in rep["findings"]}
+        assert "perf_checks_per_sec_regression" not in fids
+        assert "perf_parallel_checks_per_sec_regression" not in fids
+        assert "lean4_export_parity_regression" not in fids
+        assert "formathlib_dag_parity_regression" not in fids
+
+        # Hermetic synthetic regression assertions for new speedup/parity ratchets
+        # perf_parallel_checks_per_sec_regression
+        bad_bench = {"wrong_acc": 0, "checks_per_sec": 1000000.0, "parallel_checks_per_sec": 400000.0, "cold_amdb_load_ms": 10.0}
+        _bad_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            lora_served_probe=lambda: True, bench_probe=lambda: bad_bench,
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+        )["findings"]}
+        assert "perf_parallel_checks_per_sec_regression" in _bad_fids
+
+        # lean4_export_parity_regression
+        rsi_bad = root / "rsi_bad.json"
+        rsi_bad.write_text(json.dumps({"ts_et": "2026-12-25 23:00:00 EST", "wrong_acc": 0, "wall_ms": 1000.0,
+                                        "new_real_discoveries": 0, "lean4_crosscheck": {"failed_count": 1, "wrong_acc": 0}}), encoding="utf-8")
+        _bad2_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi_bad, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            lora_served_probe=lambda: True, bench_probe=lambda: {"wrong_acc": 0, "checks_per_sec": 1000000.0, "cold_amdb_load_ms": 10.0},
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+        )["findings"]}
+        assert "lean4_export_parity_regression" in _bad2_fids
+
+        # formathlib_dag_parity_regression
+        dag_bad = root / "dag_bad.json"
+        dag_bad.write_text(json.dumps({"ok": True, "verified": 10, "failed": 1, "wrong_acc": 0}), encoding="utf-8")
+        _bad3_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            formathlib_dag_receipt=dag_bad,
+            lora_served_probe=lambda: True, bench_probe=lambda: {"wrong_acc": 0, "checks_per_sec": 1000000.0, "cold_amdb_load_ms": 10.0},
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+        )["findings"]}
+        assert "formathlib_dag_parity_regression" in _bad3_fids
+
+        # Healthy DAG receipt: should NOT trigger
+        dag_ok = root / "dag_ok.json"
+        dag_ok.write_text(json.dumps({"ok": True, "verified": 10, "failed": 0, "wrong_acc": 0}), encoding="utf-8")
+        _ok_fids = {f["id"] for f in collect_axon_math_audit(
+            held_out_path=held, rsi_receipt_path=rsi, rsi_history_path=hist,
+            sched_state_path=sched, dreamer_receipt_path=dream, stage4_audit_path=s4,
+            lora_receipt_path=lora_r, neural_trace_path=trace, high_impact_path=hi, dreamed_path=dr,
+            minif2f_dir=root / "no_minif2f", math_lora_dir=lora_dir, math_lora_mirror=root / "no_mirror",
+            formathlib_dag_receipt=dag_ok,
+            lora_served_probe=lambda: True, bench_probe=lambda: {"wrong_acc": 0, "checks_per_sec": 1000000.0, "parallel_checks_per_sec": 600000.0, "cold_amdb_load_ms": 10.0},
+            timers_probe=lambda: {t: "active" for t in CORE_MATH_TIMERS},
+        )["findings"]}
+        assert "formathlib_dag_parity_regression" not in _ok_fids
+        assert "perf_parallel_checks_per_sec_regression" not in _ok_fids
 
         # Verify frozen baseline protection raises PermissionError
         try:
