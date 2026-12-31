@@ -745,6 +745,10 @@ def compute_headroom_weighted_quotas(
         "gln_formathlib_verified_tactics_sft.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
         "deep_reasoning_compact_sft.jsonl": ("fixed50_blind_eval", "local_self_sufficiency"),
         "axon_math_unified_rlvr_pack.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
+        "axt45b_2m_sft.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
+        "bucket1_tool_native_dpo.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
+        "multiturn_toolcall_trajectories.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
+        "procedural_saas_workflow_rlvr.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
         "verifier_backed_super_teacher_dpo.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
         "dual_review_distill_rlvr.jsonl": ("review_fastpath_and_l39_health", "prm_review_discrimination"),
         "procedural_graphwalks_shell_rlvr.jsonl": ("fixed50_blind_eval", "local_self_sufficiency"),
@@ -855,6 +859,9 @@ def pack_compiler_lean_micro_batch(
         "verifier_backed_super_teacher_dpo.jsonl",
         "dual_review_distill_rlvr.jsonl",
         "procedural_graphwalks_shell_rlvr.jsonl",
+        "bucket1_tool_native_dpo.jsonl",
+        "multiturn_toolcall_trajectories.jsonl",
+        "procedural_saas_workflow_rlvr.jsonl",
     )
     quotas, headroom_weighted = compute_headroom_weighted_quotas(
         evolvebench_report, src_files, max_rows=max_rows, anchor_floor_pct=anchor_floor_pct
@@ -1066,7 +1073,7 @@ def run_guarded_micro_lora_and_nullspace_graft(
                 "--mirror-dir", "/root/cere/lora/qwen4-35b-micro-lora-canary",
                 "--receipt", "/var/lib/axon-forge/telemetry/CEREWORLD_MICRO_LORA_RECEIPT.json",
                 "--grpo-steps", "12",
-                "--toolcall-steps", "0",
+                "--toolcall-steps", "12",
                 "--grad-checkpoint",
                 "--live-behavioral-gate",
             ]
@@ -1468,11 +1475,11 @@ def run_self_test() -> dict[str, Any]:
             + json.dumps({"statement": "s5", "witness": "w5", "reward": 1.0, "taint": "dirty_leak", "domain": "ai_arch"}) + "\n",
             encoding="utf-8",
         )
-        b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=40)
+        b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=60)
         assert b4["ok"] and b4["source_counts"].get("axon_math_unified_rlvr_pack.jsonl") == 2, b4
         pgw = idir / "procedural_graphwalks_shell_rlvr.jsonl"
         pgw.write_text(json.dumps({"prompt": "pgw_q", "chosen": "<answer>[\"pgw_1\"]</answer>", "rejected": "<answer>[]</answer>", "split": "train_procedural_disjoint", "eval_disjoint": True}) + "\n", encoding="utf-8")
-        b5 = pack_compiler_lean_micro_batch(idir, root / "b5.jsonl", max_rows=40)
+        b5 = pack_compiler_lean_micro_batch(idir, root / "b5.jsonl", max_rows=60)
         assert b5["ok"] and b5["source_counts"].get("procedural_graphwalks_shell_rlvr.jsonl") == 1, b5
 
 

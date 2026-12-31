@@ -392,7 +392,7 @@ def eval_automation_bench(
     *,
     dataset_dir: Path = DEFAULT_DATASET_DIR,
     max_items: int = 6,
-    max_turns: int = 10,
+    max_turns: int = 25,
     timeout_s: float = 90.0,
     chat_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -811,6 +811,7 @@ def run_frontier_v4_suite(
     *,
     dataset_dir: Path = DEFAULT_DATASET_DIR,
     max_per_bench: int = 10,
+    ab_max_turns: int = 25,
     benchmarks: list[str] | None = None,
     enable_docker_tb2: bool = False,
     timeout_s: float = 120.0,
@@ -824,7 +825,7 @@ def run_frontier_v4_suite(
         if bname == "graphwalks":
             results[bname] = eval_graphwalks(url, model, dataset_dir=dataset_dir, max_items=max_per_bench, timeout_s=timeout_s, chat_fn=chat_fn)
         elif bname == "automation_bench":
-            results[bname] = eval_automation_bench(url, model, dataset_dir=dataset_dir, max_items=min(max_per_bench, 6) if max_per_bench > 0 else 0, timeout_s=timeout_s, chat_fn=chat_fn)
+            results[bname] = eval_automation_bench(url, model, dataset_dir=dataset_dir, max_items=min(max_per_bench, 6) if max_per_bench > 0 else 0, max_turns=ab_max_turns, timeout_s=timeout_s, chat_fn=chat_fn)
         elif bname == "terminal_bench_2":
             results[bname] = eval_terminal_bench_2(url, model, dataset_dir=dataset_dir, max_items=min(max_per_bench, 3) if max_per_bench > 0 else 0, enable_docker=enable_docker_tb2, timeout_s=timeout_s, runner_fn=tb2_runner_fn, chat_fn=chat_fn)
         elif bname == "hle_diamond":
@@ -970,6 +971,7 @@ def main() -> int:
     ap.add_argument("--max-per-bench", type=int, default=10)
     ap.add_argument("--benchmarks", default=",".join(BENCHMARK_ORDER))
     ap.add_argument("--enable-docker-tb2", action="store_true")
+    ap.add_argument("--ab-max-turns", type=int, default=25)
     ap.add_argument("--timeout-s", type=float, default=120.0)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
@@ -987,7 +989,7 @@ def main() -> int:
         dataset_dir=Path(args.dataset_dir),
         max_per_bench=args.max_per_bench,
         benchmarks=benches,
-        enable_docker_tb2=args.enable_docker_tb2,
+        ab_max_turns=args.ab_max_turns, enable_docker_tb2=args.enable_docker_tb2,
         timeout_s=args.timeout_s,
     )
     written = None
