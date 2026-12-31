@@ -373,8 +373,8 @@ pub fn import_lean4_export(
                     exprs.insert(id, env.arena.lit_nat(n));
                 }
             }
-            "#ELS" if toks.len() >= 3 => {
-                let s = toks[2..].join(" ");
+            "#ELS" => {
+                let s = if toks.len() >= 3 { toks[2..].join(" ") } else { String::new() };
                 exprs.insert(id, env.arena.lit_str(s));
             }
             _ => {}

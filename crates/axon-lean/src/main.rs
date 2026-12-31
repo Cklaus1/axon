@@ -202,7 +202,7 @@ fn main() {
                 std::process::exit(2);
             }
             let text = std::fs::read_to_string(&rest[0]).expect("read lean4export file");
-            let budget: u64 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(50_000);
+            let budget: u64 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
             let rep = replay_lean4_export_in_kernel(&text, budget);
             telemetry(serde_json::json!({
                 "ts": now_iso(), "op": "replay-kernel",

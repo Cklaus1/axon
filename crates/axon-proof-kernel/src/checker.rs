@@ -247,6 +247,8 @@ struct CheckState<'a> {
     steps: u64,
     budget: u64,
     type_cache: FxHashMap<TermId, TermId>,
+    whnf_cache: FxHashMap<TermId, TermId>,
+    def_eq_cache: FxHashMap<(TermId, TermId), bool>,
 }
 
 impl KernelEnv {
@@ -446,21 +448,28 @@ impl KernelEnv {
         });
 
         // Quot.lift.{u, v} : {a : Sort u} -> {r : a -> a -> Prop} -> {b : Sort v}
-        //   -> (f : a -> b) -> ((x y : a) -> r x y -> Eq f x f y) -> Quot a r -> b
+        //   -> (f : a -> b) -> ((x y : a) -> r x y -> Eq.{v} b (f x) (f y)) -> Quot.{u} a r -> b
         let v = self.arena.levels.param("v");
         let sort_v = self.arena.sort(v);
+        let eq_v = self.arena.cnst("Eq", vec![v]);
         let quot_lift_ty = {
-            // Simplified kernel signature preserving arity (6 args: a, r, b, f, h, q)
             let b0 = self.arena.bvar(0);
+            let b1 = self.arena.bvar(1);
             let b2 = self.arena.bvar(2);
             let b3 = self.arena.bvar(3);
             let b4 = self.arena.bvar(4);
-            let lifted_b0 = self.arena.lift(b0, 1, 0);
-            let f_ty = self.arena.pi("_", b2, lifted_b0, BinderInfo::Default);
+            let f_ty = self.arena.pi("_", b2, b1, BinderInfo::Default);
+            // h : (x : a) -> (y : a) -> r x y -> Eq.{v} b (f x) (f y)
+            let fx = self.arena.app(b3, b2);
+            let fy = self.arena.app(b3, b1);
+            let eq_fx_fy = self.arena.app_n(eq_v, &[b4, fx, fy]);
+            let r_xy = self.arena.app_n(b4, &[b1, b0]);
+            let h_inner2 = self.arena.pi("_", r_xy, eq_fx_fy, BinderInfo::Default);
+            let h_inner1 = self.arena.pi("y", b4, h_inner2, BinderInfo::Default);
+            let h_ty = self.arena.pi("x", b3, h_inner1, BinderInfo::Default);
             let q_ty = self.arena.app_n(quot_c, &[b4, b3]);
-            let ret_b = self.arena.bvar(3); // b is 3 binders out from inside q
-            let s5 = self.arena.pi("q", q_ty, ret_b, BinderInfo::Default);
-            let s4 = self.arena.pi("h", prop, s5, BinderInfo::Default);
+            let s5 = self.arena.pi("q", q_ty, b3, BinderInfo::Default);
+            let s4 = self.arena.pi("h", h_ty, s5, BinderInfo::Default);
             let s3 = self.arena.pi("f", f_ty, s4, BinderInfo::Default);
             let s2 = self.arena.pi("b", sort_v, s3, BinderInfo::Implicit);
             let s1 = self.arena.pi("r", rel_ty, s2, BinderInfo::Implicit);
@@ -470,6 +479,58 @@ impl KernelEnv {
             name: "Quot.lift".into(),
             level_params: vec!["u".into(), "v".into()],
             ty: quot_lift_ty,
+        });
+
+        // Quot.ind.{u} : {a : Sort u} -> {r : a -> a -> Prop} -> {b : Quot.{u} a r -> Prop}
+        //   -> ((x : a) -> b (Quot.mk.{u} a r x)) -> (q : Quot.{u} a r) -> b q
+        let quot_mk_c = self.arena.cnst("Quot.mk", vec![u]);
+        let quot_ind_ty = {
+            let b0 = self.arena.bvar(0);
+            let b1 = self.arena.bvar(1);
+            let b2 = self.arena.bvar(2);
+            let b3 = self.arena.bvar(3);
+            let q_ar_for_b = self.arena.app_n(quot_c, &[b1, b0]);
+            let b_ty = self.arena.pi("_", q_ar_for_b, prop, BinderInfo::Default);
+            let mk_x = self.arena.app_n(quot_mk_c, &[b3, b2, b0]);
+            let b_mk_x = self.arena.app(b1, mk_x);
+            let h_ty = self.arena.pi("x", b2, b_mk_x, BinderInfo::Default);
+            let q_ar_for_q = self.arena.app_n(quot_c, &[b3, b2]);
+            let b_q = self.arena.app(b2, b0);
+            let s4 = self.arena.pi("q", q_ar_for_q, b_q, BinderInfo::Default);
+            let s3 = self.arena.pi("h", h_ty, s4, BinderInfo::Default);
+            let s2 = self.arena.pi("b", b_ty, s3, BinderInfo::Implicit);
+            let s1 = self.arena.pi("r", rel_ty, s2, BinderInfo::Implicit);
+            self.arena.pi("a", sort_u, s1, BinderInfo::Implicit)
+        };
+        self.insert_trusted_primitive(Decl::Quot {
+            name: "Quot.ind".into(),
+            level_params: vec!["u".into()],
+            ty: quot_ind_ty,
+        });
+
+        // Quot.sound.{u} : {a : Sort u} -> {r : a -> a -> Prop} -> {x y : a}
+        //   -> r x y -> Eq.{u} (Quot.{u} a r) (Quot.mk.{u} a r x) (Quot.mk.{u} a r y)
+        let quot_sound_ty = {
+            let b0 = self.arena.bvar(0);
+            let b1 = self.arena.bvar(1);
+            let b2 = self.arena.bvar(2);
+            let b3 = self.arena.bvar(3);
+            let b4 = self.arena.bvar(4);
+            let q_ar = self.arena.app_n(quot_c, &[b4, b3]);
+            let mk_x = self.arena.app_n(quot_mk_c, &[b4, b3, b2]);
+            let mk_y = self.arena.app_n(quot_mk_c, &[b4, b3, b1]);
+            let eq_mk = self.arena.app_n(eq_c, &[q_ar, mk_x, mk_y]);
+            let r_xy = self.arena.app_n(b2, &[b1, b0]);
+            let s4 = self.arena.pi("_", r_xy, eq_mk, BinderInfo::Default);
+            let s3 = self.arena.pi("y", b2, s4, BinderInfo::Implicit);
+            let s2 = self.arena.pi("x", b1, s3, BinderInfo::Implicit);
+            let s1 = self.arena.pi("r", rel_ty, s2, BinderInfo::Implicit);
+            self.arena.pi("a", sort_u, s1, BinderInfo::Implicit)
+        };
+        self.insert_trusted_primitive(Decl::Axiom {
+            name: "Quot.sound".into(),
+            level_params: vec!["u".into()],
+            ty: quot_sound_ty,
         });
     }
 
@@ -610,6 +671,8 @@ impl KernelEnv {
                 steps: 0,
                 budget: step_budget,
                 type_cache: FxHashMap::default(),
+                whnf_cache: FxHashMap::default(),
+                def_eq_cache: FxHashMap::default(),
             };
             let res = st.check_decl(&decl);
             (res, st.steps)
@@ -650,6 +713,14 @@ impl KernelEnv {
                     KernelError::LevelParamCountMismatch { .. } => CheckVerdict::UniverseError,
                     _ => CheckVerdict::TypeError,
                 };
+                let err_msg = match &e {
+                    KernelError::TypeMismatch { expected, actual } => format!(
+                        "TypeMismatch {{ expected: {}, actual: {} }}",
+                        self.arena.fmt_short(*expected, 6),
+                        self.arena.fmt_short(*actual, 6),
+                    ),
+                    _ => e.to_string(),
+                };
                 ProofCertificate {
                     schema: PROOF_CERT_SCHEMA.into(),
                     decl_name: name,
@@ -659,17 +730,18 @@ impl KernelEnv {
                     steps_used,
                     step_budget,
                     verdict_axioms: ax,
-                    error: Some(e.to_string()),
+                    error: Some(err_msg),
                 }
             }
         }
     }
 
     /// Check that `ind_name` appears ONLY strictly positively in `ctor_ty` (`P-I5`).
-    /// Forbids `(I -> Prop) -> I` and any negative occurrence in an argument domain.
+    /// Forbids `(I -> Prop) -> I`, negative occurrences in argument domains, and
+    /// contravariant containers (`Cont I` where `Cont.mk : (a -> Prop) -> Cont a`).
     pub fn check_strict_positivity(&self, ind_name: &str, mut ty: TermId) -> bool {
         while let ExprNode::Pi(_, dom, cod, _) = self.arena.get(ty) {
-            if !self.check_arg_strict_positive(ind_name, *dom) {
+            if !self.check_arg_strict_positive(ind_name, *dom, 0) {
                 return false;
             }
             ty = *cod;
@@ -677,14 +749,17 @@ impl KernelEnv {
         true
     }
 
-    fn check_arg_strict_positive(&self, ind_name: &str, arg_ty: TermId) -> bool {
+    fn check_arg_strict_positive(&self, ind_name: &str, arg_ty: TermId, depth: usize) -> bool {
+        if depth > 8 {
+            return !self.arena.mentions_const(arg_ty, ind_name);
+        }
         match self.arena.get(arg_ty) {
             ExprNode::Pi(_, dom, cod, _) => {
                 // `ind_name` must NOT appear at all in the domain of an arrow inside a ctor argument!
                 if self.arena.mentions_const(*dom, ind_name) {
                     return false;
                 }
-                self.check_arg_strict_positive(ind_name, *cod)
+                self.check_arg_strict_positive(ind_name, *cod, depth + 1)
             }
             _ => {
                 let (head, args) = self.arena.unfold_apps(arg_ty);
@@ -693,7 +768,133 @@ impl KernelEnv {
                         // Recursive occurrence `I a1 ... ak`: `I` must not appear inside its indices.
                         args.iter().all(|&a| !self.arena.mentions_const(a, ind_name))
                     }
+                    ExprNode::Const(container, _) if self.arena.mentions_const(arg_ty, ind_name) => {
+                        // Nested inductive occurrence `F p1 ... pk` (e.g. `Array Syntax`, `List Tree`):
+                        // Sound iff `F` is a registered inductive with 0 indices whose constructors
+                        // use every type parameter strictly positively, and each arg is strictly positive.
+                        let Some(f_ind) = self.env_inductive(container) else {
+                            return false;
+                        };
+                        if f_ind.num_indices != 0 || args.len() != f_ind.num_params as usize {
+                            return false;
+                        }
+                        if !self.is_inductive_strictly_positive_in_params(container, depth + 1) {
+                            return false;
+                        }
+                        args.iter()
+                            .all(|&a| self.check_arg_strict_positive(ind_name, a, depth + 1))
+                    }
                     _ => !self.arena.mentions_const(arg_ty, ind_name),
+                }
+            }
+        }
+    }
+
+    fn env_inductive(&self, name: &str) -> Option<&IndInfo> {
+        match self.decls.get(name) {
+            Some(Decl::Inductive(ind)) => Some(ind),
+            _ => None,
+        }
+    }
+
+    /// Verify every constructor of `ind_name` uses its parameter binders strictly positively.
+    fn is_inductive_strictly_positive_in_params(&self, ind_name: &str, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Some(ind) = self.env_inductive(ind_name) else {
+            return false;
+        };
+        let n_params = ind.num_params as u32;
+        if n_params == 0 {
+            return true;
+        }
+        for cname in &ind.ctors {
+            let Some(Decl::Constructor(cinfo)) = self.decls.get(cname) else {
+                return false;
+            };
+            let mut ty = cinfo.ty;
+            // Peel the `n_params` outer parameter binders; inside field `k` (0-indexed after params),
+            // parameter `p` (0 <= p < n_params) is at De Bruijn index `(n_params - 1 - p) + field_idx`.
+            for _ in 0..n_params {
+                match self.arena.get(ty) {
+                    ExprNode::Pi(_, _, cod, _) => ty = *cod,
+                    _ => return false,
+                }
+            }
+            let mut field_depth: u32 = 0;
+            while let ExprNode::Pi(_, dom, cod, _) = self.arena.get(ty) {
+                if !self.bvar_range_strictly_positive(*dom, field_depth, field_depth + n_params, ind_name, depth) {
+                    return false;
+                }
+                field_depth += 1;
+                ty = *cod;
+            }
+        }
+        true
+    }
+
+    fn mentions_bvar_in_range(&self, e: TermId, lo: u32, hi: u32) -> bool {
+        match self.arena.get(e) {
+            ExprNode::BVar(i) => *i >= lo && *i < hi,
+            ExprNode::App(f, a) => {
+                self.mentions_bvar_in_range(*f, lo, hi) || self.mentions_bvar_in_range(*a, lo, hi)
+            }
+            ExprNode::Lam(_, d, b, _) | ExprNode::Pi(_, d, b, _) => {
+                self.mentions_bvar_in_range(*d, lo, hi)
+                    || self.mentions_bvar_in_range(*b, lo + 1, hi + 1)
+            }
+            ExprNode::Let(_, t, v, b) => {
+                self.mentions_bvar_in_range(*t, lo, hi)
+                    || self.mentions_bvar_in_range(*v, lo, hi)
+                    || self.mentions_bvar_in_range(*b, lo + 1, hi + 1)
+            }
+            ExprNode::Proj(_, _, t) => self.mentions_bvar_in_range(*t, lo, hi),
+            _ => false,
+        }
+    }
+
+    fn bvar_range_strictly_positive(
+        &self,
+        arg_ty: TermId,
+        lo: u32,
+        hi: u32,
+        owner_ind: &str,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return !self.mentions_bvar_in_range(arg_ty, lo, hi);
+        }
+        match self.arena.get(arg_ty) {
+            ExprNode::Pi(_, dom, cod, _) => {
+                if self.mentions_bvar_in_range(*dom, lo, hi) {
+                    return false;
+                }
+                self.bvar_range_strictly_positive(*cod, lo + 1, hi + 1, owner_ind, depth + 1)
+            }
+            _ => {
+                if !self.mentions_bvar_in_range(arg_ty, lo, hi) {
+                    return true;
+                }
+                let (head, args) = self.arena.unfold_apps(arg_ty);
+                match self.arena.get(head) {
+                    ExprNode::BVar(_) => args.iter().all(|&a| !self.mentions_bvar_in_range(a, lo, hi)),
+                    ExprNode::Const(container, _) => {
+                        let Some(f_ind) = self.env_inductive(container) else {
+                            return false;
+                        };
+                        if f_ind.num_indices != 0 || args.len() != f_ind.num_params as usize {
+                            return false;
+                        }
+                        if container != owner_ind
+                            && !self.is_inductive_strictly_positive_in_params(container, depth + 1)
+                        {
+                            return false;
+                        }
+                        args.iter()
+                            .all(|&a| self.bvar_range_strictly_positive(a, lo, hi, owner_ind, depth + 1))
+                    }
+                    _ => false,
                 }
             }
         }
@@ -886,9 +1087,7 @@ impl<'a> CheckState<'a> {
                 }
             }
         };
-        if self.locals.is_empty() {
-            self.type_cache.insert(e, res);
-        }
+        self.type_cache.insert(e, res);
         Ok(res)
     }
 
@@ -899,7 +1098,16 @@ impl<'a> CheckState<'a> {
     }
 
     /// Weak Head Normal Form with beta, zeta, delta, iota (recursor + Quot + Proj), and fast Nat literals.
-    fn whnf(&mut self, mut e: TermId) -> Result<TermId, KernelError> {
+    fn whnf(&mut self, e: TermId) -> Result<TermId, KernelError> {
+        if let Some(&cached) = self.whnf_cache.get(&e) {
+            return Ok(cached);
+        }
+        let res = self.whnf_uncached(e)?;
+        self.whnf_cache.insert(e, res);
+        Ok(res)
+    }
+
+    fn whnf_uncached(&mut self, mut e: TermId) -> Result<TermId, KernelError> {
         loop {
             self.tick()?;
             match self.env.arena.get(e).clone() {
@@ -943,6 +1151,15 @@ impl<'a> CheckState<'a> {
                 }
                 ExprNode::App(_, _) => {
                     let (head, args) = self.env.arena.unfold_apps(e);
+                    // Check fast kernel Nat literal reduction BEFORE unfolding real Lean Nat.* definitions
+                    if let ExprNode::Const(name, _) = self.env.arena.get(head).clone() {
+                        if is_kernel_nat_builtin(&name) && args.len() >= 2 {
+                            if let Some(reduced) = self.try_reduce_nat_op(&name, args[0], args[1])? {
+                                e = self.env.arena.app_n(reduced, &args[2..]);
+                                continue;
+                            }
+                        }
+                    }
                     let head_wh = self.whnf(head)?;
                     if let ExprNode::Lam(_, _, body, _) = self.env.arena.get(head_wh).clone() {
                         let first = args[0];
@@ -1005,6 +1222,111 @@ impl<'a> CheckState<'a> {
                                         }
                                     }
                                 }
+                                // (a) LitNat iota reduction for Nat recursors.
+                                if rinfo.ind_name == "Nat" {
+                                    if let ExprNode::LitNat(n) = self.env.arena.get(major_wh).clone() {
+                                        let n_prefix = (rinfo.num_params + rinfo.num_motives + rinfo.num_minors) as usize;
+                                        if n == BigNat::zero() {
+                                            if let Some(rule) = rinfo.rules.iter().find(|r| r.ctor_name == "Nat.zero") {
+                                                let rhs = self.env.arena.instantiate_levels(rule.rhs, &rinfo.level_params, &lvls);
+                                                let cur = self.env.arena.app_n(rhs, &args[..n_prefix]);
+                                                e = self.env.arena.app_n(cur, &args[major_idx + 1..]);
+                                                continue;
+                                            }
+                                        } else if let Some(rule) = rinfo.rules.iter().find(|r| r.ctor_name == "Nat.succ") {
+                                            let pred = self.env.arena.lit_nat(n.saturating_sub_ref(&BigNat::one()));
+                                            let rhs = self.env.arena.instantiate_levels(rule.rhs, &rinfo.level_params, &lvls);
+                                            let mut cur = self.env.arena.app_n(rhs, &args[..n_prefix]);
+                                            cur = self.env.arena.app_n(cur, &[pred]);
+                                            e = self.env.arena.app_n(cur, &args[major_idx + 1..]);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                // (b) K-like reduction: Prop-valued, single-constructor,
+                                // zero-field inductives (e.g. Eq, HEq). Sound by proof
+                                // irrelevance: any major of the inductive type is
+                                // definitionally the unique constructor applied to
+                                // the parameters.
+                                if rinfo.rules.len() == 1 && rinfo.rules[0].num_fields == 0 {
+                                    let is_single_ctor = matches!(
+                                        self.env.decls.get(&rinfo.ind_name),
+                                        Some(Decl::Inductive(ind)) if ind.ctors.len() == 1
+                                    );
+                                    if is_single_ctor {
+                                        if let Ok(major_ty) = self.infer_type(major_wh) {
+                                            if self.is_prop(major_ty).unwrap_or(false) {
+                                                if let Ok(major_ty_wh) = self.whnf(major_ty) {
+                                                    let (ih, iargs) = self.env.arena.unfold_apps(major_ty_wh);
+                                                    if let ExprNode::Const(iname, ilvls) = self.env.arena.get(ih).clone() {
+                                                        if iname == rinfo.ind_name
+                                                            && iargs.len() >= rinfo.num_params as usize
+                                                        {
+                                                            let rule = &rinfo.rules[0];
+                                                            let ctor_c = self.env.arena.cnst(rule.ctor_name.clone(), ilvls);
+                                                            let ctor_val = self.env.arena.app_n(
+                                                                ctor_c,
+                                                                &iargs[..rinfo.num_params as usize],
+                                                            );
+                                                            if let Ok(ctor_ty) = self.infer_type(ctor_val) {
+                                                                if self.is_def_eq(major_ty_wh, ctor_ty).unwrap_or(false) {
+                                                                    let rhs = self.env.arena.instantiate_levels(
+                                                                        rule.rhs,
+                                                                        &rinfo.level_params,
+                                                                        &lvls,
+                                                                    );
+                                                                    let n_prefix = (rinfo.num_params + rinfo.num_motives + rinfo.num_minors) as usize;
+                                                                    let cur = self.env.arena.app_n(rhs, &args[..n_prefix]);
+                                                                    e = self.env.arena.app_n(cur, &args[major_idx + 1..]);
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // (c) Structure-eta recursor reduction: for 1-ctor non-recursive
+                                // Type-valued structures (e.g. Prod, PProd, Sigma, Fin, Subtype),
+                                // Lean 4 reduces `S.rec ... major` by expanding `major` into its
+                                // field projections `Proj(S, i, major)`.
+                                if rinfo.rules.len() == 1 {
+                                    let is_eta_struct = matches!(
+                                        self.env.decls.get(&rinfo.ind_name),
+                                        Some(Decl::Inductive(ind))
+                                            if ind.ctors.len() == 1 && !ind.is_rec && ind.num_indices == 0
+                                    );
+                                    if is_eta_struct {
+                                        if let Ok(major_ty) = self.infer_type(major_wh) {
+                                            if !self.is_prop(major_ty).unwrap_or(true) {
+                                                let rule = &rinfo.rules[0];
+                                                let rhs = self.env.arena.instantiate_levels(
+                                                    rule.rhs,
+                                                    &rinfo.level_params,
+                                                    &lvls,
+                                                );
+                                                let n_prefix = (rinfo.num_params
+                                                    + rinfo.num_motives
+                                                    + rinfo.num_minors)
+                                                    as usize;
+                                                let mut cur = self.env.arena.app_n(rhs, &args[..n_prefix]);
+                                                let mut projs = Vec::with_capacity(rule.num_fields as usize);
+                                                for fi in 0..rule.num_fields {
+                                                    projs.push(self.env.arena.proj(
+                                                        rinfo.ind_name.clone(),
+                                                        fi,
+                                                        major_wh,
+                                                    ));
+                                                }
+                                                cur = self.env.arena.app_n(cur, &projs);
+                                                e = self.env.arena.app_n(cur, &args[major_idx + 1..]);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1023,45 +1345,194 @@ impl<'a> CheckState<'a> {
         }
     }
 
+    fn unwrap_nat_succ(&mut self, e: TermId) -> Option<TermId> {
+        match self.env.arena.get(e).clone() {
+            ExprNode::LitNat(n) if n != BigNat::zero() => {
+                Some(self.env.arena.lit_nat(n.saturating_sub_ref(&BigNat::one())))
+            }
+            ExprNode::App(f, a) => match self.env.arena.get(f) {
+                ExprNode::Const(n, _) if n == "Nat.succ" => Some(a),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn try_reduce_nat_op(&mut self, op: &str, lhs: TermId, rhs: TermId) -> Result<Option<TermId>, KernelError> {
         let l = self.whnf(lhs)?;
         let r = self.whnf(rhs)?;
-        let (Some(a), Some(b)) = (self.as_nat_lit(l), self.as_nat_lit(r)) else {
-            return Ok(None);
-        };
-        let out = match op {
-            "Nat.add" => self.env.arena.lit_nat(a.add_ref(&b)),
-            "Nat.sub" => self.env.arena.lit_nat(a.saturating_sub_ref(&b)),
-            "Nat.mul" => self.env.arena.lit_nat(a.mul_ref(&b)),
-            "Nat.div" => self.env.arena.lit_nat(a.div_rem(&b).0),
-            "Nat.mod" => self.env.arena.lit_nat(a.div_rem(&b).1),
-            "Nat.gcd" => self.env.arena.lit_nat(a.gcd(&b)),
-            "Nat.pow" => {
-                let Some(exp) = b.to_u64().and_then(|x| u32::try_from(x).ok()) else {
-                    return Ok(None);
-                };
-                if exp > 10_000 {
-                    return Ok(None);
+        if let (Some(a), Some(b)) = (self.as_nat_lit(l), self.as_nat_lit(r)) {
+            let out = match op {
+                "Nat.add" => self.env.arena.lit_nat(a.add_ref(&b)),
+                "Nat.sub" => self.env.arena.lit_nat(a.saturating_sub_ref(&b)),
+                "Nat.mul" => self.env.arena.lit_nat(a.mul_ref(&b)),
+                "Nat.div" => self.env.arena.lit_nat(a.div_rem(&b).0),
+                "Nat.mod" => self.env.arena.lit_nat(a.div_rem(&b).1),
+                "Nat.gcd" => self.env.arena.lit_nat(a.gcd(&b)),
+                "Nat.pow" => {
+                    let Some(exp) = b.to_u64().and_then(|x| u32::try_from(x).ok()) else {
+                        return Ok(None);
+                    };
+                    if exp > 10_000 {
+                        return Ok(None);
+                    }
+                    self.env.arena.lit_nat(a.pow(exp))
                 }
-                self.env.arena.lit_nat(a.pow(exp))
+                "Nat.beq" => self.env.arena.cnst(if a == b { "Bool.true" } else { "Bool.false" }, vec![]),
+                "Nat.ble" => self.env.arena.cnst(if a <= b { "Bool.true" } else { "Bool.false" }, vec![]),
+                _ => return Ok(None),
+            };
+            return Ok(Some(out));
+        }
+        // Symbolic Lean 4 Init.Prelude definitional reductions on Nat.zero / Nat.succ
+        let l_is_zero = self.as_nat_lit(l).map(|n| n == BigNat::zero()).unwrap_or(false);
+        let r_is_zero = self.as_nat_lit(r).map(|n| n == BigNat::zero()).unwrap_or(false);
+        match op {
+            "Nat.add" => {
+                if r_is_zero {
+                    return Ok(Some(l));
+                }
+                if let Some(r_pred) = self.unwrap_nat_succ(r) {
+                    let nat_add = self.env.arena.cnst("Nat.add", vec![]);
+                    let nat_succ = self.env.arena.cnst("Nat.succ", vec![]);
+                    let inner = self.env.arena.app_n(nat_add, &[l, r_pred]);
+                    return Ok(Some(self.env.arena.app(nat_succ, inner)));
+                }
             }
-            "Nat.beq" => self.env.arena.cnst(if a == b { "Bool.true" } else { "Bool.false" }, vec![]),
-            "Nat.ble" => self.env.arena.cnst(if a <= b { "Bool.true" } else { "Bool.false" }, vec![]),
-            _ => return Ok(None),
-        };
-        Ok(Some(out))
+            "Nat.sub" => {
+                if r_is_zero {
+                    return Ok(Some(l));
+                }
+                if let Some(r_pred) = self.unwrap_nat_succ(r) {
+                    if self.env.decls.contains_key("Nat.pred") {
+                        let nat_sub = self.env.arena.cnst("Nat.sub", vec![]);
+                        let nat_pred = self.env.arena.cnst("Nat.pred", vec![]);
+                        let inner = self.env.arena.app_n(nat_sub, &[l, r_pred]);
+                        return Ok(Some(self.env.arena.app(nat_pred, inner)));
+                    }
+                }
+            }
+            "Nat.mul" => {
+                if r_is_zero {
+                    return Ok(Some(self.env.arena.lit_nat(BigNat::zero())));
+                }
+                if let Some(r_pred) = self.unwrap_nat_succ(r) {
+                    let nat_mul = self.env.arena.cnst("Nat.mul", vec![]);
+                    let nat_add = self.env.arena.cnst("Nat.add", vec![]);
+                    let prod = self.env.arena.app_n(nat_mul, &[l, r_pred]);
+                    return Ok(Some(self.env.arena.app_n(nat_add, &[prod, l])));
+                }
+            }
+            "Nat.beq" => {
+                let ls = self.unwrap_nat_succ(l);
+                let rs = self.unwrap_nat_succ(r);
+                if (l_is_zero && rs.is_some()) || (r_is_zero && ls.is_some()) {
+                    return Ok(Some(self.env.arena.cnst("Bool.false", vec![])));
+                }
+                if let (Some(lp), Some(rp)) = (ls, rs) {
+                    let nat_beq = self.env.arena.cnst("Nat.beq", vec![]);
+                    return Ok(Some(self.env.arena.app_n(nat_beq, &[lp, rp])));
+                }
+            }
+            "Nat.ble" => {
+                if l_is_zero {
+                    return Ok(Some(self.env.arena.cnst("Bool.true", vec![])));
+                }
+                let ls = self.unwrap_nat_succ(l);
+                let rs = self.unwrap_nat_succ(r);
+                if r_is_zero && ls.is_some() {
+                    return Ok(Some(self.env.arena.cnst("Bool.false", vec![])));
+                }
+                if let (Some(lp), Some(rp)) = (ls, rs) {
+                    let nat_ble = self.env.arena.cnst("Nat.ble", vec![]);
+                    return Ok(Some(self.env.arena.app_n(nat_ble, &[lp, rp])));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
-    /// Definitional equality: O(1) hash-cons shortcut, proof irrelevance, WHNF, eta, Nat literals.
+    fn try_eta_struct(&mut self, ctor_side: TermId, other_side: TermId) -> Result<Option<bool>, KernelError> {
+        let (ch, cargs) = self.env.arena.unfold_apps(ctor_side);
+        let cname = match self.env.arena.get(ch) {
+            ExprNode::Const(n, _) => n.clone(),
+            _ => return Ok(None),
+        };
+        let cinfo = match self.env.decls.get(&cname) {
+            Some(Decl::Constructor(c)) => c.clone(),
+            _ => return Ok(None),
+        };
+        let is_struct = matches!(
+            self.env.decls.get(&cinfo.ind_name),
+            Some(Decl::Inductive(ind)) if ind.ctors.len() == 1 && !ind.is_rec && ind.num_indices == 0
+        );
+        if !is_struct || cargs.len() != (cinfo.num_params + cinfo.num_fields) as usize {
+            return Ok(None);
+        }
+        let Ok(other_ty) = self.infer_type(other_side) else {
+            return Ok(None);
+        };
+        let other_ty_wh = self.whnf(other_ty)?;
+        let (oh, _) = self.env.arena.unfold_apps(other_ty_wh);
+        match self.env.arena.get(oh) {
+            ExprNode::Const(oname, _) if *oname == cinfo.ind_name => {}
+            _ => return Ok(None),
+        }
+        for i in 0..cinfo.num_fields {
+            let field_val = cargs[cinfo.num_params as usize + i as usize];
+            let proj = self.env.arena.proj(cinfo.ind_name.clone(), i, other_side);
+            if !self.is_def_eq(field_val, proj)? {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    /// Definitional equality: O(1) hash-cons shortcut, lazy same-head shortcut, WHNF, proof irrelevance, eta, struct-eta, Nat literals.
     fn is_def_eq(&mut self, t1: TermId, t2: TermId) -> Result<bool, KernelError> {
         self.tick()?;
         if t1 == t2 {
             return Ok(true);
         }
-        // Proof irrelevance: any two proofs of the same Prop are definitionally equal.
-        if let (Ok(ty1), Ok(ty2)) = (self.infer_type(t1), self.infer_type(t2)) {
-            if self.is_prop(ty1).unwrap_or(false) && self.is_def_eq(ty1, ty2)? {
-                return Ok(true);
+        let cache_key = if t1.0 <= t2.0 { (t1, t2) } else { (t2, t1) };
+        if let Some(&cached) = self.def_eq_cache.get(&cache_key) {
+            return Ok(cached);
+        }
+        let ans = self.is_def_eq_uncached(t1, t2)?;
+        self.def_eq_cache.insert(cache_key, ans);
+        Ok(ans)
+    }
+
+    fn is_def_eq_uncached(&mut self, t1: TermId, t2: TermId) -> Result<bool, KernelError> {
+        // Lazy same-head App shortcut (avoids eager delta-unfolding of identical defined heads like Nat.gcd/WellFounded.fix)
+        if matches!(self.env.arena.get(t1), ExprNode::App(..))
+            && matches!(self.env.arena.get(t2), ExprNode::App(..))
+        {
+            let (h1, a1) = self.env.arena.unfold_apps(t1);
+            let (h2, a2) = self.env.arena.unfold_apps(t2);
+            if a1.len() == a2.len() {
+                let same_const_head = match (self.env.arena.get(h1).clone(), self.env.arena.get(h2).clone()) {
+                    (ExprNode::Const(n1, ls1), ExprNode::Const(n2, ls2))
+                        if n1 == n2 && ls1.len() == ls2.len() =>
+                    {
+                        ls1.into_iter().zip(ls2).all(|(a, b)| self.env.arena.levels.is_def_eq(a, b))
+                    }
+                    (ExprNode::FVar(f1), ExprNode::FVar(f2)) => f1 == f2,
+                    _ => false,
+                };
+                if same_const_head {
+                    let mut all_ok = true;
+                    for (x, y) in a1.into_iter().zip(a2) {
+                        if !self.is_def_eq(x, y)? {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        return Ok(true);
+                    }
+                }
             }
         }
         let w1 = self.whnf(t1)?;
@@ -1069,49 +1540,55 @@ impl<'a> CheckState<'a> {
         if w1 == w2 {
             return Ok(true);
         }
-        // Nat.zero == LitNat(0)
+        // Nat.zero == LitNat(0) and LitNat(n) == LitNat(m)
         if let (Some(n1), Some(n2)) = (self.as_nat_lit(w1), self.as_nat_lit(w2)) {
             return Ok(n1 == n2);
         }
-        match (self.env.arena.get(w1).clone(), self.env.arena.get(w2).clone()) {
+        // LitNat(n > 0) == Nat.succ(x) in both directions
+        if let (Some(p1), Some(p2)) = (self.unwrap_nat_succ(w1), self.unwrap_nat_succ(w2)) {
+            if matches!(self.env.arena.get(w1), ExprNode::LitNat(_))
+                || matches!(self.env.arena.get(w2), ExprNode::LitNat(_))
+            {
+                return self.is_def_eq(p1, p2);
+            }
+        }
+        let structural = match (self.env.arena.get(w1).clone(), self.env.arena.get(w2).clone()) {
             (ExprNode::Sort(l1), ExprNode::Sort(l2)) => Ok(self.env.arena.levels.is_def_eq(l1, l2)),
             (ExprNode::FVar(a), ExprNode::FVar(b)) => Ok(a == b),
             (ExprNode::LitNat(a), ExprNode::LitNat(b)) => Ok(a == b),
             (ExprNode::LitStr(a), ExprNode::LitStr(b)) => Ok(a == b),
             (ExprNode::Const(n1, ls1), ExprNode::Const(n2, ls2)) => {
                 if n1 != n2 || ls1.len() != ls2.len() {
-                    return Ok(false);
+                    Ok(false)
+                } else {
+                    Ok(ls1.into_iter().zip(ls2).all(|(a, b)| self.env.arena.levels.is_def_eq(a, b)))
                 }
-                for (a, b) in ls1.into_iter().zip(ls2) {
-                    if !self.env.arena.levels.is_def_eq(a, b) {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
             }
             (ExprNode::Pi(_, d1, c1, _), ExprNode::Pi(_, d2, c2, _)) => {
                 if !self.is_def_eq(d1, d2)? {
-                    return Ok(false);
+                    Ok(false)
+                } else {
+                    let fv = self.fresh_fvar(d1, None);
+                    let fvt = self.env.arena.fvar(fv);
+                    let i1 = self.env.arena.instantiate(c1, fvt);
+                    let i2 = self.env.arena.instantiate(c2, fvt);
+                    let eq = self.is_def_eq(i1, i2)?;
+                    self.locals.remove(&fv);
+                    Ok(eq)
                 }
-                let fv = self.fresh_fvar(d1, None);
-                let fvt = self.env.arena.fvar(fv);
-                let i1 = self.env.arena.instantiate(c1, fvt);
-                let i2 = self.env.arena.instantiate(c2, fvt);
-                let eq = self.is_def_eq(i1, i2)?;
-                self.locals.remove(&fv);
-                Ok(eq)
             }
             (ExprNode::Lam(_, d1, b1, _), ExprNode::Lam(_, d2, b2, _)) => {
                 if !self.is_def_eq(d1, d2)? {
-                    return Ok(false);
+                    Ok(false)
+                } else {
+                    let fv = self.fresh_fvar(d1, None);
+                    let fvt = self.env.arena.fvar(fv);
+                    let i1 = self.env.arena.instantiate(b1, fvt);
+                    let i2 = self.env.arena.instantiate(b2, fvt);
+                    let eq = self.is_def_eq(i1, i2)?;
+                    self.locals.remove(&fv);
+                    Ok(eq)
                 }
-                let fv = self.fresh_fvar(d1, None);
-                let fvt = self.env.arena.fvar(fv);
-                let i1 = self.env.arena.instantiate(b1, fvt);
-                let i2 = self.env.arena.instantiate(b2, fvt);
-                let eq = self.is_def_eq(i1, i2)?;
-                self.locals.remove(&fv);
-                Ok(eq)
             }
             // Function eta: `(fun x : d => b) == f` iff `b[x := fv] == f fv`
             (ExprNode::Lam(_, d, b, _), _) => {
@@ -1136,20 +1613,44 @@ impl<'a> CheckState<'a> {
                 let (h1, a1) = self.env.arena.unfold_apps(w1);
                 let (h2, a2) = self.env.arena.unfold_apps(w2);
                 if a1.len() != a2.len() || !self.is_def_eq(h1, h2)? {
-                    return Ok(false);
-                }
-                for (x, y) in a1.into_iter().zip(a2) {
-                    if !self.is_def_eq(x, y)? {
-                        return Ok(false);
+                    Ok(false)
+                } else {
+                    let mut all_ok = true;
+                    for (x, y) in a1.into_iter().zip(a2) {
+                        if !self.is_def_eq(x, y)? {
+                            all_ok = false;
+                            break;
+                        }
                     }
+                    Ok(all_ok)
                 }
-                Ok(true)
             }
             (ExprNode::Proj(s1, i1, t1), ExprNode::Proj(s2, i2, t2)) => {
                 Ok(s1 == s2 && i1 == i2 && self.is_def_eq(t1, t2)?)
             }
             _ => Ok(false),
+        }?;
+        if structural {
+            return Ok(true);
         }
+        // Proof irrelevance: any two proofs of the same Prop are definitionally equal.
+        let non_prop_term = matches!(self.env.arena.get(w1), ExprNode::Sort(_) | ExprNode::Pi(..))
+            || matches!(self.env.arena.get(w2), ExprNode::Sort(_) | ExprNode::Pi(..));
+        if !non_prop_term {
+            if let (Ok(ty1), Ok(ty2)) = (self.infer_type(w1), self.infer_type(w2)) {
+                if self.is_prop(ty1).unwrap_or(false) && self.is_def_eq(ty1, ty2)? {
+                    return Ok(true);
+                }
+            }
+        }
+        // 1-ctor non-recursive Structure Eta (both directions)
+        if let Some(eq) = self.try_eta_struct(w1, w2)? {
+            return Ok(eq);
+        }
+        if let Some(eq) = self.try_eta_struct(w2, w1)? {
+            return Ok(eq);
+        }
+        Ok(false)
     }
 }
 

@@ -41,6 +41,19 @@ mod tests {
         assert!(!la.is_geq(u, u1));
         let max_uu = la.max(u, u);
         assert!(la.is_def_eq(max_uu, u));
+        // Complete IMax algebra: imax 1 u == u, imax 2 u != u, imax u (imax v w) == max (imax u w) (imax v w)
+        let two = la.from_offset(2);
+        let v = la.param("v");
+        let w = la.param("w");
+        let imax_1u = la.imax(one, u);
+        assert!(la.is_def_eq(imax_1u, u));
+        let imax_2u = la.imax(two, u);
+        assert!(!la.is_def_eq(imax_2u, u));
+        let imax_vw = la.imax(v, w);
+        let lhs_nested = la.imax(u, imax_vw);
+        let imax_uw = la.imax(u, w);
+        let rhs_nested = la.max(imax_uw, imax_vw);
+        assert!(la.is_def_eq(lhs_nested, rhs_nested));
     }
 
     #[test]
@@ -321,5 +334,206 @@ mod tests {
                 assert_eq!(par[i].verdict, CheckVerdict::Proved);
             }
         }
+    }
+
+    #[test]
+    fn litnat_succ_k_reduction_and_struct_eta_soundness() {
+        let mut env = KernelEnv::new();
+        env.init_primitives();
+        let one = env.arena.levels.from_offset(1);
+        let nat = env.arena.cnst("Nat", vec![]);
+        let eq_c = env.arena.cnst("Eq", vec![one]);
+        let eq_refl = env.arena.cnst("Eq.refl", vec![one]);
+        let nat_succ = env.arena.cnst("Nat.succ", vec![]);
+        let nat_add = env.arena.cnst("Nat.add", vec![]);
+
+        // 1. LitNat(3) == Nat.succ(LitNat(2)) MUST prove, LitNat(3) == Nat.succ(LitNat(1)) MUST fail!
+        let three = env.arena.lit_u64(3);
+        let two = env.arena.lit_u64(2);
+        let one_lit = env.arena.lit_u64(1);
+        let succ_two = env.arena.app(nat_succ, two);
+        let succ_one = env.arena.app(nat_succ, one_lit);
+        let ty_ok = env.arena.app_n(eq_c, &[nat, three, succ_two]);
+        let val_ok = env.arena.app_n(eq_refl, &[nat, three]);
+        let c1 = env.add_decl(
+            Decl::Theorem { name: "litnat_eq_succ".into(), level_params: vec![], ty: ty_ok, val: val_ok },
+            10_000,
+        );
+        assert_eq!(c1.verdict, CheckVerdict::Proved, "litnat_eq_succ failed: {:?}", c1.error);
+
+        let ty_bad = env.arena.app_n(eq_c, &[nat, three, succ_one]);
+        let c1_bad = env.add_decl(
+            Decl::Theorem { name: "litnat_eq_succ_bad".into(), level_params: vec![], ty: ty_bad, val: val_ok },
+            10_000,
+        );
+        assert_eq!(c1_bad.verdict, CheckVerdict::TypeError);
+
+        // 2. Symbolic Nat.add x 1 == Nat.succ x (definitional in Lean 4 Init.Prelude)
+        let b0 = env.arena.bvar(0);
+        let x_plus_1 = env.arena.app_n(nat_add, &[b0, one_lit]);
+        let succ_x = env.arena.app(nat_succ, b0);
+        let eq_add1 = env.arena.app_n(eq_c, &[nat, x_plus_1, succ_x]);
+        let ty_add1 = env.arena.pi("x", nat, eq_add1, BinderInfo::Default);
+        let refl_succ_x = env.arena.app_n(eq_refl, &[nat, succ_x]);
+        let val_add1 = env.arena.lam("x", nat, refl_succ_x, BinderInfo::Default);
+        let c2 = env.add_decl(
+            Decl::Theorem { name: "sym_nat_add_one".into(), level_params: vec![], ty: ty_add1, val: val_add1 },
+            10_000,
+        );
+        assert_eq!(c2.verdict, CheckVerdict::Proved, "sym_nat_add_one failed: {:?}", c2.error);
+
+        // 3. Register Eq.rec and verify Prop-safe K-reduction on an FVar `h : Eq Nat x x`,
+        //    AND verify K-reduction DOES NOT fire on `h : Eq Nat x y` when x != y!
+        let u = env.arena.levels.param("u");
+        let v = env.arena.levels.param("v");
+        let sort_u = env.arena.sort(u);
+        let sort_v = env.arena.sort(v);
+        let eq_u = env.arena.cnst("Eq", vec![u]);
+        let eq_refl_u = env.arena.cnst("Eq.refl", vec![u]);
+        let b1 = env.arena.bvar(1);
+        let b2 = env.arena.bvar(2);
+        let b3 = env.arena.bvar(3);
+        let b4 = env.arena.bvar(4);
+        // Eq.rec.{v, u} : {a : Sort u} -> {x : a} -> {m : (y : a) -> Eq.{u} a x y -> Sort v}
+        //                 -> m x (Eq.refl a x) -> {y : a} -> (h : Eq.{u} a x y) -> m y h
+        let eq_a_x_y_for_m = env.arena.app_n(eq_u, &[b2, b1, b0]);
+        let m_inner = env.arena.pi("_", eq_a_x_y_for_m, sort_v, BinderInfo::Default);
+        let m_ty = env.arena.pi("y", b1, m_inner, BinderInfo::Default);
+        let refl_ax = env.arena.app_n(eq_refl_u, &[b2, b1]);
+        let minor_ty = env.arena.app_n(b0, &[b1, refl_ax]);
+        let eq_a_x_y_for_h = env.arena.app_n(eq_u, &[b4, b3, b0]);
+        let ret_ty = env.arena.app_n(b3, &[b1, b0]);
+        let s_h = env.arena.pi("h", eq_a_x_y_for_h, ret_ty, BinderInfo::Default);
+        let s_y = env.arena.pi("y", b3, s_h, BinderInfo::Implicit);
+        let s_refl = env.arena.pi("refl", minor_ty, s_y, BinderInfo::Default);
+        let s_m = env.arena.pi("m", m_ty, s_refl, BinderInfo::Implicit);
+        let s_x = env.arena.pi("x", b0, s_m, BinderInfo::Implicit);
+        let eq_rec_ty = env.arena.pi("a", sort_u, s_x, BinderInfo::Implicit);
+        // rhs : fun a x m refl => refl (bvar 0 under 4 params+motive+minor)
+        let r_refl = env.arena.lam("refl", minor_ty, b0, BinderInfo::Default);
+        let r_m = env.arena.lam("m", m_ty, r_refl, BinderInfo::Implicit);
+        let r_x = env.arena.lam("x", b0, r_m, BinderInfo::Implicit);
+        let eq_rec_rhs = env.arena.lam("a", sort_u, r_x, BinderInfo::Implicit);
+        let c_rec = env.add_decl(
+            Decl::Recursor(RecInfo {
+                name: "Eq.rec".into(),
+                ind_name: "Eq".into(),
+                level_params: vec!["v".into(), "u".into()],
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                ty: eq_rec_ty,
+                rules: vec![RecRule { ctor_name: "Eq.refl".into(), num_fields: 0, rhs: eq_rec_rhs }],
+            }),
+            10_000,
+        );
+        assert_eq!(c_rec.verdict, CheckVerdict::Proved, "Eq.rec failed: {:?}", c_rec.error);
+
+        // theorem k_ok (x : Nat) (h : Eq Nat x x) : Eq Nat (Eq.rec Nat x (fun _ _ => Nat) x x h) x := Eq.refl Nat x
+        let eq_rec_11 = env.arena.cnst("Eq.rec", vec![one, one]);
+        let eq_nat_xx = env.arena.app_n(eq_c, &[nat, b0, b0]);
+        let eq_nat_b2_b0 = env.arena.app_n(eq_c, &[nat, b2, b0]);
+        let const_m_in = env.arena.lam("_h", eq_nat_b2_b0, nat, BinderInfo::Default);
+        let const_m = env.arena.lam("_y", nat, const_m_in, BinderInfo::Default);
+        let k_app = env.arena.app_n(eq_rec_11, &[nat, b1, const_m, b1, b1, b0]);
+        let eq_k_ok = env.arena.app_n(eq_c, &[nat, k_app, b1]);
+        let k_ok_h = env.arena.pi("h", eq_nat_xx, eq_k_ok, BinderInfo::Default);
+        let k_ok_ty = env.arena.pi("x", nat, k_ok_h, BinderInfo::Default);
+        let refl_b1 = env.arena.app_n(eq_refl, &[nat, b1]);
+        let k_ok_val_h = env.arena.lam("h", eq_nat_xx, refl_b1, BinderInfo::Default);
+        let k_ok_val = env.arena.lam("x", nat, k_ok_val_h, BinderInfo::Default);
+        let c3 = env.add_decl(
+            Decl::Theorem { name: "k_reduction_ok".into(), level_params: vec![], ty: k_ok_ty, val: k_ok_val },
+            10_000,
+        );
+        assert_eq!(c3.verdict, CheckVerdict::Proved, "k_reduction_ok failed: {:?}", c3.error);
+
+        // Negative control: (x y : Nat) (h : Eq Nat x y) must NOT K-reduce Eq.rec ... y h to x!
+        let eq_nat_xy = env.arena.app_n(eq_c, &[nat, b1, b0]);
+        let eq_nat_b3_b0 = env.arena.app_n(eq_c, &[nat, b3, b0]);
+        let const_m_xy_in = env.arena.lam("_h", eq_nat_b3_b0, nat, BinderInfo::Default);
+        let const_m_xy = env.arena.lam("_y", nat, const_m_xy_in, BinderInfo::Default);
+        let k_app_bad = env.arena.app_n(eq_rec_11, &[nat, b2, const_m_xy, b2, b1, b0]);
+        let eq_k_bad = env.arena.app_n(eq_c, &[nat, k_app_bad, b2]);
+        let k_bad_h = env.arena.pi("h", eq_nat_xy, eq_k_bad, BinderInfo::Default);
+        let k_bad_y = env.arena.pi("y", nat, k_bad_h, BinderInfo::Default);
+        let k_bad_ty = env.arena.pi("x", nat, k_bad_y, BinderInfo::Default);
+        let refl_b2 = env.arena.app_n(eq_refl, &[nat, b2]);
+        let k_bad_vh = env.arena.lam("h", eq_nat_xy, refl_b2, BinderInfo::Default);
+        let k_bad_vy = env.arena.lam("y", nat, k_bad_vh, BinderInfo::Default);
+        let k_bad_val = env.arena.lam("x", nat, k_bad_vy, BinderInfo::Default);
+        let c3_bad = env.add_decl(
+            Decl::Theorem { name: "k_reduction_bad".into(), level_params: vec![], ty: k_bad_ty, val: k_bad_val },
+            10_000,
+        );
+        assert_eq!(c3_bad.verdict, CheckVerdict::TypeError);
+
+        // 4. Nat.rec on LitNat(0) and LitNat(3): define is_zero via Nat.rec and check is_zero 0 = 1, is_zero 3 = 0
+        let nat_m_ty = env.arena.pi("_", nat, sort_u, BinderInfo::Default);
+        let nat_zero = env.arena.cnst("Nat.zero", vec![]);
+        let m_zero = env.arena.app(b0, nat_zero);
+        let m_n = env.arena.app(b2, b0);
+        let succ_b1 = env.arena.app(nat_succ, b1);
+        let m_succ_n = env.arena.app(b3, succ_b1);
+        let succ_ih = env.arena.pi("ih", m_n, m_succ_n, BinderInfo::Default);
+        let succ_case_ty = env.arena.pi("n", nat, succ_ih, BinderInfo::Default);
+        let m_t = env.arena.app(b3, b0);
+        let nrec_t = env.arena.pi("t", nat, m_t, BinderInfo::Default);
+        let nrec_s = env.arena.pi("succ", succ_case_ty, nrec_t, BinderInfo::Default);
+        let nrec_z = env.arena.pi("zero", m_zero, nrec_s, BinderInfo::Default);
+        let nat_rec_ty = env.arena.pi("m", nat_m_ty, nrec_z, BinderInfo::Implicit);
+        // zero rule rhs: fun m z s => z (b1)
+        let nz_s = env.arena.lam("succ", succ_case_ty, b1, BinderInfo::Default);
+        let nz_z = env.arena.lam("zero", m_zero, nz_s, BinderInfo::Default);
+        let nat_zero_rhs = env.arena.lam("m", nat_m_ty, nz_z, BinderInfo::Implicit);
+        // succ rule rhs: fun m z s n => s n (Nat.rec m z s n)
+        let nat_rec_u = env.arena.cnst("Nat.rec", vec![u]);
+        let rec_call = env.arena.app_n(nat_rec_u, &[b3, b2, b1, b0]);
+        let s_app = env.arena.app_n(b1, &[b0, rec_call]);
+        let ns_n = env.arena.lam("n", nat, s_app, BinderInfo::Default);
+        let ns_s = env.arena.lam("succ", succ_case_ty, ns_n, BinderInfo::Default);
+        let ns_z = env.arena.lam("zero", m_zero, ns_s, BinderInfo::Default);
+        let nat_succ_rhs = env.arena.lam("m", nat_m_ty, ns_z, BinderInfo::Implicit);
+        let c_nrec = env.add_decl(
+            Decl::Recursor(RecInfo {
+                name: "Nat.rec".into(),
+                ind_name: "Nat".into(),
+                level_params: vec!["u".into()],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                ty: nat_rec_ty,
+                rules: vec![
+                    RecRule { ctor_name: "Nat.zero".into(), num_fields: 0, rhs: nat_zero_rhs },
+                    RecRule { ctor_name: "Nat.succ".into(), num_fields: 1, rhs: nat_succ_rhs },
+                ],
+            }),
+            10_000,
+        );
+        assert_eq!(c_nrec.verdict, CheckVerdict::Proved, "Nat.rec failed: {:?}", c_nrec.error);
+
+        let nat_rec_1 = env.arena.cnst("Nat.rec", vec![one]);
+        let m_nat = env.arena.lam("_", nat, nat, BinderInfo::Default);
+        let z_lit = env.arena.lit_u64(0);
+        let s_fn_in = env.arena.lam("_ih", nat, z_lit, BinderInfo::Default);
+        let s_fn = env.arena.lam("_n", nat, s_fn_in, BinderInfo::Default);
+        let app0 = env.arena.app_n(nat_rec_1, &[m_nat, one_lit, s_fn, z_lit]);
+        let app3 = env.arena.app_n(nat_rec_1, &[m_nat, one_lit, s_fn, three]);
+        let ty_c4 = env.arena.app_n(eq_c, &[nat, app0, one_lit]);
+        let val_c4 = env.arena.app_n(eq_refl, &[nat, one_lit]);
+        let c4 = env.add_decl(
+            Decl::Theorem { name: "nat_rec_lit0".into(), level_params: vec![], ty: ty_c4, val: val_c4 },
+            10_000,
+        );
+        assert_eq!(c4.verdict, CheckVerdict::Proved, "nat_rec_lit0 failed: {:?}", c4.error);
+        let ty_c5 = env.arena.app_n(eq_c, &[nat, app3, z_lit]);
+        let val_c5 = env.arena.app_n(eq_refl, &[nat, z_lit]);
+        let c5 = env.add_decl(
+            Decl::Theorem { name: "nat_rec_lit3".into(), level_params: vec![], ty: ty_c5, val: val_c5 },
+            10_000,
+        );
+        assert_eq!(c5.verdict, CheckVerdict::Proved, "nat_rec_lit3 failed: {:?}", c5.error);
     }
 }

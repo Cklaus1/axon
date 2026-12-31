@@ -553,4 +553,38 @@ impl ExprArena {
             }
         }
     }
+
+    /// Bounded diagnostic formatter for human-readable kernel error messages.
+    pub fn fmt_short(&self, id: TermId, depth: usize) -> String {
+        if depth == 0 {
+            return "...".into();
+        }
+        match self.get(id) {
+            ExprNode::BVar(i) => format!("#{i}"),
+            ExprNode::FVar(fv) => format!("@fv{}", fv.0),
+            ExprNode::Sort(l) => format!("Sort({l:?})"),
+            ExprNode::Const(n, _) => n.clone(),
+            ExprNode::LitNat(n) => n.to_decimal_string(),
+            ExprNode::LitStr(s) => format!("{s:?}"),
+            ExprNode::Proj(_s, i, t) => format!("({}.{i})", self.fmt_short(*t, depth - 1)),
+            ExprNode::App(f, a) => {
+                format!("({} {})", self.fmt_short(*f, depth - 1), self.fmt_short(*a, depth - 1))
+            }
+            ExprNode::Lam(n, d, b, _) => format!(
+                "(fun {n} : {} => {})",
+                self.fmt_short(*d, depth - 1),
+                self.fmt_short(*b, depth - 1)
+            ),
+            ExprNode::Pi(n, d, b, _) => format!(
+                "(∀ {n} : {}, {})",
+                self.fmt_short(*d, depth - 1),
+                self.fmt_short(*b, depth - 1)
+            ),
+            ExprNode::Let(n, _, v, b) => format!(
+                "(let {n} := {} in {})",
+                self.fmt_short(*v, depth - 1),
+                self.fmt_short(*b, depth - 1)
+            ),
+        }
+    }
 }

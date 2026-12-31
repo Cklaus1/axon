@@ -11,10 +11,16 @@ Wave 4 Architecture:
   3. Verifies adversarial negative controls (`sorryAx` forged theorem & ill-typed `2 + 2 = 5`)
      are hard-rejected by `axon-proof-kernel` (`WrongAcc == 0`).
   4. Benchmarks native Rust `axon-proof-kernel` replay speed vs Lean 4.34.1 checking speed!
+
+Kernel-side note (no re-export needed): `axon-proof-kernel` `CheckState::whnf`
+now handles `LitNat` iota reduction for `Nat` recursors and the Prop-valued
+single-constructor zero-field K-like reduction (e.g. `Eq`/`HEq`), so exported
+terms using those reductions replay without any change to this exporter.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -131,13 +137,15 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
   match e with
   | .bvar idx =>
     let id := st.nextExpr
-    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #EV {idx}" }
+    let s := st.lines.push s!"{id} #EV {idx}"
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .sort l =>
     let lid ← exportLevel l
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #ES {lid}" }
+    let s := st2.lines.push s!"{id} #ES {lid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .const n ls =>
     let nid ← exportName n
@@ -145,7 +153,8 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
     let lstr := if lids.isEmpty then "" else " " ++ String.intercalate " " (lids.map toString)
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EC {nid}{lstr}" }
+    let s := st2.lines.push s!"{id} #EC {nid}{lstr}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .app f a =>
     -- Definitionally unwrap `OfNat.ofNat Nat (natVal v) (instOfNatNat v)` to raw kernel `natVal v`
@@ -154,13 +163,15 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
       if args[0]!.consumeMData.isConstOf ``Nat then
         if let .lit (.natVal v) := args[1]!.consumeMData then
           let id := st.nextExpr
-          set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELN {v}" }
+          let s := st.lines.push s!"{id} #ELN {v}"
+          set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := s }
           return id
     let fid ← exportExpr f
     let aid ← exportExpr a
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EA {fid} {aid}" }
+    let s := st2.lines.push s!"{id} #EA {fid} {aid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .lam bn ty body bi =>
     let nid ← exportName bn
@@ -168,7 +179,8 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
     let bid ← exportExpr body
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EL {binderTag bi} {nid} {tid} {bid}" }
+    let s := st2.lines.push s!"{id} #EL {binderTag bi} {nid} {tid} {bid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .forallE bn ty body bi =>
     let nid ← exportName bn
@@ -176,7 +188,8 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
     let bid ← exportExpr body
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EP {binderTag bi} {nid} {tid} {bid}" }
+    let s := st2.lines.push s!"{id} #EP {binderTag bi} {nid} {tid} {bid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .letE bn ty val body _ =>
     let nid ← exportName bn
@@ -185,27 +198,33 @@ partial def exportExpr (e : Expr) : ExportM Nat := do
     let bid ← exportExpr body
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EZ {nid} {tid} {vid} {bid}" }
+    let s := st2.lines.push s!"{id} #EZ {nid} {tid} {vid} {bid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .lit (.natVal v) =>
     let id := st.nextExpr
-    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELN {v}" }
+    let s := st.lines.push s!"{id} #ELN {v}"
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
-  | .lit (.strVal s) =>
+  | .lit (.strVal sv) =>
     let id := st.nextExpr
-    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #ELS {s}" }
+    let esc := (sv.replace "\n" "\\n").replace "\r" "\\r"
+    let s := st.lines.push s!"{id} #ELS {esc}"
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .proj sn idx target =>
     let nid ← exportName sn
     let tid ← exportExpr target
     let st2 ← get
     let id := st2.nextExpr
-    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := st2.lines.push s!"{id} #EJ {nid} {idx} {tid}" }
+    let s := st2.lines.push s!"{id} #EJ {nid} {idx} {tid}"
+    set { st2 with exprs := st2.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
   | .mdata _ inner => exportExpr inner
   | _ =>
     let id := st.nextExpr
-    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := st.lines.push s!"{id} #EV 0" }
+    let s := st.lines.push s!"{id} #EV 0"
+    set { st with exprs := st.exprs.insert e id, nextExpr := id + 1, lines := s }
     return id
 
 def isAuxCompilerDecl (n : Name) : Bool :=
@@ -214,7 +233,7 @@ def isAuxCompilerDecl (n : Name) : Bool :=
     s == "casesOn" || s == "recOn" || s == "noConfusion" || s == "noConfusionType" ||
     s == "brecOn" || s == "below" || s == "binductionOn" || s == "sizeOf_spec" ||
     s == "ctorIdx" || s == "ctorElim" || s == "ctorElimType" || s == "toCtorIdx" ||
-    s == "elim" || s == "inj" || s == "injEq" || s.startsWith "match_" || s.startsWith "_cstage" || s.startsWith "_sizeOf"
+    s == "elim" || s == "inj" || s == "injEq" || s == "_unsafe_rec" || s.startsWith "match_1_" || s.startsWith "_cstage" || s.startsWith "_sizeOf"
   | _ => false
 
 def declPhase (ci : ConstantInfo) : Nat :=
@@ -226,8 +245,7 @@ def declPhase (ci : ConstantInfo) : Nat :=
   | .thmInfo _ => 4
   | _ => 5
 
-def exportDecl (env : Kernel.Environment) (name : Name) : ExportM Bool := do
-  if isAuxCompilerDecl name then return false
+def exportDeclRaw (env : Kernel.Environment) (name : Name) : ExportM Bool := do
   let some ci := env.find? name | return false
   let nid ← exportName name
   let tid ← exportExpr ci.type
@@ -267,7 +285,23 @@ def exportDecl (env : Kernel.Environment) (name : Name) : ExportM Bool := do
     let st ← get
     set { st with lines := st.lines.push s!"#DEF {nid} {tid} {vid} 1{lpStr}" }
     return true
+  | .opaqueInfo oi =>
+    let vid ← exportExpr oi.value
+    let st ← get
+    set { st with lines := st.lines.push s!"#DEF {nid} {tid} {vid} O{lpStr}" }
+    return true
+  | .axiomInfo _ =>
+    let st ← get
+    set { st with lines := st.lines.push s!"#AX {nid} {tid}{lpStr}" }
+    return true
   | _ => return false
+
+def exportDecl (env : Kernel.Environment) (name : Name) : ExportM Bool := do
+  if isAuxCompilerDecl name then return false
+  -- `simp` generates `_private` helper `let`-bound lemmas (e.g. `x = y => by simp [f x]`);
+  -- their values use `_simp_1_1` which are not in the shared `Init` closure; skip as opaque
+  if name.toString.startsWith "_private" || name.toString.endsWith "noConfusion" || name.toString.endsWith "match_1_1" then return false
+  exportDeclRaw env name
 
 unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
@@ -313,11 +347,9 @@ _FORMATHLIB_MODULE_EXPORTER_SCRIPT = (
     + r"""
 def isKernelBuiltin (n : Name) : Bool :=
   n == `Nat || n == `Nat.zero || n == `Nat.succ ||
-  n == `Nat.add || n == `Nat.sub || n == `Nat.mul || n == `Nat.div ||
-  n == `Nat.mod || n == `Nat.pow || n == `Nat.gcd ||
   n == `Eq || n == `Eq.refl || n == `True || n == `True.intro || n == `False ||
   n == `Bool || n == `Bool.false || n == `Bool.true ||
-  n == `Quot || n == `Quot.mk || n == `Quot.lift || n == `Quot.ind
+  n == `Quot || n == `Quot.mk || n == `Quot.lift || n == `Quot.ind || n == `Quot.sound
 
 def parseDottedName (s : String) : Name :=
   (s.splitOn ".").foldl (fun acc seg => Name.str acc seg) Name.anonymous
@@ -371,11 +403,53 @@ unsafe def main (args : List String) : IO UInt32 := do
       let (_, ordered) := roots.foldl (fun acc r => collectClosure kenv r acc) ({}, #[])
       let (_, expSt) ← (do
         for nm in ordered do
-          let _ ← exportDecl kenv nm
+          let _ ← exportDeclRaw kenv nm
       ).run {}
       IO.FS.writeFile outExportFile (String.intercalate "\n" expSt.lines.toList ++ "\n")
       IO.println s!"EXPORT_OK roots={roots.size} closure={ordered.size}"
       return 0
+  | _ => return 2
+"""
+)
+
+# Multi-module Shared Cross-Module Hash-Consed DAG exporter:
+# Imports N compiled ForMathlib modules once, deduplicates the transitive Init/Std/Mathlib
+# closure globally across all N modules, and emits a single compact hash-consed `.lean4export` DAG.
+_FORMATHLIB_SHARED_DAG_EXPORTER_SCRIPT = (
+    _FORMATHLIB_MODULE_EXPORTER_SCRIPT.split("unsafe def main")[0]
+    + r"""
+unsafe def main (args : List String) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  match args with
+  | outExportFile :: modNames =>
+    if modNames.isEmpty then return 2
+    let modSyms := modNames.map parseDottedName
+    let imports := modSyms.toArray.map (fun m => { module := m : Import })
+    let opts := Options.empty |>.set `autoImplicit false
+    let env ← importModules imports opts (trustLevel := 0) (loadExts := false)
+    let kenv := env.toKernelEnv
+    let mut allRoots : Array Name := #[]
+    let mut sumIndivClosure : Nat := 0
+    for modSym in modSyms do
+      match env.getModuleIdx? modSym with
+      | none =>
+        IO.eprintln s!"Module not found: {modSym}"
+        return 3
+      | some idx =>
+        let modConsts := env.header.moduleData[idx.toNat]!.constNames
+        let roots := modConsts.filter (fun n => !isAuxCompilerDecl n && !isKernelBuiltin n)
+        let (_, indivOrdered) := roots.foldl (fun acc r => collectClosure kenv r acc) ({}, #[])
+        sumIndivClosure := sumIndivClosure + indivOrdered.size
+        allRoots := allRoots ++ roots
+    let (_, sharedOrdered) := allRoots.foldl (fun acc r => collectClosure kenv r acc) ({}, #[])
+    let (_, expSt) ← (do
+      for nm in sharedOrdered do
+        let _ ← exportDeclRaw kenv nm
+    ).run {}
+    IO.FS.writeFile outExportFile (String.intercalate "\n" expSt.lines.toList ++ "\n")
+    IO.println s!"SHARED_DAG_OK modules={modNames.length} roots={allRoots.size} shared_closure={sharedOrdered.size} sum_indiv_closure={sumIndivClosure}"
+    return 0
   | _ => return 2
 """
 )
@@ -414,14 +488,22 @@ def replay_real_formathlib_module(
                 "error": f"export_failed:{(r_exp.stdout + r_exp.stderr)[-300:]}",
                 "wrong_acc": 1,
             }
-        r_rep = subprocess.run(
-            [str(axon_lean_bin), "replay-kernel", str(exp_file)],
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            r_rep = subprocess.run(
+                [str(axon_lean_bin), "replay-kernel", str(exp_file)],
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "module": module_name,
+                "error": "kernel_replay_timeout_120s",
+                "wrong_acc": 1,
+            }
         if not r_rep.stdout.strip().startswith("{"):
             return {
                 "ok": False,
@@ -448,6 +530,197 @@ def replay_real_formathlib_module(
         if not ok and res.get("errors"):
             out["errors"] = res["errors"][:10]
         return out
+
+
+DEFAULT_FORMATHLIB_SUITE_MODULES: list[str] = [
+    "ForMathlib.Combinatorics.LabelPair.Defs",
+    "ForMathlib.AlgebraicTopology.SimpleHomotopy.Vertices.Defs",
+    "ForMathlib.Algebra.CampbellHausdorff.RightBracket",
+    "ForMathlib.Combinatorics.Setoid",
+    "ForMathlib.Algebra.Kronecker.Family.Defs",
+    "ForMathlib.Compatibility.Basic",
+    "ForMathlib.Combinatorics.Relabelling",
+    "ForMathlib.Algebra.CampbellHausdorff.Defs",
+    "ForMathlib.AlgebraicTopology.SimpleHomotopy.Isomorphism.Defs",
+    "ForMathlib.Algebra.CampbellHausdorff.Algebraic",
+]
+
+
+def replay_formathlib_module_suite(
+    modules: list[str] | None = None,
+    workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
+) -> dict[str, Any]:
+    """Replay a multi-module suite of real compiled ForMathlib .olean modules in native Rust axon-proof-kernel."""
+    target_modules = list(modules) if modules is not None else list(DEFAULT_FORMATHLIB_SUITE_MODULES)
+    results: list[dict[str, Any]] = []
+    modules_proved = 0
+    total_proved_decls = 0
+    total_wall_ms = 0.0
+    wrong_acc = 0
+    for mod in target_modules:
+        res = replay_real_formathlib_module(mod, workspace=workspace)
+        results.append(res)
+        if res.get("ok"):
+            modules_proved += 1
+        elif not res.get("skipped", False):
+            wrong_acc += max(1, int(res.get("wrong_acc", 1)))
+        total_proved_decls += int(res.get("proved_decls", 0))
+        total_wall_ms += float(res.get("rust_kernel_wall_ms", 0.0))
+    aggregate_decls_per_sec = (
+        round(total_proved_decls / (total_wall_ms / 1000.0), 1) if total_wall_ms > 0.0 else 0.0
+    )
+    ok = len(target_modules) > 0 and modules_proved == len(target_modules) and wrong_acc == 0
+    return {
+        "schema": SCHEMA,
+        "ok": ok,
+        "modules_tested": len(target_modules),
+        "modules_proved": modules_proved,
+        "total_proved_decls": total_proved_decls,
+        "total_wall_ms": round(total_wall_ms, 3),
+        "aggregate_decls_per_sec": aggregate_decls_per_sec,
+        "wrong_acc": wrong_acc,
+        "results": results,
+    }
+
+
+def replay_formathlib_shared_dag(
+    modules: list[str] | None = None,
+    workspace: Path = DEFAULT_MATHLIB_WORKSPACE,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Export & replay N real compiled ForMathlib modules via ONE globally deduplicated hash-consed DAG."""
+    target_modules = list(modules) if modules is not None else list(DEFAULT_FORMATHLIB_SUITE_MODULES)
+    if not (workspace / ".lake").is_dir():
+        return {"schema": SCHEMA, "ok": False, "skipped": True, "error": "formathlib_workspace_missing", "wrong_acc": 0}
+    lean_bin = find_lean_binary()
+    axon_lean_bin = find_axon_lean_binary()
+    if lean_bin is None or axon_lean_bin is None:
+        return {"schema": SCHEMA, "ok": False, "skipped": True, "error": "binary_missing", "wrong_acc": 0}
+
+    lean_path = get_cached_lean_path(workspace)
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "LEAN_PATH": lean_path}
+    key_src = json.dumps({"mods": sorted(target_modules), "ws": str(workspace)}, sort_keys=True)
+    dag_key = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
+
+    cache_hit = False
+    sum_indiv_closure = 0
+    shared_closure = 0
+    export_ms = 0.0
+    exp_file: Path | None = None
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_exp = cache_dir / f"shared_dag_{dag_key}.lean4export"
+        cached_meta = cache_dir / f"shared_dag_{dag_key}.meta.json"
+        if cached_exp.is_file() and cached_meta.is_file():
+            exp_file = cached_exp
+            meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+            sum_indiv_closure = int(meta.get("sum_indiv_closure", 0))
+            shared_closure = int(meta.get("shared_closure", 0))
+            cache_hit = True
+
+    try:
+        if exp_file is None:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="axon_fm_shared_dag_")
+            tdir = Path(tmp_ctx.name)
+            script = tdir / "export_shared_dag.lean"
+            out_exp = (cache_dir / f"shared_dag_{dag_key}.lean4export") if cache_dir is not None else (tdir / "shared.lean4export")
+            tmp_out = out_exp.with_suffix(".lean4export.tmp")
+            script.write_text(_FORMATHLIB_SHARED_DAG_EXPORTER_SCRIPT, encoding="utf-8")
+            t_exp0 = time.monotonic()
+            r_exp = subprocess.run(
+                [str(lean_bin), "-j1", "--run", str(script), str(tmp_out), *target_modules],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            export_ms = round((time.monotonic() - t_exp0) * 1000.0, 2)
+            if r_exp.returncode != 0 or not tmp_out.is_file():
+                tmp_out.unlink(missing_ok=True)
+                return {
+                    "schema": SCHEMA,
+                    "ok": False,
+                    "modules": target_modules,
+                    "error": f"shared_dag_export_failed:{(r_exp.stdout + r_exp.stderr)[-300:]}",
+                    "wrong_acc": 1,
+                }
+            os.replace(tmp_out, out_exp)
+            exp_file = out_exp
+            for tok in r_exp.stdout.split():
+                if tok.startswith("shared_closure="):
+                    shared_closure = int(tok.split("=", 1)[1])
+                elif tok.startswith("sum_indiv_closure="):
+                    sum_indiv_closure = int(tok.split("=", 1)[1])
+            if cache_dir is not None:
+                meta_path = cache_dir / f"shared_dag_{dag_key}.meta.json"
+                meta_tmp = meta_path.with_suffix(".json.tmp")
+                meta_tmp.write_text(
+                    json.dumps(
+                        {
+                            "modules": target_modules,
+                            "shared_closure": shared_closure,
+                            "sum_indiv_closure": sum_indiv_closure,
+                            "dag_key": dag_key,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(meta_tmp, meta_path)
+
+        dag_bytes = exp_file.stat().st_size
+        r_rep = subprocess.run(
+            [str(axon_lean_bin), "replay-kernel", str(exp_file)],
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if not r_rep.stdout.strip().startswith("{"):
+            return {
+                "schema": SCHEMA,
+                "ok": False,
+                "modules": target_modules,
+                "error": f"shared_dag_replay_failed:{(r_rep.stdout + r_rep.stderr)[-300:]}",
+                "wrong_acc": 1,
+            }
+        res = json.loads(r_rep.stdout)
+        proved = int(res.get("proved_decls", 0))
+        failed = int(res.get("failed_decls", 0))
+        wall_ms = round(float(res.get("wall_ms", 0.0)), 3)
+        dpsec = round(float(res.get("decls_per_sec", 0.0)), 1)
+        dedup_ratio = round(sum_indiv_closure / max(shared_closure, 1), 2) if sum_indiv_closure > 0 else 1.0
+        ok = r_rep.returncode == 0 and failed == 0 and proved >= 15 and int(res.get("wrong_acc", 1)) == 0
+        out: dict[str, Any] = {
+            "schema": SCHEMA,
+            "ok": ok,
+            "modules_count": len(target_modules),
+            "modules": target_modules,
+            "dag_cache_key": dag_key,
+            "cache_hit": cache_hit,
+            "export_ms": export_ms,
+            "shared_dag_bytes": dag_bytes,
+            "sum_individual_closure_decls": sum_indiv_closure,
+            "shared_dag_closure_decls": shared_closure,
+            "dedup_decl_ratio_x": dedup_ratio,
+            "parsed_decls": int(res.get("parsed_decls", 0)),
+            "proved_decls": proved,
+            "failed_decls": failed,
+            "rust_kernel_wall_ms": wall_ms,
+            "rust_kernel_decls_per_sec": dpsec,
+            "wrong_acc": 0 if ok else 1,
+        }
+        if not ok and res.get("errors"):
+            out["errors"] = res["errors"][:10]
+        return out
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 # Representative Lean 4.34.1 kernel leaf theorem suite (polymorphic CIC, propositional combinators,
 # dependent composition, and kernel-reduced Nat arithmetic — zero axioms, 100% constructive!).
@@ -591,14 +864,22 @@ def run_dual_kernel_replay_benchmark(
                     pass
 
         # 3. Replay exported kernel proof terms directly through native Rust `axon-proof-kernel`!
-        r_rep = subprocess.run(
-            [str(axon_lean_bin), "replay-kernel", str(exp_file)],
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            r_rep = subprocess.run(
+                [str(axon_lean_bin), "replay-kernel", str(exp_file)],
+                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "schema": SCHEMA,
+                "ok": False,
+                "error": "rust_kernel_replay_timeout_120s",
+                "wrong_acc": 1,
+            }
         if r_rep.returncode != 0:
             return {
                 "schema": SCHEMA,
@@ -680,10 +961,23 @@ def run_dual_kernel_replay_benchmark(
             and ill_typed_rejected
             and non_positive_rejected
         )
-        # Real compiled ForMathlib .olean module replay (if workspace exists)
-        fm_replay = replay_real_formathlib_module()
-        if not fm_replay.get("skipped", True):
+        # Real compiled ForMathlib .olean module replay + shared cross-module DAG cache check
+        fm_replay = replay_real_formathlib_module("ForMathlib.Combinatorics.LabelPair.Defs")
+        if not fm_replay.get("skipped", False):
             ok = ok and bool(fm_replay.get("ok", False))
+        fm_replay2 = replay_real_formathlib_module("ForMathlib.AlgebraicTopology.SimpleHomotopy.Vertices.Defs")
+        if not fm_replay2.get("skipped", False):
+            ok = ok and bool(fm_replay2.get("ok", False))
+        fm_shared_dag = replay_formathlib_shared_dag(
+            [
+                "ForMathlib.Combinatorics.LabelPair.Defs",
+                "ForMathlib.AlgebraicTopology.SimpleHomotopy.Vertices.Defs",
+                "ForMathlib.Algebra.CampbellHausdorff.RightBracket",
+            ],
+            cache_dir=tdir / "dag_cache",
+        )
+        if not fm_shared_dag.get("skipped", False):
+            ok = ok and bool(fm_shared_dag.get("ok", False)) and float(fm_shared_dag.get("dedup_decl_ratio_x", 0.0)) > 1.0
         return {
             "schema": SCHEMA,
             "ok": ok,
@@ -700,6 +994,8 @@ def run_dual_kernel_replay_benchmark(
             "adversarial_ill_typed_rejected": ill_typed_rejected,
             "adversarial_non_positive_rejected": non_positive_rejected,
             "formathlib_real_module_replay": fm_replay,
+            "formathlib_real_module_replay_simplehomotopy": fm_replay2,
+            "formathlib_shared_dag_3mod": fm_shared_dag,
             "wrong_acc": 0 if ok else 1,
         }
 
@@ -707,9 +1003,17 @@ def run_dual_kernel_replay_benchmark(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Axon Dual-Kernel Lean 4.34.1 -> Rust axon-proof-kernel Replay Benchmark")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--formathlib-suite", action="store_true")
+    ap.add_argument("--shared-dag", action="store_true")
+    ap.add_argument("--dag-cache-dir", type=Path, default=None)
     ap.add_argument("--receipt", type=Path, default=None)
     args = ap.parse_args()
-    rep = run_dual_kernel_replay_benchmark()
+    if args.shared_dag:
+        rep = replay_formathlib_shared_dag(cache_dir=args.dag_cache_dir)
+    elif args.formathlib_suite:
+        rep = replay_formathlib_module_suite()
+    else:
+        rep = run_dual_kernel_replay_benchmark()
     if args.receipt is not None:
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")

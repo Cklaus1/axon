@@ -86,6 +86,10 @@ impl LevelArena {
         matches!(self.get(l), LevelNode::Zero)
     }
 
+    pub fn is_one(&self, l: LevelId) -> bool {
+        matches!(self.get(l), LevelNode::Succ(inner) if self.is_zero(*inner))
+    }
+
     pub fn is_nonzero(&self, l: LevelId) -> bool {
         match self.get(l) {
             LevelNode::Zero | LevelNode::Param(_) => false,
@@ -133,7 +137,7 @@ impl LevelArena {
         }
     }
 
-    /// Impredicative max: `imax u 0 = 0`, `imax u (v + 1) = max u (v + 1)`.
+    /// Impredicative max: `imax u 0 = 0`, `imax 1 u = u`, `imax u (v + 1) = max u (v + 1)`.
     pub fn imax(&mut self, a: LevelId, b: LevelId) -> LevelId {
         if self.is_zero(b) {
             return self.zero();
@@ -141,7 +145,7 @@ impl LevelArena {
         if self.is_nonzero(b) {
             return self.max(a, b);
         }
-        if self.is_zero(a) || a == b {
+        if self.is_zero(a) || self.is_one(a) || a == b {
             return b;
         }
         self.alloc(LevelNode::IMax(a, b))
@@ -174,12 +178,35 @@ impl LevelArena {
         }
     }
 
-    /// Semantic `l1 >= l2` for all universe parameter assignments.
-    pub fn is_geq(&mut self, l1: LevelId, l2: LevelId) -> bool {
-        self.is_geq_with_balance(l1, l2, 0)
+    fn find_imax_param(&self, l: LevelId) -> Option<String> {
+        match self.get(l) {
+            LevelNode::Zero | LevelNode::Param(_) => None,
+            LevelNode::Succ(inner) => self.find_imax_param(*inner),
+            LevelNode::Max(a, b) => self.find_imax_param(*a).or_else(|| self.find_imax_param(*b)),
+            LevelNode::IMax(a, b) => self
+                .find_first_param(*b)
+                .or_else(|| self.find_imax_param(*a)),
+        }
     }
 
-    fn is_geq_with_balance(&mut self, l1: LevelId, l2: LevelId, bal: i32) -> bool {
+    fn find_first_param(&self, l: LevelId) -> Option<String> {
+        match self.get(l) {
+            LevelNode::Param(p) => Some(p.clone()),
+            LevelNode::Zero => None,
+            LevelNode::Succ(inner) => self.find_first_param(*inner),
+            LevelNode::Max(a, b) => {
+                self.find_first_param(*a).or_else(|| self.find_first_param(*b))
+            }
+            LevelNode::IMax(_, b) => self.find_first_param(*b),
+        }
+    }
+
+    /// Semantic `l1 >= l2` for all universe parameter assignments (Lean 4 complete IMax case-split).
+    pub fn is_geq(&mut self, l1: LevelId, l2: LevelId) -> bool {
+        self.is_geq_with_balance(l1, l2, 0, 8)
+    }
+
+    fn is_geq_with_balance(&mut self, l1: LevelId, l2: LevelId, bal: i32, splits: u8) -> bool {
         if l1 == l2 && bal >= 0 {
             return true;
         }
@@ -192,18 +219,34 @@ impl LevelArena {
         if self.is_zero(b2) && bal >= 0 {
             return true;
         }
+        // Complete case-split on any parameter governing an `IMax(_, y)`: p = 0 vs p = p + 1.
+        if splits > 0 {
+            if let Some(p) = self.find_imax_param(b1).or_else(|| self.find_imax_param(b2)) {
+                let z = self.zero();
+                let p_id = self.param(p.clone());
+                let p_succ = self.succ(p_id);
+                let ps = [p];
+                let a0 = self.instantiate(b1, &ps, &[z]);
+                let c0 = self.instantiate(b2, &ps, &[z]);
+                if !self.is_geq_with_balance(a0, c0, bal, splits - 1) {
+                    return false;
+                }
+                let a1 = self.instantiate(b1, &ps, &[p_succ]);
+                let c1 = self.instantiate(b2, &ps, &[p_succ]);
+                return self.is_geq_with_balance(a1, c1, bal, splits - 1);
+            }
+        }
         match (self.get(b1).clone(), self.get(b2).clone()) {
             (_, LevelNode::Max(x, y)) => {
-                self.is_geq_with_balance(b1, x, bal) && self.is_geq_with_balance(b1, y, bal)
+                self.is_geq_with_balance(b1, x, bal, splits) && self.is_geq_with_balance(b1, y, bal, splits)
             }
             (LevelNode::Max(x, y), _) => {
-                self.is_geq_with_balance(x, b2, bal) || self.is_geq_with_balance(y, b2, bal)
+                self.is_geq_with_balance(x, b2, bal, splits) || self.is_geq_with_balance(y, b2, bal, splits)
             }
             (_, LevelNode::IMax(x, y)) => {
-                // Sound: imax(x, y) <= max(x, y)
-                self.is_geq_with_balance(b1, x, bal) && self.is_geq_with_balance(b1, y, bal)
+                self.is_geq_with_balance(b1, x, bal, splits) && self.is_geq_with_balance(b1, y, bal, splits)
             }
-            (LevelNode::IMax(_, y), _) => self.is_geq_with_balance(y, b2, bal),
+            (LevelNode::IMax(_, y), _) => self.is_geq_with_balance(y, b2, bal, splits),
             _ => false,
         }
     }
