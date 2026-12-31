@@ -515,6 +515,72 @@ def query_local_llm_for_cut_lemmas(
     return [], "none_available"
 
 
+def _format_pred_for_lean4(pred_str: str) -> str:
+    s = pred_str.strip()
+    s = re.sub(r"(?<![<>!=])==(?!=)", "=", s)
+    s = s.replace("!=", "≠").replace("<=", "≤").replace(">=", "≥").replace("->", "→")
+    s = re.sub(r"\bsqrt\(", "Real.sqrt (", s)
+    s = re.sub(r"\bln\(", "Real.log (", s)
+    s = re.sub(r"\bexp\(", "Real.exp (", s)
+    return s
+
+
+def _try_lean4_warm_verify_goal(
+    item: dict[str, Any], hypotheses: list[str], goal_str: str
+) -> tuple[bool, str]:
+    """Fail-closed warm Lean 4.34.1 verification of a cut lemma (strict WrongAcc == 0)."""
+    if not goal_str.strip():
+        return False, ""
+    try:
+        from axon_lean4_warm_pool import find_lean_binary, get_shared_warm_pool
+
+        if find_lean_binary() is None:
+            return False, ""
+        pool = get_shared_warm_pool(num_workers=1)
+    except Exception:
+        return False, ""
+    if pool is None:
+        return False, ""
+
+    lean_goal = _format_pred_for_lean4(goal_str)
+    # Build typed binders from `item.get("vars")` (preserving domain constraints faithfully!)
+    binders: list[str] = []
+    raw_vars = item.get("vars", [])
+    if isinstance(raw_vars, list):
+        for entry in raw_vars:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                vname, vdom = str(entry[0]), str(entry[1])
+                ty = {"Nat": "Nat", "Int": "Int"}.get(vdom, "Real")
+                binders.append(f"({vname} : {ty})")
+                if vdom == "NonNegReal":
+                    binders.append(f"(h_{vname}_nonneg : (0 : Real) ≤ {vname})")
+                elif vdom == "PosReal":
+                    binders.append(f"(h_{vname}_pos : (0 : Real) < {vname})")
+                elif vdom == "UnitInterval":
+                    binders.append(f"(h_{vname}_lo : (0 : Real) ≤ {vname})")
+                    binders.append(f"(h_{vname}_hi : {vname} ≤ 1)")
+    for h_idx, h in enumerate(hypotheses):
+        hs = h.strip()
+        if hs:
+            binders.append(f"(h{h_idx} : {_format_pred_for_lean4(hs)})")
+
+    binder_str = (" " + " ".join(binders)) if binders else ""
+    thm_id = hashlib.sha256(f"{binder_str}|{lean_goal}".encode()).hexdigest()[:10]
+    src = (
+        f"theorem axon_cut_warm_{thm_id}{binder_str} :\n"
+        f"  {lean_goal} :=\n"
+        f"  by first | linarith | nlinarith | ring | norm_num | positivity | (simp_all; ring) | (simp_all; norm_num)\n"
+    )
+    try:
+        res = pool.verify_source(src, req_id=f"cut_{thm_id}", timeout_s=8.0)
+    except Exception:
+        return False, ""
+    if bool(res.get("ok")) and not res.get("errors") and int(res.get("wrong_acc", 0)) == 0:
+        digest = hashlib.sha256(src.encode()).hexdigest()[:24]
+        return True, f"lean4_warm:{digest}"
+    return False, ""
+
+
 def verify_cut_lemma_pair(
     item: dict[str, Any],
     cut_lemma: str,
@@ -568,6 +634,17 @@ def verify_cut_lemma_pair(
     step1_disproved = bool(r1 and r1.get("kind") == "CONJECTURE_DISPROVED")
     step1_digest = (r1 or {}).get("cert_digest", "") if step1_proved else ""
     step2_digest = (r2 or {}).get("cert_digest", "") if step2_proved else ""
+    # Fail-closed secondary Lean 4.34.1 warm-pool check when Layer-0 solver marks a non-disproved cut unsolved.
+    if not step1_proved and not step1_disproved:
+        ok_s1, d1 = _try_lean4_warm_verify_goal(item, list(sub1["hypotheses"]), sub1["goal"])
+        if ok_s1:
+            step1_proved = True
+            step1_digest = d1
+    if step1_proved and not step2_proved:
+        ok_s2, d2 = _try_lean4_warm_verify_goal(item, list(sub2["hypotheses"]), sub2["goal"])
+        if ok_s2:
+            step2_proved = True
+            step2_digest = d2
     return {
         "proved": step1_proved and step2_proved,
         "step1_proved": step1_proved,
@@ -661,6 +738,17 @@ def verify_cut_lemmas_batch(
         step1_disproved = bool(r1 and r1.get("kind") == "CONJECTURE_DISPROVED")
         step1_digest = (r1 or {}).get("cert_digest", "") if step1_proved else ""
         step2_digest = (r2 or {}).get("cert_digest", "") if step2_proved else ""
+        base_hyps = list(item.get("hypotheses", []))
+        if not step1_proved and not step1_disproved:
+            ok_s1, d1 = _try_lean4_warm_verify_goal(item, base_hyps, cut_lemma)
+            if ok_s1:
+                step1_proved = True
+                step1_digest = d1
+        if step1_proved and not step2_proved:
+            ok_s2, d2 = _try_lean4_warm_verify_goal(item, base_hyps + [cut_lemma], str(item["goal"]))
+            if ok_s2:
+                step2_proved = True
+                step2_digest = d2
         verdicts[cut_lemma] = {
             "proved": step1_proved and step2_proved,
             "step1_proved": step1_proved,

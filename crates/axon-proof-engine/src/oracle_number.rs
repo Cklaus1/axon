@@ -1890,15 +1890,33 @@ fn derive_gcd_lcm_eq_polys(
 /// `s_k` accompanied by `s_k^2 == inner`, `s_k >= 0`, and (for `sqrt(a * b)` with `a, b >= 0`) AM-GM
 /// `a + b >= 2 * s_k` plus monotonic bounds `b <= s_k <= a` when `b <= a` is given!
 pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
+    fn odd_half_exp(b: &MathExpr, empty: &BTreeMap<String, BigRat>) -> Option<u32> {
+        let ex = b.eval_exact(empty)?;
+        if ex.den().to_u64() == Some(2) {
+            if let Some(k) = ex.num().to_i64() {
+                if (1..=15).contains(&k) && k % 2 == 1 {
+                    return Some(k as u32);
+                }
+            }
+        }
+        None
+    }
+
     fn has_sqrt_expr(e: &MathExpr) -> bool {
         match e {
             MathExpr::Sqrt(_) => true,
+            MathExpr::PowExpr(a, b) => {
+                if odd_half_exp(b, &BTreeMap::new()).is_some() {
+                    return true;
+                }
+                has_sqrt_expr(a) || has_sqrt_expr(b)
+            }
             MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Exp(a) | MathExpr::Ln(a)
             | MathExpr::Sin(a) | MathExpr::Cos(a) | MathExpr::Floor(a) | MathExpr::Fact(a)
             | MathExpr::RatNum(a) | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => has_sqrt_expr(a),
             MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b)
-            | MathExpr::Mod(a, b) | MathExpr::PowExpr(a, b) | MathExpr::Gcd(a, b)
+            | MathExpr::Mod(a, b) | MathExpr::Gcd(a, b)
             | MathExpr::Lcm(a, b) | MathExpr::Choose(a, b) => has_sqrt_expr(a) || has_sqrt_expr(b),
             _ => false,
         }
@@ -1975,6 +1993,37 @@ pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
             MathExpr::Add(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
                 expr_is_nonneg_sym(a, nonneg_vars, empty) && expr_is_nonneg_sym(b, nonneg_vars, empty)
             }
+            // Exact BigRat nonnegativity for `A - sqrt(C)` and `A - B * sqrt(C)` (e.g. `52 - 6*sqrt(43) >= 0`).
+            MathExpr::Sub(p, q) => {
+                if let Some(av) = p.eval_exact(empty) {
+                    if !av.is_neg() {
+                        let a2 = av.clone() * av;
+                        match q.as_ref() {
+                            MathExpr::Sqrt(c) => {
+                                if let Some(cv) = c.eval_exact(empty) {
+                                    return !cv.is_neg() && a2 >= cv;
+                                }
+                            }
+                            MathExpr::Mul(lhs, rhs) => {
+                                let pair = match (lhs.as_ref(), rhs.as_ref()) {
+                                    (b, MathExpr::Sqrt(c)) | (MathExpr::Sqrt(c), b) => {
+                                        Some((b.eval_exact(empty), c.eval_exact(empty)))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((Some(bv), Some(cv))) = pair {
+                                    if !bv.is_neg() && !cv.is_neg() {
+                                        let b2c = bv.clone() * bv * cv;
+                                        return a2 >= b2c;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
             MathExpr::Pow(a, k) => k % 2 == 0 || expr_is_nonneg_sym(a, nonneg_vars, empty),
             MathExpr::Abs(_) | MathExpr::Sqrt(_) => true,
             _ => false,
@@ -1991,9 +2040,11 @@ pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
     ) -> MathExpr {
         match e {
             MathExpr::Sqrt(inner) => {
+                let raw_nonneg = expr_is_nonneg_sym(inner, nonneg_vars, empty);
                 let inner_rw = rw_expr(inner, map, empty, nonneg_vars, pos_keys);
                 let key = inner_rw.format_lean();
-                let ok_nonneg = expr_is_nonneg_sym(&inner_rw, nonneg_vars, empty)
+                let ok_nonneg = raw_nonneg
+                    || expr_is_nonneg_sym(&inner_rw, nonneg_vars, empty)
                     || pos_keys.iter().any(|pk| pk == &key);
                 if ok_nonneg {
                     let vname = if let Some((vn, _)) = map.get(&key) {
@@ -2025,10 +2076,39 @@ pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
                 Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
             ),
             MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)), *k),
-            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(
-                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
-                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
-            ),
+            MathExpr::PowExpr(a, b) => {
+                if let Some(k) = odd_half_exp(b, empty) {
+                    let raw_nonneg = expr_is_nonneg_sym(a, nonneg_vars, empty);
+                    let a_rw = rw_expr(a, map, empty, nonneg_vars, pos_keys);
+                    let key = a_rw.format_lean();
+                    let ok_nonneg = raw_nonneg
+                        || expr_is_nonneg_sym(&a_rw, nonneg_vars, empty)
+                        || pos_keys.iter().any(|pk| pk == &key);
+                    if ok_nonneg {
+                        let vname = if let Some((vn, _)) = map.get(&key) {
+                            vn.clone()
+                        } else {
+                            let vn = format!("__sqrt_{}", map.len());
+                            map.insert(key, (vn.clone(), a_rw.clone()));
+                            vn
+                        };
+                        let sqrt_v = MathExpr::Var(vname);
+                        let m = (k - 1) / 2;
+                        return match m {
+                            0 => sqrt_v,
+                            1 => MathExpr::Mul(Box::new(a_rw), Box::new(sqrt_v)),
+                            _ => MathExpr::Mul(
+                                Box::new(MathExpr::Pow(Box::new(a_rw), m)),
+                                Box::new(sqrt_v),
+                            ),
+                        };
+                    }
+                }
+                MathExpr::PowExpr(
+                    Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                    Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+                )
+            }
             MathExpr::Abs(a) => MathExpr::Abs(Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys))),
             other => other.clone(),
         }
@@ -4209,5 +4289,50 @@ mod o6i_log_tests {
         };
         let res2 = prove_log_algebraic(&true_conj);
         assert!(res2.proved, "0 < x must prove ln(x * 2) = ln(x) + ln(2)");
+    }
+
+    #[test]
+    fn test_half_integer_power_and_exact_radical_nonneg() {
+        use crate::ast_math::parse_pred;
+        use crate::oracle_falsify::FalsifyBudget;
+        use crate::search::{ProofSession, SearchVerdict};
+
+        let mut sess = ProofSession::new_stateless();
+        let fb = FalsifyBudget::default();
+
+        // 1. Positive & exact-sub radical half-integer powers prove cleanly via `eliminate_sqrt_subexprs`
+        for (name, goal_s) in [
+            ("rad_pos_3_2", "(52 + 6 * sqrt(43)) ^ (3 / 2) == (52 + 6 * sqrt(43)) * sqrt(52 + 6 * sqrt(43))"),
+            ("rad_sub_3_2", "(52 - 6 * sqrt(43)) ^ (3 / 2) == (52 - 6 * sqrt(43)) * sqrt(52 - 6 * sqrt(43))"),
+        ] {
+            let c = Conjecture {
+                name: name.into(),
+                domain: "algebra".into(),
+                vars: vec![],
+                hypotheses: vec![],
+                goal: parse_pred(goal_s).unwrap(),
+                description: goal_s.into(),
+            };
+            let rep = sess.prove_conjecture(&c, &fb);
+            assert_eq!(rep.verdict, SearchVerdict::Proved, "expected Proved for {name}: {:?}", rep);
+        }
+
+        // 2. Soundness (WrongAcc == 0): negative base & false mutations MUST NOT be proved!
+        for (name, vars, goal_s) in [
+            ("rad_false_zero", vec![], "(52 + 6 * sqrt(43)) ^ (3 / 2) == 0"),
+            ("rad_neg_base", vec![], "(-1) ^ (3 / 2) == (-1) * sqrt(-1)"),
+            ("rad_unconstrained_sub", vec![("x".into(), VarDomain::Real)], "(1 - x) ^ (3 / 2) == (1 - x) * sqrt(1 - x)"),
+        ] {
+            let c = Conjecture {
+                name: name.into(),
+                domain: "algebra".into(),
+                vars,
+                hypotheses: vec![],
+                goal: parse_pred(goal_s).unwrap(),
+                description: goal_s.into(),
+            };
+            let rep = sess.prove_conjecture(&c, &fb);
+            assert_ne!(rep.verdict, SearchVerdict::Proved, "WrongAcc violation for {name}: {:?}", rep);
+        }
     }
 }
