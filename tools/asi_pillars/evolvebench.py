@@ -201,7 +201,118 @@ class EvolveGovernor:
         st["benchmark_hardening_recommended"] = bool(
             st.get("mode") == "SATURATED_HOLD" and int(st.get("flat_streak", 0)) >= 6
         )
+        if wrong_acc > 0:
+            try:
+                self.file_wrong_acc_quarantine_work_order(
+                    engine_id, wrong_acc, detail=f'mode=BACKOFF epoch={st["epochs"]}'
+                )
+            except Exception:
+                pass
         return st
+
+    @staticmethod
+    def _atomic_write_json(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _evidence_field(info: Dict[str, Any], key: str) -> Any:
+        for container in (info.get("note"), info.get("evidence")):
+            if isinstance(container, dict) and key in container:
+                return container[key]
+        return info.get(key)
+
+    def auto_promote_eligible_s2_to_s3(
+        self, stage_registry_path: Path | None = None, *, min_shadow_calls: int = 100,
+        max_p95_ms: float = 5.0,
+    ) -> Dict[str, Any]:
+        path = Path(stage_registry_path) if stage_registry_path is not None else (self.state_path.parent / "EVOLVE_STAGE_REGISTRY.json")
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            return {"ok": True, "promoted": [], "wrong_acc": 0}
+        if not isinstance(data, (dict, list)):
+            return {"ok": True, "promoted": [], "wrong_acc": 0}
+        # Normalize to (engine_id, info_dict) pairs, preserving container for write-back.
+        pairs: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(data, dict):
+            engines = data.get("engines")
+            if isinstance(engines, dict):
+                pairs = [(str(k), v) for k, v in engines.items() if isinstance(v, dict)]
+            elif isinstance(engines, list):
+                for entry in engines:
+                    if isinstance(entry, dict):
+                        eid = entry.get("engine") or entry.get("id") or entry.get("name")
+                        if eid:
+                            pairs.append((str(eid), entry))
+        else:
+            for entry in data:
+                if isinstance(entry, dict):
+                    eid = entry.get("engine") or entry.get("id") or entry.get("name")
+                    if eid:
+                        pairs.append((str(eid), entry))
+        promoted: List[str] = []
+        for eid, info in pairs:
+            try:
+                if int(info.get("stage", -1)) != 2:
+                    continue
+            except Exception:
+                continue
+            if self._evidence_field(info, "gate_passed") is not True:
+                continue
+            try:
+                if int(self._evidence_field(info, "shadow_calls") or 0) < int(min_shadow_calls):
+                    continue
+                if int(self._evidence_field(info, "error_total") or 0) != 0:
+                    continue
+            except Exception:
+                continue
+            p95 = self._evidence_field(info, "p95_ms")
+            if isinstance(p95, bool) or not isinstance(p95, (int, float)):
+                continue
+            if not math.isfinite(float(p95)) or float(p95) < 0 or float(p95) > float(max_p95_ms):
+                continue
+            info["stage"] = 3
+            info["promoted_by"] = "EvolveGovernor.auto_promote_eligible_s2_to_s3"
+            promoted.append(eid)
+        if promoted:
+            try:
+                self._atomic_write_json(path, data)
+            except Exception:
+                return {"ok": True, "promoted": [], "wrong_acc": 0}
+        return {"ok": True, "promoted": promoted, "wrong_acc": 0}
+
+    def file_wrong_acc_quarantine_work_order(
+        self, engine_id: str, wrong_acc: int, detail: str = "", *, queue_path: Path | None = None,
+    ) -> Dict[str, Any]:
+        if int(wrong_acc) <= 0:
+            return {"ok": True, "filed": False, "wrong_acc": 0}
+        path = Path(queue_path) if queue_path is not None else (self.state_path.parent / "EVOLVE_WRONG_ACC_QUARANTINE_QUEUE.json")
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            data = {"schema": "axon.evolve_wrong_acc_quarantine_queue/1", "work_orders": []}
+        if isinstance(data, list):
+            data = {"schema": "axon.evolve_wrong_acc_quarantine_queue/1", "work_orders": data}
+        if not isinstance(data, dict) or not isinstance(data.get("work_orders"), list):
+            data = {"schema": "axon.evolve_wrong_acc_quarantine_queue/1", "work_orders": []}
+        order = {
+            "id": f"p0_wrong_acc_{engine_id}", "engine": engine_id, "severity": "CRITICAL",
+            "priority": "P0", "wrong_acc": int(wrong_acc), "detail": detail, "status": "pending",
+        }
+        for idx, existing in enumerate(data["work_orders"]):
+            if isinstance(existing, dict) and existing.get("id") == order["id"]:
+                data["work_orders"][idx] = order
+                break
+        else:
+            data["work_orders"].append(order)
+        try:
+            self._atomic_write_json(path, data)
+        except Exception:
+            return {"ok": False, "filed": False, "wrong_acc": int(wrong_acc)}
+        return {"ok": True, "filed": True, "id": order["id"], "wrong_acc": int(wrong_acc)}
 
     def decide_dispatch(
         self, engine_id: str, tick_idx: int, last_metric: float | None = None,
@@ -405,6 +516,33 @@ def verify_governor_elasticity(state_path: Path) -> Dict[str, Any]:
     # Unknown engine dispatch must be read-only (must not pollute gov.state['engines'])
     disp_unk = gov.decide_dispatch("unknown_engine", 7, last_metric=0.5)
     assert disp_unk["run"] is True and "unknown_engine" not in gov.state["engines"]
+    # E4: S2->S3 auto-promotion (never S4), error blocks, wrong_acc quarantine dedup
+    _reg2 = state_path.parent / "EVOLVE_STAGE_REGISTRY.json"
+    _q2 = state_path.parent / "EVOLVE_WRONG_ACC_QUARANTINE_QUEUE.json"
+    for _p in (_reg2, _q2):
+        if _p.exists():
+            _p.unlink()
+    _reg2.write_text(json.dumps({"engines": {
+        "good": {"stage": 2, "note": {"gate_passed": True, "shadow_calls": 100, "error_total": 0, "p95_ms": 5.0}, "keep": 1},
+        "s3": {"stage": 3, "gate_passed": True, "shadow_calls": 200, "error_total": 0, "p95_ms": 1.0},
+        "bad": {"stage": 2, "gate_passed": True, "shadow_calls": 200, "error_total": 1, "p95_ms": 1.0},
+        "slow": {"stage": 2, "gate_passed": True, "shadow_calls": 200, "error_total": 0, "p95_ms": float("inf")},
+    }}))
+    _r = EvolveGovernor(state_path).auto_promote_eligible_s2_to_s3(_reg2)
+    assert _r == {"ok": True, "promoted": ["good"], "wrong_acc": 0}, _r
+    _d = json.loads(_reg2.read_text())["engines"]
+    assert _d["good"]["stage"] == 3 and _d["good"]["keep"] == 1 and _d["good"]["promoted_by"].endswith("auto_promote_eligible_s2_to_s3")
+    assert _d["s3"]["stage"] == 3 and _d["bad"]["stage"] == 2 and _d["slow"]["stage"] == 2
+    assert EvolveGovernor(state_path).auto_promote_eligible_s2_to_s3(state_path.parent / "missing.json")["promoted"] == []
+    _gq = EvolveGovernor(state_path)
+    _gq.record_epoch("qeng", 0.0, 1.0, wrong_acc=1)
+    _gq.record_epoch("qeng", 0.0, 1.0, wrong_acc=2)
+    _qd = json.loads(_q2.read_text())
+    assert len(_qd["work_orders"]) == 1 and _qd["work_orders"][0]["id"] == "p0_wrong_acc_qeng"
+    assert _qd["work_orders"][0]["priority"] == "P0" and _qd["work_orders"][0]["wrong_acc"] == 2
+    for _p in (_reg2, _q2):
+        if _p.exists():
+            _p.unlink()
     gov.save()
     return {"ok": True, "cadence_multiplier": s["cadence_multiplier"], "max_consec_skips": max_consec}
 
