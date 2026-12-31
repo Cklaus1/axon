@@ -6,6 +6,7 @@
 use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
+use crate::oracle_gln_algebra::prove_gln_algebraic_number_theorems;
 use crate::oracle_number::{
     clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, normalize_large_common_base_powers,
     prove_bounded_nat_decide,
@@ -1210,6 +1211,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                     lean4_tactic_script: "by omega -- O6m exact integer divisor enumeration".into(),
                     cert_receipt: de.receipt,
                     detail: format!("verified by {} ({})", de.method, de.witness.unwrap_or_default()),
+                    fix_hints: vec![],
+                };
+            }
+            let gln_alg = prove_gln_algebraic_number_theorems(conj);
+            if gln_alg.proved {
+                return TacticOutcome {
+                    proved: true,
+                    tactic_used: TacticKind::FieldSimp,
+                    lean4_tactic_script: format!("by norm_num -- {}", gln_alg.method),
+                    cert_receipt: gln_alg.receipt,
+                    detail: format!("verified by {} ({})", gln_alg.method, gln_alg.witness.unwrap_or_default()),
                     fix_hints: vec![],
                 };
             }

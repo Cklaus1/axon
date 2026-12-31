@@ -195,8 +195,11 @@ fn eval_const_i64(e: &MathExpr) -> Option<i64> {
 
 /// Exact extended-Euclidean modular inverse of `a` modulo `m` in `[0, m)`; `None` if `gcd(a, m) != 1`.
 fn mod_inv_i64(a: i64, m: i64) -> Option<i64> {
-    let mut r = a.rem_euclid(m);
-    if r == 0 || m <= 0 {
+    if m <= 1 {
+        return None;
+    }
+    let r = a.rem_euclid(m);
+    if r == 0 {
         return None;
     }
     let (mut s, mut t, mut old_r, mut rem) = (0i128, 1i128, m as i128, r as i128);
@@ -302,6 +305,131 @@ pub fn prove_bounded_nat_decide(conj: &Conjecture) -> NumberProofResult {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Fixed-point exact modular linear elimination for `ZMod N` systems (`(v * c) % m == 1`, `v % m == r % m`)
+    for _pass in 0..6 {
+        let mut fixed_env: BTreeMap<String, BigRat> = BTreeMap::new();
+        for v in &all_vars {
+            if let (Some(&lo), Some(&hi)) = (lo_map.get(v), hi_map.get(v)) {
+                if lo == hi {
+                    fixed_env.insert(v.clone(), BigRat::from_i64(lo));
+                }
+            }
+        }
+        let mut changed = false;
+        let eval_fixed_i64 = |e: &MathExpr, env: &BTreeMap<String, BigRat>| -> Option<i64> {
+            let r = e.eval_exact(env)?;
+            if r.den().to_u64() == Some(1) {
+                r.num().to_i64()
+            } else {
+                None
+            }
+        };
+        let pin_var = |v: &str, val: i64, lo_m: &mut BTreeMap<String, i64>, hi_m: &mut BTreeMap<String, i64>, ch: &mut bool| {
+            let cur_lo = lo_m.get(v).copied().unwrap_or(i64::MIN);
+            let cur_hi = hi_m.get(v).copied().unwrap_or(i64::MAX);
+            if val >= cur_lo && val <= cur_hi && (cur_lo != val || cur_hi != val) {
+                lo_m.insert(v.to_string(), val);
+                hi_m.insert(v.to_string(), val);
+                *ch = true;
+            }
+        };
+        for h in &flat_hyps {
+            // (a) Direct unit inverse: `(v * expr) % m == 1` or `(expr * v) % m == 1`
+            let direct_mod_mul = match h {
+                MathPred::Eq(MathExpr::Mod(prod, m_e), one_e)
+                | MathPred::Eq(one_e, MathExpr::Mod(prod, m_e))
+                    if eval_const_i64(one_e) == Some(1) =>
+                {
+                    eval_const_i64(m_e).and_then(|m| match prod.as_ref() {
+                        MathExpr::Mul(a, b) => Some((a.as_ref(), b.as_ref(), m, false)),
+                        _ => None,
+                    })
+                }
+                // (b) Total prime-field inverse: `((inner % m == 0) && (v % m == 0)) || ((v * inner) % m == 1)`
+                // Soundness: MUST validate that `lhs_or` is strictly `And(inner % m == 0, v % m == 0 | v == 0)`
+                // for the EXACT same `inner`, `v`, and `m` so arbitrary `P || ((v * c) % m == 1)` never pins `v`!
+                MathPred::Or(lhs_or, rhs_or) => match (lhs_or.as_ref(), rhs_or.as_ref()) {
+                    (
+                        MathPred::And(z1, z2),
+                        MathPred::Eq(MathExpr::Mod(prod, m_e), one_e),
+                    ) if eval_const_i64(one_e) == Some(1) => {
+                        eval_const_i64(m_e).and_then(|m| match prod.as_ref() {
+                            MathExpr::Mul(a, b) => {
+                                let is_mod_zero = |p: &MathPred, target: &MathExpr| -> bool {
+                                    match p {
+                                        MathPred::Eq(MathExpr::Mod(x, mx), z)
+                                        | MathPred::Eq(z, MathExpr::Mod(x, mx)) => {
+                                            eval_const_i64(z) == Some(0)
+                                                && eval_const_i64(mx) == Some(m)
+                                                && x.as_ref() == target
+                                        }
+                                        MathPred::Eq(x, z) | MathPred::Eq(z, x) => {
+                                            eval_const_i64(z) == Some(0) && x == target
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                let lhs_matches = (is_mod_zero(z1, a) && is_mod_zero(z2, b))
+                                    || (is_mod_zero(z1, b) && is_mod_zero(z2, a));
+                                if lhs_matches {
+                                    Some((a.as_ref(), b.as_ref(), m, true))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((f1, f2, m, allow_zero_branch)) = direct_mod_mul {
+                if m >= 2 {
+                    let pair = match (f1, f2) {
+                        (MathExpr::Var(v), other) => Some((v.as_str(), other)),
+                        (other, MathExpr::Var(v)) => Some((v.as_str(), other)),
+                        _ => None,
+                    };
+                    if let Some((v, other)) = pair {
+                        if lo_map.get(v).copied() == Some(0) && hi_map.get(v).copied() == Some(m - 1) {
+                            if let Some(c) = eval_fixed_i64(other, &fixed_env) {
+                                if allow_zero_branch && c.rem_euclid(m) == 0 {
+                                    pin_var(v, 0, &mut lo_map, &mut hi_map, &mut changed);
+                                } else if let Some(inv) = mod_inv_i64(c, m) {
+                                    pin_var(v, inv, &mut lo_map, &mut hi_map, &mut changed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // (c) Direct residue equality: `(v % m) == (rhs % m)`
+            if let MathPred::Eq(MathExpr::Mod(a, m1), MathExpr::Mod(b, m2)) = h {
+                if let (Some(m), Some(mb)) = (eval_const_i64(m1), eval_const_i64(m2)) {
+                    if m >= 2 && m == mb {
+                        if let MathExpr::Var(v) = a.as_ref() {
+                            if lo_map.get(v).copied() == Some(0) && hi_map.get(v).copied() == Some(m - 1) {
+                                if let Some(rv) = eval_fixed_i64(b, &fixed_env) {
+                                    pin_var(v, rv.rem_euclid(m), &mut lo_map, &mut hi_map, &mut changed);
+                                }
+                            }
+                        } else if let MathExpr::Var(v) = b.as_ref() {
+                            if lo_map.get(v).copied() == Some(0) && hi_map.get(v).copied() == Some(m - 1) {
+                                if let Some(rv) = eval_fixed_i64(a, &fixed_env) {
+                                    pin_var(v, rv.rem_euclid(m), &mut lo_map, &mut hi_map, &mut changed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 

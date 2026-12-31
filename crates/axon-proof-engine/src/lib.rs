@@ -12,6 +12,7 @@ pub mod oracle_analysis;
 pub mod oracle_bv_fp;
 pub mod oracle_cas;
 pub mod oracle_falsify;
+pub mod oracle_gln_algebra;
 pub mod oracle_number;
 pub mod oracle_sat;
 pub mod oracle_sos;
@@ -77,6 +78,7 @@ pub use oracle_cas::{
     prove_poly_ideal_groebner, CofactorProofResult, LllResult,
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
+pub use oracle_gln_algebra::prove_gln_algebraic_number_theorems;
 pub use oracle_number::{
     clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, iroot_exact_bigrat,
     prove_bounded_nat_decide, prove_diophantine_mod_obstruction, prove_divisor_enum,
