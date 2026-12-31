@@ -572,10 +572,11 @@ def run_asi_pillars_epoch(
         _pr_v = int(pr_payload.get("verified_theorems", 0))
         _pr_f = int(pr_payload.get("formal_proofs_verified", 0))
         _pr_lean = 1.0 if (_pr_v >= 7 and _pr_f >= 7) else min(1.0, max(0.0, _pr_f / 7.0))
-        _pr_gln = pr_payload.get("gln_anti_vacuity") or {}
+        _pr_gln_raw = pr_payload.get("gln_anti_vacuity") or pr_payload.get("gln_anti_vacuity_bench")
+        _pr_gln = _pr_gln_raw if isinstance(_pr_gln_raw, dict) else {}
         _pr_gln_s = (
             0.5 * (float(_pr_gln.get("precision", 0.0)) + float(_pr_gln.get("recall", 0.0)))
-            if isinstance(_pr_gln, dict) and _pr_gln.get("available")
+            if isinstance(_pr_gln, dict) and (_pr_gln.get("available") or _pr_gln.get("ok"))
             else 0.75
         )
         _pr_mut = min(1.0, max(0.0, float((pr_payload.get("frontier_mutated_theorem") or {}).get("mutation_count", 0))) / 30.0)
@@ -589,7 +590,7 @@ def run_asi_pillars_epoch(
                 "ok": pr_w == 0,
                 "verified_theorems": _pr_v,
                 "formal_proofs_verified": _pr_f,
-                "gln_anti_vacuity": pr_payload.get("gln_anti_vacuity"),
+                "gln_anti_vacuity": _pr_gln_raw,
                 "frontier_mutated_theorem": pr_payload.get("frontier_mutated_theorem"),
                 "fuzz_violations": int((pr_payload.get("frontier_mutated_theorem") or {}).get("fuzz_violations", pr_w)),
                 "wrong_acc": pr_w,
@@ -810,7 +811,7 @@ def run_asi_pillars_epoch(
     if run_ce:
         ts = time.perf_counter()
         ce_ratchet = DEFAULT_RATCHET_PATH if telemetry_dir == DEFAULT_TELEMETRY_DIR else (work_dir / "compileevolve_ratchet.json")
-        ce_rep = run_compileevolve(ce_ratchet, [_REPO_ROOT / "tools" / "asi_pillars"], seed=ce_seed)
+        ce_rep = run_compileevolve(ce_ratchet, [p for p in (_REPO_ROOT / "tools" / "asi_pillars", _REPO_ROOT / "tools" / "forge_inkling_eval", _REPO_ROOT / "tools" / "omniworld") if p.is_dir()], seed=ce_seed)
         ce_ok = bool(ce_rep.get("ok", True)) and int(ce_rep.get("wrong_acc", 0)) == 0
         ce_w = 0 if ce_ok else 1
         ce_wall = round(time.perf_counter() - ts, 3)
@@ -838,7 +839,7 @@ def run_asi_pillars_epoch(
     run_we, we_seed = _dispatch("WorldEvolve", "WORLDEVOLVE_SIM_REPORT.json")
     if run_we:
         ts = time.perf_counter()
-        we_rep = run_worldevolve_verifier(seed=we_seed)
+        we_rep = run_worldevolve_verifier(seed=we_seed, difficulty="hard" if int(we_seed) % 2 == 0 else "medium")
         we_ok = bool(we_rep.get("ok", True))
         we_w = 0 if we_ok else 1
         we_wall = round(time.perf_counter() - ts, 3)

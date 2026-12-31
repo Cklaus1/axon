@@ -446,6 +446,8 @@ def adaptive_cadence_reset(prev_mode: str, new_mode: str, flat_streak: int) -> t
 _DPO_CORPORA = (
     _REPO_ROOT / "data" / "dpo" / "axon_lang_metal_coding_dpo_v11_rlvr.jsonl",
     _REPO_ROOT / "data" / "dpo" / "metal_rsi_verified_rlvr.jsonl",
+    Path("/var/lib/axon-forge/trainloop-intake/rust_compiler_chimera_dpo.jsonl"),
+    Path("/var/lib/axon-forge/trainloop-intake/compiler_dp_scratchpad_rlvr.jsonl"),
 )
 
 
