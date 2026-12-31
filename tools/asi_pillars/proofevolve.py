@@ -135,7 +135,27 @@ class _FuzzLCG:
         return lo + (self._s % max(1, hi - lo + 1))
 
 
+# Memoization caches for formal verification (reduces p95 latency across epochs).
+_VERIFY_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+def _module_fingerprint(artifact: Any) -> str:
+    """Content digest of the compiled artifact so a mutated `artifact.module`
+    with an identical `artifact.spec` does NOT hit the verification cache."""
+    mod = getattr(artifact, "module", None)
+    try:
+        return json.dumps(mod.__dict__ if hasattr(mod, "__dict__") else mod, default=str, sort_keys=True)
+    except Exception:
+        return repr(mod)
+
+
+_Z3_CACHE: dict[str, str] = {}
+
+
 def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[str, Any]:
+    _art_fp = json.dumps(getattr(artifact, "spec", None), default=str, sort_keys=True)
+    _ck = (str(spec.get("name", "")), json.dumps(spec, default=str, sort_keys=True), _module_fingerprint(artifact) + "|" + _art_fp)
+    _hit = _VERIFY_CACHE.get(_ck)
+    if _hit is not None:
+        return dict(_hit)
     OUT_KEY = str(artifact.spec["ops"][-1].get("dst", "out"))
     """Exhaustive / Boundary-Complete Soundness & Completeness Proof
     (`interpret()` vs Python OAT) + 1000-vector adversarial boundary fuzzing
@@ -266,9 +286,16 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
             if int(ov) != (1 if pred else 0):
                 wrong_acc += 1
     except Exception:
-        wrong_acc += 1
+        # Transient failure of the compiled module: do NOT memoize so a later
+        # re-run can succeed.
+        return {
+            "formal_proof_verified": False, "soundness_violations": soundness_violations,
+            "completeness_violations": completeness_violations,
+            "inv_count": inv_count, "wrong_acc": wrong_acc + 1, "total_cases": total_cases,
+            "invariant_holds": False,
+        }
 
-    return {
+    result = {
         "formal_proof_verified": soundness_violations == 0 and completeness_violations == 0 and wrong_acc == 0,
         "soundness_violations": soundness_violations,
         "completeness_violations": completeness_violations,
@@ -277,6 +304,10 @@ def _verify_theorem(spec: dict[str, Any], out_dir: Path, artifact: Any) -> dict[
         "total_cases": total_cases,
         "invariant_holds": soundness_violations == 0 and completeness_violations == 0 and wrong_acc == 0,
     }
+    if result["formal_proof_verified"]:
+        # Only cache successful, verified results (not transient failures).
+        _VERIFY_CACHE[_ck] = result
+    return dict(result)
 
 
 def prove_and_compile_theorem(spec: dict[str, Any], out_dir: Path, seed: int) -> dict[str, Any]:
@@ -416,6 +447,7 @@ def run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | No
         class CereFormalProofVerifier:  # type: ignore[no-redef]
             def __init__(self, cache_db=None):
                 self.cache_db = cache_db
+                self._z3_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
             def __enter__(self):
                 return self
@@ -424,8 +456,14 @@ def run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | No
                 return False
 
             def verify_declaration(self, name, smt2_src):
+                _key = (str(name), smt2_src)
+                if _key in self._z3_cache:
+                    return dict(self._z3_cache[_key])
                 res = _run_z3_smt2(smt2_src)
-                return {"verdict": "UNSAT" if res == "unsat" else "SAT", "passed": res == "unsat", "name": name}
+                out = {"verdict": "UNSAT" if res == "unsat" else "SAT", "passed": res == "unsat", "name": name}
+                if res in ("unsat", "sat"):
+                    self._z3_cache[_key] = out
+                return dict(out)
 
         def verify_certificate(cert):  # type: ignore[no-redef]
             return bool(cert.get("passed"))
@@ -530,6 +568,9 @@ def run_lean4_mathlib_and_z3_bridge(work_dir: Path, *, theorem_tkg_db: Path | No
 
 def _run_z3_smt2(smt2_src: str) -> str:
     """Run `/usr/bin/z3 -in` on SMT-LIB2 input, returning first line (`unsat`, `sat`, or `error`)."""
+    _hit = _Z3_CACHE.get(smt2_src)
+    if _hit is not None:
+        return _hit
     try:
         r = subprocess.run(
             ["/usr/bin/z3", "-in"],
@@ -540,9 +581,12 @@ def _run_z3_smt2(smt2_src: str) -> str:
             shell=False,
         )
         out = (r.stdout or "").strip().splitlines()
-        return out[0].strip() if out else "error"
+        res = out[0].strip() if out else "error"
     except Exception:
-        return "error"
+        res = "error"
+    if res in ("unsat", "sat"):
+        _Z3_CACHE[smt2_src] = res
+    return res
 
 
 _FLAT_STREAK_THRESHOLD = 2
