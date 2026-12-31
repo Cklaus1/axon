@@ -185,6 +185,15 @@ def compute_class_weights(lifts: dict[str, float]) -> dict[str, float]:
     return weights
 
 
+def _adaptive_curriculum_resample(weights: dict, flat_streak: int) -> dict:
+    if flat_streak <= 15 or len(weights) < 2:
+        return weights
+    total = sum(max(0.0, float(v)) for v in weights.values())
+    if total <= 0.0:
+        return weights
+    return {k: round(max(0.0, float(v)) / total, 6) for k, v in weights.items()}
+
+
 def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
     """Synthesizes causal lifting estimates & prioritized active-curriculum weights."""
     by_tc: dict[str, float] = {}
@@ -193,7 +202,8 @@ def synthesize_active_curriculum(receipt_diag: dict, hygiene: dict) -> dict:
         total = int(v.get("total", 1))
         # Causal lift per 1k tokens: expected improvement in solve rate
         by_tc[k] = round((1.0 - rate) * math.sqrt(max(1.0, total)) * 1.5, 4)
-    weights = compute_class_weights(by_tc)
+    flat_streak = int(receipt_diag.get("flat_streak", 0))
+    weights = _adaptive_curriculum_resample(compute_class_weights(by_tc), flat_streak)
     
     return {
         "curriculum_weights": weights,
@@ -514,6 +524,9 @@ def main() -> int:
             assert diag["total_receipts"] == 2
             assert hyg["duplicate_count"] >= 1 and hyg["zero_margin_count"] == 1
             assert len(synth["curriculum_weights"]) > 0
+            assert _adaptive_curriculum_resample({"a": 1.0, "b": 2.0}, 15) == {"a": 1.0, "b": 2.0}
+            assert round(sum(_adaptive_curriculum_resample({"a": 1.0, "b": 2.0}, 16).values()), 6) == 1.0
+            assert _adaptive_curriculum_resample({"a": 1.0}, 16) == {"a": 1.0}
             assert r1["registered"] is True and r1["promoted"] is True
             assert r2["registered"] is False and r2["promoted"] is True
 
