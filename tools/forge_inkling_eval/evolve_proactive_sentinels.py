@@ -1224,6 +1224,25 @@ def detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(telemet
     return out
 
 
+def detect_s3_canary_prm_fused_auc_regression(telemetry_dir: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sr in _s4_scan(Path(telemetry_dir))[0]:
+        if not isinstance(sr, dict):
+            continue
+        if sr.get("last_rollback_reason") != "auto_circuit_breaker_30m_regression:prm_fused_auc":
+            continue
+        try:
+            stage = int(sr.get("stage", -1))
+        except (TypeError, ValueError):
+            continue
+        if stage == 3:
+            out.append(_finding(
+                "s3_canary_prm_fused_auc_regression", "HIGH", str(sr.get("engine") or "stage_registry"),
+                f"stage={stage} last_rollback_reason=auto_circuit_breaker_30m_regression:prm_fused_auc",
+            ))
+    return out
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1263,6 +1282,7 @@ def run_all_proactive_sentinels(
     findings += detect_stalled_below_ceiling_without_dpo_hardening(td)
     findings += detect_phantom_live_stage_zero_consumption(td)
     findings += detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(td)
+    findings += detect_s3_canary_prm_fused_auc_regression(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1582,6 +1602,16 @@ def _self_test() -> dict[str, Any]:
         }), encoding="utf-8")
         f_n22c = detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(td)
         assert len(f_n22c) == 1 and f_n22c[0]["target"] == "StarvedStalled" and f_n22c[0]["severity"] == "HIGH", f_n22c
+        # 23. S3 canary PRM-fused AUC regression
+        (td / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({
+            "engines": {
+                "S3Bad": {"stage": 3, "last_rollback_reason": "auto_circuit_breaker_30m_regression:prm_fused_auc"},
+                "S3Ok": {"stage": 3, "last_rollback_reason": "other_rollback"},
+                "S4Bad": {"stage": 4, "last_rollback_reason": "auto_circuit_breaker_30m_regression:prm_fused_auc"},
+            }
+        }), encoding="utf-8")
+        f23 = detect_s3_canary_prm_fused_auc_regression(td)
+        assert len(f23) == 1 and f23[0]["target"] == "S3Bad" and f23[0]["severity"] == "HIGH", f23
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
