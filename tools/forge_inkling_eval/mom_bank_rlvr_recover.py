@@ -298,6 +298,65 @@ def run_bank_rlvr_recovery(
     }
 
 
+DEFAULT_V5_BANKS = (
+    "axon_blueprint",
+    "formal_proof",
+    "hot_logic_code",
+    "human_edge",
+    "six_primitive_world_sim",
+    "ssa_metal",
+)
+
+
+def run_all_banks_sweep(
+    banks_root: Path | None,
+    *,
+    bank_names: tuple[str, ...] = DEFAULT_V5_BANKS,
+    device: str = "cpu",
+    steps: int = 80,
+    seed: int = 42,
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for idx, bname in enumerate(bank_names):
+        bdir = None
+        if banks_root is not None and (Path(banks_root) / bname).exists():
+            bdir = Path(banks_root) / bname
+        results.append(
+            run_bank_rlvr_recovery(bank_dir=bdir, bank_name=bname, device=device, steps=steps, seed=seed + idx * 17)
+        )
+    if not results:
+        return {
+            "schema": "axon.mom_bank_rlvr_sweep/1",
+            "ok": False,
+            "banks_swept": 0,
+            "banks_promoted": 0,
+            "mean_acc_before": 0.0,
+            "mean_acc_after": 0.0,
+            "mean_router_cos_before": 0.0,
+            "mean_router_cos_after": 0.0,
+            "shared_core_max_drift": 0.0,
+            "wrong_acc": 0,
+            "cuda_allocated_bytes": 0,
+            "banks": {},
+        }
+    total_wrong_acc = sum(int(r.get("wrong_acc", 1)) for r in results)
+    max_shared_core_drift = max(float(r.get("shared_core_max_drift", 1.0)) for r in results)
+    return {
+        "schema": "axon.mom_bank_rlvr_sweep/1",
+        "ok": bool(results) and all(r.get("ok") for r in results) and total_wrong_acc == 0 and max_shared_core_drift == 0.0,
+        "banks_swept": len(results),
+        "banks_promoted": sum(1 for r in results if r.get("promoted_by_pareto")),
+        "mean_acc_before": round(sum(float(r["acc_before"]) for r in results) / max(1, len(results)), 6),
+        "mean_acc_after": round(sum(float(r["acc_after"]) for r in results) / max(1, len(results)), 6),
+        "mean_router_cos_before": round(sum(float(r["router_mean_abs_cos_before"]) for r in results) / max(1, len(results)), 6),
+        "mean_router_cos_after": round(sum(float(r["router_mean_abs_cos_after"]) for r in results) / max(1, len(results)), 6),
+        "shared_core_max_drift": max_shared_core_drift,
+        "wrong_acc": total_wrong_acc,
+        "cuda_allocated_bytes": max((int(r.get("cuda_allocated_bytes", 0)) for r in results), default=0),
+        "banks": {r["bank_name"]: r for r in results},
+    }
+
+
 def run_self_test() -> dict[str, Any]:
     res = run_bank_rlvr_recovery(steps=60, device="cpu", seed=42)
     assert res["ok"] is True
@@ -312,6 +371,9 @@ def run_self_test() -> dict[str, Any]:
     if not torch.cuda.is_available():
         res2 = run_bank_rlvr_recovery(steps=2, device="cuda:0", seed=42)
         assert res2["ok"] is True and res2["wrong_acc"] == 0 and res2["device_fallback"] == "cpu", res2
+    # Hermetic 2-bank sweep check
+    sweep = run_all_banks_sweep(None, bank_names=("axon_blueprint", "hot_logic_code"), device="cpu", steps=40, seed=42)
+    assert sweep["ok"] is True and sweep["banks_swept"] == 2 and sweep["shared_core_max_drift"] == 0.0 and sweep["mean_acc_after"] > sweep["mean_acc_before"] and sweep["wrong_acc"] == 0, sweep
     return res
 
 
@@ -325,10 +387,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", type=str, default="cpu")
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--out-json", type=Path, default=None)
+    ap.add_argument("--sweep-all-banks", action="store_true")
+    ap.add_argument("--banks-root", type=Path, default=Path("/mnt/nas/Models/axon-extracted/cereworld-35b-mom/banks"))
     args = ap.parse_args(argv)
 
     if args.self_test:
         res = run_self_test()
+    elif args.sweep_all_banks:
+        res = run_all_banks_sweep(args.banks_root, device=args.device, steps=args.steps)
     else:
         res = run_bank_rlvr_recovery(
             bank_dir=args.bank_dir,
@@ -337,11 +403,13 @@ def main(argv: list[str] | None = None) -> int:
             steps=args.steps,
         )
 
-    txt = json.dumps(res, indent=2)
     if args.out_json is not None:
+        import os
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(txt, encoding="utf-8")
-    print(txt)
+        tmp = args.out_json.with_suffix(args.out_json.suffix + ".tmp")
+        tmp.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        os.replace(tmp, args.out_json)
+    print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
 
