@@ -885,8 +885,16 @@ def pack_compiler_lean_micro_batch(
         if fn == "deep_reasoning_compact_sft.jsonl":
             return row.get("verified") is not False
         if fn == "axon_math_unified_rlvr_pack.jsonl":
+            taint = row.get("taint")
+            if isinstance(taint, str):
+                tl = taint.strip().lower()
+                is_clean = (not tl) or tl in ("clean", "none", "false", "0") or tl.endswith("_clean")
+            else:
+                is_clean = not bool(taint)
+            if not is_clean:
+                return False
             try:
-                return (not bool(row.get("taint"))) and float(row.get("reward") or 0.0) > 0.0
+                return float(row.get("reward") or 0.0) > 0.0
             except (TypeError, ValueError):
                 return False
         return True
@@ -927,8 +935,15 @@ def pack_compiler_lean_micro_batch(
                 if not chosen: continue
                 if not rejected: rejected = "I will guess the answer without step-by-step verification."
             if fn == "axon_math_unified_rlvr_pack.jsonl":
-                stmt = str(row.get("statement") or "").strip(); chosen = str(row.get("witness") or "").strip()
-                if not stmt or not chosen: continue
+                stmt = str(row.get("statement") or "").strip()
+                wit = str(row.get("witness") or "").strip()
+                hint = str(row.get("method_or_hint") or "").strip()
+                if hint and wit:
+                    chosen = f"{hint}\nwitness: {wit}"
+                else:
+                    chosen = wit or hint
+                if not stmt or not chosen:
+                    continue
                 prompt = f"Solve and verify this {row.get('domain') or 'math'} problem:\n{stmt}"
                 rejected = "Skipping proof verification; assume the claim holds."
             if not prompt and not chosen and row.get("broken_code") and row.get("fixed_code") and str(row.get("fixed_code")) != str(row.get("broken_code")):
@@ -1443,9 +1458,16 @@ def run_self_test() -> dict[str, Any]:
         b3 = pack_compiler_lean_micro_batch(idir, root / "b3.jsonl", max_rows=20)
         assert b3["ok"] and b3["source_counts"].get("deep_reasoning_compact_sft.jsonl") == 1, b3
         am = idir / "axon_math_unified_rlvr_pack.jsonl"
-        am.write_text(json.dumps({"statement": "s1", "witness": "w1", "reward": 1.0, "taint": False, "domain": "algebra"}) + "\n" + json.dumps({"statement": "s2", "witness": "w2", "reward": 1.0, "taint": True}) + "\n" + json.dumps({"statement": "s3", "witness": "w3", "reward": 0.0}) + "\n", encoding="utf-8")
+        am.write_text(
+            json.dumps({"statement": "s1", "witness": "w1", "reward": 1.0, "taint": False, "domain": "algebra"}) + "\n"
+            + json.dumps({"statement": "s2", "witness": "w2", "reward": 1.0, "taint": True}) + "\n"
+            + json.dumps({"statement": "s3", "witness": "w3", "reward": 0.0}) + "\n"
+            + json.dumps({"statement": "s4", "witness": None, "method_or_hint": "O2:exact_rational_ldlt_sos", "reward": 1.0, "taint": "verified_os_i9_clean", "domain": "ai_arch"}) + "\n"
+            + json.dumps({"statement": "s5", "witness": "w5", "reward": 1.0, "taint": "dirty_leak", "domain": "ai_arch"}) + "\n",
+            encoding="utf-8",
+        )
         b4 = pack_compiler_lean_micro_batch(idir, root / "b4.jsonl", max_rows=20)
-        assert b4["ok"] and b4["source_counts"].get("axon_math_unified_rlvr_pack.jsonl") == 1, b4
+        assert b4["ok"] and b4["source_counts"].get("axon_math_unified_rlvr_pack.jsonl") == 2, b4
 
 
         # Option D: post-graft fixed-50 hook with mock runner
