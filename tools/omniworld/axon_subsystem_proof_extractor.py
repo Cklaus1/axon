@@ -1310,33 +1310,49 @@ def run_subsystem_audit(
         all_tv.extend(tv_obs)
         all_meta.update(meta)
 
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
-        json.dump(
-            {
-                "bv": all_bv,
-                "fp": all_fp,
-                "tensor_strides": all_ts,
-                "fp_accum": all_acc,
-                "translation_val": all_tv,
-            },
-            tf,
-            indent=2,
-        )
-        tmp_json = Path(tf.name)
+    if not (all_bv or all_fp or all_ts or all_acc or all_tv):
+        raw = {
+            "proved": 0,
+            "falsified": 0,
+            "unknown": 0,
+            "inconclusive": 0,
+            "wrong_acc": 0,
+            "total": 0,
+            "results": [],
+            "bv_results": [],
+            "fp_results": [],
+            "tensor_stride_results": [],
+            "fp_accum_results": [],
+            "translation_val_results": [],
+        }
+    else:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(
+                {
+                    "bv": all_bv,
+                    "fp": all_fp,
+                    "tensor_strides": all_ts,
+                    "fp_accum": all_acc,
+                    "translation_val": all_tv,
+                },
+                tf,
+                indent=2,
+            )
+            tmp_json = Path(tf.name)
 
-    try:
-        proc = subprocess.run(
-            [str(axon_proof_bin), "verify-bv-fp", str(tmp_json)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"axon-proof verify-bv-fp rc={proc.returncode}: {proc.stderr[:400]}")
-        raw = json.loads(proc.stdout)
-    finally:
-        tmp_json.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(
+                [str(axon_proof_bin), "verify-bv-fp", str(tmp_json)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"axon-proof verify-bv-fp rc={proc.returncode}: {proc.stderr[:400]}")
+            raw = json.loads(proc.stdout)
+        finally:
+            tmp_json.unlink(missing_ok=True)
 
     findings: list[dict[str, Any]] = []
     by_subsystem: dict[str, dict[str, int]] = {}
