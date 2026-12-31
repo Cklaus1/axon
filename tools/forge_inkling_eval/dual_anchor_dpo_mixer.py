@@ -88,6 +88,9 @@ _EVOLVE_PILLAR_REPORTS = {
     "DISTILLCOMPILEEVOLVE_REPORT.json": "distillcompileevolve",
     "EVALEVOLVE_ADVERSARIAL_REPORT.json": "evalevolve",
     "WORLDEVOLVE_SIM_REPORT.json": "worldevolve",
+    "DATAEVOLVE_CURRICULUM_REPORT.json": "dataevolve",
+    "CERESTRAT_FRONTIER_REASONING_REPORT.json": "cerestrat_frontier_reasoning",
+    "NEGOTIATEEVOLVE_TOM_REPORT.json": "negotiateevolve_tom",
 }
 
 
@@ -126,6 +129,35 @@ def _read_evolve_pillar_signals(telemetry_dir: Path | None = None) -> dict:
         return out
     except Exception:
         return {}
+
+
+_EXTRA_FRONTIER_SOURCES = [
+    ("coding_adversarial_searchtree_dpo.jsonl", False),  # always ingest (unconsumed rows)
+    ("cerestrat_shadow_dpo.jsonl", True),                # only if mtime < 24h (stale lag)
+]
+
+
+def _ingest_adversarial_shadow_rows(
+    out: list[tuple[str, dict[str, str]]],
+) -> None:
+    """Append unconsumed adversarial + shadow-canary DPO rows (fresh only)."""
+    now = time.time()
+    eligible: list[Path] = []
+    for name, stale_guarded in _EXTRA_FRONTIER_SOURCES:
+        p = INTAKE / name
+        if not p.is_file():
+            continue
+        if stale_guarded:
+            try:
+                if now - p.stat().st_mtime > 86400:
+                    continue
+            except OSError:
+                continue
+        eligible.append(p)
+    if not eligible:
+        return
+    # Reuse the canonical parser so _hfa tagging and `observation` fallback apply.
+    out.extend(_read_valid_dpo_rows_with_source(eligible))
 
 
 def _read_valid_dpo_rows_with_source(
@@ -281,6 +313,11 @@ def build_dual_anchor_dpo(
     rest = _dedup_dpo_rows(
         _read_valid_dpo_rows_with_source(frontier_sources[1:])
     ) if len(frontier_sources) > 1 else []
+    # Extra unconsumed/fresh intake sources go to `frontier` only (never `anchors`).
+    _extra: list[tuple[str, dict[str, str]]] = []
+    _ingest_adversarial_shadow_rows(_extra)
+    _seen_rest = {(r["prompt"], r["chosen"]) for _, r in rest}
+    rest = list(rest) + [(s, r) for s, r in _extra if (r["prompt"], r["chosen"]) not in _seen_rest]
     seen = {(r["prompt"], r["chosen"]) for _, r in primary}
     rest = [(s, r) for s, r in rest if (r["prompt"], r["chosen"]) not in seen]
     if epoch > 0:
@@ -410,12 +447,36 @@ def build_dual_anchor_dpo(
 
 
 def self_test() -> bool:
+    # Extra intake sources: fresh rows go to frontier only; stale (>24h) skipped.
+    import os
+    with tempfile.TemporaryDirectory() as _it:
+        _prev_intake = globals()["INTAKE"]
+        _intake = Path(_it)
+        (_intake / "coding_adversarial_searchtree_dpo.jsonl")\
+            .write_text(json.dumps({"prompt": "adv", "chosen": "good", "rejected": "bad"}) + "\n", encoding="utf-8")
+        _shadow = _intake / "cerestrat_shadow_dpo.jsonl"
+        _shadow.write_text(json.dumps({"prompt": "sh", "chosen": "g", "rejected": "b"}) + "\n", encoding="utf-8")
+        globals()["INTAKE"] = _intake
+        try:
+            _fresh: list = []
+            _ingest_adversarial_shadow_rows(_fresh)
+            assert any(r[0] == "coding_adversarial_searchtree_dpo.jsonl" and r[1]["prompt"] == "adv" for r in _fresh)
+            assert any(r[1]["prompt"] == "sh" for r in _fresh), _fresh
+            _old = time.time() - 86401
+            os.utime(_shadow, (_old, _old))
+            _stale: list = []
+            _ingest_adversarial_shadow_rows(_stale)
+            assert all(r[1]["prompt"] != "sh" for r in _stale), _stale
+        finally:
+            globals()["INTAKE"] = _prev_intake
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         def write(name, rows):
             p = d / name
             p.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
             return p
+        _prev_intake = globals()["INTAKE"]
+        globals()["INTAKE"] = d
         # Anchors: 30 unique + 10 duplicates of first 10.
         anchor_rows = [{"prompt": f"r{i}", "chosen": f"rc{i}", "rejected": f"rj{i}"} for i in range(30)]
         a = write("a.jsonl", anchor_rows + anchor_rows[:10])
@@ -512,6 +573,16 @@ def self_test() -> bool:
         (d / "PROOFEVOLVE_VERIFICATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0, "generated_at": now - 86500}), encoding="utf-8")
         assert _read_evolve_pillar_signals(d) == {}
         (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1"}), encoding="utf-8")
+        assert _read_evolve_pillar_signals(d)["dataevolve"] == {"loaded": True, "ok": True, "wrong_acc": 0}
+        # CERESTRAT + NEGOTIATEEVOLVE: fresh loads; explicit old timestamp gates out
+        (d / "CERESTRAT_FRONTIER_REASONING_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 0}), encoding="utf-8")
+        assert _read_evolve_pillar_signals(d)["cerestrat_frontier_reasoning"] == {"loaded": True, "ok": True, "wrong_acc": 0}
+        (d / "CERESTRAT_FRONTIER_REASONING_REPORT.json").write_text(json.dumps({"ok": True, "generated_at": now - 86500}), encoding="utf-8")
+        assert "cerestrat_frontier_reasoning" not in _read_evolve_pillar_signals(d)
+        (d / "NEGOTIATEEVOLVE_TOM_REPORT.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+        assert _read_evolve_pillar_signals(d)["negotiateevolve_tom"] == {"loaded": True, "ok": True, "wrong_acc": 0}
+        # bool timestamp rejected
+        assert _is_aux_report_fresh({"generated_at": True}, now, 86400) is False
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": True, "ok": True, "schema": "test/1"}
         (d / "DATAEVOLVE_CURRICULUM_REPORT.json").write_text(json.dumps({"ok": True, "schema": "test/1", "generated_at": now - 86500}), encoding="utf-8")
         assert _read_dataevolve_curriculum_hint(d) == {"loaded": False, "stale": True}
@@ -521,10 +592,11 @@ def self_test() -> bool:
         (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text("{" + "[", encoding="utf-8")
         (d / "MEMEVOLVE_CALIBRATION_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 2}), encoding="utf-8")
         sigs = _read_evolve_pillar_signals(d)
-        assert sigs == {"memevolve": {"loaded": True, "ok": True, "wrong_acc": 2}}, sigs
+        assert sigs.get("memevolve") == {"loaded": True, "ok": True, "wrong_acc": 2}, sigs
         (d / "EVALEVOLVE_ADVERSARIAL_REPORT.json").write_text(json.dumps({"ok": True, "wrong_acc": 1}), encoding="utf-8")
         sigs = _read_evolve_pillar_signals(d)
         assert sigs["memevolve"]["wrong_acc"] == 2 and sigs["evalevolve"]["wrong_acc"] == 1, sigs
+        globals()["INTAKE"] = _prev_intake
     return True
 
 
