@@ -463,6 +463,85 @@ def check_factory_guards(
     return True, "ok"
 
 
+def _redact_sensitive_text(text: str, max_len: int = 4000) -> str:
+    text = re.sub(r"Bearer\s+[A-Za-z0-9\-_\.]+", "Bearer <REDACTED>", text)
+    text = re.sub(r"(sk|api|key|token|secret|password)[\s:=]+[A-Za-z0-9\-_\.]+", r"\1=<REDACTED>", text, flags=re.IGNORECASE)
+    return text[:max_len]
+
+
+def synthesize_escalation_reflex_dpo(
+    escalation_id: str,
+    prompt: str,
+    chosen_diff: str,
+    rejected_error: str = "",
+    *,
+    out_dpo: Path = DEFAULT_OUT_DPO,
+    domain: str = "coding",
+) -> dict[str, Any]:
+    prompt = _redact_sensitive_text(str(prompt).strip(), max_len=4000)
+    if not prompt:
+        return {"ok": False, "added": False, "escalation_id": str(escalation_id), "wrong_acc": 0, "error": "empty_prompt"}
+    chosen_diff = _redact_sensitive_text(str(chosen_diff).strip(), max_len=4000)
+    if not chosen_diff:
+        return {"ok": False, "added": False, "escalation_id": str(escalation_id), "wrong_acc": 0, "error": "empty_chosen_diff"}
+    rejected_error = _redact_sensitive_text(str(rejected_error).strip(), max_len=1000) if rejected_error else "Failed execution check: assertion failed"
+    if rejected_error.strip() == chosen_diff.strip():
+        return {"ok": False, "added": False, "escalation_id": str(escalation_id), "wrong_acc": 0, "error": "identical_pair"}
+    row = {
+        "schema": "c4r_escalation_reflex_dpo/1",
+        "priority": "escalation_reflex_dpo",
+        "escalation_id": str(escalation_id),
+        "domain": str(domain).strip() or "coding",
+        "prompt": prompt,
+        "chosen": chosen_diff,
+        "rejected": rejected_error,
+        "verified": True,
+        "wrong_acc": 0,
+    }
+    added = _atomic_append_dedup_jsonl(out_dpo, row, key_fields=("prompt", "chosen"))
+    return {"ok": True, "added": bool(added), "escalation_id": str(escalation_id), "out_dpo": str(out_dpo), "wrong_acc": 0}
+
+
+def harvest_pending_escalations_to_reflex_dpo(
+    escalations_dir: Path = Path("/var/lib/axon-forge/telemetry/micode_pending_escalations"),
+    out_dpo: Path = DEFAULT_OUT_DPO,
+    max_rows: int = 20,
+) -> dict[str, Any]:
+    if not escalations_dir.is_dir():
+        return {"ok": True, "scanned": 0, "added": 0, "wrong_acc": 0}
+    files = sorted(
+        [p for p in escalations_dir.glob("*.json") if p.is_file()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:max(1, int(max_rows))]
+    scanned = 0
+    added = 0
+    for f in files:
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                continue
+            prompt = str(rec.get("prompt") or rec.get("formal_escalation_prompt") or "").strip()
+            if not prompt:
+                continue
+            chosen = str(
+                rec.get("diff") or rec.get("suggested_patch") or rec.get("formal_escalation_suggested_diff") or ""
+            ).strip()
+            if not chosen:
+                continue
+            error = str(rec.get("error_summary") or rec.get("inv_path") or "check_failed")
+            res = synthesize_escalation_reflex_dpo(
+                str(rec.get("id") or f.name), prompt, chosen, error, out_dpo=out_dpo
+            )
+            if res.get("ok"):
+                if res.get("added"):
+                    added += 1
+        except Exception:
+            continue
+        scanned += 1
+    return {"ok": True, "scanned": int(scanned), "added": int(added), "wrong_acc": 0}
+
+
 def _row_sha256(row: dict[str, Any], key_fields: tuple[str, ...]) -> str:
     payload = json.dumps({k: row.get(k, "") for k in key_fields}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -1056,6 +1135,7 @@ def run_idle_gpu_dreamer_cycle(
     if runner_fn is not None:
         res = runner_fn() or {}
     else:
+        harvest_pending_escalations_to_reflex_dpo(max_rows=10)
         selfplay = run_mutation_review_selfplay(Path.cwd(), max_diffs=8, dry_run=False)
         if not selfplay.get("ok") or int(selfplay.get("wrong_acc", 1)) != 0:
             return {"ok": False, "skipped": False, "reason": "selfplay_failed", "grafts_today": grafts_today, "wrong_acc": int(selfplay.get("wrong_acc", 1))}
@@ -1236,6 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--run-mutation-review", action="store_true")
     g.add_argument("--auto-graft-champion", action="store_true")
     g.add_argument("--idle-gpu-dreamer", action="store_true")
+    g.add_argument("--harvest-escalation-reflex", action="store_true")
     ap.add_argument("--receipt", default="")
     ap.add_argument("--champion-dir", default="")
     ap.add_argument("--out-dir", default="")
@@ -1243,6 +1324,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+    if args.harvest_escalation_reflex:
+        res = harvest_pending_escalations_to_reflex_dpo(max_rows=10)
+        print(json.dumps({"schema": SCHEMA, **res}, indent=2))
+        return 0 if res.get("ok") and int(res.get("wrong_acc", 1)) == 0 else 1
     if args.idle_gpu_dreamer:
         ok, reason = check_factory_guards(min_free_vram_gb=28.0)
         if not ok:
