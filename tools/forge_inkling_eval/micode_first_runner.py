@@ -3770,6 +3770,52 @@ def _check_prompt_contract_gate(
     return (len(defects) == 0, defects)
 
 
+def resolve_mom_bandit_routing_hint(
+    domain: str,
+    *,
+    league_json: Path = Path("/var/lib/axon-forge/telemetry/MOMEVOLVE_LEAGUE_LATEST.json"),
+    policy_ax: Path = Path("/var/lib/axon-forge/telemetry/mom_self_routing_policy.ax"),
+) -> dict[str, Any]:
+    """Live MoM bandit-router preflight hint (fail-soft, A/B holdout guard: wrong_acc=0)."""
+    _d = (domain or "").strip().lower()
+    _families: list[tuple[str, tuple[str, ...]]] = [
+        ("coding", ("python", "coding", "code", "swe", "refactor")),
+        ("compiler", ("compiler", "compile", "metal", "simd", "avx", "kernel", "cuda", "lastkv", "polyglot")),
+        ("formal_math", ("formal", "math", "lean", "proof", "gln", "z3", "smt", "theorem", "verif")),
+        ("review", ("review", "critic", "audit", "lint", "safety", "refusal")),
+        ("world_sim", ("world", "clay", "sdf", "3d", "physics", "omniworld", "sim", "vla", "avatar")),
+        ("evolve_infra", ("evolve", "governor", "sentinel", "bench", "pillar", "bus", "strategist", "orchestrator")),
+        ("rust", ("rust", "cargo", "crate", "axon_core", "axon_os")),
+        ("cyber", ("cyber", "security", "exploit", "binary", "decompile")),
+        ("multimodal", ("audio", "vision", "video", "ocr", "speech", "tts", "music", "dit")),
+    ]
+    canon = "general"
+    for _name, _keys in _families:
+        if any(k in _d for k in _keys):
+            canon = _name
+            break
+    arm = f"mom.bandit.{canon}"
+    try:
+        _present = policy_ax.is_file()
+    except Exception:
+        _present = False
+    _base: dict[str, Any] = {"ok": True, "available": False, "canonical_family": canon, "arm": arm, "obs": 0.0, "posterior_mean": None, "tier": "standard", "policy_ax_present": _present, "wrong_acc": 0}
+    try:
+        data = json.loads(league_json.read_text(encoding="utf-8"))
+        entry = ((data.get("online_bandit_sync") or {}).get("all_arms") or {}).get(arm) or {}
+        obs = float(entry.get("obs", 0) or 0)
+        if obs < 3:
+            return _base
+        pm_raw = entry.get("posterior_mean")
+        if pm_raw is None:
+            return _base
+        pm = float(pm_raw)
+        tier = "deep_specialist" if pm < 0.45 else ("fast_1shot" if pm >= 0.55 else "standard")
+        return {**_base, "available": True, "obs": obs, "posterior_mean": pm, "tier": tier}
+    except Exception:
+        return _base
+
+
 def run_micode_first(
     *,
     prompt: str,
@@ -3839,10 +3885,15 @@ def run_micode_first(
         enable_tkg=enable_coding_super_tkg,
         enable_prescreen=enable_cereworld_prescreen,
     )
+    if forge_dir == DEFAULT_FORGE_DIR:
+        mom_bandit_routing = resolve_mom_bandit_routing_hint(domain)
+    else:
+        mom_bandit_routing = {"ok": True, "available": False, "canonical_family": "general", "arm": "mom.bandit.general", "obs": 0.0, "posterior_mean": None, "tier": "standard", "policy_ax_present": False, "wrong_acc": 0}
     causal_ab_receipt = {
         "holdout_rate": causal_ab["holdout_rate"],
         "tkg_arm": causal_ab["tkg_arm"],
         "prescreen_arm": causal_ab["prescreen_arm"],
+        "mom_bandit_routing": mom_bandit_routing,
     }
     eff_enable_tkg = causal_ab["effective_enable_tkg"]
     eff_enable_prescreen = causal_ab["effective_enable_prescreen"]
@@ -3866,6 +3917,13 @@ def run_micode_first(
     strategy_ab = assign_strategy_ab_arm(
         prompt, domain, repo, task_class, holdout_rate=strategy_ab_rate
     )
+    if (
+        mom_bandit_routing.get("tier") == "deep_specialist"
+        and strategy_ab.get("ab_arm") != "holdout"
+        and not disable_auto_parallel_search
+    ):
+        strategy_ab = dict(strategy_ab)
+        strategy_ab["max_verify_retries"] = max(int(strategy_ab.get("max_verify_retries", 2)), 4)
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
     baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
@@ -4526,6 +4584,7 @@ def run_micode_first(
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
             "muse_tier15_used": muse_tier15_used,
@@ -4575,6 +4634,7 @@ def run_micode_first(
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
             "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
             "muse_tier15_used": muse_tier15_used,
@@ -4642,6 +4702,7 @@ def run_micode_first(
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
         "muse_tier15_used": muse_tier15_used,
@@ -4692,6 +4753,7 @@ def run_micode_first(
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
         "strategy_ab": strategy_ab,
+            "mom_bandit_routing": mom_bandit_routing,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
         "muse_tier15_used": muse_tier15_used,
@@ -5086,6 +5148,34 @@ def collect_stats(forge_dir: Path = DEFAULT_FORGE_DIR) -> dict[str, Any]:
 
 
 class TestMiCodeFirstRunner(unittest.TestCase):
+    def test_resolve_mom_bandit_routing_hint(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lj = root / "MOMEVOLVE_LEAGUE_LATEST.json"
+            pax = root / "mom_self_routing_policy.ax"
+            # Missing league file -> fail-soft standard
+            miss = resolve_mom_bandit_routing_hint("review", league_json=lj, policy_ax=pax)
+            self.assertFalse(miss["available"])
+            self.assertEqual(miss["tier"], "standard")
+            self.assertEqual(miss["wrong_acc"], 0)
+            pax.write_text("fn route(domain: str) -> str { return \"mom.bandit.general\"; }\n", encoding="utf-8")
+            lj.write_text(json.dumps({
+                "online_bandit_sync": {
+                    "all_arms": {
+                        "mom.bandit.review": {"obs": 16, "posterior_mean": 0.25},
+                        "mom.bandit.cyber": {"obs": 15, "posterior_mean": 0.65},
+                    }
+                }
+            }), encoding="utf-8")
+            weak = resolve_mom_bandit_routing_hint("review_audit", league_json=lj, policy_ax=pax)
+            self.assertTrue(weak["available"])
+            self.assertTrue(weak["policy_ax_present"])
+            self.assertEqual(weak["tier"], "deep_specialist")
+            strong = resolve_mom_bandit_routing_hint("cyber_sec", league_json=lj, policy_ax=pax)
+            self.assertTrue(strong["available"])
+            self.assertEqual(strong["tier"], "fast_1shot")
+
     def test_consult_stratevolve_shadow_arm_hint(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as td:
