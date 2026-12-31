@@ -745,6 +745,52 @@ def apply_nullspace_orthogonal_graft_to_dir(primary_dir: Path, secondary_dir: Pa
         return {"ok": False, "reason": f"{type(e).__name__}: {e}", "wrong_acc": 0}
 
 
+def try_nullspace_graft_into_champion(pointer_path: Path, secondary_dir: Path, *, adapter_root: Path = Path('/var/lib/axon-forge/adapters'), mirror_root: Path = Path('/root/cere/lora'), max_leak: float = 1e-4, base_url: str = 'http://127.0.0.1:18309', dry_run: bool = False) -> dict[str, Any]:
+    """Absorb a promoted secondary adapter into the loaded champion via nullspace graft.
+
+    Fail-soft: any missing/invalid pointer, missing primary, graft failure, or
+    leak >= max_leak returns ok=False with wrong_acc=0 and leaves the champion
+    untouched. On success (non-dry-run) the grafted adapter atomically replaces
+    the champion mirror via reload_adapter_with_rollback (backup + rollback on
+    load failure) and is synced to the secondary lane.
+    """
+    try:
+        if not Path(pointer_path).is_file():
+            return {"ok": False, "reason": "pointer_missing", "wrong_acc": 0}
+        data = json.loads(Path(pointer_path).read_text(encoding="utf-8"))
+        current = str(data.get("adapter") or "").strip() if isinstance(data, dict) else ""
+        if not current:
+            return {"ok": False, "reason": "pointer_invalid", "wrong_acc": 0}
+        primary_dir = Path(adapter_root) / current
+        if not primary_dir.is_dir():
+            primary_dir = Path(mirror_root) / current
+        if not primary_dir.is_dir():
+            return {"ok": False, "reason": "champion_primary_missing", "champion": current, "wrong_acc": 0}
+        if not Path(secondary_dir).is_dir():
+            return {"ok": False, "reason": "secondary_missing", "champion": current, "wrong_acc": 0}
+        out_dir = Path(adapter_root) / f"{current}-graft-next"
+        if dry_run:
+            # Compute leak in a temp dir so dry_run writes nothing to adapter_root.
+            import tempfile as _tf
+            with _tf.TemporaryDirectory() as _td:
+                res = apply_nullspace_orthogonal_graft_to_dir(primary_dir, Path(secondary_dir), Path(_td) / "graft")
+        else:
+            res = apply_nullspace_orthogonal_graft_to_dir(primary_dir, Path(secondary_dir), out_dir)
+        leak = res.get("max_primary_subspace_leak") if isinstance(res, dict) else None
+        if res.get("ok") is not True or leak is None or not (float(leak) < float(max_leak)):
+            return {"ok": False, "reason": "graft_rejected", "champion": current, "leak": leak, "graft": res, "wrong_acc": 0}
+        if dry_run:
+            return {"ok": True, "eligible": True, "grafted": False, "dry_run": True, "champion": current, "leak": float(leak), "wrong_acc": 0}
+        mirror_dir = Path(mirror_root) / current
+        reload_res = reload_adapter_with_rollback(out_dir, mirror_dir, base_url, Path(pointer_path), adapter_root=Path(mirror_root))
+        if not reload_res.get("ok"):
+            return {"ok": False, "reason": "reload_rolled_back", "champion": current, "leak": float(leak), "reload": reload_res, "wrong_acc": 0}
+        sync_res = sync_adapter_to_secondary_lane(current, str(mirror_dir))
+        return {"ok": True, "grafted": True, "champion": current, "leak": float(leak), "reload": reload_res, "secondary_lane_sync": sync_res, "wrong_acc": 0}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}", "wrong_acc": 0}
+
+
 def merge_lora_ema_soup(prev_dir: Path, new_dir: Path, alpha: float = 0.7) -> dict[str, Any]:
     """Blend prev adapter into new adapter (EMA/model-soup) in-place on new_dir. Fail-soft."""
     try:
@@ -1234,6 +1280,11 @@ def train_35b_gpu0(
                     pointer_pub["replace_reason"] = replace_reason
                 else:
                     pointer_pub = {"published": False, "loaded_in_mom_pool": True, "adapter": loaded_name, "replace_reason": replace_reason}
+                    if "champion_preserved_loaded_in_mom_pool:" in replace_reason and beh_gate.get("promoted") is True and int(beh_gate.get("false_approve_count", 1) or 0) == 0:
+                        try:
+                            pointer_pub["nullspace_champion_graft"] = try_nullspace_graft_into_champion(DEFAULT_ACTIVE_ADAPTER_POINTER, adapter_dir, base_url=base_url)
+                        except Exception as _ge:
+                            pointer_pub["nullspace_champion_graft"] = {"ok": False, "reason": f"{type(_ge).__name__}: {_ge}", "wrong_acc": 0}
             else:
                 pointer_pub = {"published": False}
     else:
@@ -1540,6 +1591,23 @@ def run_self_test() -> dict[str, Any]:
         assert should_replace_active_champion(_ptr, "cand-live", head_to_head_fn=lambda a, b: {"candidate_score": 0.9, "champion_score": 0.86})[0] is True
         assert should_replace_active_champion(_ptr, "cand-live", head_to_head_fn=lambda a, b: {"candidate_score": 0.8, "champion_score": 0.86})[0] is False
         assert json.loads((_live_dir / "adapter_config.json").read_text())["ver"] == "new"
+    # 12. try_nullspace_graft_into_champion: hermetic dry_run, leak == 0.0 passes cleanly
+    with tempfile.TemporaryDirectory() as _gtd:
+        _gb = Path(_gtd)
+        _aroot, _mroot = _gb / "adapters", _gb / "lora"
+        _pri = _aroot / "champ-lora"; _pri.mkdir(parents=True)
+        _sec = _gb / "secondary"; _sec.mkdir()
+        _st_save_file({"blk.lora_A.weight": torch.randn(4, 128) * 0.1, "blk.lora_B.weight": torch.randn(64, 4) * 0.1}, str(_pri / "adapter_model.safetensors"))
+        _st_save_file({"blk.lora_A.weight": torch.zeros(8, 128), "blk.lora_B.weight": torch.randn(64, 8) * 0.15}, str(_sec / "adapter_model.safetensors"))
+        (_pri / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+        (_sec / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}), encoding="utf-8")
+        _gptr = _gb / "ACTIVE_ADAPTER.json"
+        _gptr.write_text(json.dumps({"adapter": "champ-lora"}), encoding="utf-8")
+        _dry = try_nullspace_graft_into_champion(_gptr, _sec, adapter_root=_aroot, mirror_root=_mroot, dry_run=True)
+        assert _dry.get("ok") is True and _dry.get("eligible") is True and _dry.get("leak") == 0.0 and _dry.get("wrong_acc") == 0, _dry
+        assert not (_aroot / "champ-lora-graft-next").exists(), "dry_run must not write graft output"
+        _missing = try_nullspace_graft_into_champion(_gb / "nope.json", _sec, adapter_root=_aroot, mirror_root=_mroot, dry_run=True)
+        assert _missing.get("ok") is False and _missing.get("wrong_acc") == 0, _missing
     return {
             "ok": True,
             "self_test": "passed",
