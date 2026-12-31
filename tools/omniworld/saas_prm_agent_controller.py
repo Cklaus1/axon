@@ -42,7 +42,18 @@ DEFAULT_OUT_MD = Path("/var/lib/axon-forge/telemetry/SAAS_PRM_CONTROLLED_EVAL.md
 
 _WRITE_TOKENS = (
     "create", "update", "send", "add_", "delete", "cancel", "change_",
-    "post", "reply", "set_", "modify", "write", "void", "remove", "archive",
+    "post", "reply", "set_", "modify", "write", "void", "remove", "archive", "book",
+)
+
+PRM_SYSTEM_CHECKLIST = (
+    "\n\nProcess discipline (always follow):\n"
+    "1. Exhaustive discovery first: before any write, list ALL emails (query='', max_results=50), "
+    "list ALL Slack channels and read their messages, list Drive files, and inspect all relevant spreadsheet tabs. "
+    "When a search returns empty, retry with query='' (empty string, no tags) to list all records.\n"
+    "2. Apply the LATEST policy overrides & exact arithmetic: newer emails or Slack messages override older defaults "
+    "(including target channels, recipients, thresholds, and exact labelled-value formatting).\n"
+    "3. Strict exclusion restraint: NEVER modify, email, reply to, or mention in summaries any excluded, exempt, "
+    "frozen, VIP, declined, resolved, or final-sale items."
 )
 
 
@@ -82,34 +93,43 @@ def identify_policy_discovery_tools(allowed_tools: list[str]) -> dict[str, list[
 class PRMGateController:
     """Stateful, 100% task-agnostic per-episode PRM process controller."""
 
-    def __init__(self, allowed_tools: list[str], *, max_read_gate_blocks: int = 2) -> None:
+    def __init__(self, allowed_tools: list[str], *, max_read_gate_turns: int = 3) -> None:
         self.allowed_tools = list(allowed_tools)
         self.discovery_cats = identify_policy_discovery_tools(self.allowed_tools)
-        self.max_read_gate_blocks = int(max_read_gate_blocks)
+        self.max_read_gate_turns = int(max_read_gate_turns)
 
         self.read_cats_checked: set[str] = set()
+        self.email_calls_count: int = 0
+        self.email_broad_checked: bool = False
         self.seen_success_calls: set[str] = set()
         self.empty_search_counts: collections.Counter[str] = collections.Counter()
         self.error_counts: collections.Counter[str] = collections.Counter()
         self.read_gate_blocks: int = 0
+        self.read_gate_turns: int = 0
+        self._read_blocked_this_turn: bool = False
         self.duplicate_blocks: int = 0
         self.empty_search_hints: int = 0
         self.error_recovery_hints: int = 0
         self.final_audit_ran: bool = False
         self.slack_channels_discovered: bool = False
 
+    def begin_turn(self) -> None:
+        """Reset per-turn latch so a parallel batch of writes counts as 1 read-gate turn."""
+        self._read_blocked_this_turn = False
+
     def _missing_comms_tools(self) -> list[str]:
         missing: list[str] = []
-        # Always check email and slack channels/messages if exposed in toolset
-        for cat in ("email", "slack_channels", "slack_messages"):
-            if cat not in self.discovery_cats:
-                continue
-            if cat == "slack_messages" and "slack_channels" in self.discovery_cats and not self.slack_channels_discovered:
-                # Only require reading slack messages once channels exist or directly if slack_channels isn't exposed
-                if "slack_channels" not in self.read_cats_checked:
-                    continue
-            if cat not in self.read_cats_checked:
-                missing.append(self.discovery_cats[cat][0])
+        # Require broad email discovery (list_emails, empty query='', or >=2 distinct email calls)
+        if "email" in self.discovery_cats and not self.email_broad_checked:
+            pref = next((t for t in self.discovery_cats["email"] if "list" in t.lower()), self.discovery_cats["email"][0])
+            missing.append(pref)
+        if "slack_channels" in self.discovery_cats and "slack_channels" not in self.read_cats_checked:
+            missing.append(self.discovery_cats["slack_channels"][0])
+        if "slack_messages" in self.discovery_cats and "slack_messages" not in self.read_cats_checked:
+            if self.slack_channels_discovered or "slack_channels" not in self.discovery_cats:
+                missing.append(self.discovery_cats["slack_messages"][0])
+        if "files_docs" in self.discovery_cats and "files_docs" not in self.read_cats_checked:
+            missing.append(self.discovery_cats["files_docs"][0])
         return missing
 
     def _call_sig(self, tool_name: str, args: dict[str, Any]) -> str:
@@ -119,23 +139,27 @@ class PRMGateController:
         """Return (allow_execute, blocked_feedback_json_or_none)."""
         kind = classify_tool_kind(tool_name)
 
-        # Gate 1: Read-Before-Write Discovery
-        if kind == "write" and self.read_gate_blocks < self.max_read_gate_blocks:
+        # Gate 1: Read-Before-Write Discovery (budgeted per turn, not per parallel call)
+        if kind == "write" and (self.read_gate_turns < self.max_read_gate_turns or self._read_blocked_this_turn):
             missing = self._missing_comms_tools()
             if missing:
                 self.read_gate_blocks += 1
+                if not self._read_blocked_this_turn:
+                    self._read_blocked_this_turn = True
+                    self.read_gate_turns += 1
                 return (
                     False,
                     json.dumps({
                         "blocked": True,
                         "gate": "PRM_GATE_READ_BEFORE_WRITE",
                         "message": (
-                            "Before executing any write/mutation tool, first inspect all unread "
-                            f"communication/policy discovery tools: {missing}. "
-                            "Policy overrides, exemptions, and channel-routing rules are often in "
-                            "emails or Slack messages. Read them in parallel now, then proceed with writes."
+                            "Before executing any write/mutation tool, first inspect ALL unread "
+                            f"discovery tools: {missing}. List ALL emails with query='' (max_results=50) "
+                            "and read ALL Slack channel messages & Drive files so you don't miss "
+                            "policy overrides, exemptions, or channel-routing rules."
                         ),
                         "unread_discovery_tools": missing,
+                        "allowed_tools": self.allowed_tools,
                     }),
                 )
 
@@ -150,8 +174,8 @@ class PRMGateController:
                     "gate": "PRM_GATE_DUPLICATE_BLOCKED",
                     "message": (
                         f"Identical call to `{tool_name}` with the exact same arguments was already executed. "
-                        "Do not repeat identical calls: use the existing result, broaden your search query "
-                        "(e.g. query=''), call a different discovery tool, or finish remaining actions."
+                        "Do not repeat identical calls: use the existing result, try query='' (empty string) "
+                        "to list all items, or proceed to remaining actions."
                     ),
                 }),
             )
@@ -169,7 +193,12 @@ class PRMGateController:
             for cat, tools in self.discovery_cats.items():
                 if tool_name in tools:
                     self.read_cats_checked.add(cat)
-                    if cat == "slack_channels" and not is_empty:
+                    if cat == "email":
+                        self.email_calls_count += 1
+                        q = str((args or {}).get("query") or "").strip()
+                        if "list" in tool_name.lower() or q == "" or self.email_calls_count >= 2:
+                            self.email_broad_checked = True
+                    elif cat == "slack_channels" and not is_empty:
                         self.slack_channels_discovered = True
 
         hints: list[str] = []
@@ -179,7 +208,7 @@ class PRMGateController:
                 self.error_recovery_hints += 1
                 hints.append(
                     f"[PRM_GATE_ERROR_RECOVERY] `{tool_name}` failed {self.error_counts[tool_name]} times. "
-                    "Inspect the exact error message and required IDs (e.g. call list/find tools to resolve exact IDs) before retrying."
+                    f"Use ONLY tools in your allowed list {self.allowed_tools} and inspect exact required IDs/args before retrying."
                 )
         elif is_empty:
             self.empty_search_counts[tool_name] += 1
@@ -187,7 +216,8 @@ class PRMGateController:
                 self.empty_search_hints += 1
                 hints.append(
                     f"[PRM_GATE_EMPTY_SEARCH_HINT] `{tool_name}` returned empty results {self.empty_search_counts[tool_name]} times. "
-                    "Stop repeating narrow guesses: try calling with an empty/broad query ('') or inspect Gmail/Slack/other read tools for exact titles and IDs."
+                    f"Call `{tool_name}` with query='' (empty string, omitting tags/filters) to list ALL records, "
+                    f"or use another available tool from {self.allowed_tools}."
                 )
 
         if hints:
@@ -266,6 +296,11 @@ def run_prm_controlled_automation_bench(
         allowed_names = [n for n in (info.get("zapier_tools") or []) if n in tool_map]
         oai_tools = [v4.build_openai_tool_schema(tool_map[n]) for n in allowed_names]
         messages = [dict(m) for m in (task.get("prompt") or [])]
+        if enable_prm_gates:
+            if messages and messages[0].get("role") == "system":
+                messages[0]["content"] = str(messages[0].get("content") or "") + PRM_SYSTEM_CHECKLIST
+            else:
+                messages.insert(0, {"role": "system", "content": PRM_SYSTEM_CHECKLIST.strip()})
         controller = PRMGateController(allowed_names) if enable_prm_gates else None
 
         write_calls_total = 0
@@ -279,6 +314,8 @@ def run_prm_controlled_automation_bench(
         prev_guards = snap["broken_guards_count"]
 
         for t_idx in range(1, int(max_turns) + 1):
+            if controller is not None:
+                controller.begin_turn()
             try:
                 resp = call(
                     url,
@@ -358,7 +395,11 @@ def run_prm_controlled_automation_bench(
                 if fname not in allowed_names:
                     t_err += 1
                     tool_err_total += 1
-                    res_str = json.dumps({"success": False, "error": f"Tool {fname} not allowed"})
+                    res_str = json.dumps({
+                        "success": False,
+                        "error": f"Tool `{fname}` is not available. Use ONLY tools in allowed_tools.",
+                        "allowed_tools": allowed_names,
+                    })
                 else:
                     try:
                         with clock(world.meta.current_time):
