@@ -17,6 +17,7 @@ import contextlib
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -706,7 +707,94 @@ def nullspace_graft_gate_plan(dpo_added: int, sft_added: int, min_pairs: int = 1
     }
 
 
-def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_rows: int = 256) -> dict[str, Any]:
+def compute_headroom_weighted_quotas(
+    evolvebench_path: Path | None,
+    source_files: tuple[str, ...],
+    *,
+    max_rows: int = 256,
+    anchor_floor_pct: float = 0.20,
+) -> tuple[dict[str, int], bool]:
+    source_files = tuple(source_files)
+    uniform_cap = max(1, (int(max_rows) + len(source_files) - 1) // max(1, len(source_files)))
+    if evolvebench_path is None or not Path(evolvebench_path).is_file():
+        return ({fn: uniform_cap for fn in source_files}, False)
+    try:
+        data = json.loads(Path(evolvebench_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ({fn: uniform_cap for fn in source_files}, False)
+    if not isinstance(data, dict) or not isinstance(data.get("axes"), dict):
+        return ({fn: uniform_cap for fn in source_files}, False)
+    axes = data["axes"]
+    headroom: dict[str, float] = {}
+    for k, v in axes.items():
+        if not isinstance(v, dict):
+            continue
+        s = v.get("score", 100.0)
+        try:
+            s = float(s)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(s):
+            headroom[str(k)] = max(0.0, 100.0 - s)
+    _AX = {
+        "micode_coding_dpo.jsonl": ("local_self_sufficiency",),
+        "multifile_swe_decomp_sft.jsonl": ("local_self_sufficiency",),
+        "repair_trajectories_sft.jsonl": ("local_self_sufficiency", "fixed50_blind_eval"),
+        "online_selfplay_factory_dpo.jsonl": ("review_fastpath_and_l39_health", "prm_review_discrimination"),
+        "rust_compiler_chimera_dpo.jsonl": ("fixed50_blind_eval", "deterministic_compiler_coverage"),
+        "gln_formathlib_verified_tactics_sft.jsonl": ("ax_formal_integrity", "denovo_topology_pass_rate"),
+    }
+    weights: dict[str, float] = {}
+    for fn in source_files:
+        mapped = _AX.get(fn)
+        if mapped:
+            vals = [headroom[a] for a in mapped if a in headroom]
+            w = sum(vals) / len(vals) if vals else 0.0
+        else:
+            w = 10.0
+        weights[fn] = max(5.0, w)
+    anchor_sources = tuple(
+        fn for fn in ("rust_compiler_chimera_dpo.jsonl", "gln_formathlib_verified_tactics_sft.jsonl")
+        if fn in weights
+    )
+    base: dict[str, int] = {}
+    if anchor_sources:
+        anchor_budget = max(len(anchor_sources), math.ceil(int(max_rows) * max(0.0, min(0.8, float(anchor_floor_pct)))))
+        floor_per = anchor_budget // len(anchor_sources)
+        for idx, fn in enumerate(anchor_sources):
+            base[fn] = floor_per + (1 if idx < (anchor_budget % len(anchor_sources)) else 0)
+    non_anchors = [fn for fn in source_files if fn not in base]
+    if non_anchors:
+        remaining_budget = max(0, int(max_rows) - sum(base.values()))
+        # Guarantee >=1 per non-anchor, then distribute the rest proportionally.
+        for fn in non_anchors:
+            base[fn] = 1
+        extra = remaining_budget - len(non_anchors)
+        if extra > 0:
+            total_w = sum(weights[fn] for fn in non_anchors)
+            if total_w <= 0:
+                total_w = 1.0
+            fracs: list[tuple[str, float]] = []
+            for fn in non_anchors:
+                exact = extra * (weights[fn] / total_w)
+                q = int(exact)
+                base[fn] += q
+                fracs.append((fn, exact - q))
+            leftover = extra - sum(int(extra * (weights[fn] / total_w)) for fn in non_anchors)
+            fracs.sort(key=lambda x: (-x[1], non_anchors.index(x[0])))
+            for fn, _ in fracs[:leftover]:
+                base[fn] += 1
+    return (base, True)
+
+
+def pack_compiler_lean_micro_batch(
+    intake_dir: Path,
+    out_jsonl: Path,
+    *,
+    max_rows: int = 256,
+    evolvebench_report: Path | None = Path("/var/lib/axon-forge/telemetry/EVOLVEBENCH_V2_FRONTIER_REPORT.json"),
+    anchor_floor_pct: float = 0.20,
+) -> dict[str, Any]:
     """Collect balanced, deduplicated Compiler + Lean + Self-Play rows into a single atomic JSONL batch (zero leakage)."""
     _guard_not_frozen(out_jsonl)
     intake_dir = Path(intake_dir)
@@ -719,7 +807,9 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
         "repair_trajectories_sft.jsonl",
         "multifile_swe_decomp_sft.jsonl",
     )
-    per_source_cap = max(1, (int(max_rows) + len(src_files) - 1) // len(src_files))
+    quotas, headroom_weighted = compute_headroom_weighted_quotas(
+        evolvebench_report, src_files, max_rows=max_rows, anchor_floor_pct=anchor_floor_pct
+    )
     seen: set[str] = set()
     kept: list[dict[str, Any]] = []
     source_counts: dict[str, int] = {}
@@ -731,6 +821,7 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
         low = fpath.name.lower()
         if "holdout" in low or "canary" in low:
             continue
+        per_source_cap = int(quotas.get(fn, 1))
         added_this = 0
         # Read tail-first (most recent verified rows first) bounded safely
         lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -805,6 +896,8 @@ def pack_compiler_lean_micro_batch(intake_dir: Path, out_jsonl: Path, *, max_row
         "source_counts": source_counts,
         "out_jsonl": str(out_jsonl),
         "wrong_acc": 0,
+        "quotas": quotas,
+        "headroom_weighted": headroom_weighted,
     }
 
 
@@ -1194,6 +1287,22 @@ def run_self_test() -> dict[str, Any]:
         assert check_factory_guards(pause_exists=False, free_vram_gb=30.0, draining=True)[0] is False
         assert nullspace_graft_gate_plan(10, 8, min_pairs=16)["eligible_for_nullspace_graft"] is True
         assert nullspace_graft_gate_plan(4, 2, min_pairs=16)["eligible_for_nullspace_graft"] is False
+
+        # Cross-engine DPO cross-pollination quotas
+        _eb = root / "ev.json"
+        _eb.write_text(json.dumps({"axes": {
+            "local_self_sufficiency": {"score": 30.0}, "review_fastpath_and_l39_health": {"score": 40.0},
+            "prm_review_discrimination": {"score": 60.0}, "fixed50_blind_eval": {"score": 100.0},
+            "deterministic_compiler_coverage": {"score": 100.0}, "ax_formal_integrity": {"score": 100.0},
+            "denovo_topology_pass_rate": {"score": 100.0},
+        }}), encoding="utf-8")
+        _sources = ("micode_coding_dpo.jsonl", "rust_compiler_chimera_dpo.jsonl", "gln_formathlib_verified_tactics_sft.jsonl")
+        _q, _hw = compute_headroom_weighted_quotas(_eb, _sources, max_rows=256, anchor_floor_pct=0.20)
+        assert _hw is True and _q["micode_coding_dpo.jsonl"] > _q["rust_compiler_chimera_dpo.jsonl"], _q
+        assert sum(_q.values()) == 256, _q
+        assert _q["rust_compiler_chimera_dpo.jsonl"] + _q["gln_formathlib_verified_tactics_sft.jsonl"] >= math.ceil(256 * 0.20), _q
+        _q2, _hw2 = compute_headroom_weighted_quotas(root / "missing.json", _sources, max_rows=256, anchor_floor_pct=0.20)
+        assert _hw2 is False and len(set(_q2.values())) == 1, _q2
 
         # Hermetic compiler/lean batch & micro-LoRA test
         idir = root / "intake"
