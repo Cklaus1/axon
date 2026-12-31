@@ -670,6 +670,18 @@ def _write_autofix_ledger(path: Path, record: dict) -> None:
         pass
 
 
+def queue_hardening_wave(state: dict, *, static_seed_bench_plateau: bool, flat_streak: int, auto_safe_queued: int) -> dict:
+    """When a static seed bench is plateaued (flat_streak>=5) and auto-safe queue is non-empty,
+    queue a benchmark-hardening + backlog-drain wave and tighten cadence to 4x."""
+    if not static_seed_bench_plateau or flat_streak < 5 or auto_safe_queued <= 0:
+        return {"ok": False, "queued": False, "cadence_multiplier": state.get("cadence_multiplier", 1.0)}
+    state["cadence_multiplier"] = 4.0
+    waves = state.setdefault("queued_hardening_waves", [])
+    if not any(w.get("hardening") and w.get("drain_backlog") for w in waves):
+        waves.append({"hardening": True, "drain_backlog": True, "flat_streak": int(flat_streak)})
+    return {"ok": True, "queued": True, "cadence_multiplier": 4.0}
+
+
 def run_remediation_cycle(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, state_path: Path = DEFAULT_STATE_PATH, report_path: Path = DEFAULT_REPORT_PATH, queue_path: Path = DEFAULT_UNIFIED_QUEUE, dry_run: bool = True, autofix_ledger_path: Path = DEFAULT_AUTOFIX_LEDGER) -> dict:
     findings = collect_pending_audit_findings(telemetry_dir)
     state = _read_state(state_path)
@@ -721,6 +733,7 @@ def run_remediation_cycle(*, telemetry_dir: Path = DEFAULT_TELEMETRY_DIR, state_
         except Exception:
             pass
     if not dry_run:
+        queue_hardening_wave(state, static_seed_bench_plateau=bool(state.get("static_seed_bench_plateau")), flat_streak=int(state.get("bench_flat_streak", 0)), auto_safe_queued=int(state.get("auto_safe_queued", 0)))
         state["ts_utc"] = datetime.now(timezone.utc).isoformat()
         _write_state_atomic(state_path, state)
     _autofix_attempted = sum(1 for a in actions if not dry_run and a.get("action") == "deterministic_patch")
