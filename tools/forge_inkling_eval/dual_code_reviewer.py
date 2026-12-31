@@ -1092,7 +1092,7 @@ def _call_local_fusen_reviewer(
     fallback_backend = "fusen_local_fallback" if eff_lora_endpoint else "fusen_local"
     if (
         endpoint == DEFAULT_FUSEN_ENDPOINT
-        and model == DEFAULT_FUSEN_MODEL
+        and model in (DEFAULT_FUSEN_MODEL, 'fusen', 'fusen-local', 'cereworld', 'cereworld-35b', 'claude-fusen', 'claude-fusen-cereworld')
         and os.environ.get("AXON_REVIEW_CRITIC_SPECIALIST", "1") != "0"
     ):
         specialist_adapter = _resolve_active_review_critic_model()
@@ -1107,7 +1107,7 @@ def _call_local_fusen_reviewer(
                     "chat_template_kwargs": {"enable_thinking": False},
                     "messages": [
                         {"role": "system", "content": f"/no_think\n{REVIEW_RUBRIC}"},
-                        {"role": "user", "content": f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
+                        {"role": "user", "content": '[DEFECT CHECKLIST — check every item against the diff before deciding]\n' + LOCAL_DEFECT_CHECKLIST + '\n\n' + f"static pre-check findings: {static_note}\ntest summary: {summary}\n\ngit diff:\n{clipped_diff}"},
                     ],
                 }
                 _sc_headers = {"Content-Type": "application/json", "Accept": "application/json", "x-trainloop-think": "off"}
@@ -1123,7 +1123,7 @@ def _call_local_fusen_reviewer(
                 with urllib.request.urlopen(_sc_req, timeout=min(timeout_s, 30.0)) as _sc_resp:
                     _sc_doc = json.loads(_sc_resp.read().decode("utf-8", errors="replace"))
                 _sc_msg = ((_sc_doc.get("choices") or [{}])[0].get("message") or {})
-                _sc_text = str(_sc_msg.get("content") or "").strip()
+                _sc_text = str(_sc_msg.get("content") or "").strip() or str(_sc_msg.get("reasoning_content") or "").strip()
                 if _sc_text:
                     _sc_clean = _THINK_RE.sub("", _sc_text).strip() or _sc_text
                     _sc_verdict = _extract_verdict_clean(_sc_clean)
@@ -1373,7 +1373,7 @@ def compute_effective_max_approve_bytes(
     try:
         # Fail-closed tightening: when false-approve rate is elevated (but window >= 10),
         # clamp the approvable diff budget to prevent 2-8 KB false approves under elevated FA.
-        if int(stats.get("window_reviews") or 0) >= 10 and float(stats.get("false_approve_rate_pct") or 0.0) > max_fa_rate_pct:
+        if int(stats.get("window_reviews") or 0) >= 10 and (float(stats.get("false_approve_rate_pct") or 0.0) > max_fa_rate_pct or (int(stats.get("false_approve_count") or 0) > 0 and int(stats.get("window_reviews") or 0) < min_window)):
             return tight_bytes
         if int(stats.get("window_reviews") or 0) >= min_window and int(stats.get("false_approve_count") or 0) == 0 and float(stats.get("local_ok_rate_pct") or 0.0) >= min_local_ok_pct:
             return lifted_bytes
@@ -1816,7 +1816,10 @@ def run_dual_review(
     # Large-diff abstention guard: if the diff exceeds the local reviewer's
     # reliable window, demote APPROVE -> WARN.  raw_lv untouched for distillation.
     diff_bytes = len(diff_text.encode("utf-8", errors="replace"))
-    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes, max_bytes=eff_max_approve_bytes)
+    _abstention_cap = eff_max_approve_bytes
+    if eff_max_approve_bytes <= 2048 and local_res.get('local_backend') in ('fusen_local', 'fusen_local_fallback'):
+        _abstention_cap = min(eff_max_approve_bytes, 512)
+    lv, large_diff_abstained = apply_large_diff_abstention(lv, diff_bytes, max_bytes=_abstention_cap)
 
     agreed = bool(local_res.get("ok") and neon_res.get("ok") and lv == nv)
     raw_false_approve = bool(raw_lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
