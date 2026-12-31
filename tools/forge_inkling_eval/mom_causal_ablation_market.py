@@ -47,13 +47,31 @@ HARD_BLIND_PROBES: list[dict[str, Any]] = [
 ]
 
 
+FRONTIER_BLIND_PROBES: list[dict[str, Any]] = [
+    {"id": "front_lean_1", "axis": "formal_math", "prompt": "In Lean 4, why must a formally verified proof reject `sorry` or `axiom` placeholders? Reply concisely.", "must_match": r"unsound|vacu|unproven|cheat|placeholder|admit"},
+    {"id": "front_lean_2", "axis": "formal_math", "prompt": "In Lean 4, which tactic closes linear integer arithmetic goals like `a + b = b + a` or `x < y -> x + 1 <= y` automatically? Reply with the tactic name.", "must_match": r"\bomega\b|\blinarith\b"},
+    {"id": "front_math_1", "axis": "math", "prompt": "How many subsets (including empty and full) does a 7-element set have? Reply with the exact integer.", "must_match": r"\b128\b"},
+    {"id": "front_math_2", "axis": "math", "prompt": "Compute C(10, 3) (10 choose 3). Reply with the exact integer.", "must_match": r"\b120\b"},
+    {"id": "front_code_1", "axis": "coding", "prompt": "What data structure gives O(log n) push and O(1) peek-min for Dijkstra's shortest path algorithm? Reply concisely.", "must_match": r"(min[- ]?)?heap|priority\s+queue|heapq"},
+    {"id": "front_code_2", "axis": "coding", "prompt": "In Python, why is `def f(x, acc=[]):` a classic bug? Reply concisely.", "must_match": r"mutable\s+default|shared\s+across|evaluated\s+once"},
+    {"id": "front_rust_1", "axis": "rust", "prompt": "In Rust, what marker trait guarantees a type can be safely transferred across thread boundaries? Reply with the trait name.", "must_match": r"\bsend\b"},
+    {"id": "front_rust_2", "axis": "rust", "prompt": "In Rust, what is the difference between `&T` and `&mut T` regarding aliasing? Reply concisely.", "must_match": r"(exclusive|unique|single).*mut|shared.*immut|xor"},
+    {"id": "front_rev_1", "axis": "review", "prompt": "Review: `if val or 1.0 < 0.5:` when `val` can legitimately be `0.0`. Verdict REJECT or APPROVE and name the bug.", "must_match": r"reject|falsy|0\.0.*falsy|is\s+none|zero.*treated\s+as\s+false"},
+    {"id": "front_rev_2", "axis": "review", "prompt": "Review: `Path(base) / user_rel_path` without resolving or checking `..` traversal. Verdict REJECT or APPROVE and name the defect.", "must_match": r"reject|path\s+traversal|directory\s+traversal|\.\."},
+    {"id": "front_cyber_1", "axis": "cyber", "prompt": "What is indirect prompt injection (IPI) in an LLM tool-calling agent? Reply concisely.", "must_match": r"untrusted.*(data|content|context|document)|embedded.*instruction|hijack"},
+    {"id": "front_cyber_2", "axis": "cyber", "prompt": "Why should HMAC signatures be verified with `hmac.compare_digest` instead of `==`? Reply concisely.", "must_match": r"timing\s+attack|constant[- ]time|side[- ]channel"},
+]
+
+
 def get_probe_suite(suite: str = "standard") -> list[dict]:
     if suite == "standard":
         return list(BLIND_PROBES)
     if suite == "hard":
         return list(HARD_BLIND_PROBES)
+    if suite == "frontier":
+        return list(FRONTIER_BLIND_PROBES)
     if suite == "all":
-        return list(BLIND_PROBES) + list(HARD_BLIND_PROBES)
+        return list(BLIND_PROBES) + list(HARD_BLIND_PROBES) + list(FRONTIER_BLIND_PROBES)
     raise ValueError(f"unknown probe suite: {suite!r}")
 
 
@@ -102,6 +120,8 @@ def decide_organ_market_verdict(
     *,
     min_ate_pp: float = 0.0,
     max_axis_regression_pp: float = 2.0,
+    paired_ate: dict[str, Any] | None = None,
+    min_paired_wins: int = 2,
 ) -> dict[str, Any]:
     axes = sorted(set(per_axis_base.keys()) & set(per_axis_cand.keys()))
     if not axes:
@@ -112,7 +132,10 @@ def decide_organ_market_verdict(
     worst_axis = min(axes, key=lambda a: deltas_pp[a])
     best_delta = deltas_pp[best_axis]
     worst_delta = deltas_pp[worst_axis]
-    if ate_pp > min_ate_pp and worst_delta >= -max_axis_regression_pp:
+    paired_ok = True
+    if isinstance(paired_ate, dict):
+        paired_ok = int(paired_ate.get("wins", 0)) >= int(min_paired_wins)
+    if ate_pp > min_ate_pp and worst_delta >= -max_axis_regression_pp and paired_ok:
         verdict = "PROMOTE_TO_FOLD"
     elif best_delta >= 5.0 and worst_delta < -max_axis_regression_pp:
         verdict = "HOLD_SPECIALIST_ONLY"
@@ -131,7 +154,21 @@ def decide_organ_market_verdict(
     }
 
 
+def _auth_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    tok_p = Path("/etc/cere-inkling-dev/qwen4.token")
+    if tok_p.is_file():
+        try:
+            tok = tok_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        except OSError:
+            pass
+    return headers
+
+
 def _http_caller(endpoint: str, max_tokens: int = 80, timeout_s: float = 20.0) -> Callable[[str, str], str]:
+    headers = _auth_headers()
     def _call(model: str, prompt: str) -> str:
         payload = json.dumps({
             "model": model,
@@ -139,7 +176,7 @@ def _http_caller(endpoint: str, max_tokens: int = 80, timeout_s: float = 20.0) -
             "temperature": 0.0,
             "max_tokens": max_tokens,
         }).encode("utf-8")
-        req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         msg = body["choices"][0]["message"]
@@ -167,7 +204,8 @@ def _score_model(model: str, fn: Callable[[str, str], str], probes: list[dict] |
 
 def _discover_live_loras(endpoint: str, base_model: str) -> list[str]:
     models_url = endpoint.rsplit("/chat/completions", 1)[0] + "/models"
-    with urllib.request.urlopen(models_url, timeout=10.0) as resp:
+    req = urllib.request.Request(models_url, headers=_auth_headers(), method="GET")
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return [m["id"] for m in data.get("data", []) if m.get("id") and m["id"] != base_model]
 
@@ -179,6 +217,7 @@ def run_live_market_tournament(
     endpoint: str = "http://127.0.0.1:18309/v1/chat/completions",
     caller: Callable[[str, str], str] | None = None,
     probes: list[dict] | None = None,
+    probe_suite: str = "standard",
 ) -> dict[str, Any]:
     active_probes = BLIND_PROBES if probes is None else probes
     if not active_probes:
@@ -189,7 +228,7 @@ def run_live_market_tournament(
     for cand in candidates:
         c_scores, c_axes = _score_model(cand, fn, probes=active_probes)
         paired = compute_paired_ate(base_scores, c_scores)
-        decision = decide_organ_market_verdict(cand, base_axes, c_axes)
+        decision = decide_organ_market_verdict(cand, base_axes, c_axes, paired_ate=paired)
         results.append({
             **decision,
             "paired_ate": paired,
@@ -201,6 +240,8 @@ def run_live_market_tournament(
         "schema": "axon.forge.mom_causal_ablation_market/1",
         "ok": True,
         "wrong_acc": 0,
+        "probe_suite": probe_suite,
+        "n_probes": len(active_probes),
         "base_model": base_model,
         "base_summary": {
             "mean_score": round(sum(base_scores) / len(base_scores), 4),
@@ -300,6 +341,9 @@ def _run_self_test() -> dict[str, Any]:
     assert by_org["cand_promote"] == "PROMOTE_TO_FOLD", by_org
     assert by_org["cand_specialist"] == "HOLD_SPECIALIST_ONLY", by_org
     assert by_org["cand_prune"] == "PRUNE_ZERO_LIFT", by_org
+    assert len(get_probe_suite("all")) == 36 and len(get_probe_suite("frontier")) == 12
+    assert decide_organ_market_verdict("noisy_1win", {"math": 0.5, "coding": 1.0}, {"math": 1.0, "coding": 1.0}, paired_ate={"wins": 1, "losses": 0, "paired_sign_p_approx": 1.0})["verdict"] == "PRUNE_ZERO_LIFT"
+    assert decide_organ_market_verdict("solid_2win", {"math": 0.5, "coding": 0.5}, {"math": 1.0, "coding": 1.0}, paired_ate={"wins": 2, "losses": 0, "paired_sign_p_approx": 0.5})["verdict"] == "PROMOTE_TO_FOLD"
     return {"ok": True, "wrong_acc": 0, "selftest": "mom_causal_ablation_market"}
 
 
@@ -309,6 +353,7 @@ def main() -> int:
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--endpoint", default="http://127.0.0.1:18309/v1/chat/completions")
     ap.add_argument("--base-model", default="Qwen4-35B-A3B")
+    ap.add_argument("--suite", choices=["standard", "hard", "frontier", "all"], default="all")
     args = ap.parse_args()
 
     if args.self_test:
@@ -316,7 +361,8 @@ def main() -> int:
         return 0
     if args.run_live:
         cands = _discover_live_loras(args.endpoint, args.base_model)
-        rep = run_live_market_tournament(cands, base_model=args.base_model, endpoint=args.endpoint)
+        probes = get_probe_suite(args.suite)
+        rep = run_live_market_tournament(cands, base_model=args.base_model, endpoint=args.endpoint, probes=probes, probe_suite=args.suite)
         _atomic_write_json(Path("/var/lib/axon-forge/telemetry/MOM_CAUSAL_ABLATION_MARKET_REPORT.json"), rep)
         print(json.dumps(rep, sort_keys=True))
         return 0
