@@ -314,9 +314,11 @@ def evaluate_live_memory_stores(
     }
 
     ep_ms_vals = [float(r.get("episodic_fix_ms") or 0.0) for r in receipts if int(r.get("episodic_fix_hits") or 0) > 0]
+    ep_recent = ep_ms_vals[-100:]
     episodic_usage = {
         "n_with_hits": len(ep_ms_vals),
         "avg_ms": round(sum(ep_ms_vals) / len(ep_ms_vals), 3) if ep_ms_vals else 0.0,
+        "recent_100_avg_ms": round(sum(ep_recent) / len(ep_recent), 3) if ep_recent else 0.0,
     }
 
     # Metric 2: Repeat-Failure Rate (Episodic Learning)

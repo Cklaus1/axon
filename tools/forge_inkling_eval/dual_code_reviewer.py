@@ -1760,6 +1760,44 @@ def run_dual_review(
                 calibrated_prm_prob,
                 registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
             )
+            try:
+                if (
+                    isinstance(smallmodel_shadow, dict)
+                    and isinstance(smallmodel_shadow.get("probs"), dict)
+                    and isinstance(smallmodel_shadow["probs"].get("APPROVE"), (int, float))
+                ):
+                    _smc = _mlb.apply_live_calibrator(
+                        float(smallmodel_shadow["probs"]["APPROVE"]),
+                        calibrator_path=DEFAULT_HISTORY_PATH.parent / "cogevolve_calibration.json",
+                        registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+                        stream="smallmodel_shadow",
+                    )
+                    if isinstance(_smc, dict):
+                        _mc["smallmodel_shadow_calibration"] = _smc
+                        if _smc.get("applied") is True:
+                            _mc["any_stream_applied"] = True
+            except Exception:
+                pass
+            try:
+                weightcompile_shadow: dict[str, Any] = _mlb.predict_weightcompile_head(
+                    [
+                        float(calibrated_prm_prob or 0.5),
+                        1.0 if (verify_report and verify_report.get("ok")) else 0.0,
+                        1.0 if static_report.get("ok") else 0.0,
+                    ],
+                    registry_path=DEFAULT_HISTORY_PATH.parent / "EVOLVE_STAGE_REGISTRY.json",
+                )
+                if not isinstance(weightcompile_shadow, dict):
+                    raise TypeError("invalid weightcompile shadow")
+            except Exception:
+                weightcompile_shadow = {
+                    "ok": True,
+                    "pred": 0.5,
+                    "n": 0,
+                    "shadow_verdict": "APPROVE",
+                    "stage": 1,
+                    "wrong_acc": 0,
+                }
             memevolve_cal = _mc
             if _mc.get("applied") is True and int(_mc.get("stage", 0) or 0) >= 3:
                 calibrated_prm_prob = float(_mc["calibrated_prob"])
@@ -1889,6 +1927,7 @@ def run_dual_review(
         "distill_harvested": harvested,
         "calibrated_prm_prob": calibrated_prm_prob,
         "memevolve_calibration": memevolve_cal,
+        "weightcompile_shadow": weightcompile_shadow if calibrated_prm_prob is not None else None,
         "worldevolve_shadow": _run_worldevolve_shadow_check(diff_text),
         "smallmodel_veto_suppressed_uncalibrated": smallmodel_veto_suppressed_uncalibrated,
         "final_verdict": final_verdict,
