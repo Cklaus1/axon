@@ -113,7 +113,11 @@ _CANONICAL_ID_PREFIX_ANCHORS: tuple[tuple[tuple[str, ...], str], ...] = (
         "crates/axon-proof-engine/src/ecosystem_verifier.rs",
     ),
     (
-        ("lean_pull.mathlib4.",),
+        ("dream.axon_metal_x_frontier_math.", "dream."),
+        "crates/axon-proof-engine/src/frontier_hunter.rs",
+    ),
+    (
+        ("lean_pull.mathlib4.", "lean_pull.google_deepmind_formal_c.", "lean_pull."),
         "tools/omniworld/axon_math_intake_sync.py",
     ),
 )
@@ -131,7 +135,6 @@ def _resolve_canonical_anchor(rec: dict, repo_root: Path) -> tuple[str, Path] | 
             resolved_dir_file = _resolve_artifact_path(dir_rel, repo_root)
             if resolved_dir_file is not None:
                 return dir_rel, resolved_dir_file
-        return None
     tid = str(rec.get("id") or rec.get("theorem_id") or "").strip()
     for prefixes, rel in _CANONICAL_ID_PREFIX_ANCHORS:
         if any(tid.startswith(p) for p in prefixes):
