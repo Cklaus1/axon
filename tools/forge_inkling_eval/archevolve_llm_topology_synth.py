@@ -28,6 +28,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import time
 import traceback
 import urllib.request
@@ -127,10 +128,8 @@ _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IG
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _BENIGN_IMPORT_RE = re.compile(
     r"^\s*(?:from\s+__future__\s+import\s+annotations|"
-    r"import\s+(?:math|torch)|"
-    r"import\s+torch\.nn\s+as\s+nn|"
-    r"import\s+torch\.nn\.functional\s+as\s+F|"
-    r"from\s+torch\s+import\s+nn)\s*$"
+    r"import\s+(?:torch(?:\.nn(?:\.functional)?)?(?:\s+as\s+\w+)?|math)|"
+    r"from\s+torch(?:\.nn(?:\.functional)?)?\s+import\s+[\w\s,]+)\s*$"
 )
 
 
@@ -189,7 +188,8 @@ def sample_tkg_papers_for_domain(
 
 
 def _clean_synthesized_source(raw_text: str) -> str:
-    """Strip <think> reasoning blocks, then extract `class CandidateOperator(TokenMixerContract):` and strip only the 4 pre-injected sandbox imports."""
+    """Strip <think> reasoning blocks, then extract `class CandidateOperator(TokenMixerContract):`,
+    dedent, strip benign pre-injected sandbox imports (anywhere), and normalize `super().__init__()`."""
     text = _THINK_BLOCK_RE.sub("", raw_text or "")
     # Handle a dangling unclosed `</think>` at the start of the response.
     last_close = text.rfind("</think>")
@@ -213,9 +213,32 @@ def _clean_synthesized_source(raw_text: str) -> str:
             code = "\n".join(prefix_lines) + "\n\n" + code[idx:]
         else:
             code = code[idx:]
-    else:
-        lines = [ln for ln in code.splitlines() if not _BENIGN_IMPORT_RE.match(ln)]
-        code = "\n".join(lines)
+    # Apply textwrap.dedent() so leading indentation never causes `SyntaxError: unexpected indent`
+    code = textwrap.dedent(code)
+    # Strip benign pre-injected sandbox imports ANYWHERE (both before AND inside class methods):
+    lines = [ln for ln in code.splitlines() if not _BENIGN_IMPORT_RE.match(ln)]
+    code = "\n".join(lines)
+    # Normalize empty `super().__init__()` scoped to `CandidateOperator.__init__` ONLY so a
+    # secondary `nn.Module` helper class is not rewritten to `super().__init__(d_model, n_heads)`.
+    in_cand_class = False
+    in_cand_init = False
+    out_lines: list[str] = []
+    for ln in code.splitlines():
+        stripped = ln.strip()
+        if re.match(r"^class\s+CandidateOperator\b", stripped):
+            in_cand_class = True
+            in_cand_init = False
+        elif re.match(r"^class\s+\w+\b", stripped):
+            in_cand_class = False
+            in_cand_init = False
+        elif re.match(r"^def\s+__init__\s*\(", stripped):
+            in_cand_init = in_cand_class
+        elif re.match(r"^def\s+\w+\b", stripped):
+            in_cand_init = False
+        if in_cand_init and stripped == "super().__init__()":
+            ln = re.sub(r"super\(\)\.__init__\(\s*\)", "super().__init__(d_model, n_heads)", ln)
+        out_lines.append(ln)
+    code = "\n".join(out_lines)
     return code.strip()
 
 
@@ -801,6 +824,53 @@ def _load_cross_domain_donors(archive_path: Path, exclude_domain: str, limit: in
     return donors[:max(1, int(limit))]
 
 
+def export_denovo_repair_dpo(
+    domain: str,
+    paper_title: str,
+    error_msg: str,
+    failed_source: str,
+    repaired_source: str,
+    out_path: Path,
+) -> bool:
+    """Append a contrastive Failed->Repaired DPO JSONL row for a denovo topology repair, deduping by prompt+chosen."""
+    if not (failed_source.strip() and repaired_source.strip()):
+        return False
+    if failed_source.strip() == repaired_source.strip():
+        return False
+    prompt = (
+        f"[ArchEvolve LLM Topology DPO - {domain}] Repair the synthesized operator that failed strict verification.\n"
+        f"Diagnosis: {error_msg[:240]}\n\nFAILED_SOURCE:\n{failed_source}\n"
+    )
+    row = {
+        "prompt": prompt,
+        "chosen": repaired_source,
+        "rejected": failed_source,
+        "domain": domain,
+        "error": error_msg[:240],
+        "source": "archevolve_denovo_repair_dpo",
+        "wrong_acc": 0,
+    }
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = set()
+        if out_path.is_file():
+            with out_path.open("r", encoding="utf-8") as fh:
+                for ln in fh:
+                    try:
+                        prev = json.loads(ln)
+                        existing.add(json.dumps([prev.get("prompt"), prev.get("chosen")], ensure_ascii=False, sort_keys=True))
+                    except Exception:
+                        pass
+        key = json.dumps([row["prompt"], row["chosen"]], ensure_ascii=False, sort_keys=True)
+        if key in existing:
+            return False
+        with out_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return True
+    except OSError:
+        return False
+
+
 def synthesize_denovo_topology_for_domain(
     domain: str,
     top_elites: list[dict[str, Any]],
@@ -883,6 +953,8 @@ def synthesize_denovo_topology_for_domain(
 
     last_err = ""
     last_src = ""
+    failed_src: str = ""
+    failed_err: str = ""
     attempts = 0
     for attempt in range(1, max(1, int(max_repairs) + 1) + 1):
         attempts = attempt
@@ -900,6 +972,18 @@ def synthesize_denovo_topology_for_domain(
             last_src = src
             ver = verify_synthesized_candidate(src, expected_causal=(causal_flag == "True"))
             if ver["ok"]:
+                if attempt > 1 and failed_src and src.strip() != failed_src.strip():
+                    try:
+                        export_denovo_repair_dpo(
+                            domain,
+                            f"De-Novo Bottleneck Invention ({domain})",
+                            failed_err,
+                            failed_src,
+                            src,
+                            out_path=Path("/var/lib/axon-forge/trainloop-intake/archevolve_frontier_dpo.jsonl"),
+                        )
+                    except Exception:
+                        pass
                 return {
                     "ok": True,
                     "wrong_acc": 0,
@@ -914,6 +998,8 @@ def synthesize_denovo_topology_for_domain(
                     "error": "",
                 }
             last_err = str(ver.get("error") or "verification_failed")
+            failed_src = src
+            failed_err = last_err
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
 
@@ -1264,6 +1350,52 @@ def run_self_test() -> dict[str, Any]:
         except ValueError:
             pass
 
+    # A1: `_clean_synthesized_source` strips indented benign imports, dedents class block, and
+    # normalizes bare `super().__init__()` inside `CandidateOperator.__init__` (scoped correctly).
+    indented_raw = (
+        "    class CandidateOperator(TokenMixerContract):\n"
+        "        def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "            super().__init__()\n"
+        "            import torch.nn as nn\n"
+        "            self.p = nn.Linear(d_model, d_model)\n"
+        "        def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "            from torch.nn import functional as F\n"
+        "            return x + self.p(x)\n"
+    )
+    cleaned = _clean_synthesized_source(indented_raw)
+    assert not cleaned.startswith(" "), cleaned
+    assert "from torch.nn import functional as F" not in cleaned
+    assert "import torch.nn as nn" not in cleaned
+    assert "super().__init__(d_model, n_heads)" in cleaned
+    # A1 SECURITY INVARIANT: unsafe imports (`import os`, `from subprocess import run`) MUST be preserved.
+    unsafe_clean = _clean_synthesized_source(
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        import os\n"
+        "        from subprocess import run\n"
+        "        return x\n"
+    )
+    assert "import os" in unsafe_clean and "from subprocess import run" in unsafe_clean
+    try:
+        compile_candidate_source(unsafe_clean)
+        raise AssertionError("unsafe import was wrongly stripped or allowed through compile_candidate_source")
+    except ValueError as e:
+        assert "Disallowed AST node in sandbox" in str(e), e
+    # A5: `export_denovo_repair_dpo` writes a valid contrastive JSONL row inside a temp dir.
+    with tempfile.TemporaryDirectory(prefix="axon_dpo_test_") as _td:
+        _dpo_path = Path(_td) / "frontier_dpo.jsonl"
+        _ok = export_denovo_repair_dpo(
+            "llm", "De-Novo Invention", "shape error",
+            "class CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x",
+            "class CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x * 2",
+            out_path=_dpo_path,
+        )
+        assert _ok is True
+        assert _dpo_path.is_file()
+        _drow = json.loads(_dpo_path.read_text(encoding="utf-8").strip().splitlines()[0])
+        assert _drow["chosen"] and _drow["rejected"] and _drow["wrong_acc"] == 0
+        assert _drow["chosen"] != _drow["rejected"]
+
     # 5. Domain-specific synthesis grounding and lagging-domain selection.
     assert "structured_gen" in DOMAIN_PAPER_QUERIES
     assert "llm" in DOMAIN_OBJECTIVE_HINTS and "structured_gen" in DOMAIN_OBJECTIVE_HINTS
@@ -1306,6 +1438,9 @@ def run_self_test() -> dict[str, Any]:
             "batch_emits_rem_compatible_py_and_ledger",
             "torch_internal_import_shim_allows_torch_tensor",
             "malicious_import_os_and_dunder_import_rejected",
+            "clean_synthesized_source_strips_indented_imports_and_dedent_super_init",
+            "clean_synthesized_source_preserves_unsafe_imports_for_ast_sandbox",
+            "export_denovo_repair_dpo_writes_contrastive_jsonl_row",
             "lagging_domains_k3_lowest_iso_plus_always_include",
             "lagging_domains_dedup_and_missing_fallback",
         ],
