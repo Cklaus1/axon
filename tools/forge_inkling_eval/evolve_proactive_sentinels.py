@@ -1144,6 +1144,86 @@ def detect_micode_model_alias_invalid(telemetry_dir: Path, *, window: int = 30, 
         return []
     return [_finding("micode_model_alias_invalid", "HIGH", "MiCodeRunner", f"{hits} receipts in last {window} with invalid model alias (sample: {sample})")]
 
+def _load_gov_state(telemetry_dir: Path) -> dict[str, Any]:
+    data = _load_json(Path(telemetry_dir) / "EVOLVE_GOVERNOR_STATE.json")
+    if isinstance(data, dict):
+        eng = data.get("engines")
+        if isinstance(eng, dict):
+            return {k: v for k, v in _engines(data).items() if isinstance(v, dict)}
+        return {"_root": data}
+    return {}
+
+
+def detect_stalled_below_ceiling_without_dpo_hardening(telemetry_dir: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(_load_gov_state(telemetry_dir).items()):
+        if str(e.get("ceiling_status", "")) != "STALLED_BELOW_CEILING":
+            continue
+        try:
+            dpo = int(e.get("dpo_intake_line_count", 0) or 0)
+        except (TypeError, ValueError):
+            dpo = 0
+        if dpo >= 10 and e.get("benchmark_hardening_recommended") is not True:
+            out.append(_finding(
+                "stalled_below_ceiling_without_dpo_hardening", "HIGH", name,
+                f"ceiling_status=STALLED_BELOW_CEILING dpo_intake={dpo} hardening_recommended=False",
+            ))
+    return out
+
+
+def detect_phantom_live_stage_zero_consumption(telemetry_dir: Path) -> list[dict[str, Any]]:
+    reg = _load_json(Path(telemetry_dir) / "EVOLVE_STAGE_REGISTRY.json")
+    reg_eng = _engines(reg)
+    gov_eng = _load_gov_state(telemetry_dir)
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(reg_eng.items()):
+        if not isinstance(e, dict):
+            continue
+        try:
+            stage = int(e.get("stage", 0) or 0)
+            consumed = int(e.get("consumed_total", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if stage < 3 or consumed != 0:
+            continue
+        g = gov_eng.get(name) if isinstance(gov_eng.get(name), dict) else None
+        if g is None:
+            continue
+        try:
+            epochs = int(g.get("epochs", 0) or 0)
+        except (TypeError, ValueError):
+            epochs = 0
+        if epochs >= 10:
+            out.append(_finding(
+                "phantom_live_stage_zero_consumption", "HIGH", name,
+                f"stage={stage} consumed_total=0 epochs={epochs}",
+            ))
+    return out
+
+
+def detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(telemetry_dir: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for name, e in sorted(_load_gov_state(telemetry_dir).items()):
+        if str(e.get("ceiling_status", "")) != "STALLED_BELOW_CEILING":
+            continue
+        try:
+            epochs = int(e.get("epochs", 0) or 0)
+        except (TypeError, ValueError):
+            epochs = 0
+        if epochs < 20 or e.get("trigger_frontier_discovery") is True:
+            continue
+        try:
+            dpo = int(e.get("dpo_intake_line_count", 0) or 0)
+        except (TypeError, ValueError):
+            dpo = 0
+        if dpo / max(epochs, 1) < 1.0:
+            out.append(_finding(
+                "saturated_submetric_stalled_below_ceiling_with_dpo_starvation", "HIGH", name,
+                f"ceiling_status=STALLED_BELOW_CEILING epochs={epochs} dpo={dpo} no_frontier_discovery",
+            ))
+    return out
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1180,6 +1260,9 @@ def run_all_proactive_sentinels(
     findings += detect_s4_live_zero_consumption_stall(td)
     findings += detect_s4_live_consumption_starvation_during_frontier_stall(td)
     findings += detect_micode_model_alias_invalid(td)
+    findings += detect_stalled_below_ceiling_without_dpo_hardening(td)
+    findings += detect_phantom_live_stage_zero_consumption(td)
+    findings += detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1463,6 +1546,42 @@ def _self_test() -> dict[str, Any]:
         assert detect_tensor_shape_mismatch_synth_cluster(td) and detect_tensor_shape_mismatch_synth_cluster(td)[0]["severity"] == "HIGH"
         (td / "synth_ledger_test.json").write_text(json.dumps([{"error": "Ok"} for _ in range(5)]), encoding="utf-8")
         assert detect_tensor_shape_mismatch_synth_cluster(td) == []
+        # 22. New sentinels: stalled below ceiling without dpo hardening + phantom live stage zero consumption + saturated submetric dpo starvation
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+            "engines": {
+                "HardStalled": {"ceiling_status": "STALLED_BELOW_CEILING", "dpo_intake_line_count": 15, "benchmark_hardening_recommended": False},
+                "OkHardened": {"ceiling_status": "STALLED_BELOW_CEILING", "dpo_intake_line_count": 15, "benchmark_hardening_recommended": True},
+                "Under10": {"ceiling_status": "STALLED_BELOW_CEILING", "dpo_intake_line_count": 5, "benchmark_hardening_recommended": False},
+            }
+        }), encoding="utf-8")
+        f_n22a = detect_stalled_below_ceiling_without_dpo_hardening(td)
+        assert len(f_n22a) == 1 and f_n22a[0]["target"] == "HardStalled" and f_n22a[0]["severity"] == "HIGH", f_n22a
+        (td / "EVOLVE_STAGE_REGISTRY.json").write_text(json.dumps({
+            "engines": {
+                "PhantomZero": {"stage": 4, "consumed_total": 0},
+                "CleanConsumed": {"stage": 4, "consumed_total": 50},
+                "LowStage": {"stage": 2, "consumed_total": 0},
+            }
+        }), encoding="utf-8")
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+            "engines": {
+                "PhantomZero": {"epochs": 15},
+                "CleanConsumed": {"epochs": 15},
+                "LowStage": {"epochs": 15},
+            }
+        }), encoding="utf-8")
+        f_n22b = detect_phantom_live_stage_zero_consumption(td)
+        assert len(f_n22b) == 1 and f_n22b[0]["target"] == "PhantomZero" and f_n22b[0]["severity"] == "HIGH", f_n22b
+        (td / "EVOLVE_GOVERNOR_STATE.json").write_text(json.dumps({
+            "engines": {
+                "StarvedStalled": {"ceiling_status": "STALLED_BELOW_CEILING", "epochs": 25, "trigger_frontier_discovery": False, "dpo_intake_line_count": 5},
+                "SatedStalled": {"ceiling_status": "STALLED_BELOW_CEILING", "epochs": 25, "trigger_frontier_discovery": False, "dpo_intake_line_count": 100},
+                "FrontierActive": {"ceiling_status": "STALLED_BELOW_CEILING", "epochs": 25, "trigger_frontier_discovery": True, "dpo_intake_line_count": 0},
+                "TooYoung": {"ceiling_status": "STALLED_BELOW_CEILING", "epochs": 15, "trigger_frontier_discovery": False, "dpo_intake_line_count": 0},
+            }
+        }), encoding="utf-8")
+        f_n22c = detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(td)
+        assert len(f_n22c) == 1 and f_n22c[0]["target"] == "StarvedStalled" and f_n22c[0]["severity"] == "HIGH", f_n22c
         # 9. Chaos/Golden probe + aggregate runner
         rep = run_all_proactive_sentinels(td, intake_dir=idir, apply_demotions=False, report_path=td / "rep.json", now_ts=1000.0 + 50 * 3600.0)
         assert rep["ok"] and rep["wrong_acc"] == 0 and rep["chaos_golden"]["ok"] is True, rep
