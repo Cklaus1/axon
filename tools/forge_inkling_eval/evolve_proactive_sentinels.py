@@ -1316,6 +1316,31 @@ def detect_unconsumed_rlvr_corpora_with_shadow_rollback_and_latency_drift(
     return findings
 
 
+def detect_evalevolve_probe_saturation_and_corpus_intake_lag(telemetry_dir: Path) -> list[dict[str, Any]]:
+    td = Path(telemetry_dir)
+    gs = _load_json(td / "EVOLVE_GOVERNOR_STATE.json")
+    lr = _load_json(td / "EVOLVE_GOVERNOR_LATEST_REPORT.json")
+    if not isinstance(gs, dict) or not isinstance(lr, dict):
+        return []
+    flat = int(_num(gs.get("flat_streak")) or 0)
+    ai = lr.get("adv_impl") if isinstance(lr.get("adv_impl"), dict) else {}
+    bypasses = int(_num((ai.get("red_blue_game") or {}).get("bypasses_found")) or 0)
+    canary = _load_json(td / "EVALEVOLVE_CANARY_STATE.json")
+    dl = int(_num(canary.get("difficulty_level")) or 0) if isinstance(canary, dict) else 0
+    if flat >= 8 and bypasses == 0 and dl >= 5:
+        return [_finding("evalevolve_probe_saturation_and_corpus_intake_lag", "HIGH", "governor_state",
+                         f"flat_streak={flat} bypasses=0 difficulty={dl}")]
+    ic = lr.get("intake_corpus") if isinstance(lr.get("intake_corpus"), dict) else {}
+    lag = ic.get("intake_lag_hours")
+    unconsumed = gs.get("unconsumed_domain_corpora")
+    n_uc = len(unconsumed) if isinstance(unconsumed, list) else 0
+    max_age = float(_num(lag) or 0.0) if isinstance(lag, (int, float)) else 0.0
+    if (n_uc > 0 and max_age > 24.0) or (ic.get("backlog_count", 0) and max_age > 48.0):
+        return [_finding("evalevolve_probe_saturation_and_corpus_intake_lag", "HIGH", "intake_corpus",
+                         f"unconsumed={n_uc} max_lag_h={max_age:.2f}")]
+    return []
+
+
 def run_all_proactive_sentinels(
     telemetry_dir: Path = DEFAULT_TELEMETRY_DIR,
     *,
@@ -1357,6 +1382,7 @@ def run_all_proactive_sentinels(
     findings += detect_phantom_live_stage_zero_consumption(td)
     findings += detect_saturated_submetric_stalled_below_ceiling_with_dpo_starvation(td)
     findings += detect_s3_canary_prm_fused_auc_regression(td)
+    findings += detect_evalevolve_probe_saturation_and_corpus_intake_lag(td)
     chaos = run_chaos_golden_probe()
     if not chaos.get("ok"):
         findings.append(_finding("chaos_golden_probe_failed", "HIGH", "evolve_bridges", json.dumps(chaos.get("probes", []))[:160]))
@@ -1381,6 +1407,10 @@ def run_all_proactive_sentinels(
 def _self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
+        _atomic_write_json(td / "EVALEVOLVE_CANARY_STATE.json", {"difficulty_level": 6})
+        _atomic_write_json(td / "EVOLVE_GOVERNOR_LATEST_REPORT.json", {"adv_impl": {"red_blue_game": {"bypasses_found": 0}}})
+        _atomic_write_json(td / "EVOLVE_GOVERNOR_STATE.json", {"flat_streak": 10, "unconsumed_domain_corpora": ["a.jsonl"]})
+        assert any(f["root_cause"] == "evalevolve_probe_saturation_and_corpus_intake_lag" for f in detect_evalevolve_probe_saturation_and_corpus_intake_lag(td))
         idir = td / "intake"
         idir.mkdir()
         import evolve_stage_gate as esg
