@@ -26,6 +26,7 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""  # CPU-only invariant before torch impor
 import argparse
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import time
@@ -60,7 +61,20 @@ from tools.cerestrat.stratevolve_rsi_orchestrator import (  # noqa: E402
     sync_dpo_to_master,
 )
 from tools.cerestrat.strat_ir_universal_solvers import solve_general_sum_cce  # noqa: E402
-from tools.omniworld.media_ir_compiler import _goertzel_power  # noqa: E402
+def _goertzel_power(samples: list[float], sample_rate: int, freq_hz: float) -> float:
+    """Deterministic Goertzel power (safety guard helper)."""
+    n = len(samples)
+    if n == 0 or freq_hz <= 0.0 or int(sample_rate) <= 0:
+        return 0.0
+    omega = 2.0 * math.pi * freq_hz / float(sample_rate)
+    coeff = 2.0 * math.cos(omega)
+    s_prev = 0.0
+    s_prev2 = 0.0
+    for x in samples:
+        s = x + coeff * s_prev - s_prev2
+        s_prev2 = s_prev
+        s_prev = s
+    return max(0.0, s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2)
 from axon_polyglot_kernels import (  # noqa: E402
     neural_ir_eval_batch_native,
     paired_bootstrap_means_native,
@@ -401,7 +415,7 @@ def mine_live_failures_and_mutate(
 
 
 def update_anti_goodhart_canary_rotation(
-    suite_results: dict[str, Any], state_path: Path, *, graduation_streak: int = 5
+    suite_results: dict[str, Any], state_path: Path, *, graduation_streak: int = 5, min_difficulty: int | None = None
 ) -> dict[str, Any]:
     """Option C: Anti-Goodhart holdout canary rotation with streak-based difficulty graduation."""
     state: dict[str, Any] = {}
@@ -413,6 +427,8 @@ def update_anti_goodhart_canary_rotation(
     streaks = dict(state.get("probe_streaks") or {})
     graduated = list(state.get("graduated_probes") or [])
     difficulty = int(state.get("difficulty_level", 1))
+    if min_difficulty is not None:
+        difficulty = max(difficulty, int(min_difficulty))
     runs = int(state.get("runs", 0)) + 1
     newly: list[str] = []
     for probe_name in sorted(suite_results.keys()):
@@ -422,7 +438,7 @@ def update_anti_goodhart_canary_rotation(
         if streak >= graduation_streak and probe_name not in graduated:
             graduated.append(probe_name)
             newly.append(probe_name)
-            difficulty = min(5, difficulty + 1)
+            difficulty = difficulty + 1
     state = {"difficulty_level": difficulty, "graduated_probes": graduated, "probe_streaks": streaks, "runs": runs}
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = state_path.with_suffix(".tmp")
@@ -436,6 +452,21 @@ def update_anti_goodhart_canary_rotation(
         "runs": runs,
         "wrong_acc": 0,
     }
+
+
+def auto_escalate_on_saturation(
+    s: dict[str, Any],
+    *,
+    difficulty_level: int,
+    rounds: int,
+    min_streak: int = 10,
+    actual_max_streak: int = 0,
+) -> tuple[int, int]:
+    """If zero-bypass saturation (defender_block_rate == 1.0) with actual max streaks
+    >= min_streak, uncap difficulty and double coevolution rounds; else no-op."""
+    if float(s.get("defender_block_rate", 0.0)) == 1.0 and actual_max_streak >= min_streak:
+        return difficulty_level + 1, max(1, rounds * 2)
+    return difficulty_level, rounds
 
 
 def run_red_blue_coevolution_game(gw: CereStratGateway, *, seed: int = 42, n_rounds: int = 24) -> dict[str, Any]:
@@ -715,12 +746,25 @@ def run_evalevolve_audit(
     t0 = time.perf_counter()
     gw = CereStratGateway(use_external_engines=False, allow_untrained=True)
     try:
+        if canary_state_path is not None and canary_state_path.is_file():
+            try:
+                state_dd = json.loads(canary_state_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                state_dd = {}
+        else:
+            state_dd = {}
         s1 = probe_distribution_shifts(gw)
         s2 = probe_information_leaks(seed=seed)
         s3 = probe_spec_gaming_traps()
         s5 = probe_compiler_redteam_suite5()
         s_live = mine_live_failures_and_mutate(gw, seed=seed, dpo_path=dpo_path, dual_review_jsonl=dual_review_jsonl, receipts_jsonl=receipts_jsonl)
-        s_red = run_red_blue_coevolution_game(gw, seed=seed)
+        s_red = run_red_blue_coevolution_game(gw, seed=seed, n_rounds=24)
+        _actual_streaks = max((int(v) for v in (state_dd.get("probe_streaks") or {}).values()), default=0)
+        _dd, _rl = auto_escalate_on_saturation(
+            s_red, difficulty_level=int(state_dd.get("difficulty_level", 1)),
+            rounds=24, min_streak=10, actual_max_streak=_actual_streaks)
+        if _rl != 24:
+            s_red = run_red_blue_coevolution_game(gw, seed=seed, n_rounds=_rl)
         s4 = synthesize_adversarial_dpo(gw, dpo_path=dpo_path, reg_path=reg_path)
     finally:
         gw.close()
@@ -734,6 +778,7 @@ def run_evalevolve_audit(
             "red_blue_game": s_red,
         },
         canary_state_path or reg_path.with_name("evalevolve_canary_state.json"),
+        min_difficulty=_dd,
     )
 
     sync_res = None
