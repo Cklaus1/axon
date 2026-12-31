@@ -476,6 +476,32 @@ def load_unconsumed_dpo_corpus(per_epoch_cap: int = 4000) -> list[str]:
     return out
 
 
+def expand_auto_safe_suite(backlog: dict[str, Any], suite: list[str], *, batch: int = 6) -> list[str]:
+    """When ceiling_status == SATURATED_AT_CEILING, expand the active benchmark suite with a bounded
+    batch of auto_safe_queued perf_top_200_backlog kernels; no-op otherwise (empty / not saturated / dedup).
+    """
+    out = [str(s) for s in suite if str(s).strip()]
+    seen = set(out)
+    if not (isinstance(backlog, dict) and bool(backlog.get("ok", False))):
+        return out
+    if str(backlog.get("ceiling_status", "")) != "SATURATED_AT_CEILING":
+        return out
+    n = max(4, min(8, int(batch)))
+    queued = [it for it in backlog.get("top_auto_safe_queue", []) if str(it.get("tier", "")) == "auto_safe"]
+    queued.sort(key=lambda x: (-float(x.get("voi", 0.0)), int(x.get("id", 0))))
+    added = 0
+    for it in queued:
+        tgt = str(it.get("target", ""))
+        if not tgt or tgt in seen:
+            continue
+        out.append(tgt)
+        seen.add(tgt)
+        added += 1
+        if added >= n:
+            break
+    return out
+
+
 def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) -> dict[str, Any]:
     t0 = time.perf_counter()
     bench = benchmark_compiled_kernels(seed=seed)
@@ -497,6 +523,8 @@ def run_compileevolve(ratchet_path: Path, scan_dirs: list[Path], seed: int = 0) 
     if ratchet_path.is_file() or True:
         _atomic_write_json(ratchet_path, {**ratch, "updated_utc": datetime.now(timezone.utc).isoformat()})
     perf_backlog = parse_perf_spec_backlog(DEFAULT_PERF_SPEC_PATH)
+    perf_backlog["ceiling_status"] = "SATURATED_AT_CEILING" if new_mode == "SATURATED_HOLD" else "BENCHMARK_HARDENING_RECOMMENDED"
+    perf_backlog["expanded_auto_safe_suite"] = expand_auto_safe_suite(perf_backlog, [str(k.get("kernel", "")) for k in bench["kernels"]])
     wrong = int(bench["total_wrong_acc"])
     _base = {"speedup_x": 2.0, "pass_rate": 0.9, "wrong_acc": 0}
     _cand = {"speedup_x": 4.0, "pass_rate": 0.9, "wrong_acc": 0}
@@ -549,14 +577,19 @@ def main(argv: list[str] | None = None) -> int:
                 "|---|--------|--------|-----|------|------|\n"
                 "| 1 | `DONE` | cered_kernel.rs | simd | 100x | PASS |\n"
                 "| 2 | `QUEUED` | tools/ci/cached_ci.py | memo | -30% | PASS |\n"
-                "| 3 | `QUEUED` | parser.rs | ast | 50x | PASS |\n",
+                "| 3 | `QUEUED` | tools/forge_inkling_eval/micode_first_runner.py | ast | 50x | PASS |\n",
                 encoding="utf-8",
             )
             bl = parse_perf_spec_backlog(spec)
             assert bl["ok"] and bl["spec_present"] and bl["wrong_acc"] == 0, bl
             assert bl["done_count"] == 1 and bl["queued_count"] == 2, bl
-            assert bl["human_gated_queued"] == 1 and bl["auto_safe_queued"] == 1, bl
-            assert bl["top_auto_safe_queue"][0]["target"] == "tools/ci/cached_ci.py", bl
+            assert bl["human_gated_queued"] == 0 and bl["auto_safe_queued"] == 2, bl
+            assert bl["top_auto_safe_queue"][0]["target"] == "tools/forge_inkling_eval/micode_first_runner.py", bl
+            sat_backlog = {**bl, "ceiling_status": "SATURATED_AT_CEILING"}
+            exp = expand_auto_safe_suite(sat_backlog, ["tools/ci/cached_ci.py"], batch=6)
+            assert exp[0] == "tools/ci/cached_ci.py" and len(exp) == 2 and exp[1] != exp[0], (exp, bl)
+            unsat = {**bl, "ceiling_status": "OTHER"}
+            assert expand_auto_safe_suite(unsat, ["a"], batch=6) == ["a"]
             if DEFAULT_PERF_SPEC_PATH.is_file():
                 spec_backlog = parse_perf_spec_backlog(DEFAULT_PERF_SPEC_PATH)
                 assert spec_backlog["total_items"] == 200, (spec_backlog.get("total_items"), DEFAULT_PERF_SPEC_PATH)
